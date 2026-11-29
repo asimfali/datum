@@ -664,3 +664,5 @@ stamp-replace = Перезаписать
 stamp-delete-prompt = Удалить деталь «{ $name }» из библиотеки?
 stamp-delete = Удалить
 library-part-changed = Запись библиотеки изменилась. Выберите её снова.
+stamp-placement-start = Перетащите на лист или дважды щёлкните, затем коснитесь листа
+stamp-placement-hint = Влево / вправо — поворот · M Зеркало · Esc Отмена

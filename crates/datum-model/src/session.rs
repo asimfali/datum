@@ -18,6 +18,7 @@ use crate::{SketchPatch, add_feature, feature_json, library, parse_doc, to_json_
 
 mod extrude;
 mod sheet;
+mod stamp;
 pub use sheet::{sheet_extent, sheet_width};
 
 /// A forming sketch's editable feature and the evaluated context in its component's frame.
@@ -580,6 +581,12 @@ const COMMANDS: &[Command] = &[
             let (part, _) = s.create_stamp(text(p, "section")?, text(p, "boundary")?)?;
             serde_json::to_value(part).map_err(|e| e.to_string())
         },
+    },
+    Command {
+        name: "insert_stamp",
+        description: "Form the named sheet body on a planar face using a self-contained library stamp. Place it at face-sketch coordinates `at`, or on a named `point` in `sketch`. Quarter turns are counterclockwise from the face's positive X axis. Mirroring reflects across the stamp's local X axis.",
+        params: stamp::params,
+        run: Session::insert_stamp,
     },
     Command {
         name: "to_library",

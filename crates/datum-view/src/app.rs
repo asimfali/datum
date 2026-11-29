@@ -5,6 +5,7 @@
 
 mod forms;
 mod native_windows;
+mod stamp_placement;
 mod stamp_preview;
 
 use std::collections::BTreeMap;
@@ -31,6 +32,7 @@ use crate::sketch::{Pick, SelectFrame};
 
 use forms::{EdgeFinishForm, LoftForm, MetadataForm, RibForm};
 use native_windows::NativeWindows;
+use stamp_placement::StampPlacement;
 use stamp_preview::StampPreview;
 
 /// Opens the viewer window, on the model at `path` if given; models open from the window too.
@@ -156,6 +158,8 @@ pub(crate) enum Request {
     Preview(Option<(&'static str, Json)>),
     /// Apply the Edge tool's current preview and clear it in the same rebuild.
     ApplyEdgeFinish(&'static str, Json),
+    /// Finish a stamp placement and clear its trial in the same rebuild.
+    ApplyStamp(Json),
     /// Remember the model as it is, to come back to by `Back` (a lesson's step shown, D230).
     Mark,
     Back,
@@ -385,6 +389,8 @@ struct EdgeBase {
     inspect: Json,
     next_name: String,
     edit: Option<(String, Arc<BodyMesh>)>,
+    stamp_bodies: BTreeMap<usize, datum_graph::ValueRef>,
+    stamp_sketches: Vec<(String, datum_graph::ValueRef)>,
 }
 
 impl EdgeBase {
@@ -406,6 +412,20 @@ impl EdgeBase {
             inspect: picture.inspect.clone(),
             next_name: free_feature_name(&picture.inspect, "edge_finish"),
             edit,
+            stamp_bodies: picture
+                .bodies
+                .iter()
+                .enumerate()
+                .filter_map(|(i, name)| {
+                    datum_model::levels::stamp_sheet_source(graph, graph.find(name)?)?;
+                    Some((i, picture.feature_values.get(name)?.clone()))
+                })
+                .collect(),
+            stamp_sketches: picture
+                .shown_sketches
+                .iter()
+                .filter_map(|name| Some((name.clone(), picture.feature_values.get(name)?.clone())))
+                .collect(),
         }
     }
 }
@@ -646,6 +666,13 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 }
                 Request::Using(name) => using = name,
                 Request::Preview(p) => previewing = p,
+                Request::ApplyStamp(params) => {
+                    previewing = None;
+                    match journaled(&mut session, "insert_stamp", &params) {
+                        Ok(reply) => note(&reply),
+                        Err(why) => error = Some(why),
+                    }
+                }
                 Request::ApplyEdgeFinish(command, params) => {
                     let current = previewing.take().is_some_and(|(c, p)| c == command && p == params);
                     let result = if current {
@@ -692,12 +719,13 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
             (*command == "add" && params["op"] == "edge_finish")
                 || (*command == "edit" && base.edit.as_ref().is_some_and(|(name, _)| params["name"] == *name))
         });
+        let stamp_preview = previewing.as_ref().is_some_and(|(command, _)| *command == "insert_stamp");
         let (mut picture, preview) = match &previewing {
             None => (committed(&session, &mut meshes), None),
             Some((command, params)) => match session.trial(command, params, |s, reply| (picture(s, &mut meshes), reply.clone())) {
                 Ok((p, reply)) => {
                     let reply = previewed(reply, &params["name"]);
-                    let p = if edge_preview && reply.is_err() { committed(&session, &mut meshes) } else { p };
+                    let p = if (edge_preview || stamp_preview) && reply.is_err() { committed(&session, &mut meshes) } else { p };
                     (p, Some((params.clone(), reply)))
                 }
                 Err(e) => (committed(&session, &mut meshes), Some((params.clone(), Err(e)))),
@@ -730,7 +758,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
             forming_edit.as_ref().and_then(|(component, sketch)| Some((component.clone(), session.forming_sketch(component, sketch)?)));
         if models
             .send(Model {
-                inspect: if edge_preview { base.inspect.clone() } else { inspect },
+                inspect: if edge_preview || stamp_preview { base.inspect.clone() } else { inspect },
                 scene,
                 geometry,
                 error,
@@ -1256,6 +1284,7 @@ struct Viewer {
     library: Vec<crate::templates::Item>,
     stamps: Vec<datum_model::library::Entry>,
     stamp_thumbnails: BTreeMap<usize, Option<egui::TextureHandle>>,
+    stamp_placement: Option<StampPlacement>,
     selected_part: Option<(PathBuf, egui::Id)>,
     removing_part: Option<PathBuf>,
     part_error: Option<String>,
@@ -2087,6 +2116,7 @@ impl Viewer {
             library: crate::templates::library(None),
             stamps: datum_model::library::load("part", None).entries,
             stamp_thumbnails: BTreeMap::new(),
+            stamp_placement: None,
             selected_part: None,
             removing_part: None,
             part_error: None,
@@ -2418,6 +2448,7 @@ impl Viewer {
     /// plays on the tab it started in: another tab ends it.
     fn activate(&mut self, i: usize) {
         if i != self.active {
+            self.cancel_stamp_placement();
             self.playing = None;
             self.active = i;
             self.drawn = None;
@@ -2503,6 +2534,7 @@ impl Viewer {
     /// Closes tab `i` (×, middle click, Ctrl+W): its changes asked about, then it goes; the last
     /// tab is emptied the way Close always did.
     fn close_tab(&mut self, i: usize) {
+        self.cancel_stamp_placement();
         let was = self.active;
         let lesson = self.playing.take();
         self.activate(i);
@@ -3009,6 +3041,7 @@ impl Viewer {
         if let Some(error) = &self.part_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
+        let mut place = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (i, entry) in self.stamps.iter().enumerate() {
                 let name = match &entry.group {
@@ -3016,11 +3049,13 @@ impl Viewer {
                     None => entry.name().to_string(),
                 };
                 ui.horizontal(|ui| {
-                    let mut picture_clicked = false;
-                    if entry.element.get("forming").is_some() {
+                    let mut picture = None;
+                    let is_stamp = entry.element.get("forming").is_some();
+                    let sense = if is_stamp { egui::Sense::click_and_drag() } else { egui::Sense::click() };
+                    if is_stamp {
                         let [w, h] = StampPreview::THUMBNAIL_SIZE;
-                        let (rect, picture) = ui.allocate_exact_size(egui::vec2(w as f32, h as f32), egui::Sense::click());
-                        picture_clicked = picture.clicked();
+                        let (rect, response) = ui.allocate_exact_size(egui::vec2(w as f32, h as f32), sense);
+                        picture = Some(response);
                         if ui.is_rect_visible(rect) {
                             let thumbnail = self.stamp_thumbnails.entry(i).or_insert_with(|| {
                                 let part = datum_model::library::part_definition(&entry.element).ok()?;
@@ -3035,8 +3070,28 @@ impl Viewer {
                         }
                     }
                     let selected = entry.file.as_ref().is_some_and(|path| self.selected_part.as_ref().is_some_and(|(p, _)| p == path));
-                    let row = ui.selectable_label(selected, name).on_hover_text(entry.element["description"].as_str().unwrap_or_default());
-                    if (row.clicked() || picture_clicked)
+                    let row = ui
+                        .add(egui::Button::selectable(selected, name).sense(sense))
+                        .on_hover_text(entry.element["description"].as_str().unwrap_or_default());
+                    let inputs = std::iter::once(&row).chain(picture.as_ref());
+                    if is_stamp {
+                        let hint = self.i18n.t("stamp-placement-start", "Drag onto a sheet or double-click, then tap the sheet");
+                        if let Some(picture) = &picture {
+                            picture.clone().on_hover_text(hint);
+                        }
+                        if let Some(drag) = inputs.clone().find_map(|response| {
+                            if response.drag_started_by(egui::PointerButton::Primary) {
+                                Some(true)
+                            } else if response.double_clicked_by(egui::PointerButton::Primary) {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        }) {
+                            place = Some((entry.element.clone(), drag));
+                        }
+                    }
+                    if inputs.clone().any(egui::Response::clicked)
                         && let Some(path) = &entry.file
                     {
                         row.request_focus();
@@ -3046,6 +3101,9 @@ impl Viewer {
                 });
             }
         });
+        if let Some((entry, drag)) = place {
+            self.start_stamp_placement(entry, drag);
+        }
         if self.removing_part.is_none()
             && self.part_library_focused(ui.ctx())
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
@@ -5018,6 +5076,7 @@ impl Viewer {
         let offset = r.hover_pos().or(r.interact_pointer_pos()).map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
         // A sketch on the blank is edited in the flat pattern pane: here the model stays a model.
         let sketched = self.sketch_in_3d().is_some();
+        let placing_stamp = self.stamp_placement.is_some();
         if sketched {
             self.docs[self.active].sketch_rect = rect;
             self.sketch_input(ui, rect, &r, offset);
@@ -5032,16 +5091,21 @@ impl Viewer {
                 self.paint_sketch(&ui.painter().with_clip_rect(rect), rect);
                 return;
             }
+        } else if self.stamp_placement.is_some() {
+            self.stamp_pointer(ui, rect, &r);
         } else {
             self.view_input(ui, rect, &r);
         }
-        let select_feature = self.docs[self.active].sketch.is_none()
+        let select_feature = !placing_stamp
+            && self.docs[self.active].sketch.is_none()
             && self.docs[self.active].picking.is_none()
             && !self.waits_for_sketch()
             && !self.loft_is_picking()
             && !self.edge_finish_is_picking()
             && !ui.input(|i| i.modifiers.any() || i.key_down(egui::Key::Space));
-        let (loft_hover, edge_hover) = if self.loft_is_picking() {
+        let (loft_hover, edge_hover) = if placing_stamp {
+            (None, None)
+        } else if self.loft_is_picking() {
             let hover = r.hover_pos().or(r.interact_pointer_pos()).and_then(|cursor| self.loft_profile_at(rect, cursor));
             if r.clicked()
                 && let Some(name) = hover.and_then(|i| self.docs[self.active].model.as_ref()?.loft_profiles.get(i)).map(|p| p.name.clone())
@@ -5163,6 +5227,7 @@ impl Viewer {
         if let Some(cursor) = r.hover_pos().or(r.interact_pointer_pos()) {
             self.edge_finish_hints(ui, &painter, cursor);
         }
+        self.paint_stamp_target(&painter, rect, &view_projection, anchor);
         if self.loft_is_picking() {
             let project = |point| on_screen(&view_projection, point - anchor, rect);
             for (i, profile) in m.loft_profiles.iter().enumerate().filter(|(_, p)| self.loft_can_pick(&p.name)) {
@@ -8351,7 +8416,7 @@ impl Viewer {
     /// The actions' keys, unless a text field takes them. A button focused (by Tab) does not:
     /// the keys would stop working until a click elsewhere.
     fn shortcuts(&mut self, ui: &egui::Ui) {
-        if ui.ctx().text_edit_focused() {
+        if self.stamp_keys(ui) || ui.ctx().text_edit_focused() {
             return;
         }
         // Placing a library element: the mirror tool's key flips the element instead of taking
@@ -9187,6 +9252,7 @@ impl Viewer {
             let style = egui_dock::Style::from_egui(ui.style());
             let rs = frame.and_then(eframe::Frame::wgpu_render_state);
             egui_dock::DockArea::new(&mut dock).style(style).show_add_buttons(false).show_inside(ui, &mut Tabs { v: self, rs });
+            self.stamp_after_dock(ui);
             self.dock = dock;
         });
         self.edge_finish_ui(ui.ctx());
@@ -9340,6 +9406,7 @@ mod tests {
             library: crate::templates::library(None),
             stamps: datum_model::library::load("part", None).entries,
             stamp_thumbnails: BTreeMap::new(),
+            stamp_placement: None,
             selected_part: None,
             removing_part: None,
             part_error: None,
@@ -11460,6 +11527,76 @@ mod tests {
         assert!((restored.pose().unwrap()["zoom"].as_f64().unwrap() - saved_zoom).abs() <= f64::EPSILON);
         assert!(project.join("library/part").join(datum_model::library::file_name(&name)).is_file());
         assert!(crate::dock::is_open(&h.state().dock, crate::dock::Pane::Library));
+    }
+
+    #[test]
+    fn stamp_drag_to_a_sketch_point_rotates_and_mirrors_in_touchpad_mode() {
+        let (mut v, inbox) = viewer("stamp-dimple-sphere.json");
+        let seed: Json = serde_json::from_str(include_str!("../../../tests/models/stamp-dimple-sphere.json")).unwrap();
+        let features = seed["features"].as_array().unwrap();
+        let part = features[3]["part"].clone();
+        let project = project_root("stamp-drag");
+        datum_model::library::put("part", &part, None, None, Some(&project)).unwrap();
+        v.project = Some(project);
+        v.reload_library();
+        v.touchpad = true;
+
+        let mut session = Session::default();
+        for feature in &features[..3] {
+            session.execute("add", feature).unwrap();
+        }
+        let mut meshes = MeshCache::default();
+        let pic = picture(&session, None, None, &mut meshes);
+        let doc = &mut v.docs[0];
+        doc.camera = Camera::view("top").unwrap();
+        doc.fitted = false;
+        let model = doc.model.as_mut().unwrap();
+        model.edge_base = Arc::new(EdgeBase::new(&pic, &session, None, &mut meshes));
+        model.inspect = pic.inspect;
+        model.scene = pic.scene;
+        model.spots = pic.spots;
+
+        let mut h = egui_kittest::Harness::builder().with_size([750.0, 520.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                ui.columns(2, |columns| {
+                    v.part_library(&mut columns[0]);
+                    v.viewport(&mut columns[1], None);
+                });
+                v.stamp_after_dock(ui);
+            },
+            v,
+        );
+        h.run();
+        let doc = &h.state().docs[0];
+        let m = doc.model.as_ref().unwrap();
+        let pos = m.spots.iter().find(|(p, _)| p["of"] == "places" && p["point"] == "p1").unwrap().1;
+        let rect = doc.viewport;
+        let (anchor, radius) = sphere(&m.scene);
+        let (matrix, _) = doc.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+        let to = on_screen(&matrix, pos - anchor, rect).unwrap();
+        let from = h.get_by_label(part["name"].as_str().unwrap()).rect().center();
+        let pointer =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.hover_at(from);
+        h.run();
+        h.event(pointer(from, true));
+        h.step();
+        h.hover_at(to);
+        h.run();
+        assert!(h.state().stamp_placement.is_some());
+        press(&mut h, egui::Key::ArrowLeft);
+        press(&mut h, egui::Key::M);
+        h.event(pointer(to, false));
+        h.run();
+        let requests: Vec<_> = inbox.try_iter().collect();
+        let final_params = requests.iter().find_map(|r| if let Request::ApplyStamp(p) = r { Some(p) } else { None }).unwrap();
+        assert_eq!(final_params["body"], "plate");
+        assert_eq!(final_params["sketch"], "places");
+        assert_eq!(final_params["point"], "p1");
+        assert_eq!(final_params["quarter_turn"], 1);
+        assert_eq!(final_params["mirrored"], true);
+        assert!(requests.iter().any(|r| matches!(r, Request::Preview(Some(("insert_stamp", p))) if p == final_params)));
     }
 
     #[test]

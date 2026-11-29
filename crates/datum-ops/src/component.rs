@@ -401,7 +401,7 @@ impl PartDef {
             self,
             forming,
             &params,
-            &[Placement::Point(crate::At { input: 1, point: None, at: Some([number(0.0), number(0.0)]) })],
+            &[Placement::Point(crate::At { input: 1, point: None, at: Some([number(0.0), number(0.0)]), quarter_turn: 0, mirrored: false })],
             [Some(&number(thickness)), Some(&number(radius)), Some(&number(0.5))],
             &[&sheet, &Value::Sketch(placement)],
         )?;
@@ -631,7 +631,12 @@ fn place(def: &PartDef, placement: &Placement, values: &[&Value]) -> Result<(Rig
             let turn = turning(axis, along);
             Ok((turn.then(Rigid::translation(start - turn.apply(anchor))), def.fit.as_ref().map(|_| length)))
         }
-        Placement::Point(p) => Ok((Rigid::translation(at(def, p, values)? - anchor), None)),
+        Placement::Point(p) => {
+            if p.quarter_turn != 0 || p.mirrored {
+                return Err(BrepError::Unsupported("oriented point placement needs a two-sketch forming stamp".into()));
+            }
+            Ok((Rigid::translation(at(def, p, values)? - anchor), None))
+        }
     }
 }
 

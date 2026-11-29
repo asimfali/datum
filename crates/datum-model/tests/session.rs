@@ -900,3 +900,50 @@ fn create_stamp_checks_both_sketches_and_keeps_their_projection() {
         assert!(error.contains(curve) && error.contains("stamp.role"), "{error}");
     }
 }
+
+#[test]
+fn insert_stamp_places_on_a_face_or_sketch_point_and_rolls_back_a_failed_drop() {
+    let root = project_folder("session_insert_stamp");
+    let mut s = Session::default();
+    run(&mut s, "new", json!({"project": root}));
+    put_rule(&mut s, "StampMat", "StampRule");
+    run(
+        &mut s,
+        "put_library",
+        json!({"level": "rule", "element": {
+            "name": "StampRule", "material": "StampMat", "kind": "sheet", "thickness": 0.5, "radius": "t", "k_factor": 0.4
+        }}),
+    );
+
+    let fixture: Value = serde_json::from_str(include_str!("../../../tests/models/stamp-dimple-sphere.json")).unwrap();
+    let features = fixture["features"].as_array().unwrap();
+    for feature in &features[..3] {
+        run(&mut s, "add", feature.clone());
+    }
+    run(&mut s, "set_part", json!({"body": "plate", "rule": "StampRule"}));
+    let mut part = features[3]["part"].clone();
+    part["thumbnail"] = json!({"zoom": 1});
+    let face = &features[2]["face"];
+    let inspect = s.inspect();
+    let free = json!({"name": "forming", "body": "plate", "face": face, "part": part, "at": [40, 30]});
+    let mut outside = free.clone();
+    outside["at"] = json!([-100, 300]);
+    assert!(s.execute("insert_stamp", &outside).is_err());
+    assert_eq!(s.inspect(), inspect);
+
+    run(&mut s, "insert_stamp", free);
+    assert!(s.value("forming").unwrap().has_stamp());
+    let after = s.inspect();
+    let placed = after["features"].as_array().unwrap().last().unwrap();
+    assert_eq!(placed["inputs"], json!(["plate", "forming_placement"]));
+    assert!(placed["part"].get("thumbnail").is_none());
+    run(&mut s, "undo", json!({}));
+    assert_eq!(s.inspect(), inspect);
+
+    run(&mut s, "insert_stamp", json!({"name": "forming", "body": "plate", "face": face, "part": part, "sketch": "places", "point": "p1"}));
+    assert!(s.value("forming").unwrap().has_stamp());
+    let after = s.inspect();
+    let placed = after["features"].as_array().unwrap().last().unwrap();
+    assert_eq!(placed["inputs"], json!(["plate", "places"]));
+    assert_eq!(placed["placements"][0]["point"], "p1");
+}
