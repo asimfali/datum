@@ -666,7 +666,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "datum-brep"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "blake3",
  "datum-math",
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "datum-cli"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "datum-brep",
  "datum-graph",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "datum-graph"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "blake3",
  "criterion",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "datum-math"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "criterion",
  "libm",
@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "datum-mcp"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "datum-model",
  "datum-view",
@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "datum-model"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "blake3",
  "datum-brep",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "datum-ops"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "blake3",
  "criterion",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "datum-sketch"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "datum-math",
  "libm",
@@ -776,11 +776,11 @@ dependencies = [
 
 [[package]]
 name = "datum-table"
-version = "0.5.5"
+version = "0.5.6"
 
 [[package]]
 name = "datum-view"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "datum-brep",
  "datum-graph",
