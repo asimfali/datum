@@ -582,6 +582,18 @@ mod tests {
     }
 
     #[test]
+    fn a_rounded_nose_fits_a_sharp_section_with_unequal_cap_segments() {
+        let (plate, places, mut spec) = fixture_from(0.5, include_str!("../../../../tests/models/stamp-tongue-nose.json"));
+        spec["part"]["forming"]["round_section"] = json!(false);
+        spec["thickness"] = json!(0.5);
+        let op: Op = serde_json::from_value(spec).unwrap();
+        let Value::Formed(formed) = op.eval(stamp(), &[&plate, &places]).unwrap() else { panic!("expected formed sheet") };
+        formed.body.validate().unwrap();
+        assert_eq!(formed.stamp_cuts.len(), 1);
+        assert_eq!(formed.stamp_cuts[0].arcs.iter().flatten().count(), 2);
+    }
+
+    #[test]
     fn quarter_turn_and_mirror_keep_the_stamp_and_its_cut_in_the_same_frame() {
         let (plate, places, mut spec) = fixture_from(1.0, include_str!("../../../../tests/models/stamp-tongue-nose.json"));
         let build = |spec: &Json| {
