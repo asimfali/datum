@@ -8,13 +8,20 @@ use egui::{Color32, Key, Modifiers, Pos2, Rect, Ui};
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Drag,
+    Aim,
+    Fixed,
+}
+
 pub(super) struct StampPlacement {
     part: Arc<Json>,
     name: String,
     base: Arc<EdgeBase>,
     anchor: Vec3,
     radius: f64,
-    drag: bool,
+    stage: Stage,
     quarter_turn: u8,
     mirrored: bool,
     preview: Option<Json>,
@@ -103,7 +110,7 @@ impl Viewer {
             base: model.edge_base.clone(),
             anchor,
             radius,
-            drag,
+            stage: if drag { Stage::Drag } else { Stage::Aim },
             quarter_turn: 0,
             mirrored: false,
             preview: None,
@@ -127,12 +134,15 @@ impl Viewer {
             let right = u8::from(pressed(Key::ArrowRight));
             stamp.quarter_turn = (stamp.quarter_turn + 4 + left - right) % 4;
             stamp.mirrored ^= pressed(Key::M);
+            if stamp.stage == Stage::Fixed && pressed(Key::Enter) {
+                self.apply_fixed_stamp();
+            }
         }
         true
     }
 
     pub(super) fn stamp_after_dock(&mut self, ui: &Ui) {
-        if self.stamp_placement.as_ref().is_some_and(|stamp| stamp.drag)
+        if self.stamp_placement.as_ref().is_some_and(|stamp| stamp.stage == Stage::Drag)
             && ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
         {
             self.cancel_stamp_placement();
@@ -141,23 +151,46 @@ impl Viewer {
 
     pub(super) fn stamp_pointer(&mut self, ui: &Ui, rect: Rect, response: &egui::Response) {
         let Some(stamp) = &mut self.stamp_placement else { return };
-        let cursor = ui.input(|input| input.pointer.latest_pos());
-        stamp.target = cursor
-            .filter(|&p| rect.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
-            .and_then(|p| stamp.target(&self.docs[self.active].camera, rect, p));
-        let params = stamp.target.as_ref().map(|target| stamp.params(target));
-        let drop = if stamp.drag { ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary)) } else { response.clicked() };
-        if drop {
-            if let Some(params) = params {
-                self.stamp_placement = None;
-                self.send(Request::ApplyStamp(params));
-            } else if stamp.drag {
-                self.cancel_stamp_placement();
+        let click = response.clicked_by(egui::PointerButton::Primary);
+        if stamp.stage == Stage::Fixed {
+            if click {
+                self.apply_fixed_stamp();
+                return;
             }
-        } else if params != stamp.preview {
+        } else {
+            let cursor = ui.input(|input| input.pointer.latest_pos());
+            stamp.target = cursor
+                .filter(|&p| rect.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
+                .and_then(|p| stamp.target(&self.docs[self.active].camera, rect, p));
+            let choose = match stamp.stage {
+                Stage::Drag => ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary)),
+                _ => click,
+            };
+            if choose {
+                if stamp.target.is_some() {
+                    stamp.stage = Stage::Fixed;
+                } else if stamp.stage == Stage::Drag {
+                    self.cancel_stamp_placement();
+                    return;
+                }
+            }
+        }
+        let params = stamp.target.as_ref().map(|target| stamp.params(target));
+        if params != stamp.preview {
             stamp.preview.clone_from(&params);
             self.send(Request::Preview(params.map(|params| ("insert_stamp", params))));
         }
+    }
+
+    fn apply_fixed_stamp(&mut self) {
+        let Some(stamp) = &self.stamp_placement else { return };
+        let Some(target) = &stamp.target else { return };
+        let params = stamp.params(target);
+        if self.docs[self.active].model.as_ref().and_then(|m| m.preview.as_ref()).is_some_and(|(shown, result)| shown == &params && result.is_err()) {
+            return;
+        }
+        self.stamp_placement = None;
+        self.send(Request::ApplyStamp(params));
     }
 
     pub(super) fn paint_stamp_target(&self, painter: &egui::Painter, rect: Rect, matrix: &[f32; 16], anchor: Vec3) {
@@ -192,7 +225,11 @@ impl Viewer {
                 }
             }
         }
-        let hint = self.i18n.t("stamp-placement-hint", "Left / Right Rotate · M Mirror · Esc Cancel");
+        let hint = match stamp.stage {
+            Stage::Drag => self.i18n.t("stamp-placement-drop", "Release to set the position · Esc Cancel"),
+            Stage::Aim => self.i18n.t("stamp-placement-aim", "Click the sheet to set the position · Esc Cancel"),
+            Stage::Fixed => self.i18n.t("stamp-placement-hint", "Left / Right Rotate · M Mirror · Enter or click to place · Esc Cancel"),
+        };
         let text = failed.map_or(hint, String::as_str);
         painter.text(
             rect.center_bottom() - egui::vec2(0.0, 14.0),

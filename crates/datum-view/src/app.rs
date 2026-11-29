@@ -11554,7 +11554,7 @@ mod tests {
     }
 
     #[test]
-    fn stamp_drag_to_a_sketch_point_rotates_and_mirrors_in_touchpad_mode() {
+    fn stamp_drag_locks_a_sketch_point_before_touchpad_rotation_and_confirmation() {
         let (mut v, inbox) = viewer("stamp-dimple-sphere.json");
         let seed: Json = serde_json::from_str(include_str!("../../../tests/models/stamp-dimple-sphere.json")).unwrap();
         let features = seed["features"].as_array().unwrap();
@@ -11609,13 +11609,18 @@ mod tests {
         h.hover_at(to);
         h.run();
         assert!(h.state().stamp_placement.is_some());
-        press(&mut h, egui::Key::ArrowLeft);
-        press(&mut h, egui::Key::M);
         // Keep the live snap even if the finger shifts outside the initial capture radius.
         let released = to + egui::vec2(11.0, 0.0);
         h.hover_at(released);
         h.event(pointer(released, false));
         h.run();
+        assert!(h.state().stamp_placement.is_some());
+        assert!(!inbox.try_iter().any(|r| matches!(r, Request::ApplyStamp(_))));
+        h.hover_at(from);
+        h.run();
+        press(&mut h, egui::Key::ArrowLeft);
+        press(&mut h, egui::Key::M);
+        press(&mut h, egui::Key::Enter);
         let requests: Vec<_> = inbox.try_iter().collect();
         let final_params = requests.iter().find_map(|r| if let Request::ApplyStamp(p) = r { Some(p) } else { None }).unwrap();
         assert_eq!(final_params["body"], "plate");
@@ -11624,6 +11629,13 @@ mod tests {
         assert_eq!(final_params["quarter_turn"], 1);
         assert_eq!(final_params["mirrored"], true);
         assert!(requests.iter().any(|r| matches!(r, Request::Preview(Some(("insert_stamp", p))) if p == final_params)));
+
+        h.state_mut().start_stamp_placement(part, false);
+        click_with(&mut h, to, egui::Modifiers::NONE);
+        assert!(h.state().stamp_placement.is_some());
+        assert!(!inbox.try_iter().any(|r| matches!(r, Request::ApplyStamp(_))));
+        click_with(&mut h, to + egui::vec2(24.0, 0.0), egui::Modifiers::NONE);
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::ApplyStamp(p) if p["point"] == "p1")));
     }
 
     #[test]
