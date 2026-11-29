@@ -11619,7 +11619,14 @@ mod tests {
         h.hover_at(from);
         h.run();
         press(&mut h, egui::Key::ArrowLeft);
-        press(&mut h, egui::Key::M);
+        h.event(egui::Event::Key {
+            key: egui::Key::N,
+            physical_key: Some(egui::Key::M),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
         press(&mut h, egui::Key::Enter);
         let requests: Vec<_> = inbox.try_iter().collect();
         let final_params = requests.iter().find_map(|r| if let Request::ApplyStamp(p) = r { Some(p) } else { None }).unwrap();

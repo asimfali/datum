@@ -133,7 +133,20 @@ impl Viewer {
             let left = u8::from(pressed(Key::ArrowLeft));
             let right = u8::from(pressed(Key::ArrowRight));
             stamp.quarter_turn = (stamp.quarter_turn + 4 + left - right) % 4;
-            stamp.mirrored ^= pressed(Key::M);
+            stamp.mirrored ^= ui.input_mut(|input| {
+                let mut toggle = false;
+                input.events.retain(|event| {
+                    if let egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } = event
+                        && physical_key.unwrap_or(*key) == Key::M
+                        && modifiers.matches_exact(Modifiers::NONE)
+                    {
+                        toggle ^= !repeat;
+                        return false;
+                    }
+                    true
+                });
+                toggle
+            });
             if stamp.stage == Stage::Fixed && pressed(Key::Enter) {
                 self.apply_fixed_stamp();
             }
@@ -230,6 +243,15 @@ impl Viewer {
             Stage::Aim => self.i18n.t("stamp-placement-aim", "Click the sheet to set the position · Esc Cancel"),
             Stage::Fixed => self.i18n.t("stamp-placement-hint", "Left / Right Rotate · M Mirror · Enter or click to place · Esc Cancel"),
         };
+        if stamp.mirrored {
+            painter.text(
+                rect.center_bottom() - egui::vec2(0.0, 34.0),
+                egui::Align2::CENTER_BOTTOM,
+                self.i18n.t("stamp-placement-mirrored", "Mirror on"),
+                egui::FontId::proportional(13.0),
+                tint.to_opaque(),
+            );
+        }
         let text = failed.map_or(hint, String::as_str);
         painter.text(
             rect.center_bottom() - egui::vec2(0.0, 14.0),

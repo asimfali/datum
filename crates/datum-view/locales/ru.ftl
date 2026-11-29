@@ -670,3 +670,4 @@ stamp-placement-aim = Щёлкните на листе, чтобы выбрат�
 stamp-placement-hint = Влево / вправо — поворот · M Зеркало · Enter или щелчок — вставить · Esc Отмена
 act-view-library-pane = Библиотека
 act-view-library-pane-about = Показать или скрыть панель библиотеки
+stamp-placement-mirrored = Зеркало включено
