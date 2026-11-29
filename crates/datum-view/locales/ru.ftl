@@ -666,3 +666,5 @@ stamp-delete = Удалить
 library-part-changed = Запись библиотеки изменилась. Выберите её снова.
 stamp-placement-start = Перетащите на лист или дважды щёлкните, затем коснитесь листа
 stamp-placement-hint = Влево / вправо — поворот · M Зеркало · Esc Отмена
+act-view-library-pane = Библиотека
+act-view-library-pane-about = Показать или скрыть панель библиотеки

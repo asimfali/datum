@@ -3654,7 +3654,6 @@ impl Viewer {
         self.close_mirror();
         self.docs[self.active].metadata = None;
         self.docs[self.active].menu = None;
-        crate::dock::close(&mut self.dock, crate::dock::Pane::Library);
         if let Some(sk) = &self.docs[self.active].sketch {
             self.modes = sk.modes;
         }
@@ -8536,6 +8535,7 @@ impl Viewer {
             Act::SideBar => self.side_bar.visible,
             Act::SideBarRight => self.side_bar.right,
             Act::FlatPane => crate::dock::is_open(&self.dock, crate::dock::Pane::Flat),
+            Act::LibraryPane => crate::dock::is_open(&self.dock, crate::dock::Pane::Library),
             Act::ParameterTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Parameters),
             Act::Rib => self.docs[self.active].rib.is_some(),
             Act::Loft => self.docs[self.active].loft.is_some(),
@@ -8734,12 +8734,12 @@ impl Viewer {
             }
             Act::SideBar => self.side_bar.visible = !self.side_bar.visible,
             Act::SideBarRight => self.side_bar.right = !self.side_bar.right,
-            Act::FlatPane => {
-                // On, closed; off, it opens where it belongs.
-                if crate::dock::is_open(&self.dock, crate::dock::Pane::Flat) {
-                    crate::dock::close(&mut self.dock, crate::dock::Pane::Flat);
+            Act::FlatPane | Act::LibraryPane => {
+                let pane = if act == Act::FlatPane { crate::dock::Pane::Flat } else { crate::dock::Pane::Library };
+                if crate::dock::is_open(&self.dock, pane) {
+                    crate::dock::close(&mut self.dock, pane);
                 } else {
-                    crate::dock::open(&mut self.dock, crate::dock::Pane::Flat);
+                    crate::dock::open(&mut self.dock, pane);
                 }
             }
             Act::ResetLayout => {
@@ -8841,7 +8841,7 @@ impl Viewer {
             self.item(ui, Act::Touchpad, true);
             self.item(ui, Act::Perspective, true);
             ui.separator();
-            for act in [Act::SideBar, Act::SideBarRight, Act::FlatPane] {
+            for act in [Act::SideBar, Act::SideBarRight, Act::FlatPane, Act::LibraryPane] {
                 self.item(ui, act, true);
             }
             self.item(ui, Act::ResetLayout, true);

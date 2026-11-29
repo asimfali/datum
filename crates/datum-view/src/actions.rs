@@ -57,6 +57,7 @@ pub enum Act {
     SideBar,
     SideBarRight,
     FlatPane,
+    LibraryPane,
     ResetLayout,
     Group,
     Pattern,
@@ -117,7 +118,7 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Model, Sketch};
 
-pub const ACTIONS: [Action; 66] = [
+pub const ACTIONS: [Action; 67] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -352,6 +353,7 @@ pub const ACTIONS: [Action; 66] = [
         None,
         Anywhere,
     ),
+    action(Act::LibraryPane, "view.library_pane", "Library", "Show or hide the library pane", None, Anywhere),
     action(
         Act::ResetLayout,
         "view.reset_layout",
