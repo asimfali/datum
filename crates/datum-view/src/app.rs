@@ -257,6 +257,7 @@ enum Under {
 struct Keep {
     element: Json,
     preview: Option<StampPreview>,
+    replacing: Option<PathBuf>,
     error: Option<String>,
     picking: Option<usize>,
     /// The parameter names as typed, by dimension: one not taken yet is kept here meanwhile.
@@ -274,6 +275,7 @@ impl Keep {
         Self {
             element,
             preview: None,
+            replacing: None,
             error: None,
             picking: None,
             naming: BTreeMap::new(),
@@ -531,6 +533,23 @@ fn journaled(session: &mut Session, command: &str, params: &Json) -> Result<Json
     let r = session.execute(command, params);
     crate::log::action(command, params, r.as_ref().err().map(String::as_str));
     r
+}
+
+fn confirm_library_part(ctx: &egui::Context, id: &str, i18n: &crate::i18n::I18n, prompt: &str, action: &str, path: &Path) -> Option<bool> {
+    let mut result = None;
+    let dialog = egui::Modal::new(egui::Id::new(id)).show(ctx, |ui| {
+        ui.label(prompt);
+        ui.weak(path.display().to_string());
+        ui.horizontal(|ui| {
+            if ui.button(action).clicked() {
+                result = Some(true);
+            }
+            if ui.button(i18n.t("cancel", "Cancel")).clicked() {
+                result = Some(false);
+            }
+        });
+    });
+    result.or_else(|| dialog.should_close().then_some(false))
 }
 
 fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context) {
@@ -1237,6 +1256,9 @@ struct Viewer {
     library: Vec<crate::templates::Item>,
     stamps: Vec<datum_model::library::Entry>,
     stamp_thumbnails: BTreeMap<usize, Option<egui::TextureHandle>>,
+    selected_part: Option<(PathBuf, egui::Id)>,
+    removing_part: Option<PathBuf>,
+    part_error: Option<String>,
     /// What the library palette is filtered by.
     library_filter: String,
     /// The selection being kept in the library.
@@ -2065,6 +2087,9 @@ impl Viewer {
             library: crate::templates::library(None),
             stamps: datum_model::library::load("part", None).entries,
             stamp_thumbnails: BTreeMap::new(),
+            selected_part: None,
+            removing_part: None,
+            part_error: None,
             library_filter: String::new(),
             keeping: None,
             side_bar: crate::sidebar::SideBar::default(),
@@ -2183,6 +2208,9 @@ impl Viewer {
         self.library = crate::templates::library(project.as_deref());
         self.stamps = datum_model::library::load("part", project.as_deref()).entries;
         self.stamp_thumbnails.clear();
+        self.selected_part = None;
+        self.removing_part = None;
+        self.part_error = None;
     }
 
     /// A dialog for models opened in `folder`.
@@ -2972,6 +3000,75 @@ impl Viewer {
         }
     }
 
+    fn part_library_focused(&self, ctx: &egui::Context) -> bool {
+        self.selected_part.as_ref().is_some_and(|(_, id)| ctx.memory(|memory| memory.has_focus(*id)))
+    }
+
+    fn part_library(&mut self, ui: &mut egui::Ui) {
+        ui.heading(self.i18n.t("library-part", "Parts"));
+        if let Some(error) = &self.part_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (i, entry) in self.stamps.iter().enumerate() {
+                let name = match &entry.group {
+                    Some(group) => format!("{group}/{}", entry.name()),
+                    None => entry.name().to_string(),
+                };
+                ui.horizontal(|ui| {
+                    let mut picture_clicked = false;
+                    if entry.element.get("forming").is_some() {
+                        let (rect, picture) = ui.allocate_exact_size(egui::vec2(70.0, 50.0), egui::Sense::click());
+                        picture_clicked = picture.clicked();
+                        if ui.is_rect_visible(rect) {
+                            let thumbnail = self.stamp_thumbnails.entry(i).or_insert_with(|| {
+                                let part = datum_model::library::part_definition(&entry.element).ok()?;
+                                let value = part.forming_preview().ok()?;
+                                let mut preview = StampPreview::new(&value, &mut MeshCache::default())?;
+                                preview.restore(&entry.element["thumbnail"]);
+                                Some(preview.thumbnail(ui.ctx()))
+                            });
+                            if let Some(image) = thumbnail {
+                                StampPreview::paint(ui, rect, image);
+                            }
+                        }
+                    }
+                    let selected = entry.file.as_ref().is_some_and(|path| self.selected_part.as_ref().is_some_and(|(p, _)| p == path));
+                    let row = ui.selectable_label(selected, name).on_hover_text(entry.element["description"].as_str().unwrap_or_default());
+                    if (row.clicked() || picture_clicked)
+                        && let Some(path) = &entry.file
+                    {
+                        row.request_focus();
+                        self.selected_part = Some((path.clone(), row.id));
+                        self.part_error = None;
+                    }
+                });
+            }
+        });
+        if self.removing_part.is_none()
+            && self.part_library_focused(ui.ctx())
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+        {
+            self.removing_part = self.selected_part.as_ref().map(|(path, _)| path.clone());
+        }
+        if let Some(path) = self.removing_part.clone() {
+            let Some(entry) = self.stamps.iter().find(|entry| entry.file.as_ref() == Some(&path)) else {
+                self.removing_part = None;
+                return;
+            };
+            let prompt = self.i18n.f("stamp-delete-prompt", "Delete the library part ‘{ $name }’?", &[("name", entry.name())]);
+            if let Some(remove) = confirm_library_part(ui.ctx(), "delete_part", &self.i18n, &prompt, self.i18n.t("stamp-delete", "Delete"), &path) {
+                self.removing_part = None;
+                if remove {
+                    match datum_model::library::remove_entry(entry) {
+                        Ok(_) => self.reload_library(),
+                        Err(error) => self.part_error = Some(error),
+                    }
+                }
+            }
+        }
+    }
+
     /// The library palette (D117): every sketch element with its outline, name and where it comes
     /// from, in its group's fold (D259); a double click places one (asking its parameters, then
     /// its sockets), a drag onto the sketch puts its first anchor where it is let go.
@@ -3335,18 +3432,45 @@ impl Viewer {
             }
             finish(ui, k.error.as_deref());
         });
-        if save && stamp {
+        let replace = k.replacing.clone().filter(|path| {
+            let name = k.element["name"].as_str().unwrap_or_default();
+            let prompt = self.i18n.f("stamp-replace-prompt", "Replace the library part ‘{ $name }’?", &[("name", name)]);
+            let result = confirm_library_part(ctx, "replace_part", &self.i18n, &prompt, self.i18n.t("stamp-replace", "Replace"), path);
+            if result.is_some() {
+                k.replacing = None;
+            }
+            result == Some(true)
+        });
+        if stamp && (save || replace.is_some()) {
             use datum_model::library;
             let lib = library::load("part", project.as_deref());
             let name = k.element["name"].as_str().unwrap_or_default().trim();
-            if lib.get_in(None, name).is_some() {
-                k.error = Some(self.i18n.f("stamp-name-taken", "A part named { $name } already exists", &[("name", name)]));
+            let existing = lib.get_in(None, name);
+            if replace.is_none()
+                && let Some(entry) = existing
+            {
+                if let Some(path) = &entry.file {
+                    k.replacing = Some(path.clone());
+                    k.error = None;
+                    ctx.request_repaint();
+                } else {
+                    k.error = Some(self.i18n.f("stamp-name-taken", "A part named { $name } already exists", &[("name", name)]));
+                }
             } else {
                 let saved = (|| {
                     if let Some(preview) = &k.preview {
                         k.element["thumbnail"] = preview.pose().map_err(|e| e.to_string())?;
                     }
-                    library::save("part", &k.element, None, None, project.as_deref(), &lib)
+                    if let Some(path) = replace {
+                        if existing.and_then(|e| e.file.as_ref()) != Some(&path) {
+                            return Err(self.i18n.t("library-part-changed", "The library entry has changed. Select it again.").to_string());
+                        }
+                        library::check("part", &k.element)?;
+                        library::write(&path, &k.element)?;
+                        Ok(path)
+                    } else {
+                        library::save("part", &k.element, None, None, project.as_deref(), &lib)
+                    }
                 })();
                 match saved {
                     Ok(path) => {
@@ -4708,6 +4832,9 @@ impl Viewer {
         // Removed by its row's menu, or by Delete on the row selected (no sketch open, nothing
         // typed): the model refuses one another feature uses, and says which.
         let delete = tree.additional.is_empty()
+            && !self.part_library_focused(ui.ctx())
+            && self.removing_part.is_none()
+            && !self.keeping.as_ref().is_some_and(|keep| keep.replacing.is_some())
             && self.docs[self.active].sketch.is_none()
             && !ui.ctx().text_edit_focused()
             && ui.input(|i| i.key_pressed(egui::Key::Delete));
@@ -8791,35 +8918,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
             Pane::Library if self.v.docs[self.v.active].sketch.is_some() => {
                 egui::ScrollArea::vertical().show(ui, |ui| self.v.palette(ui));
             }
-            Pane::Library => {
-                ui.heading(self.v.i18n.t("library-part", "Parts"));
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (i, entry) in self.v.stamps.iter().enumerate() {
-                        let name = match &entry.group {
-                            Some(group) => format!("{group}/{}", entry.name()),
-                            None => entry.name().to_string(),
-                        };
-                        ui.horizontal(|ui| {
-                            if entry.element.get("forming").is_some() {
-                                let (rect, _) = ui.allocate_exact_size(egui::vec2(70.0, 50.0), egui::Sense::hover());
-                                if ui.is_rect_visible(rect) {
-                                    let thumbnail = self.v.stamp_thumbnails.entry(i).or_insert_with(|| {
-                                        let part = datum_model::library::part_definition(&entry.element).ok()?;
-                                        let value = part.forming_preview().ok()?;
-                                        let mut preview = StampPreview::new(&value, &mut MeshCache::default())?;
-                                        preview.restore(&entry.element["thumbnail"]);
-                                        Some(preview.thumbnail(ui.ctx()))
-                                    });
-                                    if let Some(image) = thumbnail {
-                                        StampPreview::paint(ui, rect, image);
-                                    }
-                                }
-                            }
-                            ui.label(name).on_hover_text(entry.element["description"].as_str().unwrap_or_default());
-                        });
-                    }
-                });
-            }
+            Pane::Library => self.v.part_library(ui),
         }
     }
 
@@ -9240,6 +9339,9 @@ mod tests {
             library: crate::templates::library(None),
             stamps: datum_model::library::load("part", None).entries,
             stamp_thumbnails: BTreeMap::new(),
+            selected_part: None,
+            removing_part: None,
+            part_error: None,
             library_filter: String::new(),
             keeping: None,
             side_bar: crate::sidebar::SideBar::default(),
@@ -11357,6 +11459,59 @@ mod tests {
         assert!((restored.pose().unwrap()["zoom"].as_f64().unwrap() - saved_zoom).abs() <= f64::EPSILON);
         assert!(project.join("library/part").join(datum_model::library::file_name(&name)).is_file());
         assert!(crate::dock::is_open(&h.state().dock, crate::dock::Pane::Library));
+    }
+
+    #[test]
+    fn library_part_overwrite_and_delete_require_confirmation() {
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let project = project_root("library-part-confirm");
+        v.project = Some(project.clone());
+        let model: Json = serde_json::from_str(include_str!("../../../tests/models/stamp-tongue-straight.json")).unwrap();
+        let mut part = model["features"].as_array().unwrap().iter().find(|f| f["op"] == "component").unwrap()["part"].clone();
+        let name = part["name"].as_str().unwrap().to_string();
+        let path = datum_model::library::put("part", &part, None, None, Some(&project)).unwrap();
+        let read = || std::fs::read_to_string(&path).unwrap();
+        let before = read();
+        part["description"] = json!("Replacement");
+        v.reload_library();
+        v.keeping = Some(Keep::new(part));
+        let mut h = egui_kittest::Harness::builder().with_size([660.0, 500.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.part_library(ui);
+                v.keep(ui.ctx());
+            },
+            v,
+        );
+
+        h.get_by_label("Save").click();
+        h.run();
+        assert_eq!(read(), before);
+        press(&mut h, egui::Key::Escape);
+        h.run();
+        assert_eq!(read(), before);
+        h.get_by_label("Save").click();
+        h.run();
+        h.get_by_label("Replace").click();
+        h.run();
+        assert!(read().contains("Replacement"));
+        assert!(h.state().keeping.is_none());
+
+        h.get_by_label(&name).click();
+        h.run();
+        press(&mut h, egui::Key::Delete);
+        h.run();
+        assert!(path.is_file());
+        h.get_by_label("Cancel").click();
+        h.run();
+        assert!(path.is_file());
+        h.get_by_label(&name).click();
+        h.run();
+        press(&mut h, egui::Key::Delete);
+        h.run();
+        h.get_by_label("Delete").click();
+        h.run();
+        assert!(!path.exists());
+        assert!(h.state().stamps.is_empty());
     }
 
     /// Delete on the selected row removes that feature, and the selection goes with it.

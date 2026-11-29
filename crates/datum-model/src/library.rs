@@ -1364,9 +1364,14 @@ pub fn remove(name: &str, group: Option<&str>, lib: &Library) -> Result<PathBuf,
         Some(g) => format!("no element `{name}` in group `{g}` of the library"),
         None => format!("no element `{name}` in the library"),
     })?;
-    let f = e.file.clone().ok_or_else(|| format!("`{name}` is built in"))?;
-    std::fs::remove_file(&f).map_err(|e| format!("{}: {e}", f.display()))?;
-    Ok(f)
+    remove_entry(e)
+}
+
+/// Remove the exact entry selected from the library.
+pub fn remove_entry(entry: &Entry) -> Result<PathBuf, String> {
+    let path = entry.file.clone().ok_or_else(|| format!("`{}` is built in", entry.name()))?;
+    std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
 }
 
 /// `element` as a file at `path`, its folder made.
