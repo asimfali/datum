@@ -1452,6 +1452,8 @@ impl Placement {
             Self::Point(a) => Self::Point(At {
                 input: a.input,
                 point: a.point.clone(),
+                quarter_turn: a.quarter_turn,
+                mirrored: a.mirrored,
                 at: a.at.as_ref().map(|[x, y]| Ok::<[Num; 2], String>([r(x, "at")?, r(y, "at")?])).transpose()?,
             }),
         })
@@ -1468,6 +1470,16 @@ pub struct At {
     pub point: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<[Num; 2]>,
+    /// Counterclockwise quarter turns in the placement sketch's plane (0 through 3).
+    #[serde(default, skip_serializing_if = "is_zero_turn")]
+    pub quarter_turn: u8,
+    /// Reflect across the local X axis through the insertion point before turning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored: bool,
+}
+
+fn is_zero_turn(turn: &u8) -> bool {
+    *turn == 0
 }
 
 /// The sketch that is input `k` of `what`, or why it is none.

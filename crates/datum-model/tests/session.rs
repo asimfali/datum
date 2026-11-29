@@ -854,3 +854,96 @@ fn a_blank_without_a_rule_takes_the_k_its_cuts_were_made_with() {
         assert!(s.flat_of(body).is_ok(), "{body}: {:?}", s.flat_of(body).err());
     }
 }
+
+#[test]
+fn create_stamp_checks_both_sketches_and_keeps_their_projection() {
+    for name in ["stamp-tongue-straight", "stamp-emboss", "stamp-louver", "stamp-dimple-sphere"] {
+        let mut s = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/models/{name}.json"));
+        let model: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let part = &model["features"].as_array().unwrap().iter().find(|f| f["op"] == "component").unwrap()["part"];
+        for parameter in part["parameters"].as_array().into_iter().flatten() {
+            run(&mut s, "set_parameter", parameter.clone());
+        }
+        for f in part["features"].as_array().unwrap() {
+            let mut sketch = f["op"].clone();
+            sketch["name"] = f["name"].clone();
+            if let Some(inputs) = f.get("inputs") {
+                sketch["inputs"] = inputs.clone();
+            }
+            if let Some(metadata) = f.get("metadata") {
+                sketch["metadata"] = metadata.clone();
+            }
+            if f["name"] == part["forming"]["section"] && part["forming"]["round_section"] == true {
+                sketch["metadata"]["stamp.round_section"] = json!(true);
+            }
+            run(&mut s, "add", sketch);
+        }
+        let pair = json!({"section": part["forming"]["section"], "boundary": part["forming"]["boundary"]});
+        let created = s.execute("create_stamp", &pair).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(created["forming"]["boundary"], pair["boundary"]);
+        let projections = |feature: &Value| -> std::collections::BTreeMap<String, datum_ops::Projection> {
+            feature["op"].get("project").map(|p| serde_json::from_value(p.clone()).unwrap()).unwrap_or_default()
+        };
+        for (actual, original) in created["features"].as_array().unwrap().iter().zip(part["features"].as_array().unwrap()) {
+            assert_eq!(
+                actual["inputs"].as_array().map(Vec::as_slice).unwrap_or_default(),
+                original["inputs"].as_array().map(Vec::as_slice).unwrap_or_default()
+            );
+            assert_eq!(projections(actual), projections(original));
+        }
+        let boundary = pair["boundary"].as_str().unwrap();
+        let original = part["features"].as_array().unwrap().iter().find(|f| f["name"] == boundary).unwrap();
+        let curve = original["op"]["sketch"]["metadata"].as_object().unwrap().keys().next().unwrap();
+        run(&mut s, "edit_metadata", json!({"name": boundary, "elements": [curve], "set": {"stamp.role": "unknown"}}));
+        let error = s.execute("create_stamp", &pair).unwrap_err();
+        assert!(error.contains(curve) && error.contains("stamp.role"), "{error}");
+    }
+}
+
+#[test]
+fn insert_stamp_places_on_a_face_or_sketch_point_and_rolls_back_a_failed_drop() {
+    let root = project_folder("session_insert_stamp");
+    let mut s = Session::default();
+    run(&mut s, "new", json!({"project": root}));
+    put_rule(&mut s, "StampMat", "StampRule");
+    run(
+        &mut s,
+        "put_library",
+        json!({"level": "rule", "element": {
+            "name": "StampRule", "material": "StampMat", "kind": "sheet", "thickness": 0.5, "radius": "t", "k_factor": 0.4
+        }}),
+    );
+
+    let fixture: Value = serde_json::from_str(include_str!("../../../tests/models/stamp-dimple-sphere.json")).unwrap();
+    let features = fixture["features"].as_array().unwrap();
+    for feature in &features[..3] {
+        run(&mut s, "add", feature.clone());
+    }
+    run(&mut s, "set_part", json!({"body": "plate", "rule": "StampRule"}));
+    let mut part = features[3]["part"].clone();
+    part["thumbnail"] = json!({"zoom": 1});
+    let face = &features[2]["face"];
+    let inspect = s.inspect();
+    let free = json!({"name": "forming", "body": "plate", "face": face, "part": part, "at": [40, 30]});
+    let mut outside = free.clone();
+    outside["at"] = json!([-100, 300]);
+    assert!(s.execute("insert_stamp", &outside).is_err());
+    assert_eq!(s.inspect(), inspect);
+
+    run(&mut s, "insert_stamp", free);
+    assert!(s.value("forming").unwrap().has_stamp());
+    let after = s.inspect();
+    let placed = after["features"].as_array().unwrap().last().unwrap();
+    assert_eq!(placed["inputs"], json!(["plate", "forming_placement"]));
+    assert!(placed["part"].get("thumbnail").is_none());
+    run(&mut s, "undo", json!({}));
+    assert_eq!(s.inspect(), inspect);
+
+    run(&mut s, "insert_stamp", json!({"name": "forming", "body": "plate", "face": face, "part": part, "sketch": "places", "point": "p1"}));
+    assert!(s.value("forming").unwrap().has_stamp());
+    let after = s.inspect();
+    let placed = after["features"].as_array().unwrap().last().unwrap();
+    assert_eq!(placed["inputs"], json!(["plate", "places"]));
+    assert_eq!(placed["placements"][0]["point"], "p1");
+}

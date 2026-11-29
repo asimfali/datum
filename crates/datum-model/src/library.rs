@@ -341,8 +341,20 @@ fn check_tool(e: &Value) -> Result<(), String> {
 /// parameters of its size series. The body is built and checked when the part is used, not here:
 /// this keeps the library readable and lets a part be made before its stamp operation exists.
 fn check_part(e: &Value) -> Result<(), String> {
-    let def: PartDef = serde_json::from_value(e.clone()).map_err(|err| err.to_string())?;
-    def.validate()
+    part_definition(e)?.validate()
+}
+
+/// Read a library part's forming definition without the thumbnail camera stored by the catalog.
+pub fn part_definition(e: &Value) -> Result<PartDef, String> {
+    let mut e = e.clone();
+    strip_part_presentation(&mut e);
+    serde_json::from_value(e).map_err(|err| err.to_string())
+}
+
+pub(crate) fn strip_part_presentation(part: &mut Value) {
+    if let Some(fields) = part.as_object_mut() {
+        fields.remove("thumbnail");
+    }
 }
 
 /// A length of a sheet rule (mm, or a formula of `t`: the bend radius, the corner gap, the
@@ -1352,9 +1364,14 @@ pub fn remove(name: &str, group: Option<&str>, lib: &Library) -> Result<PathBuf,
         Some(g) => format!("no element `{name}` in group `{g}` of the library"),
         None => format!("no element `{name}` in the library"),
     })?;
-    let f = e.file.clone().ok_or_else(|| format!("`{name}` is built in"))?;
-    std::fs::remove_file(&f).map_err(|e| format!("{}: {e}", f.display()))?;
-    Ok(f)
+    remove_entry(e)
+}
+
+/// Remove the exact entry selected from the library.
+pub fn remove_entry(entry: &Entry) -> Result<PathBuf, String> {
+    let path = entry.file.clone().ok_or_else(|| format!("`{}` is built in", entry.name()))?;
+    std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
 }
 
 /// `element` as a file at `path`, its folder made.

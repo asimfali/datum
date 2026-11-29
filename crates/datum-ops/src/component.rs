@@ -325,6 +325,92 @@ impl PartDef {
         Ok(())
     }
 
+    /// Check a two-sketch definition with the forming operation on an unobstructed reference sheet.
+    pub fn forming_preview(&self) -> Result<Value, BrepError> {
+        let (thickness, radius) = (0.5_f64, 0.5_f64);
+        let invalid = BrepError::Invalid;
+        self.validate().map_err(invalid)?;
+        let forming = self.forming.as_ref().ok_or_else(|| invalid("a formed stamp needs two sketches".into()))?;
+        let id = TopoId::derive("component.check").finish();
+        let params = BTreeMap::new();
+        let made = evaluate_features(self, id, &params)?;
+        let sketch = |name: &str| {
+            self.forming_sketch_index(name).and_then(|i| made[i].sketch()).ok_or_else(|| invalid(format!("feature `{name}` is no solved sketch")))
+        };
+        let section = sketch(&forming.section)?;
+        let boundary = sketch(&forming.boundary)?;
+        if !within_rounding(section.frame[3].dot(boundary.frame[3]), 1.0) {
+            return Err(invalid(format!("sketches `{}` and `{}` must be perpendicular", forming.section, forming.boundary)));
+        }
+        let boundary_index = self.forming_sketch_index(&forming.boundary).ok_or_else(|| invalid("a formed stamp needs a boundary sketch".into()))?;
+        let crate::Op::Sketch { sketch: definition, .. } = &self.features[boundary_index].op else {
+            return Err(invalid("a formed stamp needs a boundary sketch".into()));
+        };
+        let working = boundary
+            .lines
+            .iter()
+            .map(|(name, c)| (name, c.construction))
+            .chain(boundary.arcs.iter().map(|(name, c)| (name, c.construction)))
+            .chain(boundary.circles.iter().map(|(name, c)| (name, c.construction)))
+            .chain(boundary.ellipses.iter().map(|(name, c)| (name, c.construction)));
+        for (name, construction) in working {
+            if !construction
+                && !matches!(
+                    definition.metadata.get(name).and_then(|p| p.get(STAMP_ROLE)).and_then(serde_json::Value::as_str),
+                    Some("cut" | "transition")
+                )
+            {
+                return Err(invalid(format!("boundary `{}`: curve `{name}` needs {STAMP_ROLE} set to cut or transition", forming.boundary)));
+            }
+        }
+        let extent = boundary
+            .solved
+            .points
+            .values()
+            .map(|p| libm::hypot(p.x, p.y))
+            .chain(boundary.circles.values().filter_map(|c| c.diameter.value()))
+            .fold(thickness.max(radius), f64::max);
+        let span = extent * 8.0;
+        if !span.is_finite() || span <= 0.0 {
+            return Err(invalid("the stamp boundary has an invalid extent".into()));
+        }
+        let number = Num::Value;
+        let sheet = crate::Op::Prism {
+            polygon: vec![Vec2::new(-span, -span), Vec2::new(span, -span), Vec2::new(span, span), Vec2::new(-span, span)],
+            z0: number(-thickness),
+            z1: number(0.0),
+        }
+        .eval(TopoId::derive("component.check.sheet").finish(), &[])?;
+        let face = sheet
+            .body()
+            .and_then(|body| body.faces().iter().find(|f| matches!(f.surface, Surface::Plane(p) if p.normal.z > 0.0)))
+            .ok_or_else(|| invalid("the reference sheet has no top face".into()))?;
+        let placement = crate::Op::Sketch {
+            sketch: Default::default(),
+            plane: None,
+            face: Some(format!("{:?}", face.id)),
+            k_factor: None,
+            flat: None,
+            project: BTreeMap::new(),
+        }
+        .eval(TopoId::derive("component.check.placement").finish(), &[&sheet])?;
+        let Value::Sketch(mut placement) = placement else { unreachable!() };
+        placement.frame[0] = Vec3::ZERO;
+        let formed = form_from_sketches(
+            id,
+            self,
+            forming,
+            &params,
+            &[Placement::Point(crate::At { input: 1, point: None, at: Some([number(0.0), number(0.0)]), quarter_turn: 0, mirrored: false })],
+            [Some(&number(thickness)), Some(&number(radius)), Some(&number(0.5))],
+            &[&sheet, &Value::Sketch(placement)],
+        )?;
+        let k = 0.5;
+        let blank = formed.blank().ok_or_else(|| invalid("the formed stamp has no sheet blank".into()))?;
+        formed.with_stamp_cuts(crate::unfold::unfold(blank, &format!("{:?}", face.id), k)?)?;
+        Ok(formed)
+    }
+
     /// Its `anchor`, in its local frame.
     fn anchor(&self) -> Result<Vec3, BrepError> {
         crate::vec3(&self.anchor)
@@ -545,7 +631,12 @@ fn place(def: &PartDef, placement: &Placement, values: &[&Value]) -> Result<(Rig
             let turn = turning(axis, along);
             Ok((turn.then(Rigid::translation(start - turn.apply(anchor))), def.fit.as_ref().map(|_| length)))
         }
-        Placement::Point(p) => Ok((Rigid::translation(at(def, p, values)? - anchor), None)),
+        Placement::Point(p) => {
+            if p.quarter_turn != 0 || p.mirrored {
+                return Err(BrepError::Unsupported("oriented point placement needs a two-sketch forming stamp".into()));
+            }
+            Ok((Rigid::translation(at(def, p, values)? - anchor), None))
+        }
     }
 }
 
