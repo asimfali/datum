@@ -40,25 +40,33 @@ impl StampPlacement {
         let [o, x, y, _] = plane.axes().ok()?;
         let p = origin + dir * hit.distance - o;
         let (vp, _) = camera.matrices(self.anchor, aspect, self.radius);
-        let snap = self
-            .base
-            .stamp_sketches
-            .iter()
-            .filter_map(|(name, value)| Some((name, value.sketch()?)))
-            .filter(|(_, sketch)| sketch.face == Some(hit.face) && sketch.developed.is_none())
-            .flat_map(|(name, sketch)| {
-                let [o, x, y, _] = sketch.frame;
-                sketch
-                    .solved
-                    .points
-                    .iter()
-                    .filter(|(point, _)| point.as_str() != datum_ops::ORIGIN)
-                    .map(move |(point, p)| (name, point, o + x * p.x + y * p.y))
-            })
-            .filter_map(|(name, point, p)| Some((name, point, p, on_screen(&vp, p - self.anchor, rect)?.distance(cursor))))
-            .filter(|(_, _, _, distance)| *distance <= 8.0)
-            .min_by(|a, b| a.3.total_cmp(&b.3))
-            .map(|(name, point, p, _)| (name.clone(), point.clone(), p));
+        let held = self
+            .target
+            .as_ref()
+            .filter(|target| (target.hit.body, target.hit.face) == (hit.body, hit.face))
+            .and_then(|target| target.snap.as_ref())
+            .filter(|(_, _, p)| on_screen(&vp, *p - self.anchor, rect).is_some_and(|at| at.distance(cursor) <= 14.0))
+            .cloned();
+        let snap = held.or_else(|| {
+            self.base
+                .stamp_sketches
+                .iter()
+                .filter_map(|(name, value)| Some((name, value.sketch()?)))
+                .filter(|(_, sketch)| sketch.face == Some(hit.face) && sketch.developed.is_none())
+                .flat_map(|(name, sketch)| {
+                    let [o, x, y, _] = sketch.frame;
+                    sketch
+                        .solved
+                        .points
+                        .iter()
+                        .filter(|(point, _)| point.as_str() != datum_ops::ORIGIN)
+                        .map(move |(point, p)| (name, point, o + x * p.x + y * p.y))
+                })
+                .filter_map(|(name, point, p)| Some((name, point, p, on_screen(&vp, p - self.anchor, rect)?.distance(cursor))))
+                .filter(|(_, _, _, distance)| *distance <= 8.0)
+                .min_by(|a, b| a.3.total_cmp(&b.3))
+                .map(|(name, point, p, _)| (name.clone(), point.clone(), p))
+        });
         Some(Target { hit, at: [p.dot(x), p.dot(y)], snap })
     }
 
@@ -163,9 +171,18 @@ impl Viewer {
             if failed.is_some() { Color32::from_rgba_unmultiplied(195, 45, 45, 75) } else { Color32::from_rgba_unmultiplied(235, 110, 20, 65) };
         let project = |p| on_screen(matrix, p - anchor, rect);
         if let Some(target) = &stamp.target {
-            if let Some((_, _, p)) = target.snap {
-                if let Some(p) = project(p) {
-                    painter.circle_stroke(p, 6.0, egui::Stroke::new(2.0, tint.to_opaque()));
+            if let Some((sketch, point, p)) = &target.snap {
+                if let Some(p) = project(*p) {
+                    let colour = tint.to_opaque();
+                    painter.circle_filled(p, 3.0, colour);
+                    painter.circle_stroke(p, 8.0, egui::Stroke::new(2.0, colour));
+                    painter.text(
+                        p + egui::vec2(11.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{sketch}.{point}"),
+                        egui::FontId::proportional(13.0),
+                        colour,
+                    );
                 }
             } else if let Some(mesh) = stamp.base.meshes.get(target.hit.body) {
                 for triangle in mesh.triangles.iter().zip(&mesh.faces).filter(|(_, face)| **face == target.hit.face).map(|(t, _)| t) {

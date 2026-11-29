@@ -11611,7 +11611,10 @@ mod tests {
         assert!(h.state().stamp_placement.is_some());
         press(&mut h, egui::Key::ArrowLeft);
         press(&mut h, egui::Key::M);
-        h.event(pointer(to, false));
+        // Keep the live snap even if the finger shifts outside the initial capture radius.
+        let released = to + egui::vec2(11.0, 0.0);
+        h.hover_at(released);
+        h.event(pointer(released, false));
         h.run();
         let requests: Vec<_> = inbox.try_iter().collect();
         let final_params = requests.iter().find_map(|r| if let Request::ApplyStamp(p) = r { Some(p) } else { None }).unwrap();
