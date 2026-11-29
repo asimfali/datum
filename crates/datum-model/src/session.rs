@@ -576,7 +576,10 @@ const COMMANDS: &[Command] = &[
                 "additionalProperties": false
             })
         },
-        run: |s, p| s.create_stamp(text(p, "section")?, text(p, "boundary")?),
+        run: |s, p| {
+            let (part, _) = s.create_stamp(text(p, "section")?, text(p, "boundary")?)?;
+            serde_json::to_value(part).map_err(|e| e.to_string())
+        },
     },
     Command {
         name: "to_library",
@@ -1389,7 +1392,8 @@ impl Session {
         crate::workspace::project_of(self.path.as_deref(), self.project.as_deref())
     }
 
-    fn create_stamp(&self, section: &str, boundary: &str) -> Result<Value, String> {
+    /// Collect independent library sketches and return the trial forming built for validation.
+    pub fn create_stamp(&self, section: &str, boundary: &str) -> Result<(PartDef, Feature), String> {
         use datum_ops::{Forming, PartFeature, PartParameter, Roles, SectionSide, SketchPlane};
 
         if section == boundary {
@@ -1467,8 +1471,8 @@ impl Session {
             thickness: None,
         };
         // An actual sheet rule is supplied by the containing part at placement.
-        part.check_forming(0.5, 0.5).map_err(|e| e.to_string())?;
-        serde_json::to_value(part).map_err(|e| e.to_string())
+        let preview = part.forming_preview().map_err(|e| e.to_string())?;
+        Ok((part, preview))
     }
 
     /// Applies `edit_sketch` patch `p` to sketch feature `name`.

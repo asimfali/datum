@@ -5,6 +5,7 @@
 
 mod forms;
 mod native_windows;
+mod stamp_preview;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ use crate::sketch::{Pick, SelectFrame};
 
 use forms::{EdgeFinishForm, LoftForm, MetadataForm, RibForm};
 use native_windows::NativeWindows;
+use stamp_preview::StampPreview;
 
 /// Opens the viewer window, on the model at `path` if given; models open from the window too.
 pub fn run(path: Option<PathBuf>) -> Result<(), String> {
@@ -254,6 +256,7 @@ enum Under {
 /// save failed, and which of its insertion points (0, 1) a click in the sketch picks now.
 struct Keep {
     element: Json,
+    preview: Option<StampPreview>,
     error: Option<String>,
     picking: Option<usize>,
     /// The parameter names as typed, by dimension: one not taken yet is kept here meanwhile.
@@ -270,6 +273,7 @@ impl Keep {
     fn new(element: Json) -> Self {
         Self {
             element,
+            preview: None,
             error: None,
             picking: None,
             naming: BTreeMap::new(),
@@ -333,7 +337,7 @@ struct Model {
     wrote: Option<PathBuf>,
     /// Library records were changed in this rebuild: the tables read them again.
     records: bool,
-    stamp: Option<Json>,
+    stamp: Option<(Json, Option<StampPreview>)>,
     /// Milliseconds the rebuild and the scene (meshes, vertices) took.
     rebuild_ms: f64,
     scene_ms: f64,
@@ -584,14 +588,27 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                     session = Session::default();
                     (opened, closed) = (false, true);
                 }
+                Request::Command("create_stamp", params) => {
+                    let result = params["section"]
+                        .as_str()
+                        .zip(params["boundary"].as_str())
+                        .ok_or_else(|| "Select the section and boundary sketches".to_string())
+                        .and_then(|(section, boundary)| session.create_stamp(section, boundary))
+                        .and_then(|(part, value)| {
+                            let part = serde_json::to_value(part).map_err(|e| e.to_string())?;
+                            Ok((part, StampPreview::new(&value, &mut meshes)))
+                        });
+                    crate::log::action("create_stamp", &params, result.as_ref().err().map(String::as_str));
+                    match result {
+                        Ok(result) => stamp = Some(result),
+                        Err(why) => error = Some(why),
+                    }
+                }
                 Request::Command(command, params) => match journaled(&mut session, command, &params) {
                     Ok(reply) => {
                         note(&reply);
                         if command == "save" {
                             wrote = params["path"].as_str().map(PathBuf::from);
-                        }
-                        if command == "create_stamp" {
-                            stamp = Some(reply);
                         }
                         records |= matches!(command, "put_library" | "remove_library");
                     }
@@ -1219,6 +1236,7 @@ struct Viewer {
     /// The sketch elements of the library (built in, beside the program, the project's).
     library: Vec<crate::templates::Item>,
     stamps: Vec<datum_model::library::Entry>,
+    stamp_thumbnails: BTreeMap<usize, Option<egui::Mesh>>,
     /// What the library palette is filtered by.
     library_filter: String,
     /// The selection being kept in the library.
@@ -2046,6 +2064,7 @@ impl Viewer {
             newer: None,
             library: crate::templates::library(None),
             stamps: datum_model::library::load("part", None).entries,
+            stamp_thumbnails: BTreeMap::new(),
             library_filter: String::new(),
             keeping: None,
             side_bar: crate::sidebar::SideBar::default(),
@@ -2163,6 +2182,7 @@ impl Viewer {
         let project = self.current_project();
         self.library = crate::templates::library(project.as_deref());
         self.stamps = datum_model::library::load("part", project.as_deref()).entries;
+        self.stamp_thumbnails.clear();
     }
 
     /// A dialog for models opened in `folder`.
@@ -3131,6 +3151,13 @@ impl Viewer {
                 });
             };
             if stamp {
+                ui.label(self.i18n.t("stamp-preview-sheet", "Reference sheet · thickness 0.5 mm"));
+                if let Some(preview) = &mut k.preview {
+                    preview.show(ui);
+                    ui.weak(self.i18n.t("stamp-preview-orbit", "Drag to rotate"));
+                } else {
+                    ui.weak(self.i18n.t("stamp-preview-unavailable", "Preview unavailable"));
+                }
                 finish(ui, k.error.as_deref());
                 return;
             }
@@ -3316,9 +3343,13 @@ impl Viewer {
                 k.error = Some(self.i18n.f("stamp-name-taken", "A part named { $name } already exists", &[("name", name)]));
             } else {
                 match library::save("part", &k.element, None, None, project.as_deref(), &lib) {
-                    Ok(_) => {
+                    Ok(path) => {
+                        let thumbnail = k.preview.as_ref().map(StampPreview::thumbnail);
                         close = true;
                         self.reload_library();
+                        if let Some(i) = self.stamps.iter().position(|entry| entry.file.as_ref() == Some(&path)) {
+                            self.stamp_thumbnails.insert(i, thumbnail);
+                        }
                         crate::dock::open(&mut self.dock, crate::dock::Pane::Library);
                     }
                     Err(e) => k.error = Some(e),
@@ -3753,8 +3784,8 @@ impl Viewer {
     /// Applies model `m` sent by the worker of document `i`.
     fn took(&mut self, i: usize, mut m: Model) {
         let active = i == self.active;
-        if active && let Some(stamp) = m.stamp.take() {
-            self.keeping = Some(Keep::new(stamp));
+        if active && let Some((stamp, preview)) = m.stamp.take() {
+            self.keeping = Some(Keep { preview, ..Keep::new(stamp) });
         }
         {
             let d = &mut self.docs[i];
@@ -8757,12 +8788,27 @@ impl egui_dock::TabViewer for Tabs<'_> {
             Pane::Library => {
                 ui.heading(self.v.i18n.t("library-part", "Parts"));
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for entry in &self.v.stamps {
+                    for (i, entry) in self.v.stamps.iter().enumerate() {
                         let name = match &entry.group {
                             Some(group) => format!("{group}/{}", entry.name()),
                             None => entry.name().to_string(),
                         };
-                        ui.label(name).on_hover_text(entry.element["description"].as_str().unwrap_or_default());
+                        ui.horizontal(|ui| {
+                            if entry.element.get("forming").is_some() {
+                                let (rect, _) = ui.allocate_exact_size(egui::vec2(70.0, 50.0), egui::Sense::hover());
+                                if ui.is_rect_visible(rect) {
+                                    let thumbnail = self.v.stamp_thumbnails.entry(i).or_insert_with(|| {
+                                        let part = serde_json::from_value::<datum_ops::PartDef>(entry.element.clone()).ok()?;
+                                        let preview = part.forming_preview().ok()?;
+                                        Some(StampPreview::new(&preview, &mut MeshCache::default())?.thumbnail())
+                                    });
+                                    if let Some(mesh) = thumbnail {
+                                        StampPreview::paint(ui, rect, mesh.clone());
+                                    }
+                                }
+                            }
+                            ui.label(name).on_hover_text(entry.element["description"].as_str().unwrap_or_default());
+                        });
                     }
                 });
             }
@@ -9185,6 +9231,7 @@ mod tests {
             newer: None,
             library: crate::templates::library(None),
             stamps: datum_model::library::load("part", None).entries,
+            stamp_thumbnails: BTreeMap::new(),
             library_filter: String::new(),
             keeping: None,
             side_bar: crate::sidebar::SideBar::default(),
@@ -11272,13 +11319,18 @@ mod tests {
         let name = part["name"].as_str().unwrap().to_string();
         let v = h.state_mut();
         let mut answer = v.docs[0].model.take().unwrap();
-        answer.stamp = Some(part);
+        let definition: datum_ops::PartDef = serde_json::from_value(part.clone()).unwrap();
+        let form = definition.forming_preview().unwrap();
+        answer.stamp = Some((part, StampPreview::new(&form, &mut MeshCache::default())));
         v.took(0, answer);
         h.run();
+        h.get_by_label("Reference sheet · thickness 0.5 mm");
+        h.get_by_label("Drag to rotate");
         h.get_by_label("Save").click();
         h.run();
 
         assert!(h.state().keeping.is_none());
+        assert!(h.state().stamp_thumbnails.values().flatten().any(|mesh| !mesh.indices.is_empty()));
         assert!(h.state().stamps.iter().any(|entry| entry.name() == name));
         assert!(project.join("library/part").join(datum_model::library::file_name(&name)).is_file());
         assert!(crate::dock::is_open(&h.state().dock, crate::dock::Pane::Library));

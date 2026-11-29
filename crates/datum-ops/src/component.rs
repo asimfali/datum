@@ -326,7 +326,8 @@ impl PartDef {
     }
 
     /// Check a two-sketch definition with the forming operation on an unobstructed reference sheet.
-    pub fn check_forming(&self, thickness: f64, radius: f64) -> Result<(), BrepError> {
+    pub fn forming_preview(&self) -> Result<Value, BrepError> {
+        let (thickness, radius) = (0.5_f64, 0.5_f64);
         let invalid = BrepError::Invalid;
         self.validate().map_err(invalid)?;
         let forming = self.forming.as_ref().ok_or_else(|| invalid("a formed stamp needs two sketches".into()))?;
@@ -407,7 +408,7 @@ impl PartDef {
         let k = 0.5;
         let blank = formed.blank().ok_or_else(|| invalid("the formed stamp has no sheet blank".into()))?;
         formed.with_stamp_cuts(crate::unfold::unfold(blank, &format!("{:?}", face.id), k)?)?;
-        Ok(())
+        Ok(formed)
     }
 
     /// Its `anchor`, in its local frame.
