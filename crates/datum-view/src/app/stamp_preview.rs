@@ -29,6 +29,8 @@ pub(super) struct StampPreview {
 }
 
 impl StampPreview {
+    pub(super) const THUMBNAIL_SIZE: [usize; 2] = [70, 50];
+
     pub(super) fn new(value: &datum_graph::Value, cache: &mut MeshCache) -> Option<Self> {
         let solid = value.body()?;
         let scene = Scene::new(&[value], cache);
@@ -63,11 +65,15 @@ impl StampPreview {
         serde_json::to_value(Pose { right: self.camera.right, up: self.camera.up, zoom: self.camera.distance / self.distance })
     }
 
-    pub(super) fn thumbnail(&mut self, ctx: &egui::Context) -> TextureHandle {
+    pub(super) fn thumbnail(&self, ctx: &egui::Context) -> TextureHandle {
+        ctx.load_texture("stamp thumbnail", self.image(Self::THUMBNAIL_SIZE), TextureOptions::LINEAR)
+    }
+
+    fn texture(&mut self, ctx: &egui::Context) -> TextureHandle {
         if let Some(texture) = &self.texture {
             return texture.clone();
         }
-        let texture = ctx.load_texture("stamp preview", self.image(), TextureOptions::LINEAR);
+        let texture = ctx.load_texture("stamp preview", self.image(SIZE), TextureOptions::LINEAR);
         self.texture = Some(texture.clone());
         texture
     }
@@ -87,16 +93,16 @@ impl StampPreview {
         if previous != self.camera {
             self.texture = None;
         }
-        Self::paint(ui, rect, &self.thumbnail(ui.ctx()));
+        Self::paint(ui, rect, &self.texture(ui.ctx()));
     }
 
     pub(super) fn paint(ui: &Ui, rect: Rect, image: &TextureHandle) {
         ui.painter().image(image.id(), rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
     }
 
-    fn image(&self) -> ColorImage {
-        let [width, height] = SIZE;
-        let mut image = ColorImage::filled(SIZE, Color32::from_gray(237));
+    fn image(&self, size: [usize; 2]) -> ColorImage {
+        let [width, height] = size;
+        let mut image = ColorImage::filled(size, Color32::from_gray(237));
         let mut depth = vec![f32::INFINITY; width * height];
         let (matrix, _) = self.camera.matrices(self.camera.target, ASPECT, self.radius);
         let project = |p| {
@@ -141,7 +147,7 @@ impl StampPreview {
             let [a, b] = edge.map(project);
             let delta = std::array::from_fn::<_, 3, _>(|k| b[k] - a[k]);
             let axis = usize::from(delta[1].abs() > delta[0].abs());
-            let limit = SIZE[axis] as f32;
+            let limit = size[axis] as f32;
             let steps = a[axis].min(b[axis]).floor().max(0.0) as usize..(a[axis].max(b[axis]).ceil().min(limit).max(0.0) as usize);
             if delta[axis] == 0.0 {
                 continue;
@@ -151,14 +157,42 @@ impl StampPreview {
             for pixel in steps {
                 let t = ((pixel as f32 + 0.5 - a[axis]) / delta[axis]).clamp(0.0, 1.0);
                 let [x, y, z] = std::array::from_fn(|k| a[k] + delta[k] * t);
-                if (0.0..width as f32).contains(&x) && (0.0..height as f32).contains(&y) {
-                    let i = y as usize * width + x as usize;
+                let minor = 1 - axis;
+                let across = [x, y][minor];
+                let first = across.floor();
+                // A full pixel on the contour, plus coverage of its neighbour at thumbnail size.
+                let neighbour = if across - first < 0.5 { first - 1.0 } else { first + 1.0 };
+                let coverage = if size == Self::THUMBNAIL_SIZE { 0.5 - (across - first - 0.5).abs() } else { 0.5 };
+                for (cell, opacity) in [(first, 1.0), (neighbour, 0.5 - coverage)] {
+                    if opacity == 0.0 || !(0.0..size[minor] as f32).contains(&cell) {
+                        continue;
+                    }
+                    let xy = if axis == 0 { [pixel, cell as usize] } else { [cell as usize, pixel] };
+                    let i = xy[1] * width + xy[0];
                     if z <= depth[i] + bias {
-                        image.pixels[i] = Color32::from_gray(57);
+                        let shade = f32::from(image.pixels[i].r());
+                        image.pixels[i] = Color32::from_gray((shade + (57.0 - shade) * opacity) as u8);
                     }
                 }
             }
         }
         image
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dimple_outline_has_dark_pixels_at_thumbnail_size() {
+        let model: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/models/stamp-dimple-sphere.json")).unwrap();
+        let stamp = model["features"].as_array().unwrap().iter().find(|feature| feature["op"] == "component").unwrap();
+        let part: datum_ops::PartDef = serde_json::from_value(stamp["part"].clone()).unwrap();
+        let value = part.forming_preview().unwrap();
+        let preview = StampPreview::new(&value, &mut MeshCache::default()).unwrap();
+        let thumbnail = preview.image(StampPreview::THUMBNAIL_SIZE);
+        let outline = thumbnail.pixels.iter().filter(|pixel| pixel.r() == 57).count();
+        assert!(outline >= 40, "only {outline} solid contour pixels");
     }
 }

@@ -3018,7 +3018,8 @@ impl Viewer {
                 ui.horizontal(|ui| {
                     let mut picture_clicked = false;
                     if entry.element.get("forming").is_some() {
-                        let (rect, picture) = ui.allocate_exact_size(egui::vec2(70.0, 50.0), egui::Sense::click());
+                        let [w, h] = StampPreview::THUMBNAIL_SIZE;
+                        let (rect, picture) = ui.allocate_exact_size(egui::vec2(w as f32, h as f32), egui::Sense::click());
                         picture_clicked = picture.clicked();
                         if ui.is_rect_visible(rect) {
                             let thumbnail = self.stamp_thumbnails.entry(i).or_insert_with(|| {
@@ -3474,7 +3475,7 @@ impl Viewer {
                 })();
                 match saved {
                     Ok(path) => {
-                        let thumbnail = k.preview.as_mut().map(|preview| preview.thumbnail(ctx));
+                        let thumbnail = k.preview.as_ref().map(|preview| preview.thumbnail(ctx));
                         close = true;
                         self.reload_library();
                         if let Some(i) = self.stamps.iter().position(|entry| entry.file.as_ref() == Some(&path)) {
@@ -11450,7 +11451,7 @@ mod tests {
         h.run();
 
         assert!(h.state().keeping.is_none());
-        assert!(h.state().stamp_thumbnails.values().flatten().any(|image| image.size() == [350, 250]));
+        assert!(h.state().stamp_thumbnails.values().flatten().any(|image| image.size() == StampPreview::THUMBNAIL_SIZE));
         let record = h.state().stamps.iter().find(|entry| entry.name() == name).unwrap();
         let saved_zoom = record.element["thumbnail"]["zoom"].as_f64().unwrap();
         assert!(saved_zoom <= pose["zoom"].as_f64().unwrap());
