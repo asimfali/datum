@@ -1236,7 +1236,7 @@ const COMPONENT_REQUIRED: &str = "a component needs `part` (the definition of th
 /// `placements`, each a point or a line of a sketch it names. The definition is checked as the
 /// library checks it; its body is built when the model is.
 fn component_of(p: &Map<String, Value>) -> Result<(), String> {
-    let def: PartDef = serde_json::from_value(p.get("part").cloned().ok_or(COMPONENT_REQUIRED)?).map_err(|e| format!("`part`: {e}"))?;
+    let def = library::part_definition(p.get("part").ok_or(COMPONENT_REQUIRED)?).map_err(|e| format!("`part`: {e}"))?;
     def.validate().map_err(|e| format!("`part`: {e}"))?;
     match p.get("placements").and_then(Value::as_array) {
         Some(a) if !a.is_empty() => a.iter().try_for_each(placement_of),

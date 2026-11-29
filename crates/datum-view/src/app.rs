@@ -1236,7 +1236,7 @@ struct Viewer {
     /// The sketch elements of the library (built in, beside the program, the project's).
     library: Vec<crate::templates::Item>,
     stamps: Vec<datum_model::library::Entry>,
-    stamp_thumbnails: BTreeMap<usize, Option<egui::Mesh>>,
+    stamp_thumbnails: BTreeMap<usize, Option<egui::TextureHandle>>,
     /// What the library palette is filtered by.
     library_filter: String,
     /// The selection being kept in the library.
@@ -3154,7 +3154,7 @@ impl Viewer {
                 ui.label(self.i18n.t("stamp-preview-sheet", "Reference sheet · thickness 0.5 mm"));
                 if let Some(preview) = &mut k.preview {
                     preview.show(ui);
-                    ui.weak(self.i18n.t("stamp-preview-orbit", "Drag to rotate"));
+                    ui.weak(self.i18n.t("stamp-preview-orbit", "Drag to rotate · scroll to zoom"));
                 } else {
                     ui.weak(self.i18n.t("stamp-preview-unavailable", "Preview unavailable"));
                 }
@@ -3342,9 +3342,15 @@ impl Viewer {
             if lib.get_in(None, name).is_some() {
                 k.error = Some(self.i18n.f("stamp-name-taken", "A part named { $name } already exists", &[("name", name)]));
             } else {
-                match library::save("part", &k.element, None, None, project.as_deref(), &lib) {
+                let saved = (|| {
+                    if let Some(preview) = &k.preview {
+                        k.element["thumbnail"] = preview.pose().map_err(|e| e.to_string())?;
+                    }
+                    library::save("part", &k.element, None, None, project.as_deref(), &lib)
+                })();
+                match saved {
                     Ok(path) => {
-                        let thumbnail = k.preview.as_ref().map(StampPreview::thumbnail);
+                        let thumbnail = k.preview.as_mut().map(|preview| preview.thumbnail(ctx));
                         close = true;
                         self.reload_library();
                         if let Some(i) = self.stamps.iter().position(|entry| entry.file.as_ref() == Some(&path)) {
@@ -8798,12 +8804,14 @@ impl egui_dock::TabViewer for Tabs<'_> {
                                 let (rect, _) = ui.allocate_exact_size(egui::vec2(70.0, 50.0), egui::Sense::hover());
                                 if ui.is_rect_visible(rect) {
                                     let thumbnail = self.v.stamp_thumbnails.entry(i).or_insert_with(|| {
-                                        let part = serde_json::from_value::<datum_ops::PartDef>(entry.element.clone()).ok()?;
-                                        let preview = part.forming_preview().ok()?;
-                                        Some(StampPreview::new(&preview, &mut MeshCache::default())?.thumbnail())
+                                        let part = datum_model::library::part_definition(&entry.element).ok()?;
+                                        let value = part.forming_preview().ok()?;
+                                        let mut preview = StampPreview::new(&value, &mut MeshCache::default())?;
+                                        preview.restore(&entry.element["thumbnail"]);
+                                        Some(preview.thumbnail(ui.ctx()))
                                     });
-                                    if let Some(mesh) = thumbnail {
-                                        StampPreview::paint(ui, rect, mesh.clone());
+                                    if let Some(image) = thumbnail {
+                                        StampPreview::paint(ui, rect, image);
                                     }
                                 }
                             }
@@ -11324,14 +11332,29 @@ mod tests {
         answer.stamp = Some((part, StampPreview::new(&form, &mut MeshCache::default())));
         v.took(0, answer);
         h.run();
-        h.get_by_label("Reference sheet · thickness 0.5 mm");
-        h.get_by_label("Drag to rotate");
+        let label = h.get_by_label("Reference sheet · thickness 0.5 mm").rect();
+        h.get_by_label("Drag to rotate · scroll to zoom");
+        h.hover_at(label.center_bottom() + egui::vec2(0.0, 30.0));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 40.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+        let pose = h.state().keeping.as_ref().unwrap().preview.as_ref().unwrap().pose().unwrap();
+        assert!(pose["zoom"].as_f64().unwrap() < 1.0);
         h.get_by_label("Save").click();
         h.run();
 
         assert!(h.state().keeping.is_none());
-        assert!(h.state().stamp_thumbnails.values().flatten().any(|mesh| !mesh.indices.is_empty()));
-        assert!(h.state().stamps.iter().any(|entry| entry.name() == name));
+        assert!(h.state().stamp_thumbnails.values().flatten().any(|image| image.size() == [350, 250]));
+        let record = h.state().stamps.iter().find(|entry| entry.name() == name).unwrap();
+        let saved_zoom = record.element["thumbnail"]["zoom"].as_f64().unwrap();
+        assert!(saved_zoom <= pose["zoom"].as_f64().unwrap());
+        let mut restored = StampPreview::new(&form, &mut MeshCache::default()).unwrap();
+        restored.restore(&record.element["thumbnail"]);
+        assert!((restored.pose().unwrap()["zoom"].as_f64().unwrap() - saved_zoom).abs() <= f64::EPSILON);
         assert!(project.join("library/part").join(datum_model::library::file_name(&name)).is_file());
         assert!(crate::dock::is_open(&h.state().dock, crate::dock::Pane::Library));
     }

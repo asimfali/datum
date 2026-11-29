@@ -341,8 +341,20 @@ fn check_tool(e: &Value) -> Result<(), String> {
 /// parameters of its size series. The body is built and checked when the part is used, not here:
 /// this keeps the library readable and lets a part be made before its stamp operation exists.
 fn check_part(e: &Value) -> Result<(), String> {
-    let def: PartDef = serde_json::from_value(e.clone()).map_err(|err| err.to_string())?;
-    def.validate()
+    part_definition(e)?.validate()
+}
+
+/// Read a library part's forming definition without the thumbnail camera stored by the catalog.
+pub fn part_definition(e: &Value) -> Result<PartDef, String> {
+    let mut e = e.clone();
+    strip_part_presentation(&mut e);
+    serde_json::from_value(e).map_err(|err| err.to_string())
+}
+
+pub(crate) fn strip_part_presentation(part: &mut Value) {
+    if let Some(fields) = part.as_object_mut() {
+        fields.remove("thumbnail");
+    }
 }
 
 /// A length of a sheet rule (mm, or a formula of `t`: the bend radius, the corner gap, the

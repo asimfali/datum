@@ -657,5 +657,5 @@ keep-stamp = Сохранить штамп в библиотеку
 stamp-name-taken = В библиотеке уже есть деталь «{ $name }»
 library-part = Детали
 stamp-preview-sheet = Пробный лист · толщина 0,5 мм
-stamp-preview-orbit = Перетащите мышью, чтобы повернуть
+stamp-preview-orbit = Перетаскивание — поворот · колесо — масштаб
 stamp-preview-unavailable = Предпросмотр недоступен
