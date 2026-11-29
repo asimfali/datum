@@ -333,6 +333,7 @@ struct Model {
     wrote: Option<PathBuf>,
     /// Library records were changed in this rebuild: the tables read them again.
     records: bool,
+    stamp: Option<Json>,
     /// Milliseconds the rebuild and the scene (meshes, vertices) took.
     rebuild_ms: f64,
     scene_ms: f64,
@@ -545,6 +546,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
         let (mut error, mut opened, mut closed) = (None, false, false);
         let mut wrote: Option<PathBuf> = None;
         let mut records = false;
+        let mut stamp = None;
         let mut edge_applied = None;
         let mut notes = Vec::new();
         // A body whose shape an edit changed (pieces, through holes): worth a word.
@@ -587,6 +589,9 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                         note(&reply);
                         if command == "save" {
                             wrote = params["path"].as_str().map(PathBuf::from);
+                        }
+                        if command == "create_stamp" {
+                            stamp = Some(reply);
                         }
                         records |= matches!(command, "put_library" | "remove_library");
                     }
@@ -698,6 +703,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 closed,
                 wrote,
                 records,
+                stamp,
                 rebuild_ms,
                 scene_ms,
                 bodies,
@@ -1011,6 +1017,7 @@ struct Renaming {
 #[derive(Default)]
 struct TreeRows {
     selected: Option<String>,
+    additional: Vec<String>,
     renaming: Option<Renaming>,
     clicked: Option<String>,
     renamed: Option<(String, String)>,
@@ -1056,7 +1063,7 @@ impl TreeRows {
             _ => (text, ui.visuals().text_color()),
         };
         crate::icons::mark(ui, mark, colour);
-        let mut r = ui.selectable_label(self.selected.as_deref() == Some(key), text);
+        let mut r = ui.selectable_label(self.selected.as_deref() == Some(key) || self.additional.iter().any(|name| name == key), text);
         if !warnings.is_empty() {
             r = r.on_hover_text(warnings.join("\n"));
         }
@@ -1211,6 +1218,7 @@ struct Viewer {
     newer: Option<(String, String)>,
     /// The sketch elements of the library (built in, beside the program, the project's).
     library: Vec<crate::templates::Item>,
+    stamps: Vec<datum_model::library::Entry>,
     /// What the library palette is filtered by.
     library_filter: String,
     /// The selection being kept in the library.
@@ -2037,6 +2045,7 @@ impl Viewer {
             update,
             newer: None,
             library: crate::templates::library(None),
+            stamps: datum_model::library::load("part", None).entries,
             library_filter: String::new(),
             keeping: None,
             side_bar: crate::sidebar::SideBar::default(),
@@ -2151,7 +2160,9 @@ impl Viewer {
     }
 
     fn reload_library(&mut self) {
-        self.library = crate::templates::library(self.current_project().as_deref());
+        let project = self.current_project();
+        self.library = crate::templates::library(project.as_deref());
+        self.stamps = datum_model::library::load("part", project.as_deref()).entries;
     }
 
     /// A dialog for models opened in `folder`.
@@ -3096,7 +3107,9 @@ impl Viewer {
         let project = self.current_project();
         let Some(k) = &mut self.keeping else { return };
         let (mut save, mut close, mut presets) = (false, false, false);
-        egui::Window::new(self.i18n.t("keep-title", "To library")).collapsible(false).resizable(false).show(ctx, |ui| {
+        let stamp = k.element.get("forming").is_some();
+        let title = if stamp { self.i18n.t("keep-stamp", "Save stamp to library") } else { self.i18n.t("keep-title", "To library") };
+        egui::Window::new(title).collapsible(false).resizable(false).show(ctx, |ui| {
             egui::Grid::new("datum_keep").num_columns(2).show(ui, |ui| {
                 for (key, label) in [("name", self.i18n.t("table-name", "Name")), ("description", self.i18n.t("table-description", "Description"))] {
                     ui.label(label);
@@ -3107,6 +3120,20 @@ impl Viewer {
                     ui.end_row();
                 }
             });
+            let mut finish = |ui: &mut egui::Ui, error: Option<&str>| {
+                if let Some(e) = error {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                ui.horizontal(|ui| {
+                    let label = if stamp { self.i18n.t("save", "Save") } else { self.i18n.t("keep-save", "Save…") };
+                    save = ui.button(label).clicked();
+                    close = ui.button(self.i18n.t("cancel", "Cancel")).clicked();
+                });
+            };
+            if stamp {
+                finish(ui, k.error.as_deref());
+                return;
+            }
             // Where the element is put: the engineer's choice of its points (D98).
             let anchors = datum_model::library::anchors(&k.element);
             egui::Grid::new("datum_keep_anchors").num_columns(3).show(ui, |ui| {
@@ -3279,15 +3306,25 @@ impl Viewer {
                     presets = ui.button(self.i18n.t("keep-presets", "Presets…")).clicked();
                 });
             }
-            if let Some(e) = &k.error {
-                ui.colored_label(ui.visuals().error_fg_color, e);
-            }
-            ui.horizontal(|ui| {
-                save = ui.button(self.i18n.t("keep-save", "Save…")).clicked();
-                close = ui.button(self.i18n.t("cancel", "Cancel")).clicked();
-            });
+            finish(ui, k.error.as_deref());
         });
-        if save {
+        if save && stamp {
+            use datum_model::library;
+            let lib = library::load("part", project.as_deref());
+            let name = k.element["name"].as_str().unwrap_or_default().trim();
+            if lib.get_in(None, name).is_some() {
+                k.error = Some(self.i18n.f("stamp-name-taken", "A part named { $name } already exists", &[("name", name)]));
+            } else {
+                match library::save("part", &k.element, None, None, project.as_deref(), &lib) {
+                    Ok(_) => {
+                        close = true;
+                        self.reload_library();
+                        crate::dock::open(&mut self.dock, crate::dock::Pane::Library);
+                    }
+                    Err(e) => k.error = Some(e),
+                }
+            }
+        } else if save {
             let mut element = k.element.clone();
             if let Some(links) = element.get_mut("links").and_then(Json::as_array_mut) {
                 let mut i = 0;
@@ -3714,8 +3751,11 @@ impl Viewer {
     }
 
     /// Applies model `m` sent by the worker of document `i`.
-    fn took(&mut self, i: usize, m: Model) {
+    fn took(&mut self, i: usize, mut m: Model) {
         let active = i == self.active;
+        if active && let Some(stamp) = m.stamp.take() {
+            self.keeping = Some(Keep::new(stamp));
+        }
         {
             let d = &mut self.docs[i];
             d.busy = false;
@@ -3735,6 +3775,7 @@ impl Viewer {
         }
         // Library records were written in this rebuild: the tables read them again.
         if m.records {
+            self.reload_library();
             self.reload_library_records();
             if let (Some((_, editor)), Some(why)) = (&mut self.docs[i].table, &m.error) {
                 editor.error = Some(why.clone());
@@ -4465,6 +4506,7 @@ impl Viewer {
             let empty = ui.interact(ui.available_rect_before_wrap(), ui.id().with("tree"), egui::Sense::click());
             if empty.clicked() || (tree.renaming.is_none() && !ui.ctx().text_edit_focused() && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
                 tree.selected = None;
+                tree.additional.clear();
             }
             for f in m.inspect["features"].as_array().into_iter().flatten() {
                 let bare = f["name"].as_str().unwrap_or_default();
@@ -4628,13 +4670,17 @@ impl Viewer {
         let (clicked, renamed) = (tree.clicked.take(), tree.renamed.take());
         // Removed by its row's menu, or by Delete on the row selected (no sketch open, nothing
         // typed): the model refuses one another feature uses, and says which.
-        let delete = self.docs[self.active].sketch.is_none() && !ui.ctx().text_edit_focused() && ui.input(|i| i.key_pressed(egui::Key::Delete));
+        let delete = tree.additional.is_empty()
+            && self.docs[self.active].sketch.is_none()
+            && !ui.ctx().text_edit_focused()
+            && ui.input(|i| i.key_pressed(egui::Key::Delete));
         let removed = tree.removed.take().or_else(|| delete.then(|| tree.selected.clone()).flatten());
         self.docs[self.active].tree = tree;
         if let Some(name) = removed {
             if self.docs[self.active].tree.selected.as_ref() == Some(&name) {
                 self.docs[self.active].tree.selected = None;
             }
+            self.docs[self.active].tree.additional.retain(|other| *other != name);
             self.send(Request::Command("remove", json!({"name": name})));
         }
         // A sketch row clicked while an extrusion waits for one gives it its sketch, and where;
@@ -4651,10 +4697,24 @@ impl Viewer {
                 self.pick_loft_profile(&key);
             } else if waiting && is_sketch(&key) {
                 picked = Some((key, ui.input(|i| i.pointer.interact_pos()).unwrap_or_default()));
-            } else if self.docs[self.active].tree.selected.as_ref() == Some(&key) {
-                self.start_rename();
             } else {
-                self.docs[self.active].tree.selected = Some(key);
+                let tree = &mut self.docs[self.active].tree;
+                if ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
+                    if tree.selected.as_ref() == Some(&key) {
+                        tree.selected = (!tree.additional.is_empty()).then(|| tree.additional.remove(0));
+                    } else if let Some(i) = tree.additional.iter().position(|other| *other == key) {
+                        tree.additional.remove(i);
+                    } else if tree.selected.is_some() {
+                        tree.additional.push(key);
+                    } else {
+                        tree.selected = Some(key);
+                    }
+                } else if tree.additional.is_empty() && tree.selected.as_ref() == Some(&key) {
+                    self.start_rename();
+                } else {
+                    tree.selected = Some(key);
+                    tree.additional.clear();
+                }
             }
         }
         if let Some((name, text)) = renamed {
@@ -4782,6 +4842,7 @@ impl Viewer {
             let squares: Vec<_> = work.iter().map(|(_, s)| s.clone()).collect();
             crate::origin::hit(&squares, origin, dir, crate::origin::half(m.scene.bounds)).map(|(_, i)| work[i].0.as_str())
         };
+        d.tree.additional.clear();
         d.tree.selected = sketch.map(|(name, _)| name).or_else(body).or_else(plane).map(String::from);
     }
 
@@ -8197,7 +8258,16 @@ impl Viewer {
                 self.docs[self.active].model.as_ref().is_some_and(|m| !m.flats.is_empty())
                     || crate::dock::is_open(&self.dock, crate::dock::Pane::Flat)
             }
-            Act::Rename => self.docs[self.active].tree.selected.is_some(),
+            Act::Rename => self.docs[self.active].tree.selected.is_some() && self.docs[self.active].tree.additional.is_empty(),
+            Act::CreateStamp => {
+                let d = &self.docs[self.active];
+                let tree = &d.tree;
+                self.keeping.is_none()
+                    && !d.busy
+                    && matches!((tree.selected.as_ref(), tree.additional.as_slice()), (Some(section), [boundary])
+                        if d.model.as_ref().is_some_and(|m| [section, boundary].iter().all(|name|
+                            m.inspect["features"].as_array().into_iter().flatten().any(|f| f["name"] == name.as_str() && f["op"] == "sketch"))))
+            }
             Act::Metadata => self.can_open_metadata(),
             // A command of the whole window; for now it measures in a sketch only (D177).
             Act::Measure => self.docs[self.active].sketch.is_some(),
@@ -8280,6 +8350,12 @@ impl Viewer {
             Act::MaterialTable => self.toggle_table(crate::table::Source::Materials),
             Act::RuleTable => self.toggle_table(crate::table::Source::Rules),
             Act::Rename => self.start_rename(),
+            Act::CreateStamp => {
+                let tree = &self.docs[self.active].tree;
+                if let (Some(section), [boundary]) = (&tree.selected, tree.additional.as_slice()) {
+                    self.send(Request::Command("create_stamp", json!({"section": section, "boundary": boundary})));
+                }
+            }
             Act::NewSketch => {
                 self.leave();
                 self.start_sketch();
@@ -8519,6 +8595,7 @@ impl Viewer {
             self.item(ui, Act::Undo, true);
             self.item(ui, Act::Redo, true);
             self.item(ui, Act::Rename, true);
+            self.item(ui, Act::CreateStamp, true);
         });
         self.spots.insert("menu.edit", r.response.rect);
         let r = ui.menu_button(self.i18n.t("menu-view", "View").to_string(), |ui| {
@@ -8678,7 +8755,16 @@ impl egui_dock::TabViewer for Tabs<'_> {
                 egui::ScrollArea::vertical().show(ui, |ui| self.v.palette(ui));
             }
             Pane::Library => {
-                ui.weak(self.v.i18n.t("library-closed", "Sketch elements to place: open a sketch."));
+                ui.heading(self.v.i18n.t("library-part", "Parts"));
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for entry in &self.v.stamps {
+                        let name = match &entry.group {
+                            Some(group) => format!("{group}/{}", entry.name()),
+                            None => entry.name().to_string(),
+                        };
+                        ui.label(name).on_hover_text(entry.element["description"].as_str().unwrap_or_default());
+                    }
+                });
             }
         }
     }
@@ -8990,6 +9076,7 @@ mod tests {
                 closed: false,
                 wrote: None,
                 records: false,
+                stamp: None,
                 rebuild_ms: 0.0,
                 scene_ms: 0.0,
                 bodies: Vec::new(),
@@ -9097,6 +9184,7 @@ mod tests {
             update: channel().1,
             newer: None,
             library: crate::templates::library(None),
+            stamps: datum_model::library::load("part", None).entries,
             library_filter: String::new(),
             keeping: None,
             side_bar: crate::sidebar::SideBar::default(),
@@ -11150,6 +11238,50 @@ mod tests {
             v.select_feature_at(rect, on_screen(&vp, point - anchor, rect).unwrap());
             assert_eq!(v.docs[0].tree.selected.as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn two_tree_sketches_create_a_stamp_and_save_it_in_parts() {
+        let (mut v, inbox) = viewer("symmetric_plate.json");
+        let project = project_root("stamp-library");
+        v.project = Some(project.clone());
+        let m = v.docs[0].model.as_mut().unwrap();
+        let features = m.inspect["features"].as_array_mut().unwrap();
+        let mut boundary = features[0].clone();
+        boundary["name"] = json!("boundary");
+        features.push(boundary);
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 450.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.features_section(ui);
+                v.keep(ui.ctx());
+            },
+            v,
+        );
+        h.get_by_label("outline  ·  sketch").click();
+        h.run();
+        let boundary = h.get_by_label("boundary  ·  sketch").rect().center();
+        click_with(&mut h, boundary, egui::Modifiers::CTRL);
+        press(&mut h, egui::Key::C);
+        assert!(
+            inbox.try_iter().any(|r| matches!(r, Request::Command("create_stamp", p) if p == json!({"section": "outline", "boundary": "boundary"})))
+        );
+
+        let model: Json = serde_json::from_str(include_str!("../../../tests/models/stamp-tongue-straight.json")).unwrap();
+        let part = model["features"].as_array().unwrap().iter().find(|f| f["op"] == "component").unwrap()["part"].clone();
+        let name = part["name"].as_str().unwrap().to_string();
+        let v = h.state_mut();
+        let mut answer = v.docs[0].model.take().unwrap();
+        answer.stamp = Some(part);
+        v.took(0, answer);
+        h.run();
+        h.get_by_label("Save").click();
+        h.run();
+
+        assert!(h.state().keeping.is_none());
+        assert!(h.state().stamps.iter().any(|entry| entry.name() == name));
+        assert!(project.join("library/part").join(datum_model::library::file_name(&name)).is_file());
+        assert!(crate::dock::is_open(&h.state().dock, crate::dock::Pane::Library));
     }
 
     /// Delete on the selected row removes that feature, and the selection goes with it.

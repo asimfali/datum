@@ -68,6 +68,7 @@ pub enum Act {
     ParameterTable,
     MaterialTable,
     RuleTable,
+    CreateStamp,
     Rename,
     Construction,
     Metadata,
@@ -116,7 +117,7 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Model, Sketch};
 
-pub const ACTIONS: [Action; 65] = [
+pub const ACTIONS: [Action; 66] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -428,6 +429,14 @@ pub const ACTIONS: [Action; 65] = [
         Anywhere,
     ),
     action(Act::RuleTable, "view.rule_table", "Rules", "Rules of the library by material: sheet (thickness, bend radius) or part", None, Anywhere),
+    action(
+        Act::CreateStamp,
+        "feature.create_stamp",
+        "Create stamp",
+        "Select the section, then Ctrl-click the boundary in the tree",
+        plain(Key::C),
+        Model,
+    ),
     action(
         Act::Rename,
         "feature.rename",
