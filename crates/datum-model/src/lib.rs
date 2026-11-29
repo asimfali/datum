@@ -179,6 +179,11 @@ pub fn add_feature(g: &mut Graph, mut fields: Map<String, Value>) -> Result<Node
     if let Some(other) = g.nodes().iter().find(|n| n.title.as_deref() == Some(&name)) {
         return Err(format!("`{name}`: the key is the title of feature `{}`", other.name));
     }
+    if fields.get("op").and_then(Value::as_str) == Some("component")
+        && let Some(part) = fields.get_mut("part")
+    {
+        library::strip_part_presentation(part);
+    }
     let mut op: Op = serde_json::from_value(Value::Object(fields)).map_err(|e| format!("`{name}`: {e}"))?;
     op.normalize_metadata().map_err(|e| format!("`{name}`: {e}"))?;
     let ix = g.add(&name, op, &inputs).map_err(|e| e.to_string())?;

@@ -16,7 +16,7 @@ pub enum Pane {
     Model,
     /// The flat pattern of a body.
     Flat,
-    /// Sketch elements to place: open while a sketch is edited (D163).
+    /// Sketch elements while editing a sketch (D163), part elements in the 3D view (D325).
     Library,
 }
 

@@ -153,9 +153,14 @@ pub(crate) fn finish(feature: TopoId, body: &Body, edge: TopoId, size: f64, mode
     for j in 0..2 {
         let a = body.point(neighbors[0][j]) - positions[0];
         let b = body.point(neighbors[1][1 - j]) - positions[1];
-        let diff = a - b;
-        if !within_rounding(libm::sqrt(diff.dot(diff)), len.max(height)) {
+        // Both caps must leave along the same side face, but their segments can
+        // end at different distances, as on either side of a sharp sheet bend.
+        if a.dot(b) <= 0.0 || !nearly_parallel(a, b) {
             return Err(bad());
+        }
+        let cut = cuts[j];
+        if cut.x * cut.x + cut.y * cut.y >= b.dot(b) {
+            return Err(BrepError::Degenerate("edge finish: size does not fit both caps".into()));
         }
         let plane = body.faces()[side[1 - j]].surface.plane().ok_or_else(bad)?;
         if a.dot(plane.normal) >= 0.0 {

@@ -18,6 +18,7 @@ use crate::{SketchPatch, add_feature, feature_json, library, parse_doc, to_json_
 
 mod extrude;
 mod sheet;
+mod stamp;
 pub use sheet::{sheet_extent, sheet_width};
 
 /// A forming sketch's editable feature and the evaluated context in its component's frame.
@@ -564,6 +565,28 @@ const COMMANDS: &[Command] = &[
                 .collect();
             Ok(json!({"elements": list, "skipped": lib.skipped}))
         },
+    },
+    Command {
+        name: "create_stamp",
+        description: "Check the named section and boundary sketches with the sheet forming operation and return a part library definition.",
+        params: || {
+            json!({
+                "type": "object",
+                "properties": {"section": {"type": "string"}, "boundary": {"type": "string"}},
+                "required": ["section", "boundary"],
+                "additionalProperties": false
+            })
+        },
+        run: |s, p| {
+            let (part, _) = s.create_stamp(text(p, "section")?, text(p, "boundary")?)?;
+            serde_json::to_value(part).map_err(|e| e.to_string())
+        },
+    },
+    Command {
+        name: "insert_stamp",
+        description: "Form the named sheet body on a planar face using a self-contained library stamp. Place it at face-sketch coordinates `at`, or on a named `point` in `sketch`. Quarter turns are counterclockwise from the face's positive X axis. Mirroring reflects across the stamp's local X axis.",
+        params: stamp::params,
+        run: Session::insert_stamp,
     },
     Command {
         name: "to_library",
@@ -1220,7 +1243,7 @@ const COMPONENT_REQUIRED: &str = "a component needs `part` (the definition of th
 /// `placements`, each a point or a line of a sketch it names. The definition is checked as the
 /// library checks it; its body is built when the model is.
 fn component_of(p: &Map<String, Value>) -> Result<(), String> {
-    let def: PartDef = serde_json::from_value(p.get("part").cloned().ok_or(COMPONENT_REQUIRED)?).map_err(|e| format!("`part`: {e}"))?;
+    let def = library::part_definition(p.get("part").ok_or(COMPONENT_REQUIRED)?).map_err(|e| format!("`part`: {e}"))?;
     def.validate().map_err(|e| format!("`part`: {e}"))?;
     match p.get("placements").and_then(Value::as_array) {
         Some(a) if !a.is_empty() => a.iter().try_for_each(placement_of),
@@ -1374,6 +1397,89 @@ impl Session {
     /// the one given.
     fn project(&self) -> Option<PathBuf> {
         crate::workspace::project_of(self.path.as_deref(), self.project.as_deref())
+    }
+
+    /// Collect independent library sketches and return the trial forming built for validation.
+    pub fn create_stamp(&self, section: &str, boundary: &str) -> Result<(PartDef, Feature), String> {
+        use datum_ops::{Forming, PartFeature, PartParameter, Roles, SectionSide, SketchPlane};
+
+        if section == boundary {
+            return Err("Select two distinct sketches: the section, then the boundary".into());
+        }
+        let mut indices = [self.find(section)?, self.find(boundary)?];
+        indices.sort_unstable();
+        let nodes = self.graph.nodes();
+        let values = parameter_values(self.graph.parameters());
+        let used = std::cell::RefCell::new(BTreeMap::new());
+        let lookup = |name: &str| {
+            let value = values.get(name).cloned().unwrap_or_else(|| Err(ExprError::Unknown(name.into())))?;
+            used.borrow_mut().insert(name.to_string(), Num::Value(value));
+            Ok(value)
+        };
+        let mut features = Vec::with_capacity(indices.len());
+        for ix in indices {
+            let node = &nodes[ix as usize];
+            let name = &node.name;
+            let enabled = node
+                .enabled
+                .resolve(&|name| values.get(name).cloned().unwrap_or_else(|| Err(ExprError::Unknown(name.into()))))
+                .map_err(|e| format!("sketch `{name}`: {e}"))?;
+            if enabled == 0.0 {
+                return Err(format!("sketch `{name}` is disabled"));
+            }
+            let mut op = node.op.clone();
+            let Op::Sketch { plane, face, flat, k_factor, project, .. } = &mut op else {
+                return Err(format!("`{name}` is not a sketch"));
+            };
+            let placed = self.value(name)?.sketch().ok_or_else(|| format!("`{name}` is not an active solved sketch"))?;
+            if placed.developed.is_some() || flat.is_some() {
+                return Err(format!("sketch `{name}` needs a planar definition"));
+            }
+            let mut inputs = Vec::new();
+            for (i, &input) in node.inputs.iter().enumerate() {
+                let other = &nodes[input as usize].name;
+                if indices.contains(&input) {
+                    inputs.push(other.clone());
+                } else if project.values().any(|p| p.from.as_deref().map_or(i == 0, |from| from == other)) {
+                    return Err(format!("sketch `{name}` projects from `{other}` outside the two selected sketches"));
+                }
+            }
+            let [origin, x_axis, _, normal] = placed.frame;
+            *plane = Some(SketchPlane { origin, x_axis, normal });
+            *face = None;
+            *k_factor = None;
+            let _ = op.resolve(&lookup).map_err(|e| format!("sketch `{name}`: {e}"))?;
+            features.push(PartFeature { name: name.clone(), op, inputs, metadata: node.metadata.clone() });
+        }
+        let section_node = &nodes[self.find(section)? as usize];
+        let section_side = match section_node.metadata.get("stamp.section_side") {
+            None => SectionSide::Outer,
+            Some(value) => {
+                serde_json::from_value(value.clone()).map_err(|_| format!("sketch `{section}`: stamp.section_side must be outer or inner"))?
+            }
+        };
+        let anchor = self.value(boundary)?.sketch().ok_or("the boundary is not a solved sketch")?.frame[0];
+        let round_section = section_node
+            .metadata
+            .get("stamp.round_section")
+            .map_or(Ok(false), |value| value.as_bool().ok_or_else(|| format!("sketch `{section}`: stamp.round_section must be true or false")))?;
+        let part = PartDef {
+            name: section_node.title.clone().unwrap_or_else(|| section.into()),
+            kind: "stamp".into(),
+            description: None,
+            parameters: used.into_inner().into_iter().map(|(name, value)| PartParameter { name, value }).collect(),
+            presets: BTreeMap::new(),
+            features,
+            roles: Roles::default(),
+            forming: Some(Box::new(Forming { section: section.into(), boundary: boundary.into(), section_side, round_section })),
+            anchor: anchor.to_array().map(Num::Value),
+            axis: None,
+            fit: None,
+            thickness: None,
+        };
+        // An actual sheet rule is supplied by the containing part at placement.
+        let preview = part.forming_preview().map_err(|e| e.to_string())?;
+        Ok((part, preview))
     }
 
     /// Applies `edit_sketch` patch `p` to sketch feature `name`.

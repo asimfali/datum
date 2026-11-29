@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use datum_brep::{BrepError, ProfileLoop, Region, TopoId, extrude, segments_touch};
+use datum_brep::{Body, BrepError, ProfileLoop, Region, TopoId, extrude, segments_touch};
 use datum_math::expr::Num;
 use datum_math::{Rigid, Sign, Vec2, Vec3, orient2d};
 use datum_sketch::Step;
@@ -205,6 +205,56 @@ pub(crate) fn form(
     {
         return Err(invalid(format!("part `{}`: sheet thickness {t} mm is outside its thickness range", def.name)));
     }
+    let origin = at(def, placement, values)?;
+    let [_, wx, wy, wz] = on.frame;
+    let [x, y] = match placement.quarter_turn {
+        0 => [wx, wy],
+        1 => [wy, -wx],
+        2 => [-wx, -wy],
+        3 => [-wy, wx],
+        _ => return Err(invalid("a point placement's quarter_turn must be from 0 to 3")),
+    };
+    let face = on.face.ok_or_else(|| invalid("a form needs a placement face"))?;
+    let frame = Rigid::frame(origin, x, y, wz);
+    if !placement.mirrored {
+        return form_on_sheet(feature, def, forming, params, [wall, blank], face, frame, (t, radius, k_factor));
+    }
+
+    // Keep the builders' right-handed frames. Reflect the work into them and reflect the
+    // finished form and its new cuts back. The original blank keeps its exact coordinates
+    // when the operation only adds open cuts.
+    let working_wall = wall.reflected(origin, y)?;
+    let working_blank = if std::ptr::eq(wall, blank) { None } else { Some(blank.reflected(origin, y)?) };
+    let working_blank = working_blank.as_ref().unwrap_or(&working_wall);
+    let result = form_on_sheet(feature, def, forming, params, [&working_wall, working_blank], face, frame, (t, radius, k_factor))?;
+    let Value::Formed(mut formed) = result else { return Err(invalid("a mirrored stamp needs a formed sheet")) };
+    formed.body = formed.body.reflected(origin, y)?;
+    formed.blank = if formed.blank.hash() == working_blank.hash() { blank.clone() } else { formed.blank.reflected(origin, y)? };
+    let normal = y * (2.0 / y.dot(y));
+    let point = |p: Vec3| p - normal * y.dot(p - origin);
+    for cut in &mut formed.stamp_cuts {
+        cut.points.iter_mut().for_each(|p| *p = point(*p));
+        cut.normal = cut.normal - normal * y.dot(cut.normal);
+        for (center, ccw) in cut.arcs.iter_mut().flatten() {
+            *center = point(*center);
+            *ccw = !*ccw;
+        }
+    }
+    validated(&formed.body)?;
+    Ok(Value::Formed(formed))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn form_on_sheet(
+    feature: TopoId,
+    def: &PartDef,
+    forming: &Forming,
+    params: &BTreeMap<String, Num>,
+    [wall, blank]: [&Body; 2],
+    face: TopoId,
+    frame: Rigid,
+    (t, radius, k_factor): (f64, Option<&Num>, Option<&Num>),
+) -> Result<Value, BrepError> {
     let typed = |name: &str| {
         def.features
             .iter()
@@ -222,11 +272,8 @@ pub(crate) fn form(
     let profile = solved(profile_i)?;
     let boundary = solved(boundary_i)?;
     let anchor = def.anchor()?;
-    let origin = at(def, placement, values)?;
     let [_o, bx, by, bz] = boundary.frame;
-    let [_, wx, wy, wz] = on.frame;
-    let onto_wall = Rigid::into_frame(Vec3::ZERO, bx, by, bz).then(Rigid::frame(origin, wx, wy, wz));
-    let face = on.face.ok_or_else(|| invalid("a form needs a placement face"))?;
+    let onto_wall = Rigid::into_frame(Vec3::ZERO, bx, by, bz).then(frame);
     let role = |s: &Step<'_>| boundary_def.metadata.get(s.curve).and_then(|m| m.get(STAMP_ROLE)).and_then(serde_json::Value::as_str);
     if let [(name, circle)] = boundary.circles.iter().filter(|(_, c)| !c.construction).collect::<Vec<_>>().as_slice()
         && boundary_def.metadata.get(*name).and_then(|m| m.get(STAMP_ROLE)).and_then(serde_json::Value::as_str) == Some("transition")
@@ -500,7 +547,11 @@ mod tests {
     use serde_json::{Value as Json, json};
 
     fn fixture(thickness: f64) -> (Value, Value, Json) {
-        let model: Json = serde_json::from_str(include_str!("../../../../tests/models/stamp-tongue-straight.json")).unwrap();
+        fixture_from(thickness, include_str!("../../../../tests/models/stamp-tongue-straight.json"))
+    }
+
+    fn fixture_from(thickness: f64, model: &str) -> (Value, Value, Json) {
+        let model: Json = serde_json::from_str(model).unwrap();
         let [outline, plate, places, stamp, ..] = model["features"].as_array().unwrap().as_slice() else { panic!("unexpected fixture") };
         let eval = |f: &Json, inputs: &[&Value]| {
             let id = TopoId::derive("feature").tag(f["name"].as_str().unwrap()).finish();
@@ -528,6 +579,65 @@ mod tests {
         let Value::Formed(formed) = op.eval(stamp(), &[&plate, &Value::Sketch(places)]).unwrap() else { panic!("expected formed sheet") };
         formed.body.validate().unwrap();
         assert!(within_rounding(formed.body.volume() - original.volume(), original.volume()));
+    }
+
+    #[test]
+    fn a_rounded_nose_fits_a_sharp_section_with_unequal_cap_segments() {
+        let (plate, places, mut spec) = fixture_from(0.5, include_str!("../../../../tests/models/stamp-tongue-nose.json"));
+        spec["part"]["forming"]["round_section"] = json!(false);
+        spec["thickness"] = json!(0.5);
+        let op: Op = serde_json::from_value(spec).unwrap();
+        let Value::Formed(formed) = op.eval(stamp(), &[&plate, &places]).unwrap() else { panic!("expected formed sheet") };
+        formed.body.validate().unwrap();
+        assert_eq!(formed.stamp_cuts.len(), 1);
+        assert_eq!(formed.stamp_cuts[0].arcs.iter().flatten().count(), 2);
+    }
+
+    #[test]
+    fn quarter_turn_and_mirror_keep_the_stamp_and_its_cut_in_the_same_frame() {
+        let (plate, places, mut spec) = fixture_from(1.0, include_str!("../../../../tests/models/stamp-tongue-nose.json"));
+        let build = |spec: &Json| {
+            let op: Op = serde_json::from_value(spec.clone()).unwrap();
+            let Value::Formed(formed) = op.eval(stamp(), &[&plate, &places]).unwrap() else { panic!("expected formed sheet") };
+            formed.body.validate().unwrap();
+            formed
+        };
+        let original = build(&spec);
+        let placed = places.sketch().unwrap();
+        let [_, x, y, z] = placed.frame;
+        let anchor = crate::sketch_point(placed, "p1", 1).unwrap();
+        let from_world = Rigid::into_frame(anchor, x, y, z);
+        let into_world = Rigid::frame(anchor, y, -x, z);
+        spec["placements"][0]["quarter_turn"] = json!(1);
+        spec["placements"][0]["mirrored"] = json!(true);
+        let transformed = build(&spec);
+        let map = |world| {
+            let p = from_world.apply(world);
+            into_world.apply(Vec3::new(p.x, -p.y, p.z))
+        };
+        let same = |a: Vec3, b: Vec3| (a - b).to_array().into_iter().all(|delta| within_rounding(delta, 200.0));
+        let [before] = original.stamp_cuts.as_slice() else { panic!("expected a stamp cut") };
+        let [after] = transformed.stamp_cuts.as_slice() else { panic!("expected a stamp cut") };
+        assert_eq!(before.ids, after.ids);
+        assert!(before.points.iter().zip(&after.points).all(|(&a, &b)| same(map(a), b)));
+        assert!(before.arcs.iter().zip(&after.arcs).all(|(a, b)| match (a, b) {
+            (Some((a, before_ccw)), Some((b, after_ccw))) => same(map(*a), *b) && before_ccw != after_ccw,
+            (None, None) => true,
+            _ => false,
+        }));
+        assert_eq!(transformed.blank.hash(), original.blank.hash());
+    }
+
+    #[test]
+    fn a_mirrored_louver_keeps_its_bicubic_faces_and_blank() {
+        let (plate, places, mut spec) = fixture_from(0.5, include_str!("../../../../tests/models/stamp-louver.json"));
+        spec["placements"][0]["quarter_turn"] = json!(3);
+        spec["placements"][0]["mirrored"] = json!(true);
+        let op: Op = serde_json::from_value(spec).unwrap();
+        let Value::Formed(formed) = op.eval(stamp(), &[&plate, &places]).unwrap() else { panic!("expected formed sheet") };
+        formed.body.validate().unwrap();
+        assert_eq!(formed.blank.hash(), plate.body().unwrap().hash());
+        assert_eq!(formed.stamp_cuts.len(), 1);
     }
 
     fn operation(feature: &Json) -> Json {

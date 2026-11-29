@@ -461,7 +461,7 @@ impl Doc {
                 // A placed part forms the sheet by the rule's thickness and bend radius (D261).
                 Op::Component { part, thickness, radius, k_factor, .. } => {
                     (*thickness, *radius) = (Some(Num::Value(t)), Some(Num::Value(r)));
-                    if part.forming.as_ref().is_some_and(|f| f.round_section) {
+                    if part.forming.is_some() {
                         *k_factor = Some(k_of(&ks, ix as NodeIx));
                     }
                 }
@@ -630,6 +630,13 @@ pub(crate) fn body_history(g: &Graph, last: NodeIx) -> Vec<NodeIx> {
         out.extend(body_chain(g, g.nodes()[mirror as usize].inputs[0]));
     }
     out
+}
+
+/// The sheet feature whose dimensions a stamp placed on `last` inherits.
+pub fn stamp_sheet_source(g: &Graph, last: NodeIx) -> Option<&Op> {
+    let ix = body_history(g, last).last().copied()?;
+    let op = &g.nodes()[ix as usize].op;
+    matches!(op, Op::Sheet { .. } | Op::Plate { .. } | Op::Rolled { .. } | Op::Loft { .. }).then_some(op)
 }
 
 /// Graph `g` with every mirror taking the end of the part it mirrors (D247), moved after it when
