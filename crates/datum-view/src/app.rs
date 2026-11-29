@@ -4001,7 +4001,16 @@ impl Viewer {
             }
         }
         if active && m.opened {
+            self.reload_library();
             self.reload_library_records();
+            let sheet = m.inspect["features"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|f| matches!(f["op"].as_str(), Some("sheet" | "plate" | "rolled" | "loft")));
+            if sheet && self.stamps.iter().any(|entry| entry.element.get("forming").is_some()) {
+                crate::dock::open(&mut self.dock, crate::dock::Pane::Library);
+            }
         }
         if self.docs[i].part.as_ref().is_some_and(|p| !m.inspect["parts"].as_array().into_iter().flatten().any(|r| r["part"] == *p)) {
             self.docs[i].part = None;
@@ -11527,6 +11536,21 @@ mod tests {
         assert!((restored.pose().unwrap()["zoom"].as_f64().unwrap() - saved_zoom).abs() <= f64::EPSILON);
         assert!(project.join("library/part").join(datum_model::library::file_name(&name)).is_file());
         assert!(crate::dock::is_open(&h.state().dock, crate::dock::Pane::Library));
+    }
+
+    #[test]
+    fn opening_a_sheet_shows_the_stamp_library_even_if_the_sheet_failed() {
+        let (mut v, _) = viewer("stamp-dimple-sphere.json");
+        let project = project_root("stamp-library-on-open");
+        v.project = Some(project.clone());
+        let mut answer = v.docs[0].model.take().unwrap();
+        let part = &answer.inspect["features"][3]["part"];
+        datum_model::library::put("part", part, None, None, Some(&project)).unwrap();
+        answer.inspect["features"][1]["error"] = json!("missing sheet rule");
+        answer.scene = Scene::default();
+        answer.opened = true;
+        v.took(0, answer);
+        assert!(crate::dock::is_open(&v.dock, crate::dock::Pane::Library));
     }
 
     #[test]
