@@ -12,6 +12,7 @@ struct Insertion {
     body: String,
     face: String,
     part: Value,
+    preset: Option<String>,
     at: Option<Vec2>,
     sketch: Option<String>,
     point: Option<String>,
@@ -29,6 +30,7 @@ pub(super) fn params() -> Value {
             "body": {"type": "string"},
             "face": {"type": "string"},
             "part": {"type": "object"},
+            "preset": {"type": "string"},
             "at": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
             "sketch": {"type": "string"},
             "point": {"type": "string"},
@@ -43,7 +45,7 @@ pub(super) fn params() -> Value {
 
 impl Session {
     pub(super) fn insert_stamp(&mut self, params: &Map<String, Value>) -> Result<Value, String> {
-        let Insertion { name, body, face, part, at, sketch, point, quarter_turn, mirrored } =
+        let Insertion { name, body, face, part, preset, at, sketch, point, quarter_turn, mirrored } =
             serde_json::from_value(Value::Object(params.clone())).map_err(|e| e.to_string())?;
         if name.trim().is_empty() {
             return Err("`name` must not be empty".into());
@@ -51,8 +53,7 @@ impl Session {
         if quarter_turn > 3 {
             return Err("`quarter_turn` must be between 0 and 3".into());
         }
-        let part = library::part_definition(&part)?;
-        part.validate()?;
+        let part = library::stamp_definition(&part, preset.as_deref())?;
         if part.forming.is_none() {
             return Err("placement needs a stamp defined by a section and a boundary".into());
         }

@@ -294,6 +294,26 @@ impl Keep {
         Self { of_library: true, file: entry.file.clone(), ..Self::new(entry.element.clone()) }
     }
 
+    fn refresh_stamp_preview(&mut self) {
+        if let Some(pose) = self.preview.as_ref().and_then(|preview| preview.pose().ok()) {
+            self.element["thumbnail"] = pose;
+        }
+        let preview = datum_model::library::part_definition(&self.element).and_then(|part| part.forming_preview().map_err(|e| e.to_string()));
+        match preview {
+            Ok(value) => {
+                self.preview = StampPreview::new(&value, &mut MeshCache::default());
+                if let Some(preview) = &mut self.preview {
+                    preview.restore(&self.element["thumbnail"]);
+                }
+                self.error = None;
+            }
+            Err(error) => {
+                self.preview = None;
+                self.error = Some(error);
+            }
+        }
+    }
+
     /// Insertion point `k` (0: the first, 1: the second, if any) is point `p` of the piece, or
     /// (`None`, the second) there is no second.
     fn anchor(&mut self, k: usize, p: Option<String>) {
@@ -1063,6 +1083,52 @@ fn uses_note(ui: &mut egui::Ui, note: Option<&(String, Option<String>)>) {
         ui.small(hint);
     }
     ui.separator();
+}
+
+fn keep_presets(ui: &mut egui::Ui, element: &Json, i18n: &crate::i18n::I18n) -> bool {
+    if !element["parameters"].as_array().is_some_and(|parameters| !parameters.is_empty()) {
+        return false;
+    }
+    ui.horizontal(|ui| {
+        let count = element["presets"].as_object().map_or(0, |m| m.len()).to_string();
+        ui.label(i18n.f("keep-presets-count", "Presets: { $n }", &[("n", &count)]));
+        ui.button(i18n.t("keep-presets", "Presets…")).clicked()
+    })
+    .inner
+}
+
+fn stamp_dimensions(ui: &mut egui::Ui, keep: &mut Keep, i18n: &crate::i18n::I18n) {
+    use datum_model::library::{dimensions, parametrize};
+
+    let dims: Vec<_> = dimensions(&keep.element).into_iter().filter(|d| d.value.is_number()).collect();
+    if dims.is_empty() {
+        return;
+    }
+    let mut add = None;
+    ui.collapsing(i18n.t("stamp-family-dimensions", "Dimensions available as parameters"), |ui| {
+        egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+            egui::Grid::new("stamp_family_dimensions").show(ui, |ui| {
+                for dim in dims {
+                    ui.label(format!("{} = {}", dim.label, crate::dims::text_of(&dim.value)));
+                    let name = keep.naming.entry(dim.label.clone()).or_default();
+                    ui.add(egui::TextEdit::singleline(name).desired_width(90.0).hint_text(i18n.t("table-name", "Name")));
+                    if ui.add_enabled(!name.trim().is_empty(), egui::Button::new(i18n.t("presets-add", "Add"))).clicked() {
+                        add = Some((dim.label, name.trim().to_owned()));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    });
+    if let Some((label, name)) = add {
+        match parametrize(&mut keep.element, &label, &name) {
+            Ok(()) => {
+                keep.naming.remove(&label);
+                keep.refresh_stamp_preview();
+            }
+            Err(error) => keep.error = Some(error),
+        }
+    }
 }
 
 /// Identity of the loaded geometry (its `Arc`'s address), view-projection matrix, eye, and
@@ -3042,6 +3108,7 @@ impl Viewer {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         let mut place = None;
+        let mut edit = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (i, entry) in self.stamps.iter().enumerate() {
                 let name = match &entry.group {
@@ -3067,6 +3134,10 @@ impl Viewer {
                             if let Some(image) = thumbnail {
                                 StampPreview::paint(ui, rect, image);
                             }
+                        }
+                        let label = self.i18n.t("library-edit", "Edit element…");
+                        if crate::icons::button(ui, crate::icons::Icon::Edit, label, label, true).clicked() {
+                            edit = Some(Keep::of(entry));
                         }
                     }
                     let selected = entry.file.as_ref().is_some_and(|path| self.selected_part.as_ref().is_some_and(|(p, _)| p == path));
@@ -3103,6 +3174,11 @@ impl Viewer {
         });
         if let Some((entry, drag)) = place {
             self.start_stamp_placement(entry, drag);
+        }
+        if let Some(mut edit) = edit {
+            self.cancel_stamp_placement();
+            edit.refresh_stamp_preview();
+            self.keeping = Some(edit);
         }
         if self.removing_part.is_none()
             && self.part_library_focused(ui.ctx())
@@ -3290,7 +3366,7 @@ impl Viewer {
                 for (key, label) in [("name", self.i18n.t("table-name", "Name")), ("description", self.i18n.t("table-description", "Description"))] {
                     ui.label(label);
                     let mut text = k.element[key].as_str().unwrap_or_default().to_string();
-                    if ui.text_edit_singleline(&mut text).changed() {
+                    if ui.add_enabled(!(stamp && key == "name" && k.file.is_some()), egui::TextEdit::singleline(&mut text)).changed() {
                         k.element[key] = json!(text);
                     }
                     ui.end_row();
@@ -3307,6 +3383,8 @@ impl Viewer {
                 });
             };
             if stamp {
+                stamp_dimensions(ui, k, &self.i18n);
+                presets = keep_presets(ui, &k.element, &self.i18n);
                 ui.label(self.i18n.t("stamp-preview-sheet", "Reference sheet · thickness 0.5 mm"));
                 if let Some(preview) = &mut k.preview {
                     preview.show(ui);
@@ -3480,14 +3558,9 @@ impl Viewer {
                 }
             }
             // The presets, edited in the table window (D176).
+            presets = keep_presets(ui, &k.element, &self.i18n);
             if parameter_names(&k.element).unwrap_or_default().is_empty() {
                 ui.weak(self.i18n.t("keep-no-presets", "Presets need parameters: tick dimensions above."));
-            } else {
-                ui.horizontal(|ui| {
-                    let count = k.element["presets"].as_object().map_or(0, |m| m.len()).to_string();
-                    ui.label(self.i18n.f("keep-presets-count", "Presets: { $n }", &[("n", &count)]));
-                    presets = ui.button(self.i18n.t("keep-presets", "Presets…")).clicked();
-                });
             }
             finish(ui, k.error.as_deref());
         });
@@ -3504,8 +3577,13 @@ impl Viewer {
             use datum_model::library;
             let lib = library::load("part", project.as_deref());
             let name = k.element["name"].as_str().unwrap_or_default().trim();
-            let existing = lib.get_in(None, name);
-            if replace.is_none()
+            let existing = match &k.file {
+                Some(path) => lib.entries.iter().find(|entry| entry.file.as_ref() == Some(path)),
+                None => lib.get_in(None, name),
+            };
+            if k.file.is_some() && existing.is_none() {
+                k.error = Some(self.i18n.t("library-part-changed", "The library entry has changed. Select it again.").to_string());
+            } else if replace.is_none()
                 && let Some(entry) = existing
             {
                 if let Some(path) = &entry.file {
@@ -3517,6 +3595,9 @@ impl Viewer {
                 }
             } else {
                 let saved = (|| {
+                    if k.preview.is_none() {
+                        library::part_definition(&k.element)?.forming_preview().map_err(|e| e.to_string())?;
+                    }
                     if let Some(preview) = &k.preview {
                         k.element["thumbnail"] = preview.pose().map_err(|e| e.to_string())?;
                     }
@@ -5078,6 +5159,7 @@ impl Viewer {
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
+        self.stamp_sizes(ui);
         let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         self.docs[self.active].viewport = rect;
         let aspect = f64::from(rect.width() / rect.height().max(1.0));
@@ -5940,8 +6022,12 @@ impl Viewer {
             }
             (Source::Presets, _) => {
                 let Some(k) = &mut self.keeping else { return };
+                let parameters = (!out.edits.is_empty() && k.element.get("forming").is_some()).then(|| k.element["parameters"].clone());
                 let error = crate::table::preset_edits(&mut k.element, &mut self.new_preset, &out.edits, i18n);
                 crate::table::remove_presets(&mut k.element, &out.delete);
+                if parameters.is_some_and(|parameters| parameters != k.element["parameters"]) {
+                    k.refresh_stamp_preview();
+                }
                 (Vec::new(), error)
             }
             (Source::Materials, _) => library(&MATERIALS, &self.materials, json!({}), &mut self.new_material),
@@ -11637,12 +11723,22 @@ mod tests {
         assert_eq!(final_params["mirrored"], true);
         assert!(requests.iter().any(|r| matches!(r, Request::Preview(Some(("insert_stamp", p))) if p == final_params)));
 
+        let mut part = part;
+        datum_model::library::parametrize(&mut part, "sketch1 · length l1", "height").unwrap();
+        part["presets"] = json!({"Shallow": {"height": 2.5}});
         h.state_mut().start_stamp_placement(part, false);
+        h.run();
+        let doc = &h.state().docs[0];
+        let rect = doc.viewport;
+        let (matrix, _) = doc.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+        let to = on_screen(&matrix, pos - anchor, rect).unwrap();
         click_with(&mut h, to, egui::Modifiers::NONE);
         assert!(h.state().stamp_placement.is_some());
         assert!(!inbox.try_iter().any(|r| matches!(r, Request::ApplyStamp(_))));
+        press(&mut h, egui::Key::ArrowDown);
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("insert_stamp", p))) if p["point"] == "p1" && p["preset"] == "Shallow")));
         click_with(&mut h, to + egui::vec2(24.0, 0.0), egui::Modifiers::NONE);
-        assert!(inbox.try_iter().any(|r| matches!(r, Request::ApplyStamp(p) if p["point"] == "p1")));
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::ApplyStamp(p) if p["point"] == "p1" && p["preset"] == "Shallow")));
     }
 
     #[test]
@@ -11696,6 +11792,41 @@ mod tests {
         h.run();
         assert!(!path.exists());
         assert!(h.state().stamps.is_empty());
+    }
+
+    #[test]
+    fn a_grouped_library_stamp_opens_the_shared_presets_editor() {
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let project = project_root("library-stamp-family");
+        let model: Json = serde_json::from_str(include_str!("../../../tests/models/stamp-dimple-sphere.json")).unwrap();
+        let mut part = model["features"][3]["part"].clone();
+        datum_model::library::parametrize(&mut part, "sketch1 · length l1", "height").unwrap();
+        let path = datum_model::library::put("part", &part, None, Some("Forms"), Some(&project)).unwrap();
+        v.project = Some(project);
+        v.reload_library();
+        let mut h = egui_kittest::Harness::builder().with_size([680.0, 540.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.part_library(ui);
+                v.keep(ui.ctx());
+            },
+            v,
+        );
+        h.run();
+        h.get_by_label("Edit element…").click();
+        h.run();
+        h.get_by_label("Presets…").click();
+        h.run();
+        assert_eq!(h.state().docs[0].table.as_ref().map(|t| t.0), Some(crate::table::Source::Presets));
+
+        let k = h.state_mut().keeping.as_mut().unwrap();
+        k.element["presets"] = json!({"Shallow": {"height": 2.5}});
+        h.get_by_label("Save").click();
+        h.run();
+        h.get_by_label("Replace").click();
+        h.run();
+        let saved: Json = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(saved["presets"]["Shallow"]["height"], 2.5);
+        assert_eq!(h.state().stamps[0].group.as_deref(), Some("Forms"));
     }
 
     /// Delete on the selected row removes that feature, and the selection goes with it.

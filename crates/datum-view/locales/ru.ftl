@@ -665,6 +665,7 @@ stamp-delete-prompt = Удалить деталь «{ $name }» из библи�
 stamp-delete = Удалить
 library-part-changed = Запись библиотеки изменилась. Выберите её снова.
 stamp-placement-start = Перетащите на лист или дважды щёлкните, затем коснитесь листа
+stamp-family-dimensions = Размеры, которые можно сделать параметрами
 stamp-placement-drop = Отпустите, чтобы выбрать место · Esc Отмена
 stamp-placement-aim = Щёлкните на листе, чтобы выбрать место · Esc Отмена
 stamp-placement-hint = Влево / вправо — поворот · M Зеркало · Enter или щелчок — вставить · Esc Отмена

@@ -344,11 +344,27 @@ fn check_part(e: &Value) -> Result<(), String> {
     part_definition(e)?.validate()
 }
 
-/// Read a library part's forming definition without the thumbnail camera stored by the catalog.
+/// Read a library part's definition without the thumbnail camera stored by the catalog.
 pub fn part_definition(e: &Value) -> Result<PartDef, String> {
     let mut e = e.clone();
     strip_part_presentation(&mut e);
     serde_json::from_value(e).map_err(|err| err.to_string())
+}
+
+/// Copy a catalog stamp with one set of values for the embedded component.
+pub(crate) fn stamp_definition(e: &Value, preset: Option<&str>) -> Result<PartDef, String> {
+    let mut part = part_definition(e)?;
+    part.validate()?;
+    if let Some(name) = preset {
+        let values = part.presets.remove(name).ok_or_else(|| format!("no preset `{name}`"))?;
+        for parameter in &mut part.parameters {
+            if let Some(value) = values.get(&parameter.name) {
+                parameter.value = value.clone();
+            }
+        }
+    }
+    part.presets.clear();
+    Ok(part)
 }
 
 pub(crate) fn strip_part_presentation(part: &mut Value) {
@@ -1131,6 +1147,21 @@ pub struct Dimension {
 /// Where a dimension's value is in the element's JSON: a constraint's `value` or `degrees`, or a
 /// circle's `diameter`.
 fn dimension_slots(e: &mut Value) -> Vec<(String, &mut Value)> {
+    if e.get("forming").is_some() {
+        return e["features"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .flat_map(|feature| {
+                let name = feature["name"].as_str().unwrap_or_default().to_owned();
+                sketch_dimension_slots(&mut feature["op"]).into_iter().map(move |(label, value)| (format!("{name} · {label}"), value))
+            })
+            .collect();
+    }
+    sketch_dimension_slots(e)
+}
+
+fn sketch_dimension_slots(e: &mut Value) -> Vec<(String, &mut Value)> {
     let mut out = Vec::new();
     let sketch = &mut e["sketch"];
     let Some(sketch) = sketch.as_object_mut() else { return out };

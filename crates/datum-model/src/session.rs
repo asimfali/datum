@@ -584,7 +584,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "insert_stamp",
-        description: "Form the named sheet body on a planar face using a self-contained library stamp. Place it at face-sketch coordinates `at`, or on a named `point` in `sketch`. Quarter turns are counterclockwise from the face's positive X axis. Mirroring reflects across the stamp's local X axis.",
+        description: "Form the named sheet body on a planar face using a self-contained library stamp. Optional `preset` selects a named size from `part`; its values override the part's defaults in the embedded copy. Place it at face-sketch coordinates `at`, or on a named `point` in `sketch`. Quarter turns are counterclockwise from the face's positive X axis. Mirroring reflects across the stamp's local X axis.",
         params: stamp::params,
         run: Session::insert_stamp,
     },

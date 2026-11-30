@@ -24,6 +24,8 @@ pub(super) struct StampPlacement {
     stage: Stage,
     quarter_turn: u8,
     mirrored: bool,
+    presets: Vec<String>,
+    size: usize,
     preview: Option<Json>,
     target: Option<Target>,
 }
@@ -86,6 +88,9 @@ impl StampPlacement {
             "quarter_turn": self.quarter_turn,
             "mirrored": self.mirrored,
         });
+        if let Some(preset) = self.size.checked_sub(1).and_then(|i| self.presets.get(i)) {
+            params["preset"] = json!(preset);
+        }
         if let Some((sketch, point, _)) = &target.snap {
             params["sketch"] = json!(sketch);
             params["point"] = json!(point);
@@ -104,6 +109,7 @@ impl Viewer {
             return;
         }
         let (anchor, radius) = sphere(&model.scene);
+        let presets = entry["presets"].as_object().map(|presets| presets.keys().cloned().collect()).unwrap_or_default();
         self.stamp_placement = Some(StampPlacement {
             part: Arc::new(entry),
             name: free_feature_name(&model.edge_base.inspect, "stamp"),
@@ -113,6 +119,8 @@ impl Viewer {
             stage: if drag { Stage::Drag } else { Stage::Aim },
             quarter_turn: 0,
             mirrored: false,
+            presets,
+            size: 0,
             preview: None,
             target: None,
         });
@@ -133,6 +141,12 @@ impl Viewer {
             let left = u8::from(pressed(Key::ArrowLeft));
             let right = u8::from(pressed(Key::ArrowRight));
             stamp.quarter_turn = (stamp.quarter_turn + 4 + left - right) % 4;
+            if !stamp.presets.is_empty() {
+                let count = stamp.presets.len() + 1;
+                let up = usize::from(pressed(Key::ArrowUp));
+                let down = usize::from(pressed(Key::ArrowDown));
+                stamp.size = (stamp.size + count + down - up) % count;
+            }
             stamp.mirrored ^= ui.input_mut(|input| {
                 let mut toggle = false;
                 input.events.retain(|event| {
@@ -152,6 +166,22 @@ impl Viewer {
             }
         }
         true
+    }
+
+    pub(super) fn stamp_sizes(&mut self, ui: &mut Ui) {
+        let Some(stamp) = self.stamp_placement.as_mut().filter(|stamp| !stamp.presets.is_empty()) else { return };
+        let own = self.i18n.t("table-own", "Own values");
+        ui.horizontal(|ui| {
+            ui.label(self.i18n.t("table-preset", "Preset"));
+            egui::ComboBox::from_id_salt("stamp_size")
+                .selected_text(stamp.size.checked_sub(1).and_then(|i| stamp.presets.get(i)).map_or(own, String::as_str))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut stamp.size, 0, own);
+                    for (i, preset) in stamp.presets.iter().enumerate() {
+                        ui.selectable_value(&mut stamp.size, i + 1, preset);
+                    }
+                });
+        });
     }
 
     pub(super) fn stamp_after_dock(&mut self, ui: &Ui) {
