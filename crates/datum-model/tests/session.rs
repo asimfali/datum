@@ -952,7 +952,7 @@ fn insert_stamp_places_on_a_face_or_sketch_point_and_rolls_back_a_failed_drop() 
 
     let mut selected = free;
     selected["preset"] = json!("Shallow");
-    run(&mut s, "insert_stamp", selected);
+    run(&mut s, "insert_stamp", selected.clone());
     assert_ne!(s.value("forming").unwrap().body().unwrap().hash(), default_hash);
     let after = s.inspect();
     let placed = after["features"].as_array().unwrap().last().unwrap();
@@ -960,6 +960,13 @@ fn insert_stamp_places_on_a_face_or_sketch_point_and_rolls_back_a_failed_drop() 
     assert!(placed["part"].get("presets").is_none());
     run(&mut s, "undo", json!({}));
     assert_eq!(s.inspect(), inspect);
+
+    selected["values"] = json!({"height": 2.25});
+    run(&mut s, "insert_stamp", selected);
+    let after = s.inspect();
+    let placed = after["features"].as_array().unwrap().last().unwrap();
+    assert_eq!(placed["part"]["parameters"], json!([{"name": "height", "value": 2.25}, {"name": "width", "value": 15.0}]));
+    run(&mut s, "undo", json!({}));
 
     run(&mut s, "insert_stamp", json!({"name": "forming", "body": "plate", "face": face, "part": part, "sketch": "places", "point": "p1"}));
     assert!(s.value("forming").unwrap().has_stamp());

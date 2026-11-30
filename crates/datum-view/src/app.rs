@@ -5159,7 +5159,6 @@ impl Viewer {
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
-        self.stamp_sizes(ui);
         let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         self.docs[self.active].viewport = rect;
         let aspect = f64::from(rect.width() / rect.height().max(1.0));
@@ -7775,7 +7774,7 @@ impl Viewer {
                             }
                         }
                     });
-                    place_mirror(ui, &self.keys, &self.i18n, draft);
+                    place_mirror(ui, &self.keys, &self.i18n, &mut draft.mirror);
                 });
             });
             ui.data_mut(|d| d.insert_temp(filter_id, text));
@@ -7819,7 +7818,7 @@ impl Viewer {
                 egui::Area::new(egui::Id::new("datum_sketch_link")).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.label(text);
-                        place_mirror(ui, &self.keys, &self.i18n, &mut sk.draft);
+                        place_mirror(ui, &self.keys, &self.i18n, &mut sk.draft.mirror);
                     });
                 });
             }
@@ -7832,7 +7831,12 @@ impl Viewer {
             let k = sk.draft.asking % names.len();
             match &mut sk.field {
                 Some(f) if f.entry == Entry::Parameter(k) => f.at = at,
-                _ => sk.field = Some(Field { entry: Entry::Parameter(k), text: crate::templates::asked(&sk.draft, &names[k], &sk.params), at }),
+                _ => {
+                    if let Some(element) = &sk.draft.template {
+                        let text = crate::templates::asked(element, sk.draft.preset.as_deref(), &sk.draft.answers, &names[k]);
+                        sk.field = Some(Field { entry: Entry::Parameter(k), text, at });
+                    }
+                }
             }
         }
         // The field by the cursor (a parameter's, by the base point): a value typed while drawing,
@@ -7846,49 +7850,22 @@ impl Viewer {
             egui::Area::new(egui::Id::new("datum_sketch_field")).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
                 let asking = if let Entry::Parameter(k) = f.entry { Some(k) } else { None };
                 let id = egui::Id::new("datum_sketch_field_text").with(asking);
-                let fresh = !ui.memory(|m| m.has_focus(id));
-                // Tab and Shift+Tab go through the parameters, not to another widget.
-                let tab = asking.map(|_| {
-                    ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::Tab), i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)))
-                });
-                let mut out = None;
-                // Over the sketch, a parameter's name needs a ground of its own to be read.
-                let frame = if asking.is_some() { egui::Frame::popup(ui.style()) } else { egui::Frame::NONE };
-                frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if let Some(k) = asking {
-                            ui.label(format!("{} ({}/{})", names[k], k + 1, names.len()));
-                        }
-                        let o = egui::TextEdit::singleline(&mut f.text).id(id).desired_width(110.0).show(ui);
-                        if let Some(k) = asking
-                            && o.response.changed()
-                        {
-                            match f.text.trim() {
-                                "" => draft.answers.remove(&names[k]),
-                                t => draft.answers.insert(names[k].clone(), value_of(t)),
-                            };
-                        }
-                        if let Some(presets) = asking.and(draft.template.as_ref()).and_then(|t| t["presets"].as_object()).filter(|p| !p.is_empty()) {
-                            let own = self.i18n.t("place-own-values", "Element's values");
-                            let shown = draft.preset.clone().unwrap_or_else(|| own.into());
-                            egui::ComboBox::from_id_salt("datum_sketch_preset").selected_text(shown).show_ui(ui, |ui| {
-                                for name in std::iter::once(None).chain(presets.keys().map(Some)) {
-                                    let label = name.map_or(own, String::as_str);
-                                    if ui.selectable_label(draft.preset.as_ref() == name, label).clicked() {
-                                        draft.preset = name.cloned();
-                                        draft.answers.clear();
-                                        parameter_done = Some(0);
-                                    }
-                                }
-                            });
-                        }
-                        out = Some(o);
+                if let Some((k, element)) = asking.zip(draft.template.as_ref()) {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        parameter_done = PlacementParameters { element, names: &names, preset: &mut draft.preset, answers: &mut draft.answers }.show(
+                            ui,
+                            id,
+                            k,
+                            &mut f.text,
+                            &self.i18n,
+                        );
+                        place_mirror(ui, &self.keys, &self.i18n, &mut draft.mirror);
                     });
-                    if asking.is_some() {
-                        place_mirror(ui, &self.keys, &self.i18n, draft);
-                    }
-                });
-                let Some(mut out) = out else { return };
+                    field_done = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+                    return;
+                }
+                let fresh = !ui.memory(|m| m.has_focus(id));
+                let mut out = egui::TextEdit::singleline(&mut f.text).id(id).desired_width(110.0).show(ui);
                 // A click anywhere but the field leaves a dimension's or a circle's size field
                 // (D286): the size stands as it was, the command as it ran. A field of drawing
                 // or an element's parameters waits for Enter or Esc.
@@ -7901,20 +7878,13 @@ impl Viewer {
                     )));
                     out.state.store(ui.ctx(), id);
                 }
-                if parameter_done.is_none() {
-                    out.response.request_focus();
-                }
+                out.response.request_focus();
                 field_done = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
                 // A click anywhere but the field leaves a dimension's or a circle's size field
                 // (D286): the size stands as it was, the command as it ran. A field of drawing
                 // or an element's parameters waits for Enter or Esc.
                 if !f.entry.drawing() && out.response.clicked_elsewhere() {
                     field_done.1 = true;
-                }
-                if let (Some(k), Some((next, back))) = (asking, tab)
-                    && (next || back)
-                {
-                    parameter_done = Some(if next { k + 1 } else { k + names.len() - 1 } % names.len());
                 }
             });
             // While drawing, the value sizes what is drawn as it is typed.
@@ -8493,12 +8463,73 @@ fn tool(act: Act) -> Tool {
     }
 }
 
+/// The field and preset menu shared by library occurrences.
+struct PlacementParameters<'a> {
+    element: &'a Json,
+    names: &'a [String],
+    preset: &'a mut Option<String>,
+    answers: &'a mut serde_json::Map<String, Json>,
+}
+
+impl PlacementParameters<'_> {
+    fn show(&mut self, ui: &mut egui::Ui, id: egui::Id, index: usize, text: &mut String, i18n: &crate::i18n::I18n) -> Option<usize> {
+        let (next, back) =
+            ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::Tab), i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)));
+        let count = self.names.len();
+        let name = &self.names[index];
+        let mut changed_preset = false;
+        ui.horizontal(|ui| {
+            ui.label(format!("{name} ({}/{count})", index + 1));
+            let fresh = !ui.memory(|m| m.has_focus(id));
+            let mut out = egui::TextEdit::singleline(text).id(id).desired_width(110.0).show(ui);
+            if out.response.changed() {
+                match text.trim() {
+                    "" => self.answers.remove(name),
+                    value => self.answers.insert(name.clone(), value_of(value)),
+                };
+            }
+            if fresh {
+                out.state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
+                out.state.store(ui.ctx(), id);
+            }
+            if let Some(presets) = self.element["presets"].as_object().filter(|p| !p.is_empty()) {
+                let own = i18n.t("place-own-values", "Element's values");
+                let options: Vec<_> = std::iter::once(None).chain(presets.keys().map(Some)).collect();
+                let (up, down) = ui.input_mut(|i| {
+                    (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+                });
+                let before = options.iter().position(|name| *name == self.preset.as_ref()).unwrap_or_default();
+                let selected = (before + options.len() + usize::from(down) - usize::from(up)) % options.len();
+                let mut picked = (selected != before).then_some(options[selected]);
+                egui::ComboBox::from_id_salt(id.with("preset")).selected_text(self.preset.as_deref().unwrap_or(own)).show_ui(ui, |ui| {
+                    for name in options {
+                        if ui.selectable_label(self.preset.as_ref() == name, name.map_or(own, String::as_str)).clicked() {
+                            picked = Some(name);
+                        }
+                    }
+                });
+                if let Some(name) = picked {
+                    *self.preset = name.cloned();
+                    self.answers.clear();
+                    changed_preset = true;
+                }
+            }
+            if !changed_preset {
+                out.response.request_focus();
+            }
+        });
+        if next || back { Some((index + if next { 1 } else { count - 1 }) % count) } else { changed_preset.then_some(0) }
+    }
+}
+
 /// The switch that places a library element mirrored left-right about its insertion point (D258):
 /// the mirror tool's label and key, and the hint that only the mirrored copy goes in. Shown in the
 /// placing popups, where the element is asked, and by the M key while it is being placed.
-fn place_mirror(ui: &mut egui::Ui, keys: &crate::actions::Keys, i18n: &crate::i18n::I18n, draft: &mut crate::draw::Draft) {
+fn place_mirror(ui: &mut egui::Ui, keys: &crate::actions::Keys, i18n: &crate::i18n::I18n, mirrored: &mut bool) {
     let label = keys.labelled(ui.ctx(), i18n, Act::Mirror);
-    ui.checkbox(&mut draft.mirror, label.as_str()).on_hover_text(
+    ui.checkbox(mirrored, label.as_str()).on_hover_text(
         i18n.t(
             "place-mirror-hint",
             "Place the element mirrored left-right about its insertion point: only the mirrored copy, the original is not kept",
@@ -11725,20 +11756,32 @@ mod tests {
 
         let mut part = part;
         datum_model::library::parametrize(&mut part, "sketch1 · length l1", "height").unwrap();
+        datum_model::library::parametrize(&mut part, "sketch2 · diameter c1", "width").unwrap();
         part["presets"] = json!({"Shallow": {"height": 2.5}});
         h.state_mut().start_stamp_placement(part, false);
         h.run();
-        let doc = &h.state().docs[0];
-        let rect = doc.viewport;
-        let (matrix, _) = doc.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
-        let to = on_screen(&matrix, pos - anchor, rect).unwrap();
         click_with(&mut h, to, egui::Modifiers::NONE);
         assert!(h.state().stamp_placement.is_some());
         assert!(!inbox.try_iter().any(|r| matches!(r, Request::ApplyStamp(_))));
-        press(&mut h, egui::Key::ArrowDown);
+        let field = h.get_by_role(egui::accesskit::Role::TextInput).rect();
+        assert!(field.min.distance(to) < 150.0, "the size field is next to the fixed point: {field:?}");
+        h.get_by_label("height (1/2)");
+        h.get_by_value("Element's values").click();
+        h.run();
+        h.get_by_label("Shallow").click();
+        h.run();
         assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("insert_stamp", p))) if p["point"] == "p1" && p["preset"] == "Shallow")));
-        click_with(&mut h, to + egui::vec2(24.0, 0.0), egui::Modifiers::NONE);
-        assert!(inbox.try_iter().any(|r| matches!(r, Request::ApplyStamp(p) if p["point"] == "p1" && p["preset"] == "Shallow")));
+        h.get_by_role(egui::accesskit::Role::TextInput).type_text("2.25");
+        h.run();
+        press(&mut h, egui::Key::Tab);
+        h.get_by_label("width (2/2)");
+        press(&mut h, egui::Key::Enter);
+        let requests: Vec<_> = inbox.try_iter().collect();
+        let applied = requests.iter().find_map(|r| if let Request::ApplyStamp(p) = r { Some(p) } else { None }).unwrap();
+        assert_eq!(applied["point"], "p1");
+        assert_eq!(applied["preset"], "Shallow");
+        assert_eq!(applied["values"], json!({"height": 2.25}));
+        assert!(requests.iter().any(|r| matches!(r, Request::Preview(Some(("insert_stamp", p))) if p == applied)));
     }
 
     #[test]

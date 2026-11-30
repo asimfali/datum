@@ -10,7 +10,7 @@ use datum_math::expr::ExprError;
 use datum_model::library::{self, Anchor, Entry, Source};
 use serde_json::{Map, Value as Json};
 
-use crate::draw::{Draft, Patch, Snap, Spot};
+use crate::draw::{Patch, Snap, Spot};
 use crate::i18n::I18n;
 use crate::sketch::{Pick, SketchEdit};
 
@@ -83,12 +83,8 @@ pub fn outline(t: &Json, preset: Option<&str>, given: &Map<String, Json>, at: &[
 
 /// The value parameter `name` of the element being placed has now, as the field shows it: typed,
 /// else the preset's, else the element's own.
-pub fn asked(draft: &Draft, name: &str, params: &BTreeMap<String, f64>) -> String {
-    let Some(t) = &draft.template else { return String::new() };
-    library::answers(t, draft.preset.as_deref(), &draft.answers, &[], &lookup(params))
-        .ok()
-        .and_then(|v| v.get(name).map(crate::dims::text_of))
-        .unwrap_or_default()
+pub fn asked(element: &Json, preset: Option<&str>, answers: &Map<String, Json>, name: &str) -> String {
+    library::parameter_answers(element, preset, answers).ok().and_then(|v| v.get(name).map(crate::dims::text_of)).unwrap_or_default()
 }
 
 /// Places element `t` by `spots` (a spot for its first anchor or for each) into `patch`, with
@@ -333,11 +329,17 @@ mod tests {
     fn parameters_typed_then_enter() {
         let mut e = editor(json!({"points": {}}));
         e.draft.choose(plate());
-        assert_eq!(asked(&e.draft, "width", &e.params), "100");
+        assert_eq!(asked(e.draft.template.as_ref().unwrap(), e.draft.preset.as_deref(), &e.draft.answers, "width"), "100");
         e.draft.preset = Some("Small".into());
         e.draft.answers.insert("height".into(), json!("h + 1"));
         e.params.insert("h".into(), 4.0);
-        assert_eq!((asked(&e.draft, "width", &e.params), asked(&e.draft, "height", &e.params)), ("20".into(), "h + 1".into()));
+        assert_eq!(
+            (
+                asked(e.draft.template.as_ref().unwrap(), e.draft.preset.as_deref(), &e.draft.answers, "width"),
+                asked(e.draft.template.as_ref().unwrap(), e.draft.preset.as_deref(), &e.draft.answers, "height")
+            ),
+            ("20".into(), "h + 1".into())
+        );
         e.draft.cursor = Some(free([3.0, 4.0]));
         assert!(enter(&mut e).is_none(), "the base point");
         assert_eq!(e.draft.stage(&e.modes), Some(Stage::Sizes));
