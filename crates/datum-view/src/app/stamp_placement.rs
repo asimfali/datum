@@ -2,6 +2,7 @@
 
 use super::{EdgeBase, PlacementParameters, Request, Viewer, free_feature_name, on_screen, sphere};
 use crate::camera::Camera;
+use crate::icons::{self, Icon};
 use crate::scene::{Hit, Scene};
 use datum_math::Vec3;
 use egui::{Color32, Key, Modifiers, Pos2, Rect, Ui};
@@ -198,11 +199,12 @@ impl Viewer {
                     stamp.text = None;
                 }
                 ui.horizontal(|ui| {
-                    let label = self.i18n.t("stamp-rotate", "Rotate");
-                    if ui.button("↶").on_hover_text(label).clicked() {
+                    let left = self.i18n.t("stamp-rotate-left", "Rotate left by 90°");
+                    if icons::button(ui, Icon::Undo, left, left, true).clicked() {
                         stamp.quarter_turn = (stamp.quarter_turn + 1) % 4;
                     }
-                    if ui.button("↷").on_hover_text(label).clicked() {
+                    let right = self.i18n.t("stamp-rotate-right", "Rotate right by 90°");
+                    if icons::button(ui, Icon::Redo, right, right, true).clicked() {
                         stamp.quarter_turn = (stamp.quarter_turn + 3) % 4;
                     }
                     ui.checkbox(&mut stamp.mirrored, self.i18n.t("stamp-mirror", "Mirror"));
