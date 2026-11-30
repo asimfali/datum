@@ -35,6 +35,164 @@ fn add_stamp(session: &mut Session, model: &Value) -> Value {
     run(session, "add", stamp.clone())
 }
 
+#[test]
+fn a_sketch_on_either_side_of_a_stamped_blank_can_be_edited() {
+    let model = model();
+    let mut session = Session::default();
+    add_base(&mut session, &model);
+    add_stamp(&mut session, &model);
+    let stamp = session.value("stamp").unwrap().hash();
+    let flat = session.flat_of("stamp").unwrap();
+    assert!(flat.pieces.len() > flat.outer.len(), "the stamp must have a cut on its blank");
+
+    for side in ["front", "back"] {
+        let reply = run(
+            &mut session,
+            "add",
+            json!({"name": side, "op": "sketch", "inputs": ["stamp"], "flat": side, "k_factor": flat.k_factor,
+                "project": {"blank": {"blank": "outline"}, "bends": {"blank": "bends"}}, "sketch": {}}),
+        );
+        assert_eq!(reply["failed"], json!([]), "{reply}");
+        let before = session.value(side).unwrap().sketch().unwrap();
+        assert_eq!(before.lines.len(), flat.outer.len());
+        let before = before.hash;
+        let edited = run(&mut session, "edit_sketch", json!({"name": side, "points": {"mark": [5, 5]}}));
+        assert_eq!(edited["failed"], json!([]), "{edited}");
+        let sketch = session.value(side).unwrap().sketch().unwrap();
+        assert_eq!(sketch.solved.points["mark"], Vec2::new(5.0, 5.0));
+        assert_ne!(sketch.hash, before);
+    }
+    assert_eq!(session.value("stamp").unwrap().hash(), stamp);
+    assert_eq!(session.flat_of("stamp").unwrap().as_ref(), flat.as_ref());
+}
+
+#[test]
+fn a_closed_cut_outside_a_stamp_reaches_both_the_body_and_blank() {
+    let model = model();
+    let mut session = Session::default();
+    add_base(&mut session, &model);
+    add_stamp(&mut session, &model);
+    let stamped = session.value("stamp").unwrap().clone();
+    let flat = session.flat_of("stamp").unwrap();
+    let slit = flat_line_ends(&mut session, "stamp");
+    assert!(!slit.is_empty());
+    let add_circle = |session: &mut Session, center: Vec2| {
+        run(session, "edit_sketch", json!({"name": "layout", "points": {"center": center}, "circles": {"hole": {"center": "center", "diameter": 4}}}))
+    };
+    run(
+        &mut session,
+        "add",
+        json!({"name": "layout", "op": "sketch", "flat": "front", "k_factor": flat.k_factor, "inputs": ["stamp"], "sketch": {}}),
+    );
+    add_circle(&mut session, Vec2::new(20.0, 20.0));
+    let reply = run(
+        &mut session,
+        "add",
+        json!({"name": "cut", "op": "extrude", "mode": "cut", "through": true, "wall": true, "inputs": ["stamp", "layout"]}),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let value = session.value("cut").unwrap();
+    assert!(value.has_stamp());
+    let (body, blank) = (value.body().unwrap(), value.blank().unwrap());
+    body.validate().unwrap();
+    blank.validate().unwrap();
+    let volume = 8.0 * std::f64::consts::PI;
+    close(stamped.body().unwrap().volume() - body.volume(), volume);
+    close(stamped.blank().unwrap().volume() - blank.volume(), volume);
+    let cut_flat = session.flat_of("cut").unwrap();
+    assert_eq!(cut_flat.pieces.len(), flat.pieces.len() + 1);
+    let (center, radius) = cut_flat
+        .pieces
+        .iter()
+        .find_map(|p| match p {
+            FlatPiece::Circle { center, radius } => Some((*center, *radius)),
+            _ => None,
+        })
+        .expect("one circle in the cut blank");
+    close(center.x, 20.0);
+    close(center.y, 20.0);
+    close(radius, 2.0);
+    assert!(cut_flat.dxf().contains("\nCIRCLE\n"));
+    for id in &flat.ids {
+        assert!(cut_flat.ids.contains(id), "lost blank piece {id:?}");
+    }
+
+    let [a, b] = slit[0];
+    let reply = add_circle(&mut session, Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y)));
+    assert!(reply.to_string().contains("must be clear of the formed stamp"), "{reply}");
+    assert_eq!(session.value("stamp").unwrap().hash(), stamped.hash());
+}
+
+#[test]
+fn an_open_cut_outside_a_stamp_is_one_pass_on_the_blank() {
+    let model = model();
+    let mut session = Session::default();
+    add_base(&mut session, &model);
+    add_stamp(&mut session, &model);
+    let base = session.flat_of("stamp").unwrap();
+    let ends = [Vec2::new(20.0, 20.0), Vec2::new(30.0, 20.0)];
+    run(
+        &mut session,
+        "add",
+        json!({"name": "layout", "op": "sketch", "flat": "front", "k_factor": base.k_factor, "inputs": ["stamp"],
+        "sketch": {"points": {"a": ends[0], "b": ends[1]}, "lines": {"slit": {"from": "a", "to": "b"}}}}),
+    );
+    let reply = run(
+        &mut session,
+        "add",
+        json!({"name": "cut", "op": "extrude", "mode": "cut", "through": true, "wall": true,
+        "kerf": 0.2, "inputs": ["stamp", "layout"]}),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let stamped = session.value("stamp").unwrap().body().unwrap();
+    let cut = session.value("cut").unwrap();
+    let body = cut.body().unwrap();
+    body.validate().unwrap();
+    close(stamped.volume() - body.volume(), 10.0 * 0.2 * 2.0);
+    let edge = datum_ops::flange_edges(cut.blank().unwrap())
+        .into_iter()
+        .find(|(_, ends)| ends.iter().all(|p| p.y == 100.0))
+        .expect("an outside edge away from the stamp")
+        .0;
+    let flat = session.flat_of("cut").unwrap();
+    assert_eq!(flat.pieces.len(), base.pieces.len() + 1);
+    assert!(flat.pieces.iter().any(|p| matches!(p, FlatPiece::Line(a, b) if [*a, *b] == ends)));
+    for id in &base.ids {
+        assert!(flat.ids.contains(id), "lost blank piece {id:?}");
+    }
+    assert_eq!(flat.dxf().lines().filter(|s| *s == "LINE").count(), base.dxf().lines().filter(|s| *s == "LINE").count() + 1);
+
+    let reply = run(
+        &mut session,
+        "add",
+        json!({"name": "flanged", "op": "flange", "height": 20, "radius": 2, "edges": [format!("{edge:?}")], "inputs": ["cut"]}),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let flanged = session.value("flanged").unwrap();
+    assert!(flanged.has_stamp());
+    let body = flanged.body().unwrap();
+    body.validate().unwrap();
+    flanged.blank().unwrap().validate().unwrap();
+    close(body.volume(), flanged.blank().unwrap().volume());
+    let flange_flat = session.flat_of("flanged").unwrap();
+    assert_eq!(flange_flat.bends.len(), 2);
+    let [o, x, y, _] = flat.frame.unwrap();
+    let [fo, fx, fy, _] = flange_flat.frame.unwrap();
+    let mapped = |p: Vec2| {
+        let offset = o + x * p.x + y * p.y - fo;
+        Vec2::new(offset.dot(fx), offset.dot(fy))
+    };
+    let same_line = |a: Vec2, b: Vec2, piece: &FlatPiece| match piece {
+        FlatPiece::Line(c, d) => (near(mapped(a), *c) && near(mapped(b), *d)) || (near(mapped(a), *d) && near(mapped(b), *c)),
+        _ => false,
+    };
+    assert!(flange_flat.pieces.iter().any(|p| same_line(ends[0], ends[1], p)), "{:?}", flange_flat.pieces);
+    for (id, piece) in base.ids[base.outer.end..].iter().zip(&base.pieces[base.outer.end..]) {
+        let FlatPiece::Line(a, b) = piece else { panic!("expected a straight stamp cut") };
+        assert!(flange_flat.ids.iter().zip(&flange_flat.pieces).any(|(new_id, p)| new_id == id && same_line(*a, *b, p)));
+    }
+}
+
 fn feature(session: &mut Session, name: &str) -> Value {
     run(session, "inspect", json!({}))["features"]
         .as_array()

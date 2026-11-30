@@ -294,6 +294,26 @@ impl Keep {
         Self { of_library: true, file: entry.file.clone(), ..Self::new(entry.element.clone()) }
     }
 
+    fn refresh_stamp_preview(&mut self) {
+        if let Some(pose) = self.preview.as_ref().and_then(|preview| preview.pose().ok()) {
+            self.element["thumbnail"] = pose;
+        }
+        let preview = datum_model::library::part_definition(&self.element).and_then(|part| part.forming_preview().map_err(|e| e.to_string()));
+        match preview {
+            Ok(value) => {
+                self.preview = StampPreview::new(&value, &mut MeshCache::default());
+                if let Some(preview) = &mut self.preview {
+                    preview.restore(&self.element["thumbnail"]);
+                }
+                self.error = None;
+            }
+            Err(error) => {
+                self.preview = None;
+                self.error = Some(error);
+            }
+        }
+    }
+
     /// Insertion point `k` (0: the first, 1: the second, if any) is point `p` of the piece, or
     /// (`None`, the second) there is no second.
     fn anchor(&mut self, k: usize, p: Option<String>) {
@@ -1063,6 +1083,52 @@ fn uses_note(ui: &mut egui::Ui, note: Option<&(String, Option<String>)>) {
         ui.small(hint);
     }
     ui.separator();
+}
+
+fn keep_presets(ui: &mut egui::Ui, element: &Json, i18n: &crate::i18n::I18n) -> bool {
+    if !element["parameters"].as_array().is_some_and(|parameters| !parameters.is_empty()) {
+        return false;
+    }
+    ui.horizontal(|ui| {
+        let count = element["presets"].as_object().map_or(0, |m| m.len()).to_string();
+        ui.label(i18n.f("keep-presets-count", "Presets: { $n }", &[("n", &count)]));
+        ui.button(i18n.t("keep-presets", "Presets…")).clicked()
+    })
+    .inner
+}
+
+fn stamp_dimensions(ui: &mut egui::Ui, keep: &mut Keep, i18n: &crate::i18n::I18n) {
+    use datum_model::library::{dimensions, parametrize};
+
+    let dims: Vec<_> = dimensions(&keep.element).into_iter().filter(|d| d.value.is_number()).collect();
+    if dims.is_empty() {
+        return;
+    }
+    let mut add = None;
+    ui.collapsing(i18n.t("stamp-family-dimensions", "Dimensions available as parameters"), |ui| {
+        egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+            egui::Grid::new("stamp_family_dimensions").show(ui, |ui| {
+                for dim in dims {
+                    ui.label(format!("{} = {}", dim.label, crate::dims::text_of(&dim.value)));
+                    let name = keep.naming.entry(dim.label.clone()).or_default();
+                    ui.add(egui::TextEdit::singleline(name).desired_width(90.0).hint_text(i18n.t("table-name", "Name")));
+                    if ui.add_enabled(!name.trim().is_empty(), egui::Button::new(i18n.t("presets-add", "Add"))).clicked() {
+                        add = Some((dim.label, name.trim().to_owned()));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    });
+    if let Some((label, name)) = add {
+        match parametrize(&mut keep.element, &label, &name) {
+            Ok(()) => {
+                keep.naming.remove(&label);
+                keep.refresh_stamp_preview();
+            }
+            Err(error) => keep.error = Some(error),
+        }
+    }
 }
 
 /// Identity of the loaded geometry (its `Arc`'s address), view-projection matrix, eye, and
@@ -1884,8 +1950,8 @@ fn rules_of<'a>(rules: &'a [Json], material: Option<&str>, kind: Option<&str>) -
 }
 
 /// Whether the sketch feature `sketch` lies on a face of a sheet metal part: the body its first
-/// input belongs to began with a `sheet` or a `plate`. Extrusions that changed a body (any mode
-/// but `new`) and flanges lead down to the body's first input.
+/// input belongs to began with a sheet-metal feature. Cuts, flanges and components lead down to
+/// the body they modify.
 fn on_sheet(features: &[Json], sketch: &str) -> bool {
     let first_input = |f: &Json| f["inputs"][0].as_str().map(String::from);
     let by_name = |name: &str| features.iter().find(|f| f["name"].as_str() == Some(name));
@@ -1894,7 +1960,9 @@ fn on_sheet(features: &[Json], sketch: &str) -> bool {
     for _ in features {
         let Some(f) = at.as_deref().and_then(by_name) else { return false };
         // An extrusion into the body or a flange on it (D205): the same sheet beneath.
-        if (f["op"] == "extrude" && f["mode"].as_str().is_some_and(|m| m != "new")) || f["op"] == "flange" || f["op"] == "rib" {
+        if (f["op"] == "extrude" && f["mode"].as_str().is_some_and(|m| m != "new"))
+            || matches!(f["op"].as_str(), Some("flange" | "rib" | "component"))
+        {
             at = first_input(f);
         } else {
             return matches!(f["op"].as_str(), Some("sheet" | "plate" | "loft"));
@@ -3042,6 +3110,7 @@ impl Viewer {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         let mut place = None;
+        let mut edit = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (i, entry) in self.stamps.iter().enumerate() {
                 let name = match &entry.group {
@@ -3067,6 +3136,10 @@ impl Viewer {
                             if let Some(image) = thumbnail {
                                 StampPreview::paint(ui, rect, image);
                             }
+                        }
+                        let label = self.i18n.t("library-edit", "Edit element…");
+                        if crate::icons::button(ui, crate::icons::Icon::Edit, label, label, true).clicked() {
+                            edit = Some(Keep::of(entry));
                         }
                     }
                     let selected = entry.file.as_ref().is_some_and(|path| self.selected_part.as_ref().is_some_and(|(p, _)| p == path));
@@ -3103,6 +3176,11 @@ impl Viewer {
         });
         if let Some((entry, drag)) = place {
             self.start_stamp_placement(entry, drag);
+        }
+        if let Some(mut edit) = edit {
+            self.cancel_stamp_placement();
+            edit.refresh_stamp_preview();
+            self.keeping = Some(edit);
         }
         if self.removing_part.is_none()
             && self.part_library_focused(ui.ctx())
@@ -3290,7 +3368,7 @@ impl Viewer {
                 for (key, label) in [("name", self.i18n.t("table-name", "Name")), ("description", self.i18n.t("table-description", "Description"))] {
                     ui.label(label);
                     let mut text = k.element[key].as_str().unwrap_or_default().to_string();
-                    if ui.text_edit_singleline(&mut text).changed() {
+                    if ui.add_enabled(!(stamp && key == "name" && k.file.is_some()), egui::TextEdit::singleline(&mut text)).changed() {
                         k.element[key] = json!(text);
                     }
                     ui.end_row();
@@ -3307,6 +3385,8 @@ impl Viewer {
                 });
             };
             if stamp {
+                stamp_dimensions(ui, k, &self.i18n);
+                presets = keep_presets(ui, &k.element, &self.i18n);
                 ui.label(self.i18n.t("stamp-preview-sheet", "Reference sheet · thickness 0.5 mm"));
                 if let Some(preview) = &mut k.preview {
                     preview.show(ui);
@@ -3480,14 +3560,9 @@ impl Viewer {
                 }
             }
             // The presets, edited in the table window (D176).
+            presets = keep_presets(ui, &k.element, &self.i18n);
             if parameter_names(&k.element).unwrap_or_default().is_empty() {
                 ui.weak(self.i18n.t("keep-no-presets", "Presets need parameters: tick dimensions above."));
-            } else {
-                ui.horizontal(|ui| {
-                    let count = k.element["presets"].as_object().map_or(0, |m| m.len()).to_string();
-                    ui.label(self.i18n.f("keep-presets-count", "Presets: { $n }", &[("n", &count)]));
-                    presets = ui.button(self.i18n.t("keep-presets", "Presets…")).clicked();
-                });
             }
             finish(ui, k.error.as_deref());
         });
@@ -3504,8 +3579,13 @@ impl Viewer {
             use datum_model::library;
             let lib = library::load("part", project.as_deref());
             let name = k.element["name"].as_str().unwrap_or_default().trim();
-            let existing = lib.get_in(None, name);
-            if replace.is_none()
+            let existing = match &k.file {
+                Some(path) => lib.entries.iter().find(|entry| entry.file.as_ref() == Some(path)),
+                None => lib.get_in(None, name),
+            };
+            if k.file.is_some() && existing.is_none() {
+                k.error = Some(self.i18n.t("library-part-changed", "The library entry has changed. Select it again.").to_string());
+            } else if replace.is_none()
                 && let Some(entry) = existing
             {
                 if let Some(path) = &entry.file {
@@ -3517,6 +3597,9 @@ impl Viewer {
                 }
             } else {
                 let saved = (|| {
+                    if k.preview.is_none() {
+                        library::part_definition(&k.element)?.forming_preview().map_err(|e| e.to_string())?;
+                    }
                     if let Some(preview) = &k.preview {
                         k.element["thumbnail"] = preview.pose().map_err(|e| e.to_string())?;
                     }
@@ -5940,8 +6023,12 @@ impl Viewer {
             }
             (Source::Presets, _) => {
                 let Some(k) = &mut self.keeping else { return };
+                let parameters = (!out.edits.is_empty() && k.element.get("forming").is_some()).then(|| k.element["parameters"].clone());
                 let error = crate::table::preset_edits(&mut k.element, &mut self.new_preset, &out.edits, i18n);
                 crate::table::remove_presets(&mut k.element, &out.delete);
+                if parameters.is_some_and(|parameters| parameters != k.element["parameters"]) {
+                    k.refresh_stamp_preview();
+                }
                 (Vec::new(), error)
             }
             (Source::Materials, _) => library(&MATERIALS, &self.materials, json!({}), &mut self.new_material),
@@ -7689,7 +7776,7 @@ impl Viewer {
                             }
                         }
                     });
-                    place_mirror(ui, &self.keys, &self.i18n, draft);
+                    place_mirror(ui, &self.keys, &self.i18n, &mut draft.mirror);
                 });
             });
             ui.data_mut(|d| d.insert_temp(filter_id, text));
@@ -7733,7 +7820,7 @@ impl Viewer {
                 egui::Area::new(egui::Id::new("datum_sketch_link")).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.label(text);
-                        place_mirror(ui, &self.keys, &self.i18n, &mut sk.draft);
+                        place_mirror(ui, &self.keys, &self.i18n, &mut sk.draft.mirror);
                     });
                 });
             }
@@ -7746,7 +7833,12 @@ impl Viewer {
             let k = sk.draft.asking % names.len();
             match &mut sk.field {
                 Some(f) if f.entry == Entry::Parameter(k) => f.at = at,
-                _ => sk.field = Some(Field { entry: Entry::Parameter(k), text: crate::templates::asked(&sk.draft, &names[k], &sk.params), at }),
+                _ => {
+                    if let Some(element) = &sk.draft.template {
+                        let text = crate::templates::asked(element, sk.draft.preset.as_deref(), &sk.draft.answers, &names[k]);
+                        sk.field = Some(Field { entry: Entry::Parameter(k), text, at });
+                    }
+                }
             }
         }
         // The field by the cursor (a parameter's, by the base point): a value typed while drawing,
@@ -7760,49 +7852,22 @@ impl Viewer {
             egui::Area::new(egui::Id::new("datum_sketch_field")).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
                 let asking = if let Entry::Parameter(k) = f.entry { Some(k) } else { None };
                 let id = egui::Id::new("datum_sketch_field_text").with(asking);
-                let fresh = !ui.memory(|m| m.has_focus(id));
-                // Tab and Shift+Tab go through the parameters, not to another widget.
-                let tab = asking.map(|_| {
-                    ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::Tab), i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)))
-                });
-                let mut out = None;
-                // Over the sketch, a parameter's name needs a ground of its own to be read.
-                let frame = if asking.is_some() { egui::Frame::popup(ui.style()) } else { egui::Frame::NONE };
-                frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if let Some(k) = asking {
-                            ui.label(format!("{} ({}/{})", names[k], k + 1, names.len()));
-                        }
-                        let o = egui::TextEdit::singleline(&mut f.text).id(id).desired_width(110.0).show(ui);
-                        if let Some(k) = asking
-                            && o.response.changed()
-                        {
-                            match f.text.trim() {
-                                "" => draft.answers.remove(&names[k]),
-                                t => draft.answers.insert(names[k].clone(), value_of(t)),
-                            };
-                        }
-                        if let Some(presets) = asking.and(draft.template.as_ref()).and_then(|t| t["presets"].as_object()).filter(|p| !p.is_empty()) {
-                            let own = self.i18n.t("place-own-values", "Element's values");
-                            let shown = draft.preset.clone().unwrap_or_else(|| own.into());
-                            egui::ComboBox::from_id_salt("datum_sketch_preset").selected_text(shown).show_ui(ui, |ui| {
-                                for name in std::iter::once(None).chain(presets.keys().map(Some)) {
-                                    let label = name.map_or(own, String::as_str);
-                                    if ui.selectable_label(draft.preset.as_ref() == name, label).clicked() {
-                                        draft.preset = name.cloned();
-                                        draft.answers.clear();
-                                        parameter_done = Some(0);
-                                    }
-                                }
-                            });
-                        }
-                        out = Some(o);
+                if let Some((k, element)) = asking.zip(draft.template.as_ref()) {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        parameter_done = PlacementParameters { element, names: &names, preset: &mut draft.preset, answers: &mut draft.answers }.show(
+                            ui,
+                            id,
+                            k,
+                            &mut f.text,
+                            &self.i18n,
+                        );
+                        place_mirror(ui, &self.keys, &self.i18n, &mut draft.mirror);
                     });
-                    if asking.is_some() {
-                        place_mirror(ui, &self.keys, &self.i18n, draft);
-                    }
-                });
-                let Some(mut out) = out else { return };
+                    field_done = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+                    return;
+                }
+                let fresh = !ui.memory(|m| m.has_focus(id));
+                let mut out = egui::TextEdit::singleline(&mut f.text).id(id).desired_width(110.0).show(ui);
                 // A click anywhere but the field leaves a dimension's or a circle's size field
                 // (D286): the size stands as it was, the command as it ran. A field of drawing
                 // or an element's parameters waits for Enter or Esc.
@@ -7815,20 +7880,13 @@ impl Viewer {
                     )));
                     out.state.store(ui.ctx(), id);
                 }
-                if parameter_done.is_none() {
-                    out.response.request_focus();
-                }
+                out.response.request_focus();
                 field_done = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
                 // A click anywhere but the field leaves a dimension's or a circle's size field
                 // (D286): the size stands as it was, the command as it ran. A field of drawing
                 // or an element's parameters waits for Enter or Esc.
                 if !f.entry.drawing() && out.response.clicked_elsewhere() {
                     field_done.1 = true;
-                }
-                if let (Some(k), Some((next, back))) = (asking, tab)
-                    && (next || back)
-                {
-                    parameter_done = Some(if next { k + 1 } else { k + names.len() - 1 } % names.len());
                 }
             });
             // While drawing, the value sizes what is drawn as it is typed.
@@ -8407,12 +8465,73 @@ fn tool(act: Act) -> Tool {
     }
 }
 
+/// The field and preset menu shared by library occurrences.
+struct PlacementParameters<'a> {
+    element: &'a Json,
+    names: &'a [String],
+    preset: &'a mut Option<String>,
+    answers: &'a mut serde_json::Map<String, Json>,
+}
+
+impl PlacementParameters<'_> {
+    fn show(&mut self, ui: &mut egui::Ui, id: egui::Id, index: usize, text: &mut String, i18n: &crate::i18n::I18n) -> Option<usize> {
+        let (next, back) =
+            ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::Tab), i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)));
+        let count = self.names.len();
+        let name = &self.names[index];
+        let mut changed_preset = false;
+        ui.horizontal(|ui| {
+            ui.label(format!("{name} ({}/{count})", index + 1));
+            let fresh = !ui.memory(|m| m.has_focus(id));
+            let mut out = egui::TextEdit::singleline(text).id(id).desired_width(110.0).show(ui);
+            if out.response.changed() {
+                match text.trim() {
+                    "" => self.answers.remove(name),
+                    value => self.answers.insert(name.clone(), value_of(value)),
+                };
+            }
+            if fresh {
+                out.state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
+                out.state.store(ui.ctx(), id);
+            }
+            if let Some(presets) = self.element["presets"].as_object().filter(|p| !p.is_empty()) {
+                let own = i18n.t("place-own-values", "Element's values");
+                let options: Vec<_> = std::iter::once(None).chain(presets.keys().map(Some)).collect();
+                let (up, down) = ui.input_mut(|i| {
+                    (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+                });
+                let before = options.iter().position(|name| *name == self.preset.as_ref()).unwrap_or_default();
+                let selected = (before + options.len() + usize::from(down) - usize::from(up)) % options.len();
+                let mut picked = (selected != before).then_some(options[selected]);
+                egui::ComboBox::from_id_salt(id.with("preset")).selected_text(self.preset.as_deref().unwrap_or(own)).show_ui(ui, |ui| {
+                    for name in options {
+                        if ui.selectable_label(self.preset.as_ref() == name, name.map_or(own, String::as_str)).clicked() {
+                            picked = Some(name);
+                        }
+                    }
+                });
+                if let Some(name) = picked {
+                    *self.preset = name.cloned();
+                    self.answers.clear();
+                    changed_preset = true;
+                }
+            }
+            if !changed_preset {
+                out.response.request_focus();
+            }
+        });
+        if next || back { Some((index + if next { 1 } else { count - 1 }) % count) } else { changed_preset.then_some(0) }
+    }
+}
+
 /// The switch that places a library element mirrored left-right about its insertion point (D258):
 /// the mirror tool's label and key, and the hint that only the mirrored copy goes in. Shown in the
 /// placing popups, where the element is asked, and by the M key while it is being placed.
-fn place_mirror(ui: &mut egui::Ui, keys: &crate::actions::Keys, i18n: &crate::i18n::I18n, draft: &mut crate::draw::Draft) {
+fn place_mirror(ui: &mut egui::Ui, keys: &crate::actions::Keys, i18n: &crate::i18n::I18n, mirrored: &mut bool) {
     let label = keys.labelled(ui.ctx(), i18n, Act::Mirror);
-    ui.checkbox(&mut draft.mirror, label.as_str()).on_hover_text(
+    ui.checkbox(mirrored, label.as_str()).on_hover_text(
         i18n.t(
             "place-mirror-hint",
             "Place the element mirrored left-right about its insertion point: only the mirrored copy, the original is not kept",
@@ -11637,12 +11756,34 @@ mod tests {
         assert_eq!(final_params["mirrored"], true);
         assert!(requests.iter().any(|r| matches!(r, Request::Preview(Some(("insert_stamp", p))) if p == final_params)));
 
+        let mut part = part;
+        datum_model::library::parametrize(&mut part, "sketch1 · length l1", "height").unwrap();
+        datum_model::library::parametrize(&mut part, "sketch2 · diameter c1", "width").unwrap();
+        part["presets"] = json!({"Shallow": {"height": 2.5}});
         h.state_mut().start_stamp_placement(part, false);
+        h.run();
         click_with(&mut h, to, egui::Modifiers::NONE);
         assert!(h.state().stamp_placement.is_some());
         assert!(!inbox.try_iter().any(|r| matches!(r, Request::ApplyStamp(_))));
-        click_with(&mut h, to + egui::vec2(24.0, 0.0), egui::Modifiers::NONE);
-        assert!(inbox.try_iter().any(|r| matches!(r, Request::ApplyStamp(p) if p["point"] == "p1")));
+        let field = h.get_by_role(egui::accesskit::Role::TextInput).rect();
+        assert!(field.min.distance(to) < 150.0, "the size field is next to the fixed point: {field:?}");
+        h.get_by_label("height (1/2)");
+        h.get_by_value("Element's values").click();
+        h.run();
+        h.get_by_label("Shallow").click();
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("insert_stamp", p))) if p["point"] == "p1" && p["preset"] == "Shallow")));
+        h.get_by_role(egui::accesskit::Role::TextInput).type_text("2.25");
+        h.run();
+        press(&mut h, egui::Key::Tab);
+        h.get_by_label("width (2/2)");
+        press(&mut h, egui::Key::Enter);
+        let requests: Vec<_> = inbox.try_iter().collect();
+        let applied = requests.iter().find_map(|r| if let Request::ApplyStamp(p) = r { Some(p) } else { None }).unwrap();
+        assert_eq!(applied["point"], "p1");
+        assert_eq!(applied["preset"], "Shallow");
+        assert_eq!(applied["values"], json!({"height": 2.25}));
+        assert!(requests.iter().any(|r| matches!(r, Request::Preview(Some(("insert_stamp", p))) if p == applied)));
     }
 
     #[test]
@@ -11696,6 +11837,41 @@ mod tests {
         h.run();
         assert!(!path.exists());
         assert!(h.state().stamps.is_empty());
+    }
+
+    #[test]
+    fn a_grouped_library_stamp_opens_the_shared_presets_editor() {
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let project = project_root("library-stamp-family");
+        let model: Json = serde_json::from_str(include_str!("../../../tests/models/stamp-dimple-sphere.json")).unwrap();
+        let mut part = model["features"][3]["part"].clone();
+        datum_model::library::parametrize(&mut part, "sketch1 · length l1", "height").unwrap();
+        let path = datum_model::library::put("part", &part, None, Some("Forms"), Some(&project)).unwrap();
+        v.project = Some(project);
+        v.reload_library();
+        let mut h = egui_kittest::Harness::builder().with_size([680.0, 540.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.part_library(ui);
+                v.keep(ui.ctx());
+            },
+            v,
+        );
+        h.run();
+        h.get_by_label("Edit element…").click();
+        h.run();
+        h.get_by_label("Presets…").click();
+        h.run();
+        assert_eq!(h.state().docs[0].table.as_ref().map(|t| t.0), Some(crate::table::Source::Presets));
+
+        let k = h.state_mut().keeping.as_mut().unwrap();
+        k.element["presets"] = json!({"Shallow": {"height": 2.5}});
+        h.get_by_label("Save").click();
+        h.run();
+        h.get_by_label("Replace").click();
+        h.run();
+        let saved: Json = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(saved["presets"]["Shallow"]["height"], 2.5);
+        assert_eq!(h.state().stamps[0].group.as_deref(), Some("Forms"));
     }
 
     /// Delete on the selected row removes that feature, and the selection goes with it.
@@ -14329,6 +14505,28 @@ mod tests {
         let sent: Vec<Request> = inbox.try_iter().collect();
         assert!(!sent.iter().any(|r| matches!(r, Request::Preview(Some(("sheet", _))))), "{sent:?}");
         assert!(sent.iter().any(|r| matches!(r, Request::Preview(Some(("extrude", _))))), "{sent:?}");
+    }
+
+    #[test]
+    fn e_on_an_open_chain_on_a_stamped_blank_uses_the_existing_sheet() {
+        let (mut h, inbox) = on_a_face_of("plate", false);
+        let doc = &mut h.state_mut().docs[0];
+        let features = doc.model.as_mut().unwrap().inspect["features"].as_array_mut().unwrap();
+        let outline = features.iter_mut().find(|f| f["name"] == "outline").unwrap();
+        outline["inputs"] = json!(["stamped"]);
+        outline["face"] = Json::Null;
+        outline["flat"] = json!("front");
+        features.push(json!({"name": "stamped", "op": "component", "inputs": ["base", "placement"]}));
+        let sketch = doc.sketch.as_mut().unwrap();
+        sketch.selected.clear();
+        let placed = sketch.placed.as_mut().unwrap();
+        placed.lines.retain(|n, _| n == "l1" || n == "l2");
+        placed.arcs.clear();
+        placed.circles.clear();
+        h.key_press(egui::Key::E);
+        h.run();
+        assert!(matches!(h.state().docs[0].extrusion.as_ref().unwrap().kind, Kind::SheetCut));
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("extrude", p))) if p["mode"] == "cut")));
     }
 
     /// On a face of an ordinary body, as off any face, E in a sketch of two regions with nothing selected

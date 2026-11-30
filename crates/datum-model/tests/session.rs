@@ -923,6 +923,9 @@ fn insert_stamp_places_on_a_face_or_sketch_point_and_rolls_back_a_failed_drop() 
     run(&mut s, "set_part", json!({"body": "plate", "rule": "StampRule"}));
     let mut part = features[3]["part"].clone();
     part["thumbnail"] = json!({"zoom": 1});
+    datum_model::library::parametrize(&mut part, "sketch1 · length l1", "height").unwrap();
+    datum_model::library::parametrize(&mut part, "sketch2 · diameter c1", "width").unwrap();
+    part["presets"] = json!({"Shallow": {"height": "width / 6"}});
     let face = &features[2]["face"];
     let inspect = s.inspect();
     let free = json!({"name": "forming", "body": "plate", "face": face, "part": part, "at": [40, 30]});
@@ -931,14 +934,39 @@ fn insert_stamp_places_on_a_face_or_sketch_point_and_rolls_back_a_failed_drop() 
     assert!(s.execute("insert_stamp", &outside).is_err());
     assert_eq!(s.inspect(), inspect);
 
-    run(&mut s, "insert_stamp", free);
+    let mut unknown = free.clone();
+    unknown["preset"] = json!("Missing");
+    assert_eq!(s.execute("insert_stamp", &unknown).unwrap_err(), "no preset `Missing`");
+    assert_eq!(s.inspect(), inspect);
+
+    run(&mut s, "insert_stamp", free.clone());
     assert!(s.value("forming").unwrap().has_stamp());
+    let default_hash = s.value("forming").unwrap().body().unwrap().hash();
     let after = s.inspect();
     let placed = after["features"].as_array().unwrap().last().unwrap();
     assert_eq!(placed["inputs"], json!(["plate", "forming_placement"]));
     assert!(placed["part"].get("thumbnail").is_none());
+    assert_eq!(placed["part"]["parameters"][0]["value"], 3.0);
     run(&mut s, "undo", json!({}));
     assert_eq!(s.inspect(), inspect);
+
+    let mut selected = free;
+    selected["preset"] = json!("Shallow");
+    run(&mut s, "insert_stamp", selected.clone());
+    assert_ne!(s.value("forming").unwrap().body().unwrap().hash(), default_hash);
+    let after = s.inspect();
+    let placed = after["features"].as_array().unwrap().last().unwrap();
+    assert_eq!(placed["part"]["parameters"], json!([{"name": "height", "value": "width / 6"}, {"name": "width", "value": 15.0}]));
+    assert!(placed["part"].get("presets").is_none());
+    run(&mut s, "undo", json!({}));
+    assert_eq!(s.inspect(), inspect);
+
+    selected["values"] = json!({"height": 2.25});
+    run(&mut s, "insert_stamp", selected);
+    let after = s.inspect();
+    let placed = after["features"].as_array().unwrap().last().unwrap();
+    assert_eq!(placed["part"]["parameters"], json!([{"name": "height", "value": 2.25}, {"name": "width", "value": 15.0}]));
+    run(&mut s, "undo", json!({}));
 
     run(&mut s, "insert_stamp", json!({"name": "forming", "body": "plate", "face": face, "part": part, "sketch": "places", "point": "p1"}));
     assert!(s.value("forming").unwrap().has_stamp());

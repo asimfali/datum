@@ -171,6 +171,11 @@ fn circle_circle(a: Vec2, ra: f64, b: Vec2, rb: f64) -> Vec<Vec2> {
 /// The profile of the cut along chain `name`, `kerf` wide (D235, D237): counterclockwise, along the
 /// chain on its right, across its end, back on its left, across its start. An end on one of `edges`
 /// goes on past it, as the laser's beam does: a cut's end square on a corner would only touch it.
+/// The kerf of a chain wholly inside one flat wall, with square ends.
+pub(crate) fn interior_slot(feature: TopoId, name: &str, pieces: Vec<ChainPiece>, kerf: f64) -> Result<ProfileLoop, BrepError> {
+    slot(feature, name, pieces, kerf, &[])
+}
+
 fn slot(feature: TopoId, name: &str, pieces: Vec<ChainPiece>, kerf: f64, edges: &[[Vec2; 2]]) -> Result<ProfileLoop, BrepError> {
     let half = 0.5 * kerf;
     let n = pieces.len();

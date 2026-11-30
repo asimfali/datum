@@ -344,11 +344,25 @@ fn check_part(e: &Value) -> Result<(), String> {
     part_definition(e)?.validate()
 }
 
-/// Read a library part's forming definition without the thumbnail camera stored by the catalog.
+/// Read a library part's definition without the thumbnail camera stored by the catalog.
 pub fn part_definition(e: &Value) -> Result<PartDef, String> {
     let mut e = e.clone();
     strip_part_presentation(&mut e);
     serde_json::from_value(e).map_err(|err| err.to_string())
+}
+
+/// Copy a catalog stamp with one set of values for the embedded component.
+pub(crate) fn stamp_definition(e: &Value, preset: Option<&str>, given: &Map<String, Value>) -> Result<PartDef, String> {
+    let mut part = part_definition(e)?;
+    part.validate()?;
+    let mut values = parameter_answers(e, preset, given)?;
+    for parameter in &mut part.parameters {
+        if let Some(value) = values.remove(&parameter.name) {
+            parameter.value = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        }
+    }
+    part.presets.clear();
+    Ok(part)
 }
 
 pub(crate) fn strip_part_presentation(part: &mut Value) {
@@ -400,6 +414,28 @@ pub fn parameter_names(e: &Value) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+/// The element's own values, overridden by the preset and then by the answers typed at placement.
+pub fn parameter_answers(e: &Value, preset: Option<&str>, given: &Map<String, Value>) -> Result<BTreeMap<String, Value>, String> {
+    let mut out: BTreeMap<String, Value> = BTreeMap::new();
+    for p in e.get("parameters").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(n) = p["name"].as_str() {
+            out.insert(n.to_string(), p["value"].clone());
+        }
+    }
+    let preset = match preset {
+        Some(name) => Some(e["presets"].get(name).and_then(Value::as_object).ok_or_else(|| format!("no preset `{name}`"))?),
+        None => None,
+    };
+    for (n, v) in preset.into_iter().flatten().chain(given) {
+        let slot = out.get_mut(n).ok_or_else(|| format!("no parameter `{n}`"))?;
+        if !(v.is_number() || v.is_string()) {
+            return Err(format!("parameter `{n}`: a number or an expression"));
+        }
+        *slot = v.clone();
+    }
+    Ok(out)
+}
+
 /// The value of every parameter for placing element `e` by `at` (a spot per anchor given): the
 /// element's own, over them the preset's, over those `given`. With both anchors' spots of a
 /// stretched element, a parameter neither given nor in the preset that a dimension holds alone
@@ -413,31 +449,19 @@ pub fn answers(
     at: &[[f64; 2]],
     lookup: &impl Fn(&str) -> Result<f64, ExprError>,
 ) -> Result<BTreeMap<String, Value>, String> {
-    let mut out: BTreeMap<String, Value> = BTreeMap::new();
-    for p in e.get("parameters").and_then(Value::as_array).into_iter().flatten() {
-        if let Some(n) = p["name"].as_str() {
-            out.insert(n.to_string(), p["value"].clone());
-        }
-    }
-    let preset = match preset {
-        Some(name) => Some(e["presets"].get(name).and_then(Value::as_object).ok_or_else(|| format!("no preset `{name}`"))?),
-        None => None,
-    };
-    let mut open: Vec<String> = out.keys().cloned().collect();
-    for (n, v) in preset.into_iter().flatten().chain(given) {
-        let slot = out.get_mut(n).ok_or_else(|| format!("no parameter `{n}`"))?;
-        if !(v.is_number() || v.is_string()) {
-            return Err(format!("parameter `{n}`: a number or an expression"));
-        }
-        *slot = v.clone();
-        open.retain(|o| o != n);
-    }
+    let mut out = parameter_answers(e, preset, given)?;
     // Spots answer only by stretching: an aligned element's second spot is where it joins.
     if at.len() < 2 || anchors(e).len() < 2 || e["fit"] == "align" {
         return Ok(out);
     }
     let dims = dimensions(e);
-    let held: Vec<String> = open.into_iter().filter(|n| dims.iter().any(|d| d.value.as_str().is_some_and(|t| t.trim() == n))).collect();
+    let chosen = preset.and_then(|name| e["presets"].get(name));
+    let held: Vec<String> = out
+        .keys()
+        .filter(|n| !given.contains_key(*n) && chosen.and_then(|p| p.get(*n)).is_none())
+        .filter(|n| dims.iter().any(|d| d.value.as_str().is_some_and(|t| t.trim() == *n)))
+        .cloned()
+        .collect();
     if !held.is_empty() {
         let (_, solved) = solve_placed(e, &out, at, &held, lookup)?;
         for n in held {
@@ -1131,6 +1155,21 @@ pub struct Dimension {
 /// Where a dimension's value is in the element's JSON: a constraint's `value` or `degrees`, or a
 /// circle's `diameter`.
 fn dimension_slots(e: &mut Value) -> Vec<(String, &mut Value)> {
+    if e.get("forming").is_some() {
+        return e["features"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .flat_map(|feature| {
+                let name = feature["name"].as_str().unwrap_or_default().to_owned();
+                sketch_dimension_slots(&mut feature["op"]).into_iter().map(move |(label, value)| (format!("{name} · {label}"), value))
+            })
+            .collect();
+    }
+    sketch_dimension_slots(e)
+}
+
+fn sketch_dimension_slots(e: &mut Value) -> Vec<(String, &mut Value)> {
     let mut out = Vec::new();
     let sketch = &mut e["sketch"];
     let Some(sketch) = sketch.as_object_mut() else { return out };

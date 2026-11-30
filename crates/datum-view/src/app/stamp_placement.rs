@@ -1,11 +1,12 @@
 //! Pointer placement of a library stamp. Each hover tries the same model command as the drop.
 
-use super::{EdgeBase, Request, Viewer, free_feature_name, on_screen, sphere};
+use super::{EdgeBase, PlacementParameters, Request, Viewer, free_feature_name, on_screen, sphere};
 use crate::camera::Camera;
+use crate::icons::{self, Icon};
 use crate::scene::{Hit, Scene};
 use datum_math::Vec3;
 use egui::{Color32, Key, Modifiers, Pos2, Rect, Ui};
-use serde_json::{Value as Json, json};
+use serde_json::{Map, Value as Json, json};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,11 @@ pub(super) struct StampPlacement {
     stage: Stage,
     quarter_turn: u8,
     mirrored: bool,
+    names: Vec<String>,
+    preset: Option<String>,
+    answers: Map<String, Json>,
+    asking: usize,
+    text: Option<String>,
     preview: Option<Json>,
     target: Option<Target>,
 }
@@ -31,6 +37,7 @@ pub(super) struct StampPlacement {
 struct Target {
     hit: Hit,
     at: [f64; 2],
+    position: Vec3,
     snap: Option<(String, String, Vec3)>,
 }
 
@@ -74,7 +81,7 @@ impl StampPlacement {
                 .min_by(|a, b| a.3.total_cmp(&b.3))
                 .map(|(name, point, p, _)| (name.clone(), point.clone(), p))
         });
-        Some(Target { hit, at: [p.dot(x), p.dot(y)], snap })
+        Some(Target { hit, at: [p.dot(x), p.dot(y)], position: o + p, snap })
     }
 
     fn params(&self, target: &Target) -> Json {
@@ -86,6 +93,12 @@ impl StampPlacement {
             "quarter_turn": self.quarter_turn,
             "mirrored": self.mirrored,
         });
+        if let Some(preset) = &self.preset {
+            params["preset"] = json!(preset);
+        }
+        if !self.answers.is_empty() {
+            params["values"] = json!(self.answers);
+        }
         if let Some((sketch, point, _)) = &target.snap {
             params["sketch"] = json!(sketch);
             params["point"] = json!(point);
@@ -104,6 +117,7 @@ impl Viewer {
             return;
         }
         let (anchor, radius) = sphere(&model.scene);
+        let names = datum_model::library::parameter_names(&entry).unwrap_or_default();
         self.stamp_placement = Some(StampPlacement {
             part: Arc::new(entry),
             name: free_feature_name(&model.edge_base.inspect, "stamp"),
@@ -113,6 +127,11 @@ impl Viewer {
             stage: if drag { Stage::Drag } else { Stage::Aim },
             quarter_turn: 0,
             mirrored: false,
+            names,
+            preset: None,
+            answers: Map::new(),
+            asking: 0,
+            text: None,
             preview: None,
             target: None,
         });
@@ -130,28 +149,68 @@ impl Viewer {
         if pressed(Key::Escape) {
             self.cancel_stamp_placement();
         } else {
-            let left = u8::from(pressed(Key::ArrowLeft));
-            let right = u8::from(pressed(Key::ArrowRight));
-            stamp.quarter_turn = (stamp.quarter_turn + 4 + left - right) % 4;
-            stamp.mirrored ^= ui.input_mut(|input| {
-                let mut toggle = false;
-                input.events.retain(|event| {
-                    if let egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } = event
-                        && physical_key.unwrap_or(*key) == Key::M
-                        && modifiers.matches_exact(Modifiers::NONE)
-                    {
-                        toggle ^= !repeat;
-                        return false;
-                    }
-                    true
+            if stamp.stage != Stage::Fixed || stamp.names.is_empty() {
+                let left = u8::from(pressed(Key::ArrowLeft));
+                let right = u8::from(pressed(Key::ArrowRight));
+                stamp.quarter_turn = (stamp.quarter_turn + 4 + left - right) % 4;
+                stamp.mirrored ^= ui.input_mut(|input| {
+                    let mut toggle = false;
+                    input.events.retain(|event| {
+                        if let egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } = event
+                            && physical_key.unwrap_or(*key) == Key::M
+                            && modifiers.matches_exact(Modifiers::NONE)
+                        {
+                            toggle ^= !repeat;
+                            return false;
+                        }
+                        true
+                    });
+                    toggle
                 });
-                toggle
-            });
-            if stamp.stage == Stage::Fixed && pressed(Key::Enter) {
-                self.apply_fixed_stamp();
             }
         }
         true
+    }
+
+    fn stamp_sizes(&mut self, ui: &Ui, rect: Rect) {
+        let Some(stamp) = self.stamp_placement.as_mut().filter(|stamp| stamp.stage == Stage::Fixed && !stamp.names.is_empty()) else { return };
+        let Some(target) = &stamp.target else { return };
+        let camera = &self.docs[self.active].camera;
+        let aspect = f64::from(rect.width() / rect.height().max(1.0));
+        let (vp, _) = camera.matrices(stamp.anchor, aspect, stamp.radius);
+        let world = target.snap.as_ref().map_or(target.position, |(_, _, p)| *p);
+        let Some(pos) = on_screen(&vp, world - stamp.anchor, rect) else { return };
+        let id = egui::Id::new("datum_stamp_field");
+        egui::Area::new(id).fixed_pos(pos + egui::vec2(14.0, 14.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                let text = stamp
+                    .text
+                    .get_or_insert_with(|| crate::templates::asked(&stamp.part, stamp.preset.as_deref(), &stamp.answers, &stamp.names[stamp.asking]));
+                if let Some(next) =
+                    (PlacementParameters { element: &stamp.part, names: &stamp.names, preset: &mut stamp.preset, answers: &mut stamp.answers }).show(
+                        ui,
+                        id.with(stamp.asking),
+                        stamp.asking,
+                        text,
+                        &self.i18n,
+                    )
+                {
+                    stamp.asking = next;
+                    stamp.text = None;
+                }
+                ui.horizontal(|ui| {
+                    let left = self.i18n.t("stamp-rotate-left", "Rotate left by 90°");
+                    if icons::button(ui, Icon::Undo, left, left, true).clicked() {
+                        stamp.quarter_turn = (stamp.quarter_turn + 1) % 4;
+                    }
+                    let right = self.i18n.t("stamp-rotate-right", "Rotate right by 90°");
+                    if icons::button(ui, Icon::Redo, right, right, true).clicked() {
+                        stamp.quarter_turn = (stamp.quarter_turn + 3) % 4;
+                    }
+                    ui.checkbox(&mut stamp.mirrored, self.i18n.t("stamp-mirror", "Mirror"));
+                });
+            });
+        });
     }
 
     pub(super) fn stamp_after_dock(&mut self, ui: &Ui) {
@@ -165,12 +224,8 @@ impl Viewer {
     pub(super) fn stamp_pointer(&mut self, ui: &Ui, rect: Rect, response: &egui::Response) {
         let Some(stamp) = &mut self.stamp_placement else { return };
         let click = response.clicked_by(egui::PointerButton::Primary);
-        if stamp.stage == Stage::Fixed {
-            if click {
-                self.apply_fixed_stamp();
-                return;
-            }
-        } else {
+        let fixed = stamp.stage == Stage::Fixed;
+        if !fixed {
             let cursor = ui.input(|input| input.pointer.latest_pos());
             stamp.target = cursor
                 .filter(|&p| rect.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
@@ -188,6 +243,12 @@ impl Viewer {
                 }
             }
         }
+        self.stamp_sizes(ui, rect);
+        if fixed && (click || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))) {
+            self.apply_fixed_stamp();
+            return;
+        }
+        let Some(stamp) = &mut self.stamp_placement else { return };
         let params = stamp.target.as_ref().map(|target| stamp.params(target));
         if params != stamp.preview {
             stamp.preview.clone_from(&params);
@@ -241,6 +302,9 @@ impl Viewer {
         let hint = match stamp.stage {
             Stage::Drag => self.i18n.t("stamp-placement-drop", "Release to set the position · Esc Cancel"),
             Stage::Aim => self.i18n.t("stamp-placement-aim", "Click the sheet to set the position · Esc Cancel"),
+            Stage::Fixed if !stamp.names.is_empty() => {
+                self.i18n.t("stamp-placement-sizes", "Tab Next dimension · Enter or click to place · Esc Cancel")
+            }
             Stage::Fixed => self.i18n.t("stamp-placement-hint", "Left / Right Rotate · M Mirror · Enter or click to place · Esc Cancel"),
         };
         if stamp.mirrored {
