@@ -520,12 +520,28 @@ fn parameters(def: &PartDef, params: &BTreeMap<String, Num>) -> Result<BTreeMap<
     Ok(out)
 }
 
-/// A closed cut contained in one flat wall, clear of the formed areas and their blank cuts.
-pub(crate) fn cut_stamped_sheet(feature: TopoId, sheet: &crate::rib::Formed, sketch: &Placed) -> Result<Value, BrepError> {
-    use crate::cut::{Reach, from_face};
+/// A cut contained in one flat wall, clear of the formed areas and their blank cuts.
+pub(crate) fn cut_stamped_sheet(
+    feature: TopoId,
+    sheet: &crate::rib::Formed,
+    sketch: &Placed,
+    profiles: &[String],
+    kerf: Option<f64>,
+) -> Result<Value, BrepError> {
+    use crate::cut::{Reach, cut_profiles, oriented_profiles};
 
-    if sketch.developed.is_some() || !crate::sketch::open_chains(sketch)?.is_empty() {
-        return Err(BrepError::Unsupported("a cut on a stamped sheet takes closed profiles on one flat wall".into()));
+    if sketch.developed.is_some() {
+        return Err(BrepError::Unsupported("a cut on a stamped sheet takes profiles on one flat wall".into()));
+    }
+    let chains = crate::sketch::open_chains(sketch)?;
+    let closed = if chains.is_empty() { Some(crate::chosen(feature, sketch, profiles)?) } else { crate::closed_profiles(feature, sketch, profiles)? };
+    let mut rings = closed.map(|closed| crate::sketch::profile_loops(feature, &closed).map(oriented_profiles)).transpose()?.unwrap_or_default();
+    if !chains.is_empty() {
+        let width = crate::line_width(kerf)?;
+        for (name, pieces) in chains {
+            let ring = crate::bent::interior_slot(feature, &name, pieces, width)?;
+            rings.push(if ring.counterclockwise() { ring } else { ring.reversed() });
+        }
     }
     let [o, x, y, z] = sketch.frame;
     let local = Rigid::into_frame(o, x, y, z);
@@ -549,14 +565,14 @@ pub(crate) fn cut_stamped_sheet(feature: TopoId, sheet: &crate::rib::Formed, ske
             crate::bounds::bounds([a, b].into_iter())
         }));
     }
-    for profile in crate::sketch::profile_loops(feature, sketch)? {
-        let (a, b) = profile.ring.bounds();
+    for profile in &rings {
+        let (a, b) = profile.bounds();
         if stamped.iter().any(|(lo, hi)| a.x <= hi.x && lo.x <= b.x && a.y <= hi.y && lo.y <= b.y) {
             return Err(BrepError::Unsupported("the cut must be clear of the formed stamp and its cut on the blank".into()));
         }
     }
-    let body = from_face(feature, &sheet.body, sketch, Reach::Sheet)?;
-    let blank = from_face(feature, &sheet.blank, sketch, Reach::Sheet)?;
+    let body = cut_profiles(&sheet.body, sketch, Reach::Sheet, &rings, &[])?;
+    let blank = cut_profiles(&sheet.blank, sketch, Reach::Sheet, &rings, &[])?;
     Ok(Value::Formed(Box::new(crate::rib::Formed { body, blank, imprints: Vec::new(), stamp_cuts: sheet.stamp_cuts.clone() })))
 }
 

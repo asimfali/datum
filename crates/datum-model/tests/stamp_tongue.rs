@@ -123,6 +123,41 @@ fn a_closed_cut_outside_a_stamp_reaches_both_the_body_and_blank() {
     assert_eq!(session.value("stamp").unwrap().hash(), stamped.hash());
 }
 
+#[test]
+fn an_open_cut_outside_a_stamp_is_one_pass_on_the_blank() {
+    let model = model();
+    let mut session = Session::default();
+    add_base(&mut session, &model);
+    add_stamp(&mut session, &model);
+    let base = session.flat_of("stamp").unwrap();
+    let ends = [Vec2::new(20.0, 20.0), Vec2::new(30.0, 20.0)];
+    run(
+        &mut session,
+        "add",
+        json!({"name": "layout", "op": "sketch", "flat": "front", "k_factor": base.k_factor, "inputs": ["stamp"],
+        "sketch": {"points": {"a": ends[0], "b": ends[1]}, "lines": {"slit": {"from": "a", "to": "b"}}}}),
+    );
+    let reply = run(
+        &mut session,
+        "add",
+        json!({"name": "cut", "op": "extrude", "mode": "cut", "through": true, "wall": true,
+        "kerf": 0.2, "inputs": ["stamp", "layout"]}),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let stamped = session.value("stamp").unwrap().body().unwrap();
+    let cut = session.value("cut").unwrap();
+    let body = cut.body().unwrap();
+    body.validate().unwrap();
+    close(stamped.volume() - body.volume(), 10.0 * 0.2 * 2.0);
+    let flat = session.flat_of("cut").unwrap();
+    assert_eq!(flat.pieces.len(), base.pieces.len() + 1);
+    assert!(flat.pieces.iter().any(|p| matches!(p, FlatPiece::Line(a, b) if [*a, *b] == ends)));
+    for id in &base.ids {
+        assert!(flat.ids.contains(id), "lost blank piece {id:?}");
+    }
+    assert_eq!(flat.dxf().lines().filter(|s| *s == "LINE").count(), base.dxf().lines().filter(|s| *s == "LINE").count() + 1);
+}
+
 fn feature(session: &mut Session, name: &str) -> Value {
     run(session, "inspect", json!({}))["features"]
         .as_array()

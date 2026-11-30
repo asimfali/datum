@@ -1950,8 +1950,8 @@ fn rules_of<'a>(rules: &'a [Json], material: Option<&str>, kind: Option<&str>) -
 }
 
 /// Whether the sketch feature `sketch` lies on a face of a sheet metal part: the body its first
-/// input belongs to began with a `sheet` or a `plate`. Extrusions that changed a body (any mode
-/// but `new`) and flanges lead down to the body's first input.
+/// input belongs to began with a sheet-metal feature. Cuts, flanges and components lead down to
+/// the body they modify.
 fn on_sheet(features: &[Json], sketch: &str) -> bool {
     let first_input = |f: &Json| f["inputs"][0].as_str().map(String::from);
     let by_name = |name: &str| features.iter().find(|f| f["name"].as_str() == Some(name));
@@ -1960,7 +1960,9 @@ fn on_sheet(features: &[Json], sketch: &str) -> bool {
     for _ in features {
         let Some(f) = at.as_deref().and_then(by_name) else { return false };
         // An extrusion into the body or a flange on it (D205): the same sheet beneath.
-        if (f["op"] == "extrude" && f["mode"].as_str().is_some_and(|m| m != "new")) || f["op"] == "flange" || f["op"] == "rib" {
+        if (f["op"] == "extrude" && f["mode"].as_str().is_some_and(|m| m != "new"))
+            || matches!(f["op"].as_str(), Some("flange" | "rib" | "component"))
+        {
             at = first_input(f);
         } else {
             return matches!(f["op"].as_str(), Some("sheet" | "plate" | "loft"));
@@ -14503,6 +14505,28 @@ mod tests {
         let sent: Vec<Request> = inbox.try_iter().collect();
         assert!(!sent.iter().any(|r| matches!(r, Request::Preview(Some(("sheet", _))))), "{sent:?}");
         assert!(sent.iter().any(|r| matches!(r, Request::Preview(Some(("extrude", _))))), "{sent:?}");
+    }
+
+    #[test]
+    fn e_on_an_open_chain_on_a_stamped_blank_uses_the_existing_sheet() {
+        let (mut h, inbox) = on_a_face_of("plate", false);
+        let doc = &mut h.state_mut().docs[0];
+        let features = doc.model.as_mut().unwrap().inspect["features"].as_array_mut().unwrap();
+        let outline = features.iter_mut().find(|f| f["name"] == "outline").unwrap();
+        outline["inputs"] = json!(["stamped"]);
+        outline["face"] = Json::Null;
+        outline["flat"] = json!("front");
+        features.push(json!({"name": "stamped", "op": "component", "inputs": ["base", "placement"]}));
+        let sketch = doc.sketch.as_mut().unwrap();
+        sketch.selected.clear();
+        let placed = sketch.placed.as_mut().unwrap();
+        placed.lines.retain(|n, _| n == "l1" || n == "l2");
+        placed.arcs.clear();
+        placed.circles.clear();
+        h.key_press(egui::Key::E);
+        h.run();
+        assert!(matches!(h.state().docs[0].extrusion.as_ref().unwrap().kind, Kind::SheetCut));
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("extrude", p))) if p["mode"] == "cut")));
     }
 
     /// On a face of an ordinary body, as off any face, E in a sketch of two regions with nothing selected

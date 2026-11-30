@@ -1037,14 +1037,14 @@ impl Op {
                     return Ok(Value::Flat(Box::new(flat)));
                 }
                 Self::Plane { .. } | Self::Sketch { .. } => {}
-                Self::Extrude { mode: Mode::Cut, through: true, wall: true, blank_only: false, z0, z1: None, symmetric: false, profiles, .. }
+                Self::Extrude { mode: Mode::Cut, through: true, wall: true, blank_only: false, z0, z1: None, symmetric: false, profiles, kerf }
                     if values.len() == 2 && num(z0)? == 0.0 =>
                 {
                     if let Value::Formed(sheet) = values[0]
                         && sheet.imprints.is_empty()
                     {
                         let s = values[1].sketch().ok_or_else(|| BrepError::Sketch("a stamped sheet cut takes a sketch".into()))?;
-                        return component::cut_stamped_sheet(feature, sheet, &*chosen(feature, s, profiles)?);
+                        return component::cut_stamped_sheet(feature, sheet, s, profiles, kerf.as_ref().map(num).transpose()?);
                     }
                     return Err(BrepError::Unsupported("a stamped sheet cut takes the stamped sheet as its first input".into()));
                 }
@@ -1559,12 +1559,21 @@ fn line_cut(feature: TopoId, target: &Body, s: &Placed, profiles: &[String], ker
     if chains.is_empty() {
         return Ok(None);
     }
+    let kerf = line_width(kerf)?;
+    let closed = closed_profiles(feature, s, profiles)?;
+    bent::punch_lines(feature, target, s, closed.as_deref(), &chains, kerf).map(Some)
+}
+
+fn closed_profiles<'s>(feature: TopoId, sketch: &'s Placed, profiles: &[String]) -> Result<Option<std::borrow::Cow<'s, Placed>>, BrepError> {
+    if profile_curves(feature, sketch)?.is_empty() { Ok(None) } else { chosen(feature, sketch, profiles).map(Some) }
+}
+
+fn line_width(kerf: Option<f64>) -> Result<f64, BrepError> {
     let kerf = kerf.ok_or_else(|| BrepError::Sketch("a cut along a line takes its width from the part's sheet rule: it has no `kerf`".into()))?;
     if !(kerf > 0.0 && kerf.is_finite()) {
         return Err(BrepError::Degenerate(format!("a cut along a line is wider than nothing, got {kerf}")));
     }
-    let closed = if profile_curves(feature, s)?.is_empty() { None } else { Some(chosen(feature, s, profiles)?) };
-    bent::punch_lines(feature, target, s, closed.as_deref(), &chains, kerf).map(Some)
+    Ok(kerf)
 }
 
 /// Where the cuts along lines of `op` lie, `sketch` its sketch's value (D235, D237): each curve's ends

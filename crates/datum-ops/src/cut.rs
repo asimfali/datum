@@ -81,6 +81,39 @@ pub fn through_walls(feature: TopoId, target: &Body, sketch: &Placed) -> Result<
 /// The profiles of `sketch`, which lies on a face of `target`, cut into `target` or added to it
 /// as far as `reach` says.
 pub fn from_face(feature: TopoId, target: &Body, sketch: &Placed, reach: Reach) -> Result<Body, BrepError> {
+    // A pocket's floor and a boss's top take the far caps of an extrusion of the sketch: the
+    // regions its profiles bound, none inside another.
+    let (found, ends): (Vec<Found>, Vec<TopoId>) = match reach {
+        Reach::Through | Reach::Sheet => (profile_loops(feature, sketch)?, Vec::new()),
+        Reach::Depth(_) => {
+            let regions = profile_regions(feature, sketch)?;
+            if regions.iter().any(|r| !r.holes.is_empty()) {
+                return Err(BrepError::Unsupported(format!(
+                    "{}: a profile inside another",
+                    if matches!(reach, Reach::Depth(d) if d < 0.0) { "pocket" } else { "boss" }
+                )));
+            }
+            regions.into_iter().map(|r| (Found { ring: r.outer, name: String::new(), copy: None }, r.caps[1])).unzip()
+        }
+    };
+    cut_profiles(target, sketch, reach, &oriented_profiles(found), &ends)
+}
+
+pub(crate) fn oriented_profiles(found: Vec<Found>) -> Vec<ProfileLoop> {
+    // The profiles, counterclockwise in the sketch; a pattern's copies among them, each turning
+    // as its loop of the cell does (found once).
+    let mut turns: std::collections::BTreeMap<(usize, usize), bool> = std::collections::BTreeMap::new();
+    let ccw: Vec<bool> = found
+        .iter()
+        .map(|l| match l.copy {
+            None => l.ring.counterclockwise(),
+            Some(c) => *turns.entry((c.pattern, c.base)).or_insert_with(|| l.ring.counterclockwise()),
+        })
+        .collect();
+    found.into_par_iter().zip(ccw).map(|(l, ccw)| if ccw { l.ring } else { l.ring.reversed() }).collect()
+}
+
+pub(crate) fn cut_profiles(target: &Body, sketch: &Placed, reach: Reach, profiles: &[ProfileLoop], ends: &[TopoId]) -> Result<Body, BrepError> {
     let what = match reach {
         Reach::Through | Reach::Sheet => "cut",
         Reach::Depth(d) if d < 0.0 => "pocket",
@@ -101,29 +134,9 @@ pub fn from_face(feature: TopoId, target: &Body, sketch: &Placed, reach: Reach) 
         (Surface::Cylinder(_), Some(_)) => return Err(unsupported("a sketch on a rolled sheet cuts through it".into())),
         _ => return Err(BrepError::Invalid("the sketch does not lie on its face".into())),
     };
-    // A pocket's floor and a boss's top take the far caps of an extrusion of the sketch: the
-    // regions its profiles bound, none inside another.
-    let (found, ends): (Vec<Found>, Vec<TopoId>) = match reach {
-        Reach::Through | Reach::Sheet => (profile_loops(feature, sketch)?, Vec::new()),
-        Reach::Depth(_) => {
-            let regions = profile_regions(feature, sketch)?;
-            if regions.iter().any(|r| !r.holes.is_empty()) {
-                return Err(unsupported("a profile inside another".into()));
-            }
-            regions.into_iter().map(|r| (Found { ring: r.outer, name: String::new(), copy: None }, r.caps[1])).unzip()
-        }
-    };
-    // The profiles, counterclockwise in the sketch; a pattern's copies among them, each turning
-    // as its loop of the cell does (found once).
-    let mut turns: std::collections::BTreeMap<(usize, usize), bool> = std::collections::BTreeMap::new();
-    let ccw: Vec<bool> = found
-        .iter()
-        .map(|l| match l.copy {
-            None => l.ring.counterclockwise(),
-            Some(c) => *turns.entry((c.pattern, c.base)).or_insert_with(|| l.ring.counterclockwise()),
-        })
-        .collect();
-    let profiles: Vec<ProfileLoop> = found.into_par_iter().zip(ccw).map(|(l, ccw)| if ccw { l.ring } else { l.ring.reversed() }).collect();
+    if profiles.is_empty() {
+        return Err(BrepError::Sketch("a cut takes at least one profile".into()));
+    }
     let boxes: Vec<Box2> = profiles.iter().map(ProfileLoop::bounds).collect();
 
     // Profiles neither touch nor hold one another.
