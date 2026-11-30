@@ -520,6 +520,46 @@ fn parameters(def: &PartDef, params: &BTreeMap<String, Num>) -> Result<BTreeMap<
     Ok(out)
 }
 
+/// A closed cut contained in one flat wall, clear of the formed areas and their blank cuts.
+pub(crate) fn cut_stamped_sheet(feature: TopoId, sheet: &crate::rib::Formed, sketch: &Placed) -> Result<Value, BrepError> {
+    use crate::cut::{Reach, from_face};
+
+    if sketch.developed.is_some() || !crate::sketch::open_chains(sketch)?.is_empty() {
+        return Err(BrepError::Unsupported("a cut on a stamped sheet takes closed profiles on one flat wall".into()));
+    }
+    let [o, x, y, z] = sketch.frame;
+    let local = Rigid::into_frame(o, x, y, z);
+    let mut stamped: Vec<_> = sheet
+        .body
+        .faces()
+        .iter()
+        .enumerate()
+        .filter(|(_, face)| sheet.blank.faces().binary_search_by_key(&face.id, |f| f.id).is_err())
+        .map(|(i, _)| sheet.body.face_bounds(i as datum_brep::Ix, &local))
+        .collect();
+    for cut in &sheet.stamp_cuts {
+        stamped.extend(cut.points.windows(2).zip(&cut.arcs).map(|(edge, arc)| {
+            let (a, b) = (local.apply(edge[0]), local.apply(edge[1]));
+            if let Some((center, _)) = arc {
+                let c = local.apply(*center);
+                let delta = edge[0] - *center;
+                let r = libm::sqrt(delta.dot(delta));
+                return (c - Vec3::new(r, r, 0.0), c + Vec3::new(r, r, 0.0));
+            }
+            crate::bounds::bounds([a, b].into_iter())
+        }));
+    }
+    for profile in crate::sketch::profile_loops(feature, sketch)? {
+        let (a, b) = profile.ring.bounds();
+        if stamped.iter().any(|(lo, hi)| a.x <= hi.x && lo.x <= b.x && a.y <= hi.y && lo.y <= b.y) {
+            return Err(BrepError::Unsupported("the cut must be clear of the formed stamp and its cut on the blank".into()));
+        }
+    }
+    let body = from_face(feature, &sheet.body, sketch, Reach::Sheet)?;
+    let blank = from_face(feature, &sheet.blank, sketch, Reach::Sheet)?;
+    Ok(Value::Formed(Box::new(crate::rib::Formed { body, blank, imprints: Vec::new(), stamp_cuts: sheet.stamp_cuts.clone() })))
+}
+
 /// The sheet `values[0]` cut where the tool of `def` at each placement crosses its wall (D260):
 /// the `cut` role's profile, laid on the wall by the placement, punches one wall through, as a
 /// press punch does (D196), and the cut is recorded in the blank and its DXF. Refused: a part

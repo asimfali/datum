@@ -547,7 +547,8 @@ fn sketch_value(
             (Some(p), None, 1)
         }
         Some(v) if face.is_some() || flat.is_some() => {
-            (plane, Some(v.body().ok_or_else(|| BrepError::Sketch("a sketch on a face or the blank takes the body as its first input".into()))?), 1)
+            let host = if flat.is_some() { v.blank() } else { v.body() };
+            (plane, Some(host.ok_or_else(|| BrepError::Sketch("a sketch on a face or the blank takes the body as its first input".into()))?), 1)
         }
         _ => (plane, None, 0),
     };
@@ -558,7 +559,7 @@ fn sketch_value(
                 return Err(BrepError::Sketch("a sketch on the blank takes no plane or face".into()));
             }
             let k = k_factor.ok_or_else(|| BrepError::Sketch("a sketch on the blank needs the sheet's k_factor".into()))?;
-            Some(unfold_side(body, side == FlatSide::Back, num(k)?)?)
+            Some(values[0].with_stamp_cuts(unfold_side(body, side == FlatSide::Back, num(k)?)?)?)
         }
         _ => None,
     };
@@ -574,13 +575,21 @@ fn sketch_value(
             )));
         }
     }
-    let source = |from: Option<&str>| match values.get(input(from)?) {
-        Some(Value::Body(b)) => Ok(Source::Body(b)),
-        Some(Value::Formed(f)) => Ok(Source::Body(&f.body)),
-        Some(Value::Sketch(s)) => Ok(Source::Sketch(s)),
-        Some(Value::Plane(_)) => Err(BrepError::Sketch("a projection names the input it takes geometry from (`from`), not the work plane".into())),
-        Some(_) => Err(BrepError::Sketch("a projection takes geometry from a body or a sketch".into())),
-        None => Err(BrepError::Sketch("a projection takes geometry from an input of the sketch".into())),
+    let source = |from: Option<&str>| {
+        let index = input(from)?;
+        match values.get(index) {
+            Some(v) if index == 0 && flat.is_some() => {
+                v.blank().map(Source::Body).ok_or_else(|| BrepError::Sketch("a projection on the blank takes a sheet".into()))
+            }
+            Some(Value::Body(b)) => Ok(Source::Body(b)),
+            Some(Value::Formed(f)) => Ok(Source::Body(&f.body)),
+            Some(Value::Sketch(s)) => Ok(Source::Sketch(s)),
+            Some(Value::Plane(_)) => {
+                Err(BrepError::Sketch("a projection names the input it takes geometry from (`from`), not the work plane".into()))
+            }
+            Some(_) => Err(BrepError::Sketch("a projection takes geometry from a body or a sketch".into())),
+            None => Err(BrepError::Sketch("a projection takes geometry from an input of the sketch".into())),
+        }
     };
     place(sketch, on, host, face, k_factor.map(num).transpose()?, project, &source, blank.as_ref())
 }
@@ -760,13 +769,7 @@ impl Op {
     fn reads_blank(&self) -> bool {
         matches!(
             self,
-            Self::Flange { .. }
-                | Self::Extrude { .. }
-                | Self::Trim { .. }
-                | Self::Saddle { .. }
-                | Self::BranchHole { .. }
-                | Self::Unfold { .. }
-                | Self::Sketch { flat: Some(_), .. }
+            Self::Flange { .. } | Self::Extrude { .. } | Self::Trim { .. } | Self::Saddle { .. } | Self::BranchHole { .. } | Self::Unfold { .. }
         )
     }
 
@@ -1033,7 +1036,18 @@ impl Op {
                     let flat = values[0].with_stamp_cuts(unfold(body, face, num(k_factor)?)?)?;
                     return Ok(Value::Flat(Box::new(flat)));
                 }
-                Self::Plane { .. } | Self::Sketch { flat: None, .. } => {}
+                Self::Plane { .. } | Self::Sketch { .. } => {}
+                Self::Extrude { mode: Mode::Cut, through: true, wall: true, blank_only: false, z0, z1: None, symmetric: false, profiles, .. }
+                    if values.len() == 2 && num(z0)? == 0.0 =>
+                {
+                    if let Value::Formed(sheet) = values[0]
+                        && sheet.imprints.is_empty()
+                    {
+                        let s = values[1].sketch().ok_or_else(|| BrepError::Sketch("a stamped sheet cut takes a sketch".into()))?;
+                        return component::cut_stamped_sheet(feature, sheet, &*chosen(feature, s, profiles)?);
+                    }
+                    return Err(BrepError::Unsupported("a stamped sheet cut takes the stamped sheet as its first input".into()));
+                }
                 Self::Component { part, .. } if part.forming.is_some() => {}
                 _ => {
                     return Err(BrepError::Unsupported(format!(

@@ -35,6 +35,94 @@ fn add_stamp(session: &mut Session, model: &Value) -> Value {
     run(session, "add", stamp.clone())
 }
 
+#[test]
+fn a_sketch_on_either_side_of_a_stamped_blank_can_be_edited() {
+    let model = model();
+    let mut session = Session::default();
+    add_base(&mut session, &model);
+    add_stamp(&mut session, &model);
+    let stamp = session.value("stamp").unwrap().hash();
+    let flat = session.flat_of("stamp").unwrap();
+    assert!(flat.pieces.len() > flat.outer.len(), "the stamp must have a cut on its blank");
+
+    for side in ["front", "back"] {
+        let reply = run(
+            &mut session,
+            "add",
+            json!({"name": side, "op": "sketch", "inputs": ["stamp"], "flat": side, "k_factor": flat.k_factor,
+                "project": {"blank": {"blank": "outline"}, "bends": {"blank": "bends"}}, "sketch": {}}),
+        );
+        assert_eq!(reply["failed"], json!([]), "{reply}");
+        let before = session.value(side).unwrap().sketch().unwrap();
+        assert_eq!(before.lines.len(), flat.outer.len());
+        let before = before.hash;
+        let edited = run(&mut session, "edit_sketch", json!({"name": side, "points": {"mark": [5, 5]}}));
+        assert_eq!(edited["failed"], json!([]), "{edited}");
+        let sketch = session.value(side).unwrap().sketch().unwrap();
+        assert_eq!(sketch.solved.points["mark"], Vec2::new(5.0, 5.0));
+        assert_ne!(sketch.hash, before);
+    }
+    assert_eq!(session.value("stamp").unwrap().hash(), stamp);
+    assert_eq!(session.flat_of("stamp").unwrap().as_ref(), flat.as_ref());
+}
+
+#[test]
+fn a_closed_cut_outside_a_stamp_reaches_both_the_body_and_blank() {
+    let model = model();
+    let mut session = Session::default();
+    add_base(&mut session, &model);
+    add_stamp(&mut session, &model);
+    let stamped = session.value("stamp").unwrap().clone();
+    let flat = session.flat_of("stamp").unwrap();
+    let slit = flat_line_ends(&mut session, "stamp");
+    assert!(!slit.is_empty());
+    let add_circle = |session: &mut Session, center: Vec2| {
+        run(session, "edit_sketch", json!({"name": "layout", "points": {"center": center}, "circles": {"hole": {"center": "center", "diameter": 4}}}))
+    };
+    run(
+        &mut session,
+        "add",
+        json!({"name": "layout", "op": "sketch", "flat": "front", "k_factor": flat.k_factor, "inputs": ["stamp"], "sketch": {}}),
+    );
+    add_circle(&mut session, Vec2::new(20.0, 20.0));
+    let reply = run(
+        &mut session,
+        "add",
+        json!({"name": "cut", "op": "extrude", "mode": "cut", "through": true, "wall": true, "inputs": ["stamp", "layout"]}),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let value = session.value("cut").unwrap();
+    assert!(value.has_stamp());
+    let (body, blank) = (value.body().unwrap(), value.blank().unwrap());
+    body.validate().unwrap();
+    blank.validate().unwrap();
+    let volume = 8.0 * std::f64::consts::PI;
+    close(stamped.body().unwrap().volume() - body.volume(), volume);
+    close(stamped.blank().unwrap().volume() - blank.volume(), volume);
+    let cut_flat = session.flat_of("cut").unwrap();
+    assert_eq!(cut_flat.pieces.len(), flat.pieces.len() + 1);
+    let (center, radius) = cut_flat
+        .pieces
+        .iter()
+        .find_map(|p| match p {
+            FlatPiece::Circle { center, radius } => Some((*center, *radius)),
+            _ => None,
+        })
+        .expect("one circle in the cut blank");
+    close(center.x, 20.0);
+    close(center.y, 20.0);
+    close(radius, 2.0);
+    assert!(cut_flat.dxf().contains("\nCIRCLE\n"));
+    for id in &flat.ids {
+        assert!(cut_flat.ids.contains(id), "lost blank piece {id:?}");
+    }
+
+    let [a, b] = slit[0];
+    let reply = add_circle(&mut session, Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y)));
+    assert!(reply.to_string().contains("must be clear of the formed stamp"), "{reply}");
+    assert_eq!(session.value("stamp").unwrap().hash(), stamped.hash());
+}
+
 fn feature(session: &mut Session, name: &str) -> Value {
     run(session, "inspect", json!({}))["features"]
         .as_array()
