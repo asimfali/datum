@@ -149,6 +149,11 @@ fn an_open_cut_outside_a_stamp_is_one_pass_on_the_blank() {
     let body = cut.body().unwrap();
     body.validate().unwrap();
     close(stamped.volume() - body.volume(), 10.0 * 0.2 * 2.0);
+    let edge = datum_ops::flange_edges(cut.blank().unwrap())
+        .into_iter()
+        .find(|(_, ends)| ends.iter().all(|p| p.y == 100.0))
+        .expect("an outside edge away from the stamp")
+        .0;
     let flat = session.flat_of("cut").unwrap();
     assert_eq!(flat.pieces.len(), base.pieces.len() + 1);
     assert!(flat.pieces.iter().any(|p| matches!(p, FlatPiece::Line(a, b) if [*a, *b] == ends)));
@@ -156,6 +161,36 @@ fn an_open_cut_outside_a_stamp_is_one_pass_on_the_blank() {
         assert!(flat.ids.contains(id), "lost blank piece {id:?}");
     }
     assert_eq!(flat.dxf().lines().filter(|s| *s == "LINE").count(), base.dxf().lines().filter(|s| *s == "LINE").count() + 1);
+
+    let reply = run(
+        &mut session,
+        "add",
+        json!({"name": "flanged", "op": "flange", "height": 20, "radius": 2, "edges": [format!("{edge:?}")], "inputs": ["cut"]}),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let flanged = session.value("flanged").unwrap();
+    assert!(flanged.has_stamp());
+    let body = flanged.body().unwrap();
+    body.validate().unwrap();
+    flanged.blank().unwrap().validate().unwrap();
+    close(body.volume(), flanged.blank().unwrap().volume());
+    let flange_flat = session.flat_of("flanged").unwrap();
+    assert_eq!(flange_flat.bends.len(), 2);
+    let [o, x, y, _] = flat.frame.unwrap();
+    let [fo, fx, fy, _] = flange_flat.frame.unwrap();
+    let mapped = |p: Vec2| {
+        let offset = o + x * p.x + y * p.y - fo;
+        Vec2::new(offset.dot(fx), offset.dot(fy))
+    };
+    let same_line = |a: Vec2, b: Vec2, piece: &FlatPiece| match piece {
+        FlatPiece::Line(c, d) => (near(mapped(a), *c) && near(mapped(b), *d)) || (near(mapped(a), *d) && near(mapped(b), *c)),
+        _ => false,
+    };
+    assert!(flange_flat.pieces.iter().any(|p| same_line(ends[0], ends[1], p)), "{:?}", flange_flat.pieces);
+    for (id, piece) in base.ids[base.outer.end..].iter().zip(&base.pieces[base.outer.end..]) {
+        let FlatPiece::Line(a, b) = piece else { panic!("expected a straight stamp cut") };
+        assert!(flange_flat.ids.iter().zip(&flange_flat.pieces).any(|(new_id, p)| new_id == id && same_line(*a, *b, p)));
+    }
 }
 
 fn feature(session: &mut Session, name: &str) -> Value {

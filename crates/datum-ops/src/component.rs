@@ -545,26 +545,7 @@ pub(crate) fn cut_stamped_sheet(
     }
     let [o, x, y, z] = sketch.frame;
     let local = Rigid::into_frame(o, x, y, z);
-    let mut stamped: Vec<_> = sheet
-        .body
-        .faces()
-        .iter()
-        .enumerate()
-        .filter(|(_, face)| sheet.blank.faces().binary_search_by_key(&face.id, |f| f.id).is_err())
-        .map(|(i, _)| sheet.body.face_bounds(i as datum_brep::Ix, &local))
-        .collect();
-    for cut in &sheet.stamp_cuts {
-        stamped.extend(cut.points.windows(2).zip(&cut.arcs).map(|(edge, arc)| {
-            let (a, b) = (local.apply(edge[0]), local.apply(edge[1]));
-            if let Some((center, _)) = arc {
-                let c = local.apply(*center);
-                let delta = edge[0] - *center;
-                let r = libm::sqrt(delta.dot(delta));
-                return (c - Vec3::new(r, r, 0.0), c + Vec3::new(r, r, 0.0));
-            }
-            crate::bounds::bounds([a, b].into_iter())
-        }));
-    }
+    let stamped: Vec<_> = stamp_faces(sheet).map(|ix| sheet.body.face_bounds(ix, &local)).chain(stamp_cut_bounds(sheet, local)).collect();
     for profile in &rings {
         let (a, b) = profile.bounds();
         if stamped.iter().any(|(lo, hi)| a.x <= hi.x && lo.x <= b.x && a.y <= hi.y && lo.y <= b.y) {
@@ -573,6 +554,71 @@ pub(crate) fn cut_stamped_sheet(
     }
     let body = cut_profiles(&sheet.body, sketch, Reach::Sheet, &rings, &[])?;
     let blank = cut_profiles(&sheet.blank, sketch, Reach::Sheet, &rings, &[])?;
+    Ok(Value::Formed(Box::new(crate::rib::Formed { body, blank, imprints: Vec::new(), stamp_cuts: sheet.stamp_cuts.clone() })))
+}
+
+fn face_index(body: &Body, id: TopoId) -> Option<datum_brep::Ix> {
+    body.faces().binary_search_by_key(&id, |f| f.id).ok().map(|ix| ix as datum_brep::Ix)
+}
+
+fn stamp_faces(sheet: &crate::rib::Formed) -> impl Iterator<Item = datum_brep::Ix> + '_ {
+    sheet.body.faces().iter().enumerate().filter(|(_, face)| face_index(&sheet.blank, face.id).is_none()).map(|(ix, _)| ix as datum_brep::Ix)
+}
+
+fn stamp_cut_bounds(sheet: &crate::rib::Formed, frame: Rigid) -> impl Iterator<Item = crate::bounds::Aabb> + '_ {
+    sheet.stamp_cuts.iter().flat_map(move |cut| {
+        let n = frame.apply_vector(cut.normal);
+        let across = Vec3::new(libm::hypot(n.y, n.z), libm::hypot(n.x, n.z), libm::hypot(n.x, n.y));
+        cut.points.windows(2).zip(&cut.arcs).map(move |(edge, arc)| {
+            let (a, b) = (frame.apply(edge[0]), frame.apply(edge[1]));
+            if let Some((center, _)) = arc {
+                let c = frame.apply(*center);
+                let delta = edge[0] - *center;
+                let extent = across * libm::sqrt(delta.dot(delta));
+                return crate::bounds::bounds([a, b, c - extent, c + extent].into_iter());
+            }
+            crate::bounds::bounds([a, b].into_iter())
+        })
+    })
+}
+
+/// An edge flange that leaves the local forming intact, in the body and on the blank.
+pub(crate) fn flange_stamped_sheet(
+    feature: TopoId,
+    sheet: &crate::rib::Formed,
+    edges: &[String],
+    dims: crate::FlangeDims,
+) -> Result<Value, BrepError> {
+    let body = crate::flanges(feature, &sheet.body, edges, dims)?;
+    let blank = crate::flanges(feature, &sheet.blank, edges, dims)?;
+    let conflict = || BrepError::Unsupported("the flange must be clear of the formed stamp and its cut on the blank".into());
+    let added: Vec<_> = body
+        .faces()
+        .iter()
+        .enumerate()
+        .filter(|(_, face)| face_index(&sheet.body, face.id).is_none())
+        .map(|(ix, _)| body.face_bounds(ix as datum_brep::Ix, &Rigid::IDENTITY))
+        .collect();
+    for ix in stamp_faces(sheet) {
+        let next = face_index(&body, sheet.body.faces()[ix as usize].id).ok_or_else(conflict)?;
+        let before = sheet.body.face_spec(ix);
+        let after = body.face_spec(next);
+        let bounds = sheet.body.face_bounds(ix, &Rigid::IDENTITY);
+        if before.surface != after.surface
+            || before.loops != after.loops
+            || bounds != body.face_bounds(next, &Rigid::IDENTITY)
+            || added.iter().any(|&flange| crate::bounds::overlap(bounds, flange))
+        {
+            return Err(conflict());
+        }
+    }
+    if sheet.stamp_cuts.iter().flat_map(|cut| cut.faces).any(|face| face_index(&blank, face).is_none())
+        || stamp_cut_bounds(sheet, Rigid::IDENTITY).any(|cut| added.iter().any(|&flange| crate::bounds::overlap(cut, flange)))
+    {
+        return Err(conflict());
+    }
+    crate::validated(&body)?;
+    crate::validated(&blank)?;
     Ok(Value::Formed(Box::new(crate::rib::Formed { body, blank, imprints: Vec::new(), stamp_cuts: sheet.stamp_cuts.clone() })))
 }
 

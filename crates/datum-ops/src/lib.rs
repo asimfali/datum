@@ -1036,7 +1036,7 @@ impl Op {
                     let flat = values[0].with_stamp_cuts(unfold(body, face, num(k_factor)?)?)?;
                     return Ok(Value::Flat(Box::new(flat)));
                 }
-                Self::Plane { .. } | Self::Sketch { .. } => {}
+                Self::Plane { .. } | Self::Sketch { .. } | Self::Flange { .. } => {}
                 Self::Extrude { mode: Mode::Cut, through: true, wall: true, blank_only: false, z0, z1: None, symmetric: false, profiles, kerf }
                     if values.len() == 2 && num(z0)? == 0.0 =>
                 {
@@ -1057,7 +1057,9 @@ impl Op {
                 }
             }
         }
-        if let (Some(Value::Formed(f)), true) = (values.first(), self.reads_blank()) {
+        if let (Some(Value::Formed(f)), true) = (values.first(), self.reads_blank())
+            && !f.imprints.is_empty()
+        {
             let blank = Value::Body(f.blank.clone());
             let mut plain = values.to_vec();
             plain[0] = &blank;
@@ -1381,6 +1383,9 @@ impl Op {
                         }
                     },
                 };
+                if let Value::Formed(sheet) = values[0] {
+                    return component::flange_stamped_sheet(feature, sheet, edges, dims);
+                }
                 flanges(feature, inputs[0], edges, dims)?
             }
             // Made above, before inputs are taken as bodies.
