@@ -146,9 +146,7 @@ pub fn load(level: &str, project: Option<&Path>) -> Library {
             lib.skipped.push(format!("{}: not read, the project keeps its library in {}", old.display(), dir.display()));
         }
         let dir = dir.join(level);
-        let mut files = Vec::new();
-        files_in(&dir, None, &mut files);
-        for (group, f) in files {
+        for (group, f) in json_files_in(&dir) {
             let element = std::fs::read_to_string(&f)
                 .map_err(|e| e.to_string())
                 .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
@@ -160,6 +158,15 @@ pub fn load(level: &str, project: Option<&Path>) -> Library {
         }
     }
     lib
+}
+
+/// Recursively collects `.json` files under `dir`, each paired with its subfolder group path
+/// joined by `/` (`None` at the top level). Sorted by path for determinism; skips hidden
+/// directories (starting with `.`) and does not follow directory symlinks (D259).
+pub fn json_files_in(dir: &Path) -> Vec<(Option<String>, PathBuf)> {
+    let mut out = Vec::new();
+    files_in(dir, None, &mut out);
+    out
 }
 
 /// The element files of `dir` and of its folders, each with its group: the path below `dir` of
@@ -1960,5 +1967,35 @@ mod tests {
         assert!(!gone.exists());
         assert_eq!(load("sketch", Some(&root)).entries.iter().filter(|e| e.name() == "Плита").count(), 1, "the other stays");
         assert!(remove("Плита", Some("Плиты"), &lib).is_err(), "nothing left there");
+    }
+
+    /// `json_files_in` collects `.json` files with their `/` group paths in deterministic sorted
+    /// order, skipping `.hidden` folders and non-json files (D259).
+    #[test]
+    fn json_files_in_collects_nested_sorted_and_skips_hidden_and_non_json() {
+        let dir = temp("json_files_in");
+        let write = |rel: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "{}").unwrap();
+        };
+        write("z_top.json");
+        write("a/mid.json");
+        write("a/b/deep.json");
+        write("0_top.json");
+        write(".hidden/secret.json");
+        write("notes.txt");
+        write("a/readme.md");
+
+        let found = json_files_in(&dir);
+        assert_eq!(
+            found,
+            vec![
+                (None, dir.join("0_top.json")),
+                (Some("a/b".into()), dir.join("a/b/deep.json")),
+                (Some("a".into()), dir.join("a/mid.json")),
+                (None, dir.join("z_top.json")),
+            ]
+        );
     }
 }

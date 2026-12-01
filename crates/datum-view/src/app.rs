@@ -2783,27 +2783,45 @@ impl Viewer {
     }
 
     /// The lessons in the folder to start one from; what is wrong with those that cannot be read.
-    fn lesson_list(&mut self, ui: &mut egui::Ui) {
+    fn lesson_list(&mut self, ui: &mut egui::Ui, as_menu: bool) {
+        if self.lessons.is_empty() {
+            let folder = crate::lessons::folder().map_or_else(String::new, |f| f.display().to_string());
+            ui.weak(self.i18n.f("lessons-none", "No lessons in { $path }", &[("path", &folder)]));
+            return;
+        }
         let mut chosen = None;
-        for (k, (file, lesson)) in self.lessons.iter().enumerate() {
-            match lesson {
+        self.lesson_tree(ui, None, as_menu, &mut chosen);
+        if let Some(lesson) = chosen {
+            self.start_lesson(lesson);
+        }
+    }
+
+    /// Lessons directly in `prefix`, then its child chapters as submenus (`as_menu`) or folds.
+    fn lesson_tree(&self, ui: &mut egui::Ui, prefix: Option<&str>, as_menu: bool, chosen: &mut Option<usize>) {
+        for (k, item) in self.lessons.iter().enumerate() {
+            if item.group.as_deref() != prefix {
+                continue;
+            }
+            match &item.lesson {
                 Ok(l) => {
                     if ui.button(&l.title).on_hover_text(&l.about).clicked() {
-                        chosen = Some(k);
+                        *chosen = Some(k);
                     }
                 }
                 Err(why) => {
-                    let name = file.file_name().map_or_else(String::new, |f| f.to_string_lossy().to_string());
+                    let name = item.path.file_name().map_or_else(String::new, |f| f.to_string_lossy().to_string());
                     ui.colored_label(ui.visuals().warn_fg_color, format!("{name}: {why}"));
                 }
             }
         }
-        if self.lessons.is_empty() {
-            let folder = crate::lessons::folder().map_or_else(String::new, |f| f.display().to_string());
-            ui.weak(self.i18n.f("lessons-none", "No lessons in { $path }", &[("path", &folder)]));
-        }
-        if let Some(lesson) = chosen {
-            self.start_lesson(lesson);
+        for (name, path) in crate::lessons::subgroups(self.lessons.iter().filter_map(|r| r.group.as_deref()), prefix) {
+            if as_menu {
+                ui.menu_button(&name, |ui| self.lesson_tree(ui, Some(&path), true, chosen));
+            } else {
+                egui::CollapsingHeader::new(&name).id_salt(("datum_lesson_group", &path)).show(ui, |ui| {
+                    self.lesson_tree(ui, Some(&path), false, chosen);
+                });
+            }
         }
     }
 
@@ -2893,7 +2911,7 @@ impl Viewer {
     /// Sets the window's hand to the step reached; `back`: only to show it, taking it back after.
     fn start_hand(&mut self, ctx: &egui::Context, back: bool) {
         let Some(p) = &self.playing else { return };
-        let Some((_, Ok(lesson))) = self.lessons.get(p.lesson) else { return };
+        let Some(crate::lessons::Read { lesson: Ok(lesson), .. }) = self.lessons.get(p.lesson) else { return };
         let Some(s) = lesson.steps.get(p.step) else { return };
         let moves = s.show.clone();
         let mark = back.then(|| Mark {
@@ -3021,7 +3039,7 @@ impl Viewer {
     /// The card of the lesson being played, and the mark on where its step is.
     fn lesson_card(&mut self, ctx: &egui::Context) {
         let Some(playing) = &self.playing else { return };
-        let Some((_, Ok(lesson))) = self.lessons.get(playing.lesson) else { return };
+        let Some(crate::lessons::Read { lesson: Ok(lesson), .. }) = self.lessons.get(playing.lesson) else { return };
         let (step, total) = (self.lesson_step(playing, lesson), lesson.steps.len());
         let now = lesson.steps.get(step);
         self.spots.insert("view", self.docs[self.active].viewport);
@@ -3321,22 +3339,7 @@ impl Viewer {
     /// The groups directly in `prefix` (none: the level's top), by name: the name shown and the
     /// group's path.
     fn subgroups(&self, prefix: Option<&str>) -> Vec<(String, String)> {
-        let mut paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for group in self.library.iter().filter_map(|i| i.entry.group.as_deref()) {
-            let rest = match prefix {
-                Some(p) => match group.strip_prefix(p).and_then(|r| r.strip_prefix('/')) {
-                    Some(r) => r,
-                    None => continue,
-                },
-                None => group,
-            };
-            let name = rest.split('/').next().unwrap_or_default();
-            paths.insert(match prefix {
-                Some(p) => format!("{p}/{name}"),
-                None => name.to_string(),
-            });
-        }
-        paths.into_iter().map(|p| (p.rsplit('/').next().unwrap_or_default().to_string(), p)).collect()
+        crate::lessons::subgroups(self.library.iter().filter_map(|i| i.entry.group.as_deref()), prefix)
     }
 
     /// Whether group `path` or a group below it holds an element the filter lets through.
@@ -4448,7 +4451,7 @@ impl Viewer {
                     &[("new", &key(Act::New)), ("open", &key(Act::Open))],
                 ));
                 ui.separator();
-                self.lesson_list(ui);
+                self.lesson_list(ui, false);
             }
             return;
         };
@@ -9030,7 +9033,7 @@ impl Viewer {
         });
         self.spots.insert("menu.sketch", r.response.rect);
         let r = ui.menu_button(self.i18n.t("menu-help", "Help").to_string(), |ui| {
-            ui.menu_button(self.i18n.t("menu-lessons", "Lessons").to_string(), |ui| self.lesson_list(ui));
+            ui.menu_button(self.i18n.t("menu-lessons", "Lessons").to_string(), |ui| self.lesson_list(ui, true));
             ui.hyperlink_to(format!("Datum {}", env!("CARGO_PKG_VERSION")), env!("CARGO_PKG_REPOSITORY"));
             ui.weak(self.i18n.f("help-log", "Problems are logged to { $path }", &[("path", &crate::log::path().display().to_string())]));
             if let Some(p) = &self.settings {
@@ -9593,7 +9596,7 @@ mod tests {
         let (mut v, inbox) = viewer("symmetric_plate.json");
         let text = r#"{"format": "datum-lesson/1", "title": "t", "steps": [
             {"what": "w", "show": [{"key": "enter"}], "done": {"window": {"form": true}}}]}"#;
-        v.lessons = vec![("a.json".into(), crate::lessons::Lesson::parse(text))];
+        v.lessons = vec![crate::lessons::Read { group: None, path: "a.json".into(), lesson: crate::lessons::Lesson::parse(text) }];
         v.playing = Some(Playing { lesson: 0, step: 0, showing: None, lost: None });
         let ctx = egui::Context::default();
         v.start_hand(&ctx, true);
@@ -9635,7 +9638,7 @@ mod tests {
 
     fn lesson_with_escape(v: &mut Viewer) {
         let text = r#"{"format": "datum-lesson/1", "title": "t", "steps": [{"what": "w", "show": [{"point": "view"}]}]}"#;
-        v.lessons = vec![("a.json".into(), crate::lessons::Lesson::parse(text))];
+        v.lessons = vec![crate::lessons::Read { group: None, path: "a.json".into(), lesson: crate::lessons::Lesson::parse(text) }];
         v.playing = Some(Playing { lesson: 0, step: 0, showing: None, lost: None });
     }
 
@@ -9799,7 +9802,7 @@ mod tests {
         assert!(lessons >= 2);
         let ctx = h.ctx.clone();
         for lesson in 0..lessons {
-            let title = h.state().lessons[lesson].1.as_ref().unwrap().title.clone();
+            let title = h.state().lessons[lesson].lesson.as_ref().unwrap().title.clone();
             h.state_mut().start_lesson(lesson);
             window_until(&mut h, "a lesson starts", |v| !v.docs[v.active].busy && v.docs[v.active].model.is_none());
             for _ in 0..3 {
@@ -9812,7 +9815,7 @@ mod tests {
                 h.state_mut().docs[0].table = None;
                 window_frame(&mut h);
                 let at = h.state().playing.as_ref().unwrap().step;
-                let steps = &h.state().lessons[lesson].1.as_ref().unwrap().steps;
+                let steps = &h.state().lessons[lesson].lesson.as_ref().unwrap().steps;
                 let Some(step) = steps.get(at) else { break };
                 let (show, perform, own, what) = (step.can_show(), step.can_do(), step.own, step.what.clone());
                 let reading = step.done.window.is_none() && step.done.model.is_none();
@@ -9901,12 +9904,12 @@ mod tests {
         v.docs[v.active].material = Some((None, "Сталь".into()));
         let step = |model: bool| format!(r#"{{"what": "w", "done": {{"window": {{"model": {model}}}}}}}"#);
         let text = format!(r#"{{"format": "datum-lesson/1", "title": "t", "steps": [{}, {}, {}]}}"#, step(false), step(false), step(true));
-        v.lessons = vec![("t.json".into(), crate::lessons::Lesson::parse(&text))];
+        v.lessons = vec![crate::lessons::Read { group: None, path: "t.json".into(), lesson: crate::lessons::Lesson::parse(&text) }];
         v.start_lesson(0);
         assert!(v.docs[v.active].next_rule.is_none() && v.docs[v.active].material.is_none());
         let playing = v.playing.take().expect("playing");
         assert_eq!((playing.lesson, playing.step), (0, 0));
-        let lesson = v.lessons[0].1.as_ref().unwrap();
+        let lesson = v.lessons[0].lesson.as_ref().unwrap();
         v.docs[v.active].busy = true;
         assert_eq!(v.lesson_step(&playing, lesson), 0, "busy: what shows is old");
         v.docs[v.active].busy = false;
@@ -10039,8 +10042,8 @@ mod tests {
     fn a_step_to_read_waits_for_its_button() {
         let (mut v, _inbox) = viewer("parametric.json");
         let text = r#"{"format": "datum-lesson/1", "title": "t", "steps": [{"what": "read this"}]}"#;
-        v.lessons = vec![("t.json".into(), crate::lessons::Lesson::parse(text))];
-        let lesson = v.lessons[0].1.as_ref().unwrap();
+        v.lessons = vec![crate::lessons::Read { group: None, path: "t.json".into(), lesson: crate::lessons::Lesson::parse(text) }];
+        let lesson = v.lessons[0].lesson.as_ref().unwrap();
         assert!(!v.step_done(&lesson.steps[0]));
         v.docs[v.active].busy = false;
         let playing = Playing { lesson: 0, step: 0, showing: None, lost: None };
