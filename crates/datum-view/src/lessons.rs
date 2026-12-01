@@ -336,25 +336,43 @@ pub fn folder() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(|d| d.join("lessons"))
 }
 
-/// A lesson file read: its lesson, or what is wrong with it.
-pub type Read = (PathBuf, Result<Lesson, String>);
+/// A lesson file read: its chapter path (`group`, joined by `/`), file path, and parsed lesson or error.
+pub struct Read {
+    pub group: Option<String>,
+    pub path: PathBuf,
+    pub lesson: Result<Lesson, String>,
+}
 
-/// The lessons of `dir`, by file name: numbered files come in their order.
+/// The lessons of `dir`, including nested chapters, in deterministic order (D259).
 pub fn read(dir: &Path) -> Vec<Read> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+    datum_model::library::json_files_in(dir)
         .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .collect();
-    files.sort();
-    files
-        .into_iter()
-        .map(|f| {
-            let lesson = std::fs::read_to_string(&f).map_err(|e| e.to_string()).and_then(|t| Lesson::parse(&t));
-            (f, lesson)
+        .map(|(group, path)| {
+            let lesson = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Lesson::parse(&t));
+            Read { group, path, lesson }
         })
         .collect()
+}
+
+/// The direct child groups under `prefix` (none: top-level groups), sorted deterministically:
+/// `(display_name, full_path)`.
+pub fn subgroups<'a>(groups: impl IntoIterator<Item = &'a str>, prefix: Option<&str>) -> Vec<(String, String)> {
+    let mut paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for group in groups {
+        let rest = match prefix {
+            Some(p) => match group.strip_prefix(p).and_then(|r| r.strip_prefix('/')) {
+                Some(r) => r,
+                None => continue,
+            },
+            None => group,
+        };
+        let name = rest.split('/').next().unwrap_or_default();
+        paths.insert(match prefix {
+            Some(p) => format!("{p}/{name}"),
+            None => name.to_string(),
+        });
+    }
+    paths.into_iter().map(|p| (p.rsplit('/').next().unwrap_or_default().to_string(), p)).collect()
 }
 
 #[cfg(test)]
@@ -457,8 +475,8 @@ mod tests {
     fn every_lesson_of_the_repo_parses() {
         let all = read(&repo_lessons());
         assert!(!all.is_empty(), "the repo has no lessons");
-        for (file, lesson) in &all {
-            assert!(lesson.is_ok(), "{}: {:?}", file.display(), lesson.as_ref().err());
+        for item in &all {
+            assert!(item.lesson.is_ok(), "{}: {:?}", item.path.display(), item.lesson.as_ref().err());
         }
     }
 
@@ -474,9 +492,50 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), "ignored").unwrap();
         let all = read(&dir);
         std::fs::remove_dir_all(&dir).unwrap();
-        let names: Vec<_> = all.iter().map(|(f, _)| f.file_name().unwrap().to_string_lossy().to_string()).collect();
+        let names: Vec<_> = all.iter().map(|r| r.path.file_name().unwrap().to_string_lossy().to_string()).collect();
         assert_eq!(names, ["05-first.json", "10-a.json", "20-b.json"]);
-        assert!(all[0].1.is_ok() && all[1].1.is_err() && all[2].1.is_ok());
+        assert!(all[0].lesson.is_ok() && all[1].lesson.is_err() && all[2].lesson.is_ok());
+    }
+
+    #[test]
+    fn read_nested_chapters_and_skips_hidden() {
+        let dir = std::env::temp_dir().join(format!("datum-lessons-nested-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("01-basics/sub")).unwrap();
+        std::fs::create_dir_all(dir.join(".draft")).unwrap();
+        let good = lesson(&serde_json::from_str(OK_STEP).unwrap());
+        std::fs::write(dir.join("00-top.json"), &good).unwrap();
+        std::fs::write(dir.join("01-basics/01-intro.json"), &good).unwrap();
+        std::fs::write(dir.join("01-basics/sub/02-next.json"), &good).unwrap();
+        std::fs::write(dir.join(".draft/x.json"), &good).unwrap();
+        let all = read(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let summary: Vec<(Option<String>, String)> =
+            all.iter().map(|r| (r.group.clone(), r.path.file_name().unwrap().to_string_lossy().to_string())).collect();
+        assert_eq!(
+            summary,
+            [
+                (None, "00-top.json".to_string()),
+                (Some("01-basics".to_string()), "01-intro.json".to_string()),
+                (Some("01-basics/sub".to_string()), "02-next.json".to_string()),
+            ]
+        );
+        assert!(all.iter().all(|r| r.lesson.is_ok()));
+    }
+
+    #[test]
+    fn subgroups_returns_direct_children_sorted() {
+        let groups = ["02-advanced", "01-basics/sub/deep", "01-basics/alpha", "01-basics", "01-basics/sub"];
+        assert_eq!(
+            subgroups(groups, None),
+            [("01-basics".to_string(), "01-basics".to_string()), ("02-advanced".to_string(), "02-advanced".to_string()),]
+        );
+        assert_eq!(
+            subgroups(groups, Some("01-basics")),
+            [("alpha".to_string(), "01-basics/alpha".to_string()), ("sub".to_string(), "01-basics/sub".to_string()),]
+        );
+        assert_eq!(subgroups(groups, Some("01-basics/sub")), [("deep".to_string(), "01-basics/sub/deep".to_string())]);
+        assert!(subgroups(groups, Some("02-advanced")).is_empty());
     }
 
     /// The fallback of the mark: a step that names places has some name of a place the window fills
@@ -485,11 +544,11 @@ mod tests {
     /// happen in a window of their own (a table) and have no mark.
     #[test]
     fn every_step_with_places_names_an_always_shown_one() {
-        for (file, lesson) in read(&repo_lessons()) {
-            let lesson = lesson.unwrap();
+        for item in read(&repo_lessons()) {
+            let lesson = item.lesson.unwrap();
             for (k, step) in lesson.steps.iter().enumerate().filter(|(_, s)| !s.at.is_empty()) {
                 let shown = step.at.iter().any(|a| a.starts_with("menu.") || a.starts_with("toolbar.") || a == "view");
-                assert!(shown, "{} step {}: {:?} has no always-shown place", file.display(), k + 1, step.at);
+                assert!(shown, "{} step {}: {:?} has no always-shown place", item.path.display(), k + 1, step.at);
             }
         }
     }
@@ -538,10 +597,10 @@ mod tests {
 
     #[test]
     fn a_put_step_of_the_repo_is_not_own() {
-        for (file, lesson) in read(&repo_lessons()) {
-            for (k, step) in lesson.unwrap().steps.iter().enumerate() {
+        for item in read(&repo_lessons()) {
+            for (k, step) in item.lesson.unwrap().steps.iter().enumerate() {
                 if step.show.iter().any(|m| matches!(m, Move::Put { .. })) {
-                    assert!(!step.own, "{} step {}: a put step is done by the window", file.display(), k + 1);
+                    assert!(!step.own, "{} step {}: a put step is done by the window", item.path.display(), k + 1);
                 }
             }
         }
