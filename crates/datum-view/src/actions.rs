@@ -163,7 +163,7 @@ pub const ACTIONS: [Action; 67] = [
         Act::Extrude,
         "part.extrude",
         "Extrude",
-        "Extrude a sketch: the one open, else the only one not used yet, else the one clicked in the tree (E)",
+        "Extrude the open, unused or selected sketch. In the model, E also picks bends and flanges on sheet metal.",
         plain(Key::E),
         Anywhere,
     ),

@@ -1318,6 +1318,7 @@ struct Document {
     toggling: Option<crate::uses::Toggle>,
     /// A flange being asked for: its form.
     flange: Option<FlangeForm>,
+    bend: Option<BendForm>,
     /// A revolution being asked for: its form.
     revolve: Option<RevolveForm>,
     /// A trim of rolled sheet metal being asked for: its form.
@@ -1463,6 +1464,65 @@ struct Viewer {
     own_records: (Vec<Json>, Vec<Json>),
     /// This frame's places a lesson can point at, by action or place name.
     spots: BTreeMap<&'static str, egui::Rect>,
+}
+
+struct BendSelection {
+    body: String,
+    line: PlaneLine,
+    left: Option<bool>,
+    strips: Vec<[datum_math::Vec3; 2]>,
+}
+
+fn bend_selection(
+    name: String,
+    body: &datum_brep::Body,
+    sketch: &datum_ops::Placed,
+    line: PlaneLine,
+    ray: Option<(datum_math::Vec3, datum_math::Vec3)>,
+) -> Result<BendSelection, String> {
+    let strips = datum_ops::bend_strips(body, sketch, &line.line).map_err(|e| e.to_string())?;
+    let [o, x, y, z] = sketch.frame;
+    let left = if strips.sides[0] == strips.sides[1] {
+        ray.and_then(|(eye, dir)| {
+            let normal = dir.dot(z);
+            (normal != 0.0).then(|| {
+                let p = eye + dir * ((o - eye).dot(z) / normal) - line.ends[0];
+                z.dot((line.ends[1] - line.ends[0]).cross(p)) >= 0.0
+            })
+        })
+    } else {
+        None
+    };
+    Ok(BendSelection { body: name, line, left, strips: strips.strips.into_iter().map(|strip| strip.ends.map(|p| o + x * p.x + y * p.y)).collect() })
+}
+
+struct BendForm {
+    name: String,
+    selection: Result<BendSelection, String>,
+    angle: String,
+    flip: bool,
+    editing: bool,
+    sent: Option<Json>,
+}
+
+impl BendForm {
+    fn command(&self) -> &'static str {
+        if self.editing { "edit" } else { "add" }
+    }
+
+    fn params(&self) -> Option<Json> {
+        let s = self.selection.as_ref().ok()?;
+        let mut fields = json!({"name": self.name, "angle": self.angle, "flip": self.flip});
+        if !self.editing {
+            fields["op"] = json!("bend");
+            fields["inputs"] = json!([s.body, s.line.sketch]);
+            fields["line"] = json!(s.line.line);
+            if let Some(left) = s.left {
+                fields["left"] = json!(left);
+            }
+        }
+        Some(fields)
+    }
 }
 
 /// The form of a flange: its name, height and angle as typed, the side, whether corners where
@@ -2012,7 +2072,7 @@ fn on_sheet(features: &[Json], sketch: &str) -> bool {
         let Some(f) = at.as_deref().and_then(by_name) else { return false };
         // An extrusion into the body or a flange on it (D205): the same sheet beneath.
         if (f["op"] == "extrude" && f["mode"].as_str().is_some_and(|m| m != "new"))
-            || matches!(f["op"].as_str(), Some("flange" | "rib" | "component"))
+            || matches!(f["op"].as_str(), Some("flange" | "bend" | "rib" | "component"))
         {
             at = first_input(f);
         } else {
@@ -2119,6 +2179,7 @@ impl Document {
             contour: Vec::new(),
             toggling: None,
             flange: None,
+            bend: None,
             revolve: None,
             trim: None,
             rib: None,
@@ -4195,6 +4256,7 @@ impl Viewer {
     }
 
     fn leave(&mut self) {
+        self.close_bend();
         self.close_extrusion();
         self.close_revolve();
         self.close_trim();
@@ -5334,11 +5396,15 @@ impl Viewer {
                     // Changed in the form it was made in, its values in it.
                     None if matches!(
                         op,
-                        "revolve" | "rolled" | "trim" | "mirror" | "extrude" | "sheet" | "plate" | "flange" | "loft" | "edge_finish"
+                        "revolve" | "rolled" | "trim" | "mirror" | "extrude" | "sheet" | "plate" | "flange" | "bend" | "loft" | "edge_finish"
                     ) =>
                     {
                         ui.horizontal(|ui| {
-                            let tail = if op == "edge_finish" { self.i18n.label(Act::EdgeFinish) } else { op };
+                            let tail = match op {
+                                "edge_finish" => self.i18n.label(Act::EdgeFinish),
+                                "bend" => self.i18n.t("bend-title", "Bend"),
+                                _ => op,
+                            };
                             tree.label(ui, &self.i18n, f, Icon::Done, tail);
                             let hint = self.i18n.t("edit-feature", "Change it");
                             if crate::icons::button(ui, crate::icons::Icon::Edit, hint, hint, true).clicked() {
@@ -5923,6 +5989,22 @@ impl Viewer {
         {
             tint(f.face, f.body, if self.docs[self.active].picking.is_some_and(|p| p != Purpose::Flange) { 90 } else { 70 });
         }
+        let d = &self.docs[self.active];
+        let draw_bend_line = |[a, b]: [datum_math::Vec3; 2]| {
+            if let (Some(a), Some(b)) = (on_screen(&view_projection, a - anchor, rect), on_screen(&view_projection, b - anchor, rect)) {
+                painter.line_segment([a, b], egui::Stroke::new(3.0, egui::Color32::from_rgb(235, 110, 20)));
+            }
+        };
+        if let Some(selection) = d.bend.as_ref().and_then(|f| f.selection.as_ref().ok()) {
+            for &strip in &selection.strips {
+                draw_bend_line(strip);
+            }
+        } else if d.picking == Some(Purpose::Flange)
+            && let Some(Under::Line(k)) = d.under
+            && let Some(line) = m.lines.get(k)
+        {
+            draw_bend_line(line.ends);
+        }
         if let Some(purpose) = self.docs[self.active].picking {
             // A plane through points (D204): those picked, numbered, and the one under the cursor.
             if purpose == Purpose::Plane {
@@ -5959,7 +6041,7 @@ impl Viewer {
                 Purpose::Look => "Click a face or a plane to look straight at · Esc: cancel",
                 Purpose::Flange => self.i18n.t(
                     "flange-pick",
-                    "Click edges of the sheet for flanges, or a face for all its contour · Shift or Ctrl adds or removes · Enter: the flange · Esc: cancel",
+                    "Click a sketch line to bend, or sheet edges or a face contour for flanges · Shift or Ctrl adds or removes · Enter: the flange · Esc: cancel",
                 ),
                 Purpose::FlangeFace => self.i18n.t("flange-face-pick-hint", "Click the flat face of the body the flange reaches · Esc: cancel"),
                 Purpose::Trim => "Click the work plane to trim the sheet by · Esc: cancel",
@@ -6066,7 +6148,7 @@ impl Viewer {
             };
             // Or else a line of a sketch, unless points are being picked.
             let line = match (purpose, offset) {
-                (Purpose::Plane, Some((x, y))) if d.plane_points.is_empty() => {
+                (Purpose::Plane | Purpose::Flange, Some((x, y))) if purpose == Purpose::Flange || d.plane_points.is_empty() => {
                     let (anchor, radius) = sphere(&m.scene);
                     let (vp, _) = d.camera.matrices(anchor, aspect, radius);
                     let cursor = rect.center() + egui::vec2(x as f32, y as f32);
@@ -6081,7 +6163,6 @@ impl Viewer {
                         })
                         .filter(|&(_, d)| d < 6.0)
                         .min_by(|a, b| a.1.total_cmp(&b.1))
-                        .map(|(k, _)| k)
                 }
                 _ => None,
             };
@@ -6089,7 +6170,9 @@ impl Viewer {
                 if let Some(k) = spot {
                     return Some(Under::Spot(k));
                 }
-                if let Some(k) = line {
+                if purpose == Purpose::Plane
+                    && let Some((k, _)) = line
+                {
                     return Some(Under::Line(k));
                 }
                 let (anchor, radius) = sphere(&m.scene);
@@ -6111,6 +6194,12 @@ impl Viewer {
                         })
                         .filter(|e| e.2 < 6.0)
                         .min_by(|a, b| a.2.total_cmp(&b.2));
+                    if let Some((k, distance)) = line
+                        && d.picking == Some(Purpose::Flange)
+                        && near.is_none_or(|(_, _, edge_distance)| distance < edge_distance)
+                    {
+                        return Some(Under::Line(k));
+                    }
                     if let Some((body, face, _)) = near {
                         return Some(Under::Face(crate::scene::Hit { distance: 0.0, body, face, normal: datum_math::Vec3::ZERO }));
                     }
@@ -6209,6 +6298,14 @@ impl Viewer {
             }
             // Points and lines are picked for a work plane alone.
             Some((Purpose::Sketch | Purpose::Look, Under::Spot(_) | Under::Line(_))) => {}
+            Some((Purpose::Flange, Under::Line(k))) => {
+                let ray = offset.and_then(|(x, y)| {
+                    let d = &self.docs[self.active];
+                    let (anchor, radius) = sphere(&d.model.as_ref()?.scene);
+                    Some(d.camera.ray(x / (f64::from(rect.width()) * 0.5), -y / (f64::from(rect.height()) * 0.5), aspect, anchor, radius))
+                });
+                self.open_bend(k, ray);
+            }
             // An end clicked: alone it is the selection; with Shift or Ctrl it is added or left.
             Some((Purpose::Flange, Under::Face(f))) => {
                 let Some(feature) = body(self, f) else { return };
@@ -6731,6 +6828,26 @@ impl Viewer {
                 self.docs[self.active].part = Some(name.to_string());
                 self.docs[self.active].loft = Some(LoftForm::editing(name.to_string(), &f));
             }
+            Some("bend") => {
+                let (body_name, sketch_name, line_name) = (input(0), input(1), f["line"].as_str().unwrap_or_default());
+                let selection = (|| {
+                    let m = self.docs[self.active].model.as_ref().ok_or("No model")?;
+                    let body = m.feature_values.get(&body_name).and_then(|v| v.body()).ok_or("The selected body is gone")?;
+                    let sketch = m.feature_values.get(&sketch_name).and_then(|v| v.sketch()).ok_or("The selected sketch is gone")?;
+                    let ends = line_ends(sketch, line_name).ok_or("The selected sketch line is gone")?;
+                    let line = PlaneLine { sketch: sketch_name, line: line_name.to_string(), ends };
+                    bend_selection(body_name, body, sketch, line, None)
+                })();
+                self.docs[self.active].picking = None;
+                self.docs[self.active].bend = Some(BendForm {
+                    name: name.to_string(),
+                    selection,
+                    angle: if f["angle"].is_null() { "90".into() } else { definition(&f["angle"]) },
+                    flip: f["flip"] == true,
+                    editing: true,
+                    sent: None,
+                });
+            }
             Some("flange") => {
                 self.docs[self.active].flange = Some(FlangeForm {
                     name: name.to_string(),
@@ -6824,7 +6941,9 @@ impl Viewer {
             .or(self.docs[self.active].rib.as_ref().and_then(RibForm::edited));
         let mirror = self.docs[self.active].mirror.as_ref().filter(|f| f.editing).map(|f| &f.name);
         let extrusion = self.docs[self.active].extrusion.as_ref().filter(|f| f.editing).map(|f| &f.name);
+        let bend = self.docs[self.active].bend.as_ref().filter(|f| f.editing).map(|f| &f.name);
         flange
+            .or(bend)
             .or(revolve)
             .or(trim)
             .or(mirror)
@@ -7249,7 +7368,95 @@ impl Viewer {
     }
 
     /// Opens the form of a flange on the edges picked, and stops picking.
+    fn open_bend(&mut self, k: usize, ray: Option<(datum_math::Vec3, datum_math::Vec3)>) {
+        let selection = (|| {
+            let model = self.docs[self.active].model.as_ref().ok_or("No model")?;
+            let line = model.lines.get(k).ok_or("The selected sketch line is gone")?;
+            let sketch = model.feature_values.get(&line.sketch).and_then(|v| v.sketch()).ok_or("The selected sketch is gone")?;
+            let face = sketch.face.ok_or_else(|| self.i18n.t("bend-needs-face", "A bend needs a sketch on a sheet face").to_string())?;
+            let matching = |name: &str| {
+                let b = model.feature_values.get(name)?.body()?;
+                b.faces().binary_search_by_key(&face, |f| f.id).ok()?;
+                Some(b)
+            };
+            let name = ray
+                .and_then(|(o, d)| model.scene.pick(o, d))
+                .and_then(|hit| model.bodies.get(hit.body))
+                .filter(|n| matching(n).is_some())
+                .or_else(|| model.bodies.iter().find(|n| matching(n).is_some()))
+                .ok_or_else(|| self.i18n.t("bend-face-gone", "The sketch face is absent from the visible bodies").to_string())?;
+            let body = matching(name).ok_or("The selected body is gone")?;
+            bend_selection(name.clone(), body, sketch, line.clone(), ray)
+        })();
+        self.close_extrusion();
+        let name = self.feature_name("bend");
+        let d = &mut self.docs[self.active];
+        d.picking = None;
+        d.under = None;
+        d.flange_edges.clear();
+        let had_flange = d.flange.take().is_some();
+        d.bend = Some(BendForm { name, selection, angle: "90".into(), flip: false, editing: false, sent: None });
+        if had_flange {
+            self.send(Request::Preview(None));
+        }
+    }
+
+    fn close_bend(&mut self) {
+        if self.docs[self.active].bend.take().is_some_and(|f| f.sent.is_some()) {
+            self.send(Request::Preview(None));
+        }
+    }
+
+    fn bend_window(&mut self, ctx: &egui::Context) {
+        let d = &mut self.docs[self.active];
+        let Some(f) = &mut d.bend else { return };
+        let command = f.command();
+        let params = f.params();
+        let preview = d.model.as_ref().and_then(|m| m.preview.as_ref()).filter(|(p, _)| Some(p) == params.as_ref()).map(|(_, r)| r);
+        let ok = preview.is_some_and(Result::is_ok);
+        let (mut add, mut cancel) = (false, false);
+        egui::Window::new(self.i18n.t("bend-title", "Bend"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0))
+            .show(ctx, |ui| {
+                if let Err(why) = &f.selection {
+                    ui.colored_label(ui.visuals().error_fg_color, why);
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("flange-angle", "Angle"));
+                        ui.add(egui::TextEdit::singleline(&mut f.angle).desired_width(70.0));
+                        if flip_tile(ui, self.i18n.t("flange-flip", "Other side"), f.flip).clicked() {
+                            f.flip = !f.flip;
+                        }
+                    });
+                }
+                if let Some(Err(why)) = preview {
+                    ui.colored_label(ui.visuals().error_fg_color, why);
+                }
+                ui.horizontal(|ui| {
+                    add = ui.add_enabled(ok, egui::Button::new(self.i18n.t("ok", "OK"))).clicked();
+                    cancel = ui.button(self.i18n.t("cancel", "Cancel")).clicked();
+                });
+            });
+        let (enter, escape) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        if cancel || escape {
+            self.close_bend();
+        } else if (add || enter) && ok && f.params() == params {
+            self.close_bend();
+            if let Some(params) = params {
+                self.send(Request::Command(command, params));
+            }
+        } else if let Some(params) = f.params()
+            && f.sent.as_ref() != Some(&params)
+        {
+            f.sent = Some(params.clone());
+            self.send(Request::Preview(Some((command, params))));
+        }
+    }
+
     fn open_flange(&mut self) {
+        self.close_bend();
         self.close_revolve();
         self.docs[self.active].picking = None;
         self.docs[self.active].under = None;
@@ -7325,7 +7532,9 @@ impl Viewer {
             .show(ctx, |ui| {
                 uses_note(ui, note.as_ref());
                 ui.horizontal(|ui| {
-                    ui.label(self.i18n.t("flange-height", "Height"));
+                    let half_turn = !f.reaches && f.angle.trim().parse::<f64>() == Ok(180.0);
+                    ui.label(if half_turn { self.i18n.t("flange-return-length", "Return length") } else { self.i18n.t("flange-height", "Height") })
+                        .on_hover_text(self.i18n.t("flange-return-hint", "At 180°, measured along the straight return from the end of the bend"));
                     // The free edge at a plane, that is the height.
                     let r = ui.add_enabled(
                         f.to[2].0.is_empty(),
@@ -9030,7 +9239,21 @@ impl Viewer {
                 && self.available(a)
                 && ui.input_mut(|i| crate::actions::pressed(i, &key))
             {
-                self.run(ui, a.act);
+                let d = &self.docs[self.active];
+                let sheet_pick = a.act == Act::Extrude
+                    && d.sketch.is_none()
+                    && d.model.as_ref().is_some_and(|m| {
+                        m.inspect["features"].as_array().into_iter().flatten().any(|f| {
+                            matches!(f["op"].as_str(), Some("plate" | "sheet" | "rolled" | "loft"))
+                                && f["name"].as_str().is_some_and(|name| m.begun.iter().any(|b| b == name))
+                        })
+                    });
+                if sheet_pick && d.flange_edges.is_empty() {
+                    self.leave();
+                    self.pick(Purpose::Flange);
+                } else {
+                    self.run(ui, a.act);
+                }
             }
         }
     }
@@ -9843,6 +10066,7 @@ impl Viewer {
             self.send(Request::Using(using));
         }
         self.flange_window(ui.ctx());
+        self.bend_window(ui.ctx());
         self.revolve_window(ui.ctx());
         self.trim_window(ui.ctx());
         self.rib_window(ui.ctx());
@@ -9959,6 +10183,7 @@ mod tests {
             contour: Vec::new(),
             toggling: None,
             flange: None,
+            bend: None,
             revolve: None,
             trim: None,
             rib: None,
@@ -13677,6 +13902,60 @@ mod tests {
         form.reaches = false;
         form.editing = true;
         assert_eq!(form.fields()["to_face"], Json::Null);
+    }
+
+    #[test]
+    fn e_picks_the_face_sketch_line_and_previews_a_bend() {
+        let (mut v, inbox) = viewer("bend.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": reference_model("bend.json")})).unwrap();
+        session.execute("remove", &json!({"name": "bend1"})).unwrap();
+        let p = picture(&session, None, None, &mut MeshCache::default());
+        let m = v.docs[0].model.as_mut().unwrap();
+        m.scene = p.scene;
+        m.bodies = p.bodies;
+        m.begun = p.begun;
+        m.lines = p.lines;
+        m.contours = p.contours;
+        m.ends = p.ends;
+        m.feature_values = p.feature_values;
+        m.inspect = p.inspect;
+        v.docs[0].camera.distance = 100.0;
+        let line = v.docs[0].model.as_ref().unwrap().lines.iter().find(|l| l.sketch == "sketch2").unwrap();
+        let at = screen_of(&v, (line.ends[0] + line.ends[1]) * 0.5);
+        let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                let offset = r.hover_pos().or(r.interact_pointer_pos()).map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
+                v.pick_input(ui, rect, &r, offset);
+                v.bend_window(ui.ctx());
+            },
+            v,
+        );
+        h.key_press(egui::Key::E);
+        h.run();
+        assert_eq!(h.state().docs[0].picking, Some(Purpose::Flange));
+        click_with(&mut h, at, egui::Modifiers::NONE);
+        let form = h.state().docs[0].bend.as_ref().unwrap();
+        assert_eq!(form.selection.as_ref().unwrap().strips.len(), 2);
+        let params = form.params().unwrap();
+        assert_eq!(params, json!({"name": "bend1", "op": "bend", "inputs": ["extrude1", "sketch2"], "line": "l1", "angle": "90", "flip": false}));
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("add", p))) if p == params)));
+        h.state_mut().docs[0].model.as_mut().unwrap().preview = Some((params, Ok(json!({}))));
+        h.get_by_label("Other side").click();
+        h.run();
+        let params = h.state().docs[0].bend.as_ref().unwrap().params().unwrap();
+        assert_eq!(params["flip"], true);
+        h.key_press(egui::Key::Enter);
+        h.run();
+        let requests: Vec<_> = inbox.try_iter().collect();
+        assert!(requests.iter().any(|r| matches!(r, Request::Preview(Some(("add", p))) if p == &params)));
+        assert!(!requests.iter().any(|r| matches!(r, Request::Command("add", _))));
+        h.state_mut().docs[0].model.as_mut().unwrap().preview = Some((params.clone(), Ok(json!({}))));
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("add", p) if p == params)));
     }
 
     /// With edges picked, the flange form previews, and Enter on a fresh preview makes it.

@@ -1,4 +1,19 @@
 {
+  "bend.json": {
+    "bend1": "3cca0bdcf44709a9492917d1130eef2b8b8ba3b7f21257c45249dc9bda230ea3",
+    "extrude1": "33f8ad51d8f2394736cf7fb8f076f062a2d4683a10b287105655b27273bdd16f",
+    "plate1": "b296b7758d6e2add58d8b8e2673794186bb44ca8e70aef27d944f3e3faba81ce",
+    "sketch1": "346232fc702b37a97b2f92706d00c4a658bab8553f8d62aa3c053adeafae7345",
+    "sketch2": "cf9db9e57ec3b6af5482d2f8a6ba42ed73506b31a699154e61758383093d1ccd",
+    "sketch3": "1576afec7e501da79adf564920abcb99b55312f6cffba326d5a486ca5a626c47"
+  },
+  "bend_round_plate.json": {
+    "bend1": "02d0250f747d3c794dd91d03fed1ba69cff29de5a7c13c3b525e73d56a9b9f09",
+    "flat": "e3347fc3695ecacd04884e8d7218f226dbd59b74bf7355b21fa8d214b36e444f",
+    "plate1": "3113d4ae62907c2dfe150a56e7ce3f40448f7c48cf130281fbcf1d97a32c689c",
+    "sketch1": "9640cafc2b5813c1f1c11ec8304f8d51044a7726b82acfc866eab437d97a4a78",
+    "sketch2": "50c6cb2ed47a1476d6819e1b33e290467d38e9e83d1ce70b899dbcdf3ec8aec2"
+  },
   "bracket.json": {
     "left": "52437b178af580e749eb16fdd122a05e0b4889d79a66afb6128a8679170db85d",
     "profile": "44c0f49acf51ec8767a02543371bdc4ef0ef209457d597c76fd563801d3c6046",
@@ -90,6 +105,11 @@
   "flange.json": {
     "flange": "2022c6e4883baabd7d2f109c8de5a0fb50e7e32a3c84794a151f5abaed5034f6",
     "outline": "1d78bc1b6571e71f659511bb7f99d3346ee88893e31b58093f5a39d9c9d3db10"
+  },
+  "flange_180.json": {
+    "hem": "b332c1b4afbc095f32055f3833c4e75c4524c13646ae3728c0022bdd01e95a4b",
+    "outline": "150b164e60feb4c05e8dd243a9fb2bfc3be0614798fb4662560b74254cae4d7d",
+    "plate": "91d45b9defc8a875a7fe6ce28f1c58c1e750cd1ecb252ec250f531ba81e34981"
   },
   "loft-01-line.json": {
     "loft": "5240c92f4682d577ece230154cc0f967b10aa42c3a2cb16b8eead4568f4039ea",

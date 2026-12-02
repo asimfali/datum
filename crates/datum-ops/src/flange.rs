@@ -271,11 +271,14 @@ pub fn flanges(feature: TopoId, target: &Body, edges: &[String], dims: FlangeDim
     if edges.is_empty() {
         return Err(BrepError::Sketch("a flange takes the edges of the sheet it stands on: `edges`".into()));
     }
-    if dims.to_face.is_none() && !(dims.angle > 0.0 && dims.angle < 180.0) {
-        return Err(BrepError::Degenerate(format!("a flange turns by more than 0° and less than 180°, got {}", dims.angle)));
+    if dims.to_face.is_none() && !(dims.angle > 0.0 && dims.angle <= 180.0) {
+        return Err(BrepError::Degenerate(format!("a flange turns by more than 0° and at most 180°, got {}", dims.angle)));
     }
     if dims.to_face.is_none() && !(dims.radius > 0.0 && dims.height > 0.0 && dims.radius.is_finite() && dims.height.is_finite()) {
         return Err(BrepError::Degenerate("a flange needs a positive height and bend radius".into()));
+    }
+    if dims.to_face.is_none() && dims.angle == 180.0 && dims.flush {
+        return Err(BrepError::Unsupported("a 180° flange has no flush intersection of the two parallel outer surfaces".into()));
     }
     let ids: Vec<TopoId> = edges
         .iter()
@@ -1892,6 +1895,7 @@ struct Shape {
     along: Vec3,
     wall: f64,
     t: f64,
+    radius: f64,
     inner_normal: Vec3,
 }
 
@@ -1905,7 +1909,8 @@ impl Shape {
         if t.is_nan() || t <= 0.0 {
             return Err(BrepError::Invalid("flange: the inner edge is not inside the sheet's thickness".into()));
         }
-        let turn = libm::sincos(angle.to_radians());
+        let radius = crate::sheet::bend_radius(angle, radius, t);
+        let turn = if angle == 180.0 { (0.0, -1.0) } else { libm::sincos(angle.to_radians()) };
         // Turning `n` toward `up`: about `w` or `-w`.
         let axis = if w.cross(n).dot(up) > 0.0 { w } else { w * -1.0 };
         // One axis for the bend's both sides, through the inner edge's start `radius` up, the end
@@ -1913,18 +1918,23 @@ impl Shape {
         // coaxial exactly (made apart, they part in the last bits, and the bend has no face across
         // it).
         let c_in = target.point(i0) - n * recess + up * radius;
-        Ok(Self { w, axis, turn, c_in, along: turned(n, axis, turn), wall: 0.0, t, inner_normal: turned(up, axis, turn) })
+        Ok(Self { w, axis, turn, c_in, along: turned(n, axis, turn), wall: 0.0, t, radius, inner_normal: turned(up, axis, turn) })
     }
 
     fn of(target: &Body, base: &Base, dims: FlangeDims) -> Result<Self, BrepError> {
-        let (r, a) = (dims.radius, dims.angle.to_radians());
-        let mut shape = Self::at(target, base, r, dims.angle, 0.0)?;
+        let a = dims.angle.to_radians();
+        let mut shape = Self::at(target, base, dims.radius, dims.angle, 0.0)?;
+        let r = shape.radius;
         // At a right angle exactly `r + t` either way: tan 45° and cos 90° in floating point are
         // not quite 1 and 0, and a flange as high as its bend would come out a sliver instead of
         // refused. Square to the sheet: the bend rises `R − c·cos a` to the wall's highest face
         // (`c` the inner radius leaning out, the outer leaning in), the wall `sin a` a unit.
         let big = r + shape.t;
-        let (wall, bend) = if dims.angle == 90.0 {
+        // At 180° the straight return is parallel to the sheet. Its length is measured
+        // from the second tangency because the two outer planes do not intersect.
+        let (wall, bend) = if dims.angle == 180.0 {
+            (dims.height, 0.0)
+        } else if dims.angle == 90.0 {
             (dims.height - big, big)
         } else if dims.along {
             let set_back = big * libm::tan(0.5 * a);
@@ -1967,9 +1977,9 @@ struct Bound {
 /// goes to its own, the wall's height then that alone.
 fn grow(feature: TopoId, target: &Body, base: Base, dims: FlangeDims, bounds: [Option<Bound>; 2], way: Vec3) -> Result<Body, BrepError> {
     let shape = Shape::of(target, &base, dims)?;
-    let Shape { w, axis, c_in, along, wall, t, inner_normal, .. } = shape;
+    let Shape { w, axis, c_in, along, wall, t, radius: r, inner_normal, .. } = shape;
     let Base { key, inner: [i0, i1], outer: [o0, o1], up: base_up, gone, kept, joins, .. } = base;
-    let (r, a) = (dims.radius, dims.angle.to_radians());
+    let a = dims.angle.to_radians();
     let along_edge = || BrepError::Unsupported("flange: a wall's side to a plane along its edge".into());
     let mut bounds = bounds;
     // The width's start: at the wall's first end or last, as the width runs along `w` or against.

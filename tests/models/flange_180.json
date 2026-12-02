@@ -1,0 +1,69 @@
+{
+  "format": "datum/1",
+  "features": [
+    {
+      "name": "outline",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [],
+        "lines": {
+          "ab": {
+            "from": "a",
+            "to": "b"
+          },
+          "bc": {
+            "from": "b",
+            "to": "c"
+          },
+          "cd": {
+            "from": "c",
+            "to": "d"
+          },
+          "da": {
+            "from": "d",
+            "to": "a"
+          }
+        },
+        "points": {
+          "a": [
+            0.0,
+            0.0
+          ],
+          "b": [
+            100.0,
+            0.0
+          ],
+          "c": [
+            100.0,
+            60.0
+          ],
+          "d": [
+            0.0,
+            60.0
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "outline"
+      ],
+      "name": "plate",
+      "op": "plate",
+      "thickness": 2.0
+    },
+    {
+      "name": "hem",
+      "op": "flange",
+      "inputs": [
+        "plate"
+      ],
+      "edges": [
+        "3489ce77abfd1cc29e371b79f028f68d"
+      ],
+      "angle": 180,
+      "height": 15,
+      "radius": 2
+    }
+  ]
+}

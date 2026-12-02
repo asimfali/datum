@@ -142,11 +142,12 @@ fn blank_area_times_thickness_is_body_volume() {
             let e = evaluator.evaluate(&g);
             // Nodes made of sheet metal: the sheet ops, and the cuts and trims on them.
             let mut sheet = vec![false; g.nodes().len()];
+            let mut thicknesses = vec![None; g.nodes().len()];
             for (i, (node, r)) in g.nodes().iter().zip(e.results).enumerate() {
                 let kind = serde_json::to_value(&node.op).unwrap()["op"].as_str().unwrap().to_owned();
                 sheet[i] = match kind.as_str() {
                     "sheet" | "plate" | "flange" => true,
-                    "extrude" | "trim" | "branch_hole" | "saddle" => node.inputs.first().is_some_and(|&n| sheet[n as usize]),
+                    "bend" | "extrude" | "trim" | "branch_hole" | "saddle" => node.inputs.first().is_some_and(|&n| sheet[n as usize]),
                     _ => false,
                 };
                 if !sheet[i] {
@@ -158,13 +159,17 @@ fn blank_area_times_thickness_is_body_volume() {
                     skipped.push(format!("{name}: {err}"));
                     continue;
                 }
-                let t = match thickness(&body) {
+                // Sheet operations keep the stock thickness. A folded return can be closer
+                // to a wall than the opposite face of that wall.
+                let inherited = node.inputs.first().and_then(|&n| thicknesses[n as usize]);
+                let t = match inherited.map_or_else(|| thickness(&body), Ok) {
                     Ok(t) => t,
                     Err(err) => {
                         skipped.push(format!("{name}: {err}"));
                         continue;
                     }
                 };
+                thicknesses[i] = Some(t);
                 let area = blank_area(&body).unwrap_or_else(|err| panic!("{name}: {err}"));
                 let volume = body.volume();
                 assert!(

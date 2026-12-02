@@ -26,7 +26,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
-pub use bend::{BendStrip, BendStrips, bend_strips};
+pub use bend::{BendBlank, BendDims, BendImprint, BendPanel, BendRim, BendStrip, BendStrips, bend_blank, bend_imprint, bend_panels, bend_strips};
 pub use bent::NearBend;
 pub use boolean::{BooleanKind, boolean};
 pub use bounded::ChainCopy;
@@ -201,12 +201,29 @@ pub enum Op {
         #[serde(default = "zero")]
         offset: Num,
     },
+    /// Bend a flat sheet along the named line of a face sketch (D312). Inputs: sheet, sketch.
+    Bend {
+        line: String,
+        #[serde(default = "right_angle")]
+        angle: Num,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left: Option<bool>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radius: Option<Num>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thickness: Option<Num>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        k_factor: Option<Num>,
+    },
     /// Flanges (M8, D205) on edges `edges` of the input sheet metal: an end's long edge, or a
     /// wall's edge on the sheet's side face (along the wall, outward). A bend of inner `radius`
     /// (the part's rule's, put here when the model is built) turning by `angle` degrees (an end:
     /// toward the sheet's front side; a wall: outward; `flip`: the other way), and a wall beyond
     /// it, `height` from the outer surface of the sheet square to it, up to the flange's highest
-    /// point (D229; `height_along`: along the flange from where its outer surface meets the
+    /// point (D229). At 180°, `height` is the straight return length from the second tangency.
+    /// `height_along`: along the flange from where its outer surface meets the
     /// sheet's, D205). The input: the sheet, then the work planes named in `to`.
     Flange {
         edges: Vec<String>,
@@ -727,6 +744,7 @@ impl Op {
             Self::Loft { .. } => "loft",
             Self::Plate { .. } => "plate",
             Self::Flange { .. } => "flange",
+            Self::Bend { .. } => "bend",
             Self::Plane { .. } => "plane",
         }
     }
@@ -757,7 +775,7 @@ impl Op {
             | Self::Plate { .. }
             | Self::Revolve { .. }
             | Self::Rolled { .. } => 1..=1,
-            Self::Loft { .. } => 2..=2,
+            Self::Loft { .. } | Self::Bend { .. } => 2..=2,
             Self::Flange { .. } => 1..=4,
             Self::Boolean { .. } => 2..=usize::MAX,
             Self::Trim { .. } | Self::Saddle { .. } | Self::BranchHole { .. } | Self::Rib { .. } | Self::Component { .. } => 2..=2,
@@ -769,7 +787,13 @@ impl Op {
     fn reads_blank(&self) -> bool {
         matches!(
             self,
-            Self::Flange { .. } | Self::Extrude { .. } | Self::Trim { .. } | Self::Saddle { .. } | Self::BranchHole { .. } | Self::Unfold { .. }
+            Self::Flange { .. }
+                | Self::Bend { .. }
+                | Self::Extrude { .. }
+                | Self::Trim { .. }
+                | Self::Saddle { .. }
+                | Self::BranchHole { .. }
+                | Self::Unfold { .. }
         )
     }
 
@@ -865,6 +889,15 @@ impl Op {
                 side: *side,
                 tolerance: r(tolerance, "tolerance")?,
                 gap: gap.as_ref().map(|g| r(g, "gap")).transpose()?,
+            },
+            Self::Bend { line, angle, left, flip, radius, thickness, k_factor } => Self::Bend {
+                line: line.clone(),
+                angle: r(angle, "angle")?,
+                left: *left,
+                flip: *flip,
+                radius: radius.as_ref().map(|n| r(n, "radius")).transpose()?,
+                thickness: thickness.as_ref().map(|n| r(n, "thickness")).transpose()?,
+                k_factor: k_factor.as_ref().map(|n| r(n, "k_factor")).transpose()?,
             },
             Self::Flange {
                 edges,
@@ -990,6 +1023,7 @@ impl Op {
             | Self::Loft { .. }
             | Self::Plate { .. }
             | Self::Flange { .. }
+            | Self::Bend { .. }
             | Self::Revolve { .. }
             | Self::Rolled { .. }
             | Self::Trim { .. }
@@ -1117,6 +1151,7 @@ impl Op {
             | Self::Rolled { .. }
             | Self::Mirror { .. }
             | Self::Rib { .. }
+            | Self::Bend { .. }
             | Self::Trim { .. }
             | Self::Component { .. } => Vec::new(),
             // The sheet; its work planes are read by name.
@@ -1278,6 +1313,20 @@ impl Op {
                         tolerance: num(tolerance)?,
                         gap: gap.as_ref().map(num).transpose()?,
                     },
+                )?
+            }
+            Self::Bend { line, angle, left, flip, radius, thickness, k_factor } => {
+                let (Some(radius), Some(thickness), Some(k_factor)) = (radius, thickness, k_factor) else {
+                    return Err(BrepError::Invalid(NO_SHEET_RULE.into()));
+                };
+                let target = values[0].body().ok_or_else(|| BrepError::Sketch("bend takes a sheet body as its first input".into()))?;
+                bend::form(
+                    feature,
+                    target,
+                    sketch(1)?,
+                    line,
+                    BendDims { left: *left, angle: num(angle)?, radius: num(radius)?, thickness: num(thickness)?, k_factor: num(k_factor)? },
+                    *flip,
                 )?
             }
             Self::Flange {

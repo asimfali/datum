@@ -1,0 +1,82 @@
+{
+  "format": "datum/1",
+  "features": [
+    {
+      "name": "sketch1",
+      "op": "sketch",
+      "sketch": {
+        "circles": {
+          "c1": {
+            "center": "origin",
+            "diameter": 50.0
+          }
+        },
+        "constraints": [],
+        "lines": {},
+        "points": {}
+      }
+    },
+    {
+      "inputs": [
+        "sketch1"
+      ],
+      "name": "plate1",
+      "op": "plate",
+      "thickness": 2
+    },
+    {
+      "face": "38be82401c2aee62fb8866e88be8ce1e",
+      "inputs": [
+        "plate1"
+      ],
+      "name": "sketch2",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [],
+        "lines": {
+          "l1": {
+            "from": "p1",
+            "to": "p2"
+          }
+        },
+        "points": {
+          "p1": [
+            1.553622757287771,
+            15.625956831330734
+          ],
+          "p2": [
+            5.70135746606335,
+            -13.461538461538462
+          ]
+        }
+      }
+    },
+    {
+      "angle": "30",
+      "inputs": [
+        "plate1",
+        "sketch2"
+      ],
+      "line": "l1",
+      "name": "bend1",
+      "op": "bend",
+      "radius": 2,
+      "thickness": 2,
+      "k_factor": 0.44
+    },
+    {
+      "name": "flat",
+      "op": "unfold",
+      "inputs": [
+        "bend1"
+      ],
+      "face": "38be82401c2aee62fb8866e88be8ce1e",
+      "k_factor": 0.44
+    }
+  ],
+  "parts": {
+    "plate1": {
+      "rule": "Лист 2 мм"
+    }
+  }
+}

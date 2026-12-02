@@ -201,7 +201,11 @@ pub fn face_mesh(body: &Body, f: Ix, delaunay: bool, chord: f64) -> Result<FaceM
         .and_then(|poly| poly.triangulate(delaunay))
         .map_err(|()| BrepError::Degenerate(format!("face {:?} cannot be triangulated", face.id)))?;
     // Between holes and far edges even Delaunay triangles span wide angles: no wider than a chord.
-    if let (Some(c), Some(fr)) = (face.surface.revolution(), &frame) {
+    if let (Some(c), Some(fr)) = (face.surface.revolution(), &frame)
+        && (c.slope != 0.0 || chord < 2.0 * c.radius)
+    {
+        // A cylinder smaller than the chord tolerance cannot gain visible accuracy from
+        // refinement. For a flattened hem the grid would be dense along its entire edge.
         let side = if c.convex { 1.0 } else { -1.0 };
         let stretch = libm::sqrt(1.0 + c.slope * c.slope);
         let known = flat.len();
