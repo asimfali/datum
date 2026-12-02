@@ -61,6 +61,10 @@ pub struct Lesson {
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub about: String,
+    /// Optional starter model file (relative to the lesson file, e.g. `.models/flange.json`)
+    /// opened as an unsaved copy when the lesson starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub steps: Vec<Step>,
 }
 
@@ -160,7 +164,7 @@ impl Done {
 impl Lesson {
     /// Creates a new lesson in the current `datum-lesson/1` format.
     pub fn new(title: impl Into<String>, about: impl Into<String>, steps: Vec<Step>) -> Self {
-        Self { format: FORMAT.to_string(), title: title.into(), about: about.into(), steps }
+        Self { format: FORMAT.to_string(), title: title.into(), about: about.into(), model: None, steps }
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -183,6 +187,12 @@ impl Lesson {
         }
         if self.steps.is_empty() {
             return Err("no steps".into());
+        }
+        if let Some(model) = &self.model {
+            let p = Path::new(model);
+            if model.trim().is_empty() || p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                return Err(format!("invalid starter model path {model:?}"));
+            }
         }
         for (k, step) in self.steps.iter().enumerate() {
             let n = k + 1;

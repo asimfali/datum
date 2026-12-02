@@ -139,6 +139,13 @@ pub(crate) enum Request {
         path: PathBuf,
         project: Option<PathBuf>,
     },
+    /// Opens a starter model file as an unsaved copy (does not associate the document with `path`).
+    OpenCopy {
+        path: PathBuf,
+        project: Option<PathBuf>,
+    },
+    /// Saves a copy of the current model to `path` without changing the open document's path.
+    SaveCopy(PathBuf),
     /// No model any more: the session starts empty, the window shows none.
     Close,
     SetParameter(String, Json),
@@ -207,11 +214,12 @@ struct LessonRecord {
     recorder: crate::lessons::Recorder,
 }
 
-/// Active single-step test run from the lesson editor, rolled back when finished.
+/// Active single-step test run (`back = Some`) or seek-to-step replay (`back = None`) from the lesson editor.
 struct StepTest {
     step: crate::lessons::Step,
     hand: crate::lessons::Hand,
-    back: Mark,
+    back: Option<Mark>,
+    seek_to: Option<usize>,
 }
 
 /// The hand at work; `back`: to take it all back at the end, as it was then.
@@ -652,6 +660,23 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                     match journaled(&mut session, "open", &json!({"path": path.display().to_string(), "project": project})) {
                         Ok(_) => wrote = Some(path),
                         Err(e) => error = Some(e),
+                    }
+                }
+                Request::OpenCopy { path, project } => {
+                    latest.clear();
+                    previewing = None;
+                    (opened, closed) = (true, false);
+                    if let Err(e) = journaled(&mut session, "open", &json!({"path": path.display().to_string(), "project": project})) {
+                        error = Some(e);
+                    }
+                }
+                Request::SaveCopy(path) => {
+                    if let Some(parent) = path.parent()
+                        && let Err(e) = std::fs::create_dir_all(parent)
+                    {
+                        error = Some(format!("{}: {e}", parent.display()));
+                    } else if let Err(e) = journaled(&mut session, "save", &json!({"path": path.display().to_string()})) {
+                        error = Some(e);
                     }
                 }
                 Request::SetParameter(name, value) => {
@@ -2863,20 +2888,35 @@ impl Viewer {
         }
     }
 
-    /// Lesson `lesson` from its beginning: no model, no rule chosen.
+    /// Prepares the window for the start of a lesson: closes the current model, clears rule/material,
+    /// and opens the optional starter model as an unsaved copy.
+    fn prepare_lesson_start(&mut self, model_path: Option<PathBuf>) -> bool {
+        if !self.close() {
+            return false;
+        }
+        self.docs[self.active].next_rule = None;
+        self.docs[self.active].material = None;
+        if let Some(path) = model_path {
+            self.send(Request::OpenCopy { path, project: self.project.clone() });
+        }
+        true
+    }
+
+    /// Lesson `lesson` from its beginning: no model (or its starter model), no rule chosen.
     fn start_lesson(&mut self, lesson: usize) {
-        if self.close() {
-            self.docs[self.active].next_rule = None;
-            self.docs[self.active].material = None;
+        let model_path = self.lessons.get(lesson).and_then(|item| {
+            let rel = item.lesson.as_ref().ok()?.model.as_deref()?;
+            Some(item.path.parent()?.join(rel))
+        });
+        if self.prepare_lesson_start(model_path) {
             self.playing = Some(Playing { lesson, draft: None, step: 0, showing: None, lost: None });
         }
     }
 
     /// Starts playing an in-memory draft lesson from the editor from its beginning.
-    fn start_draft_lesson(&mut self, lesson: crate::lessons::Lesson) {
-        if self.close() {
-            self.docs[self.active].next_rule = None;
-            self.docs[self.active].material = None;
+    fn start_draft_lesson(&mut self, lesson: crate::lessons::Lesson, base_dir: Option<PathBuf>) {
+        let model_path = lesson.model.as_deref().and_then(|rel| base_dir.as_deref().map(|d| d.join(rel)));
+        if self.prepare_lesson_start(model_path) {
             self.playing = Some(Playing { lesson: 0, draft: Some(lesson), step: 0, showing: None, lost: None });
         }
     }
@@ -3205,8 +3245,10 @@ impl Viewer {
         use crate::lesson_editor::EditorAction;
         let rec_moves = self.lesson_record.as_ref().map(|r| r.recorder.moves.len());
         let testing = self.lesson_test.is_some();
+        let has_model = self.docs[self.active].model.is_some();
         let save_dir = self.lessons_dir.as_deref().map(|d| crate::lessons::save_dir_for(d, self.i18n.code()));
-        let actions = self.lesson_editor.show(ctx, &self.i18n, &self.lessons, rec_moves, self.lesson_pick_place, testing, save_dir.as_deref());
+        let actions =
+            self.lesson_editor.show(ctx, &self.i18n, &self.lessons, rec_moves, self.lesson_pick_place, testing, has_model, save_dir.as_deref());
         for action in actions {
             match action {
                 EditorAction::Save { group, name, lesson } => {
@@ -3234,6 +3276,23 @@ impl Viewer {
                     }
                     Err(e) => self.lesson_editor.set_status(true, format!("{}: {e}", path.display())),
                 },
+                EditorAction::CaptureStartModel { group, name } => {
+                    let Some(dir) = save_dir.as_deref() else {
+                        self.lesson_editor.set_status(true, self.i18n.t("lesson-editor-no-folder", "Lessons folder is unavailable"));
+                        continue;
+                    };
+                    match crate::lessons::path_for(dir, group.as_deref(), &name) {
+                        Ok(lesson_path) => {
+                            let base_dir = lesson_path.parent().unwrap_or(dir).to_path_buf();
+                            let file = lesson_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "start.json".into());
+                            let rel = format!(".models/{file}");
+                            self.send(Request::SaveCopy(base_dir.join(&rel)));
+                            let msg = self.i18n.f("lesson-editor-start-captured", "Start model saved: { $file }", &[("file", &file)]);
+                            self.lesson_editor.set_start_model(rel, base_dir, msg);
+                        }
+                        Err(e) => self.lesson_editor.set_status(true, e),
+                    }
+                }
                 EditorAction::StartRecord => {
                     let mark = self.take_mark();
                     let before_win = self.lesson_window();
@@ -3259,14 +3318,33 @@ impl Viewer {
                 EditorAction::CancelPickPlace => {
                     self.lesson_pick_place = false;
                 }
+                EditorAction::RunToStep { lesson, base_dir, target } => {
+                    let model_path = lesson.model.as_deref().and_then(|rel| base_dir.as_deref().map(|d| d.join(rel)));
+                    if self.prepare_lesson_start(model_path) {
+                        let moves: Vec<crate::lessons::Move> = lesson.steps.iter().take(target).flat_map(|s| s.show.iter().cloned()).collect();
+                        if moves.is_empty() {
+                            let n = (target + 1).to_string();
+                            let msg = self.i18n.f("lesson-editor-seek-ready", "Ready for step { $n }", &[("n", &n)]);
+                            self.lesson_editor.set_status(false, msg);
+                        } else {
+                            let cursor = ctx.pointer_latest_pos().unwrap_or_else(|| ctx.content_rect().center());
+                            self.lesson_test = Some(StepTest {
+                                step: crate::lessons::Step::default(),
+                                hand: crate::lessons::Hand::new(moves, cursor),
+                                back: None,
+                                seek_to: Some(target + 1),
+                            });
+                        }
+                    }
+                }
                 EditorAction::TestStep(step) => {
                     let mark = self.take_mark();
                     let cursor = ctx.pointer_latest_pos().unwrap_or_else(|| ctx.content_rect().center());
                     let moves = step.show.clone();
-                    self.lesson_test = Some(StepTest { step, hand: crate::lessons::Hand::new(moves, cursor), back: mark });
+                    self.lesson_test = Some(StepTest { step, hand: crate::lessons::Hand::new(moves, cursor), back: Some(mark), seek_to: None });
                 }
-                EditorAction::RunFromStart(lesson) => {
-                    self.start_draft_lesson(lesson);
+                EditorAction::RunFromStart { lesson, base_dir } => {
+                    self.start_draft_lesson(lesson, base_dir);
                 }
             }
         }
@@ -3305,7 +3383,11 @@ impl Viewer {
             }
             Tick::Finished => {
                 if !stop {
-                    if test.step.done.is_empty() {
+                    if let Some(n) = test.seek_to {
+                        let n = n.to_string();
+                        let msg = self.i18n.f("lesson-editor-seek-ready", "Ready for step { $n }", &[("n", &n)]);
+                        self.lesson_editor.set_status(false, msg);
+                    } else if test.step.done.is_empty() {
                         self.lesson_editor.set_status(false, self.i18n.t("lesson-editor-test-read-only", "Step played (read-only)"));
                     } else if self.step_done(&test.step) {
                         self.lesson_editor.set_status(false, self.i18n.t("lesson-editor-test-passed", "Step passed: done matched"));
@@ -3313,12 +3395,20 @@ impl Viewer {
                         self.lesson_editor.set_status(true, self.i18n.t("lesson-editor-test-failed", "Step did not match done"));
                     }
                 }
-                self.restore_mark(ctx, test.back);
+                if let Some(back) = test.back {
+                    self.restore_mark(ctx, back);
+                } else {
+                    egui::Popup::close_all(ctx);
+                }
             }
             Tick::Lost(what) => {
                 let msg = self.i18n.f("lesson-editor-test-lost", "Place not found: { $what }", &[("what", &what)]);
                 self.lesson_editor.set_status(true, msg);
-                self.restore_mark(ctx, test.back);
+                if let Some(back) = test.back {
+                    self.restore_mark(ctx, back);
+                } else {
+                    egui::Popup::close_all(ctx);
+                }
             }
         }
     }

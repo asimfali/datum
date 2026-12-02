@@ -12,13 +12,15 @@ use crate::lessons::{self, Done, Lesson, Move, RecordedStep, Step};
 pub enum EditorAction {
     Save { group: Option<String>, name: String, lesson: Lesson },
     Delete(PathBuf),
+    CaptureStartModel { group: Option<String>, name: String },
     StartRecord,
     StopRecord,
     RollbackRecord,
     StartPickPlace,
     CancelPickPlace,
+    RunToStep { lesson: Lesson, base_dir: Option<PathBuf>, target: usize },
     TestStep(Step),
-    RunFromStart(Lesson),
+    RunFromStart { lesson: Lesson, base_dir: Option<PathBuf> },
 }
 
 /// State of the floating lesson editor window.
@@ -28,6 +30,10 @@ pub struct LessonEditor {
     pub about: String,
     pub group: String,
     pub file_name: String,
+    /// Optional relative path to a starter model file (e.g. `.models/flange.json`).
+    pub model: Option<String>,
+    /// Directory relative to which `model` is resolved (lesson's folder on disk).
+    pub model_base: Option<PathBuf>,
     pub loaded_path: Option<PathBuf>,
     pub steps: Vec<Step>,
     pub selected: usize,
@@ -53,6 +59,8 @@ impl Default for LessonEditor {
             about: String::new(),
             group: String::new(),
             file_name: String::new(),
+            model: None,
+            model_base: None,
             loaded_path: None,
             steps: vec![Step::default()],
             selected: 0,
@@ -79,6 +87,8 @@ impl LessonEditor {
         self.about.clear();
         self.group.clear();
         self.file_name.clear();
+        self.model = None;
+        self.model_base = None;
         self.loaded_path = None;
         self.steps = vec![Step::default()];
         self.selected = 0;
@@ -95,6 +105,8 @@ impl LessonEditor {
         self.about = lesson.about.clone();
         self.group = item.group.clone().unwrap_or_default();
         self.file_name = item.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        self.model = lesson.model.clone();
+        self.model_base = item.path.parent().map(Path::to_path_buf);
         self.loaded_path = Some(item.path.clone());
         self.steps = if lesson.steps.is_empty() { vec![Step::default()] } else { lesson.steps.clone() };
         self.selected = 0;
@@ -136,14 +148,24 @@ impl LessonEditor {
 
     /// Marks the lesson as saved at `path`.
     pub fn mark_saved(&mut self, path: PathBuf, message: String) {
+        self.model_base = path.parent().map(Path::to_path_buf);
         self.loaded_path = Some(path);
         self.confirm_overwrite = None;
         self.set_status(false, message);
     }
 
+    /// Sets the captured starter model relative path and its base directory.
+    pub fn set_start_model(&mut self, rel: String, base_dir: PathBuf, message: String) {
+        self.model = Some(rel);
+        self.model_base = Some(base_dir);
+        self.set_status(false, message);
+    }
+
     /// Builds a [`Lesson`] from the current editor fields.
     pub fn build_lesson(&self) -> Lesson {
-        Lesson::new(self.title.trim(), self.about.trim(), self.steps.clone())
+        let mut lesson = Lesson::new(self.title.trim(), self.about.trim(), self.steps.clone());
+        lesson.model = self.model.clone();
+        lesson
     }
 
     /// Returns the first validation error (from JSON buffers or [`Lesson::check`]), if any.
@@ -161,6 +183,49 @@ impl LessonEditor {
             return Some(format!("step {}: `what` is empty", k + 1));
         }
         self.build_lesson().check().err()
+    }
+
+    fn validation_error_text(&self, i18n: &I18n) -> Option<String> {
+        if let Some(e) = &self.show_error {
+            return Some(format!("show: {e}"));
+        }
+        if let Some(e) = &self.done_error {
+            return Some(format!("done: {e}"));
+        }
+        if self.title.trim().is_empty() {
+            return Some(i18n.t("lesson-editor-err-title", "Enter lesson title").to_string());
+        }
+        if let Some(k) = self.steps.iter().position(|s| s.what.trim().is_empty()) {
+            let n = (k + 1).to_string();
+            return Some(i18n.f("lesson-editor-err-what", "Step { $n }: fill \"What to do\"", &[("n", &n)]));
+        }
+        self.build_lesson().check().err()
+    }
+
+    /// Whether the lesson has no starter model and starts using model/sketch actions before any
+    /// step creates or opens a model.
+    fn needs_start_model_hint(&self) -> bool {
+        if self.model.is_some() {
+            return false;
+        }
+        for step in &self.steps {
+            let opens_model = step.done.window.as_ref().and_then(|w| w.get("model")).is_some_and(|v| v == &serde_json::Value::Bool(true))
+                || step.show.iter().any(|m| matches!(m, Move::Key(k) | Move::Click(k) if matches!(k.as_str(), "file.new" | "file.open")));
+            if opens_model {
+                return false;
+            }
+            let uses_model = step.show.iter().any(|m| match m {
+                Move::Sketch(_) | Move::SketchMm(_) | Move::Curve(_) => true,
+                Move::Key(k) | Move::Click(k) | Move::Point(k) => {
+                    k.starts_with("sketch.") || k.starts_with("part.") || k.starts_with("sheet.") || k.starts_with("model.")
+                }
+                _ => false,
+            });
+            if uses_model {
+                return true;
+            }
+        }
+        false
     }
 
     fn sync_step_buffers(&mut self) {
@@ -191,6 +256,7 @@ impl LessonEditor {
         recording_moves: Option<usize>,
         picking_place: bool,
         testing: bool,
+        has_model: bool,
         folder: Option<&Path>,
     ) -> Vec<EditorAction> {
         if !self.open {
@@ -236,7 +302,7 @@ impl LessonEditor {
                         self.confirm_overwrite = None;
                     }
                     if ui.add_enabled(!busy && valid, egui::Button::new(i18n.t("lesson-editor-run", "Run lesson"))).clicked() {
-                        actions.push(EditorAction::RunFromStart(self.build_lesson()));
+                        actions.push(EditorAction::RunFromStart { lesson: self.build_lesson(), base_dir: self.model_base.clone() });
                     }
                 });
 
@@ -317,7 +383,50 @@ impl LessonEditor {
                         )
                         .has_focus();
                     ui.end_row();
+
+                    ui.label(i18n.t("lesson-editor-start-model", "Start model"));
+                    ui.horizontal(|ui| {
+                        if let Some(rel) = self.model.clone() {
+                            let label = Path::new(&rel).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(rel);
+                            ui.label(label);
+                            if ui.add_enabled(!busy, egui::Button::new("x").small()).clicked() {
+                                self.model = None;
+                            }
+                        } else {
+                            ui.weak(i18n.t("lesson-editor-start-empty", "Empty window"));
+                        }
+                        let can_capture = !busy && has_model && !self.file_name.trim().is_empty();
+                        if ui
+                            .add_enabled(can_capture, egui::Button::new(i18n.t("lesson-editor-capture-model", "Use current")).small())
+                            .on_hover_text(i18n.t("lesson-editor-capture-model-hint", "Save the open model as this lesson's starting part"))
+                            .clicked()
+                        {
+                            actions.push(EditorAction::CaptureStartModel { group: non_empty(&self.group), name: self.file_name.trim().to_string() });
+                        }
+                    });
+                    ui.end_row();
                 });
+
+                if self.needs_start_model_hint() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            i18n.t("lesson-editor-no-start-hint", "Lesson starts without a model: set a start model or add a New Model step."),
+                        );
+                        if ui.add_enabled(!busy, egui::Button::new(i18n.t("lesson-editor-add-new-model-step", "+ New model step")).small()).clicked()
+                        {
+                            let new_step = Step {
+                                what: i18n.t("lesson-editor-new-model-what", "Create a new model.").to_string(),
+                                at: vec!["file.new".into(), "menu.file".into()],
+                                show: vec![Move::Key("file.new".into())],
+                                done: Done { window: Some(serde_json::json!({"model": true})), model: None },
+                                ..Default::default()
+                            };
+                            self.steps.insert(0, new_step);
+                            self.select_step(self.selected + 1);
+                        }
+                    });
+                }
 
                 ui.separator();
 
@@ -369,6 +478,7 @@ impl LessonEditor {
                 let mut remove_at: Option<usize> = None;
                 let mut remove_move: Option<usize> = None;
                 let mut clear_moves = false;
+                let mut run_to_step = false;
 
                 egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
                     let step = &mut self.steps[self.selected];
@@ -407,6 +517,13 @@ impl LessonEditor {
                                 actions.push(EditorAction::RollbackRecord);
                             }
                         } else {
+                            if ui
+                                .add_enabled(!busy, egui::Button::new(i18n.t("lesson-editor-seek-step", "Go to step")))
+                                .on_hover_text(i18n.t("lesson-editor-seek-step-hint", "Replay previous steps so the window is ready for this step"))
+                                .clicked()
+                            {
+                                run_to_step = true;
+                            }
                             if ui.add_enabled(!busy, egui::Button::new(i18n.t("lesson-editor-record", "Record step"))).clicked() {
                                 actions.push(EditorAction::StartRecord);
                             }
@@ -554,11 +671,14 @@ impl LessonEditor {
                     self.steps[self.selected].show.remove(idx);
                     self.sync_step_buffers();
                 }
+                if run_to_step {
+                    actions.push(EditorAction::RunToStep { lesson: self.build_lesson(), base_dir: self.model_base.clone(), target: self.selected });
+                }
 
                 ui.separator();
 
                 // Live validation & status footer.
-                if let Some(err) = self.validation_error() {
+                if let Some(err) = self.validation_error_text(i18n) {
                     ui.colored_label(ui.visuals().error_fg_color, err);
                 } else {
                     ui.weak(i18n.t("lesson-editor-valid", "Lesson is valid"));
