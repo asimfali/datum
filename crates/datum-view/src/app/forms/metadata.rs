@@ -13,6 +13,7 @@ use crate::i18n::I18n;
 
 const STAMP_SIDE: &str = "stamp.section_side";
 const STAMP_CUT: &str = "stamp.cut";
+const STAMP_ROUND: &str = "stamp.round_section";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
@@ -66,7 +67,7 @@ impl MetadataForm {
         let Some(p) = self.presets.iter().find(|p| p.id == id) else { return false };
         for (k, v) in &p.set {
             self.values.insert(k.clone(), serde_json::to_string(v).unwrap_or_default());
-            if self.scope != Scope::SketchFeature || !matches!(k.as_str(), STAMP_SIDE | STAMP_CUT) {
+            if self.scope != Scope::SketchFeature || !matches!(k.as_str(), STAMP_SIDE | STAMP_CUT | STAMP_ROUND) {
                 self.initial.remove(k);
             }
             self.mixed.remove(k);
@@ -278,7 +279,10 @@ impl Viewer {
                         form,
                         STAMP_SIDE,
                         self.i18n.t("metadata-stamp-side", "Stamp side"),
-                        [("outer", self.i18n.t("metadata-stamp-outer", "Outside")), ("inner", self.i18n.t("metadata-stamp-inner", "Inside"))],
+                        [
+                            (json!("outer"), self.i18n.t("metadata-stamp-outer", "Outside")),
+                            (json!("inner"), self.i18n.t("metadata-stamp-inner", "Inside")),
+                        ],
                     );
                     stamp_choice(
                         ui,
@@ -287,15 +291,26 @@ impl Viewer {
                         STAMP_CUT,
                         self.i18n.t("metadata-stamp-cut", "Stamp cut"),
                         [
-                            ("tool", self.i18n.t("metadata-stamp-tool", "Cut by tool")),
-                            ("flat", self.i18n.t("metadata-stamp-flat", "Cuts on flat pattern")),
+                            (json!("tool"), self.i18n.t("metadata-stamp-tool", "Cut by tool")),
+                            (json!("flat"), self.i18n.t("metadata-stamp-flat", "Cuts on flat pattern")),
+                        ],
+                    );
+                    stamp_choice(
+                        ui,
+                        &self.i18n,
+                        form,
+                        STAMP_ROUND,
+                        self.i18n.t("metadata-stamp-round", "Section bends"),
+                        [
+                            (json!(true), self.i18n.t("metadata-stamp-rounded", "From sheet rule")),
+                            (json!(false), self.i18n.t("metadata-stamp-sharp", "As drawn")),
                         ],
                     );
                 }
                 egui::Grid::new("datum_metadata_props").num_columns(3).striped(true).show(ui, |ui| {
                     let keys: Vec<String> = form.values.keys().cloned().collect();
                     for k in keys {
-                        if form.scope == Scope::SketchFeature && matches!(k.as_str(), STAMP_SIDE | STAMP_CUT) {
+                        if form.scope == Scope::SketchFeature && matches!(k.as_str(), STAMP_SIDE | STAMP_CUT | STAMP_ROUND) {
                             continue;
                         }
                         let mut out = form.remove.contains(&k);
@@ -361,7 +376,7 @@ impl Viewer {
         }
         if !form.new_key.is_empty() {
             if form.values.contains_key(&form.new_key)
-                || (form.scope == Scope::SketchFeature && matches!(form.new_key.as_str(), STAMP_SIDE | STAMP_CUT))
+                || (form.scope == Scope::SketchFeature && matches!(form.new_key.as_str(), STAMP_SIDE | STAMP_CUT | STAMP_ROUND))
             {
                 return Err(format!("`{}` is listed already: change its value here", form.new_key));
             }
@@ -384,10 +399,10 @@ impl Viewer {
     }
 }
 
-fn stamp_choice(ui: &mut egui::Ui, i18n: &I18n, form: &mut MetadataForm, key: &str, label: &str, options: [(&str, &str); 2]) {
+fn stamp_choice(ui: &mut egui::Ui, i18n: &I18n, form: &mut MetadataForm, key: &str, label: &str, options: [(Json, &str); 2]) {
     let unset = i18n.t("metadata-stamp-unset", "Unspecified");
     let current = form.values.get(key).filter(|_| !form.remove.contains(key));
-    let labels = options.map(|(value, label)| (json!(value).to_string(), label));
+    let labels = options.map(|(value, label)| (value.to_string(), label));
     let selected = current.map_or(unset, |text| labels.iter().find(|(value, _)| value == text).map_or(text.as_str(), |(_, label)| *label));
     let mut choice = None;
     ui.horizontal(|ui| {

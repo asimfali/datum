@@ -171,6 +171,11 @@ fn circle_circle(a: Vec2, ra: f64, b: Vec2, rb: f64) -> Vec<Vec2> {
 /// The profile of the cut along chain `name`, `kerf` wide (D235, D237): counterclockwise, along the
 /// chain on its right, across its end, back on its left, across its start. An end on one of `edges`
 /// goes on past it, as the laser's beam does: a cut's end square on a corner would only touch it.
+/// The kerf of a chain wholly inside one flat wall, with square ends.
+pub(crate) fn interior_slot(feature: TopoId, name: &str, pieces: Vec<ChainPiece>, kerf: f64) -> Result<ProfileLoop, BrepError> {
+    slot(feature, name, pieces, kerf, &[])
+}
+
 fn slot(feature: TopoId, name: &str, pieces: Vec<ChainPiece>, kerf: f64, edges: &[[Vec2; 2]]) -> Result<ProfileLoop, BrepError> {
     let half = 0.5 * kerf;
     let n = pieces.len();
@@ -1310,6 +1315,7 @@ impl Blank {
         let curve = target.edge_curve(edge).map(|c| if edge.half == h { c } else { c.reversed() });
         Ok(match (curve, &self.strips[i].lay) {
             (None, _) | (Some(Curve::Arc(_)), Lay::Bend { .. }) => None,
+            (Some(Curve::Cubic(_)), _) => return Err(BrepError::Unsupported("cubic edges in a sheet bend".into())),
             (Some(Curve::Arc(arc)), Lay::Plane { n, .. }) => Some(ProfileArc { center: flat(arc.center), ccw: arc.axis.dot(*n) > 0.0 }),
             (Some(Curve::Rolled { piece, .. }), Lay::Bend { dev, map, .. }) => piece.arc.map(|pa| {
                 // The piece's development and the strip's turn about one axis, maybe the other
@@ -1591,6 +1597,7 @@ impl Blank {
                         let piece = match curve {
                             None => None,
                             Some(Curve::Arc(a)) => Some(Curve::Arc(a)),
+                            Some(Curve::Cubic(_)) => return Err(BrepError::Unsupported("splitting cubic edges in a sheet bend".into())),
                             Some(Curve::Rolled { piece, radius }) => {
                                 // The same on both sides of the sheet: the curve's own ends where
                                 // they stay, a new end from where it is on the blank.
@@ -1831,7 +1838,7 @@ impl Blank {
                                     (w.to.x - w.from.x) * (piece.to.x - piece.from.x) + (w.to.y - w.from.y) * (piece.to.y - piece.from.y) > 0.0;
                                 Some(Surface::Wall(if same { piece } else { piece.reversed() }))
                             }
-                            Curve::Arc(_) => None,
+                            Curve::Arc(_) | Curve::Cubic(_) => None,
                         })
                         .unwrap_or(spec.surface),
                     other => other,

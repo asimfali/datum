@@ -115,7 +115,7 @@ pub struct LineCut {
     pub arc: Option<(Vec3, bool)>,
 }
 
-/// One open stamp cut on the blank, in wall coordinates.
+/// One stamp cut on the blank, in wall coordinates.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StampCut {
     /// The placement face followed by its opposite face across the sheet.
@@ -223,7 +223,7 @@ pub(crate) const ON_KERF: f64 = 1e-7;
 pub(crate) const KERF_PAST: f64 = 4.0;
 
 impl Flat {
-    /// Add each open cut to its developed wall.
+    /// Add each cut to its developed wall.
     pub(crate) fn with_stamp_cuts(mut self, cuts: &[StampCut]) -> Result<Self, BrepError> {
         for cut in cuts {
             let &(_, wall) = self
@@ -579,7 +579,7 @@ fn regions(body: &Body) -> Vec<Region> {
             Surface::Plane(p) => (0, v(p.origin), v(p.normal), 0, 0, 0),
             Surface::Cylinder(c) => (1, v(c.origin), v(c.axis), c.radius.to_bits(), 0, u64::from(c.convex)),
             Surface::Cone(c) => (2, v(c.origin), v(c.axis), c.radius.to_bits(), c.slope.to_bits(), u64::from(c.convex)),
-            Surface::Wall(_) | Surface::Torus(_) => (3, [0; 3], [0; 3], 0, 0, 0),
+            Surface::Wall(_) | Surface::Bicubic(_) | Surface::CubicWall(_) | Surface::Torus(_) => (3, [0; 3], [0; 3], 0, 0, 0),
         };
         [kind, a, b, c, d, e, f, g, h, i]
     };
@@ -822,7 +822,7 @@ fn lay_from(body: &Body, nodes: &[Node], i: usize, from: Lay, h: Ix, k: f64) -> 
         }
         Surface::Cone(_) => Err(unsupported("a cone joined to other faces of a sheet")),
         Surface::Torus(_) => Err(unsupported("a torus or sphere in a sheet")),
-        Surface::Wall(_) => Err(unsupported("the wall of a cut is not a face of the sheet")),
+        Surface::Bicubic(_) | Surface::CubicWall(_) | Surface::Wall(_) => Err(unsupported("the wall of a cut is not a face of the sheet")),
     }
 }
 
@@ -959,7 +959,9 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
             }
             Surface::Cone(_) => return Err(unsupported("a cone in a chain of the sheet")),
             Surface::Torus(_) => return Err(unsupported("a torus or sphere in a chain of the sheet")),
-            Surface::Wall(_) => return Err(unsupported("the wall of a cut is not a face of the sheet")),
+            Surface::Bicubic(_) | Surface::CubicWall(_) | Surface::Wall(_) => {
+                return Err(unsupported("the wall of a cut is not a face of the sheet"));
+            }
         }
     };
     let lays: Vec<Lay> = lay_tree(body, &nodes, root_lay, k)?.into_iter().map(|l| l.0).collect();
@@ -1012,6 +1014,7 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
                 }
             }
             (Some(Curve::Rolled { .. }), Lay::Plane { .. }) => return Err(unsupported("a rolled edge on a plane face")),
+            (Some(Curve::Cubic(_)), _) => return Err(unsupported("unfolding a cubic edge")),
         })
     };
     // The outline: the faces' outer edges not shared along the chain, joined at their vertices; a

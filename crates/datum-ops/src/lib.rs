@@ -564,7 +564,8 @@ fn sketch_value(
             (Some(p), None, 1)
         }
         Some(v) if face.is_some() || flat.is_some() => {
-            (plane, Some(v.body().ok_or_else(|| BrepError::Sketch("a sketch on a face or the blank takes the body as its first input".into()))?), 1)
+            let host = if flat.is_some() { v.blank() } else { v.body() };
+            (plane, Some(host.ok_or_else(|| BrepError::Sketch("a sketch on a face or the blank takes the body as its first input".into()))?), 1)
         }
         _ => (plane, None, 0),
     };
@@ -575,7 +576,7 @@ fn sketch_value(
                 return Err(BrepError::Sketch("a sketch on the blank takes no plane or face".into()));
             }
             let k = k_factor.ok_or_else(|| BrepError::Sketch("a sketch on the blank needs the sheet's k_factor".into()))?;
-            Some(unfold_side(body, side == FlatSide::Back, num(k)?)?)
+            Some(values[0].with_stamp_cuts(unfold_side(body, side == FlatSide::Back, num(k)?)?)?)
         }
         _ => None,
     };
@@ -591,13 +592,21 @@ fn sketch_value(
             )));
         }
     }
-    let source = |from: Option<&str>| match values.get(input(from)?) {
-        Some(Value::Body(b)) => Ok(Source::Body(b)),
-        Some(Value::Formed(f)) => Ok(Source::Body(&f.body)),
-        Some(Value::Sketch(s)) => Ok(Source::Sketch(s)),
-        Some(Value::Plane(_)) => Err(BrepError::Sketch("a projection names the input it takes geometry from (`from`), not the work plane".into())),
-        Some(_) => Err(BrepError::Sketch("a projection takes geometry from a body or a sketch".into())),
-        None => Err(BrepError::Sketch("a projection takes geometry from an input of the sketch".into())),
+    let source = |from: Option<&str>| {
+        let index = input(from)?;
+        match values.get(index) {
+            Some(v) if index == 0 && flat.is_some() => {
+                v.blank().map(Source::Body).ok_or_else(|| BrepError::Sketch("a projection on the blank takes a sheet".into()))
+            }
+            Some(Value::Body(b)) => Ok(Source::Body(b)),
+            Some(Value::Formed(f)) => Ok(Source::Body(&f.body)),
+            Some(Value::Sketch(s)) => Ok(Source::Sketch(s)),
+            Some(Value::Plane(_)) => {
+                Err(BrepError::Sketch("a projection names the input it takes geometry from (`from`), not the work plane".into()))
+            }
+            Some(_) => Err(BrepError::Sketch("a projection takes geometry from a body or a sketch".into())),
+            None => Err(BrepError::Sketch("a projection takes geometry from an input of the sketch".into())),
+        }
     };
     place(sketch, on, host, face, k_factor.map(num).transpose()?, project, &source, blank.as_ref())
 }
@@ -785,7 +794,6 @@ impl Op {
                 | Self::Saddle { .. }
                 | Self::BranchHole { .. }
                 | Self::Unfold { .. }
-                | Self::Sketch { flat: Some(_), .. }
         )
     }
 
@@ -1062,7 +1070,19 @@ impl Op {
                     let flat = values[0].with_stamp_cuts(unfold(body, face, num(k_factor)?)?)?;
                     return Ok(Value::Flat(Box::new(flat)));
                 }
-                Self::Plane { .. } | Self::Sketch { flat: None, .. } => {}
+                Self::Plane { .. } | Self::Sketch { .. } | Self::Flange { .. } => {}
+                Self::Extrude { mode: Mode::Cut, through: true, wall: true, blank_only: false, z0, z1: None, symmetric: false, profiles, kerf }
+                    if values.len() == 2 && num(z0)? == 0.0 =>
+                {
+                    if let Value::Formed(sheet) = values[0]
+                        && sheet.imprints.is_empty()
+                    {
+                        let s = values[1].sketch().ok_or_else(|| BrepError::Sketch("a stamped sheet cut takes a sketch".into()))?;
+                        return component::cut_stamped_sheet(feature, sheet, s, profiles, kerf.as_ref().map(num).transpose()?);
+                    }
+                    return Err(BrepError::Unsupported("a stamped sheet cut takes the stamped sheet as its first input".into()));
+                }
+                Self::Component { part, .. } if part.forming.is_some() => {}
                 _ => {
                     return Err(BrepError::Unsupported(format!(
                         "{}: applying this operation to a sheet with a formed stamp comes later",
@@ -1071,7 +1091,9 @@ impl Op {
                 }
             }
         }
-        if let (Some(Value::Formed(f)), true) = (values.first(), self.reads_blank()) {
+        if let (Some(Value::Formed(f)), true) = (values.first(), self.reads_blank())
+            && !f.imprints.is_empty()
+        {
             let blank = Value::Body(f.blank.clone());
             let mut plain = values.to_vec();
             plain[0] = &blank;
@@ -1219,7 +1241,11 @@ impl Op {
             Self::Component { part, params, placements, thickness, radius, k_factor, .. } => {
                 return if let Some(forming) = &part.forming {
                     let rule = [thickness.as_ref(), radius.as_ref(), k_factor.as_ref()];
-                    component::form_from_sketches(feature, part, forming, params, placements, rule, values)
+                    let mut result = component::form_from_sketches(feature, part, forming, params, placements, rule, values)?;
+                    if let (Value::Formed(previous), Value::Formed(next)) = (values[0], &mut result) {
+                        next.stamp_cuts.splice(..0, previous.stamp_cuts.iter().cloned());
+                    }
+                    Ok(result)
                 } else if part.roles.form.is_some() {
                     component::form(feature, part, params, placements, thickness.clone(), radius.clone(), values)
                 } else {
@@ -1406,6 +1432,9 @@ impl Op {
                         }
                     },
                 };
+                if let Value::Formed(sheet) = values[0] {
+                    return component::flange_stamped_sheet(feature, sheet, edges, dims);
+                }
                 flanges(feature, inputs[0], edges, dims)?
             }
             // Made above, before inputs are taken as bodies.
@@ -1491,6 +1520,8 @@ impl Placement {
             Self::Point(a) => Self::Point(At {
                 input: a.input,
                 point: a.point.clone(),
+                quarter_turn: a.quarter_turn,
+                mirrored: a.mirrored,
                 at: a.at.as_ref().map(|[x, y]| Ok::<[Num; 2], String>([r(x, "at")?, r(y, "at")?])).transpose()?,
             }),
         })
@@ -1507,6 +1538,16 @@ pub struct At {
     pub point: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<[Num; 2]>,
+    /// Counterclockwise quarter turns in the placement sketch's plane (0 through 3).
+    #[serde(default, skip_serializing_if = "is_zero_turn")]
+    pub quarter_turn: u8,
+    /// Reflect across the local X axis through the insertion point before turning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored: bool,
+}
+
+fn is_zero_turn(turn: &u8) -> bool {
+    *turn == 0
 }
 
 /// The sketch that is input `k` of `what`, or why it is none.
@@ -1572,12 +1613,21 @@ fn line_cut(feature: TopoId, target: &Body, s: &Placed, profiles: &[String], ker
     if chains.is_empty() {
         return Ok(None);
     }
+    let kerf = line_width(kerf)?;
+    let closed = closed_profiles(feature, s, profiles)?;
+    bent::punch_lines(feature, target, s, closed.as_deref(), &chains, kerf).map(Some)
+}
+
+fn closed_profiles<'s>(feature: TopoId, sketch: &'s Placed, profiles: &[String]) -> Result<Option<std::borrow::Cow<'s, Placed>>, BrepError> {
+    if profile_curves(feature, sketch)?.is_empty() { Ok(None) } else { chosen(feature, sketch, profiles).map(Some) }
+}
+
+fn line_width(kerf: Option<f64>) -> Result<f64, BrepError> {
     let kerf = kerf.ok_or_else(|| BrepError::Sketch("a cut along a line takes its width from the part's sheet rule: it has no `kerf`".into()))?;
     if !(kerf > 0.0 && kerf.is_finite()) {
         return Err(BrepError::Degenerate(format!("a cut along a line is wider than nothing, got {kerf}")));
     }
-    let closed = if profile_curves(feature, s)?.is_empty() { None } else { Some(chosen(feature, s, profiles)?) };
-    bent::punch_lines(feature, target, s, closed.as_deref(), &chains, kerf).map(Some)
+    Ok(kerf)
 }
 
 /// Where the cuts along lines of `op` lie, `sketch` its sketch's value (D235, D237): each curve's ends

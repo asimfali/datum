@@ -190,6 +190,7 @@ mod tests {
             include_str!("app/forms/metadata.rs"),
             include_str!("app/forms/rib.rs"),
             include_str!("app/forms/loft.rs"),
+            include_str!("app/stamp_placement.rs"),
             include_str!("sidebar.rs"),
             include_str!("dock.rs"),
             include_str!("table.rs"),
@@ -198,6 +199,7 @@ mod tests {
             include_str!("pattern.rs"),
             include_str!("templates.rs"),
             include_str!("constrain.rs"),
+            include_str!("lesson_editor.rs"),
         ];
         let mut asked: Vec<&str> = sources
             .iter()

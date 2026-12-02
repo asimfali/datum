@@ -3,10 +3,11 @@
 //! done when the window and the model look as it says, however the engineer got there (a key, a
 //! menu, a button), so nothing listens to how.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
-use serde_json::Value as Json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as Json, json};
 
 use crate::actions::ACTIONS;
 
@@ -53,46 +54,54 @@ const WINDOW: [&str; 15] = [
 /// The keys a lesson may press by name, not being an action's.
 const KEYS: [&str; 3] = ["enter", "escape", "select_all"];
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lesson {
     format: String,
     pub title: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub about: String,
+    /// Optional starter model file (relative to the lesson file, e.g. `.models/flange.json`)
+    /// opened as an unsaved copy when the lesson starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub steps: Vec<Step>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
     /// What to do.
     pub what: String,
     /// Why: the designer's thought behind it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub why: String,
     /// For one who is stuck.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hint: String,
     /// Where it is: the first of these on screen is marked, so an action in a closed menu can
     /// name the menu next.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at: Vec<String>,
     /// What the window does to show the step, or to do it for the engineer.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub show: Vec<Move>,
     /// The choice is the engineer's and made in a system dialog (a folder, a file): the window
     /// shows where, and cannot do it for them.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub own: bool,
     /// What the window (`window`) and the model's `inspect` (`model`) must look like, by
     /// [`matches`]. Neither: a step to read, done by its button.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Done::is_empty")]
     pub done: Done,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// One move of the window's hand (D230).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Move {
     /// The cursor goes to this place and stays.
@@ -107,6 +116,9 @@ pub enum Move {
     /// its half width and half height, up positive. The zoom depends on the window: millimetres
     /// might be off screen, and an empty sketch has nothing to place by.
     Sketch([f32; 2]),
+    /// The cursor goes to this point in sketch coordinates (millimetres) and clicks, independent of
+    /// pan/zoom (the camera follows the point if it lies off screen).
+    SketchMm([f64; 2]),
     /// The cursor goes to the sketch's first curve of this kind (`line`, `circle`) and clicks,
     /// wherever the engineer drew it.
     Curve(String),
@@ -133,30 +145,54 @@ impl Step {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Done {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<Json>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Json>,
 }
 
+impl Done {
+    /// Whether this step has no completion condition (a step to read, advanced by its button).
+    pub fn is_empty(&self) -> bool {
+        self.window.is_none() && self.model.is_none()
+    }
+}
+
 impl Lesson {
+    /// Creates a new lesson in the current `datum-lesson/1` format.
+    pub fn new(title: impl Into<String>, about: impl Into<String>, steps: Vec<Step>) -> Self {
+        Self { format: FORMAT.to_string(), title: title.into(), about: about.into(), model: None, steps }
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let lesson: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
         lesson.check()?;
         Ok(lesson)
     }
 
+    /// Validates and serializes the lesson as pretty-printed `datum-lesson/1` JSON.
+    pub fn to_json(&self) -> Result<String, String> {
+        self.check()?;
+        serde_json::to_string_pretty(self).map_err(|e| e.to_string())
+    }
+
     /// What in the lesson the window would lead nowhere with, in its author's words: a lesson
     /// gone stale says so instead of leading into nothing.
-    fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), String> {
         if self.format != FORMAT {
             return Err(format!("format {:?}, this Datum reads {FORMAT:?}", self.format));
         }
         if self.steps.is_empty() {
             return Err("no steps".into());
+        }
+        if let Some(model) = &self.model {
+            let p = Path::new(model);
+            if model.trim().is_empty() || p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                return Err(format!("invalid starter model path {model:?}"));
+            }
         }
         for (k, step) in self.steps.iter().enumerate() {
             let n = k + 1;
@@ -260,7 +296,7 @@ impl Hand {
 
     /// One frame of `dt` seconds. It waits while `busy`, as a person looks before going on; `aim`
     /// says what a move comes to now, none while its place is not on screen. Input goes to `out`.
-    pub fn tick(&mut self, dt: f32, busy: bool, aim: impl Fn(&Move) -> Option<Aim>, out: &mut Vec<egui::Event>) -> Tick {
+    pub fn tick(&mut self, dt: f32, busy: bool, mut aim: impl FnMut(&Move) -> Option<Aim>, out: &mut Vec<egui::Event>) -> Tick {
         let click =
             |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         match std::mem::replace(&mut self.phase, Phase::Next) {
@@ -336,25 +372,428 @@ pub fn folder() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(|d| d.join("lessons"))
 }
 
-/// A lesson file read: its lesson, or what is wrong with it.
-pub type Read = (PathBuf, Result<Lesson, String>);
+/// A lesson file read: its chapter path (`group`, joined by `/`), file path, and parsed lesson or error.
+pub struct Read {
+    pub group: Option<String>,
+    pub path: PathBuf,
+    pub lesson: Result<Lesson, String>,
+}
 
-/// The lessons of `dir`, by file name: numbered files come in their order.
+/// Resolves the directory to read lessons from for language `lang`:
+/// prefers `base/<lang>` if it exists and has lessons, then `base/en`, falling back to `base`.
+pub fn read_dir_for(base: &Path, lang: &str) -> PathBuf {
+    let lang_dir = base.join(lang);
+    if !datum_model::library::json_files_in(&lang_dir).is_empty() {
+        return lang_dir;
+    }
+    if lang != "en" {
+        let en_dir = base.join("en");
+        if !datum_model::library::json_files_in(&en_dir).is_empty() {
+            return en_dir;
+        }
+    }
+    base.to_path_buf()
+}
+
+/// Resolves the directory to save lessons into for language `lang`: `base/<lang>`.
+pub fn save_dir_for(base: &Path, lang: &str) -> PathBuf {
+    base.join(lang)
+}
+
+/// The lessons of `dir`, including nested chapters, in deterministic order (D259).
 pub fn read(dir: &Path) -> Vec<Read> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+    datum_model::library::json_files_in(dir)
         .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .collect();
-    files.sort();
-    files
-        .into_iter()
-        .map(|f| {
-            let lesson = std::fs::read_to_string(&f).map_err(|e| e.to_string()).and_then(|t| Lesson::parse(&t));
-            (f, lesson)
+        .map(|(group, path)| {
+            let lesson = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Lesson::parse(&t));
+            Read { group, path, lesson }
         })
         .collect()
+}
+
+/// Resolves the path of a lesson file in `dir`, optionally under a nested chapter `group`
+/// (`/`-separated). Rejects empty/dot/hidden chapter segments and invalid file names.
+pub fn path_for(dir: &Path, group: Option<&str>, name: &str) -> Result<PathBuf, String> {
+    let stem = name.trim();
+    let stem = stem.strip_suffix(".json").unwrap_or(stem).trim();
+    if stem.is_empty() || stem == "." || stem == ".." || stem.contains('/') || stem.contains('\\') {
+        return Err(format!("`{name}` is not a lesson file name"));
+    }
+    let file = datum_model::library::file_name(stem);
+    let folder = match group.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(g) => {
+            if g.split('/').any(|s| s.starts_with('.')) {
+                return Err(format!("`{g}` has a hidden chapter folder starting with `.`"));
+            }
+            dir.join(datum_model::library::group_path(g)?)
+        }
+        None => dir.to_path_buf(),
+    };
+    Ok(folder.join(file))
+}
+
+/// Validates, serializes, and saves `lesson` to `dir/<group>/<name>.json`, creating any missing
+/// chapter subfolders.
+pub fn save(dir: &Path, group: Option<&str>, name: &str, lesson: &Lesson) -> Result<PathBuf, String> {
+    let path = path_for(dir, group, name)?;
+    let json = lesson.to_json()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::write(&path, format!("{json}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// The direct child groups under `prefix` (none: top-level groups), sorted deterministically:
+/// `(display_name, full_path)`.
+pub fn subgroups<'a>(groups: impl IntoIterator<Item = &'a str>, prefix: Option<&str>) -> Vec<(String, String)> {
+    let mut paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for group in groups {
+        let rest = match prefix {
+            Some(p) => match group.strip_prefix(p).and_then(|r| r.strip_prefix('/')) {
+                Some(r) => r,
+                None => continue,
+            },
+            None => group,
+        };
+        let name = rest.split('/').next().unwrap_or_default();
+        paths.insert(match prefix {
+            Some(p) => format!("{p}/{name}"),
+            None => name.to_string(),
+        });
+    }
+    paths.into_iter().map(|p| (p.rsplit('/').next().unwrap_or_default().to_string(), p)).collect()
+}
+
+/// Converts a pointer position inside `rect` to [`Move::Sketch`] normalized coordinates:
+/// relative to the center in shares of half width and half height, up positive, rounded to 0.001.
+pub fn sketch_pos(rect: egui::Rect, pos: egui::Pos2) -> Option<[f32; 2]> {
+    let half = rect.size() * 0.5;
+    if half.x <= 0.0 || half.y <= 0.0 || !rect.contains(pos) {
+        return None;
+    }
+    let d = pos - rect.center();
+    let round = |v: f32| (v * 1000.0).round() / 1000.0;
+    Some([round(d.x / half.x), round(-d.y / half.y)])
+}
+
+/// Picks the most specific spot containing `pos`: prefers any non-`"view"` spot (smallest area
+/// first), falling back to `"view"`.
+pub fn pick_spot(spots: &BTreeMap<&'static str, egui::Rect>, pos: egui::Pos2) -> Option<&'static str> {
+    let mut best: Option<(&'static str, f32)> = None;
+    let mut view = false;
+    for (&name, rect) in spots {
+        if !rect.contains(pos) {
+            continue;
+        }
+        if name == "view" {
+            view = true;
+            continue;
+        }
+        let area = rect.width() * rect.height();
+        if best.is_none_or(|(_, best_area)| area < best_area) {
+            best = Some((name, area));
+        }
+    }
+    best.map(|(name, _)| name).or(view.then_some("view"))
+}
+
+/// Checks whether `pos` is within `tol` pixels of the first non-construction `line` segment or
+/// `circle` rim, returning `"line"` or `"circle"` for [`Move::Curve`].
+pub fn hit_curve(pos: egui::Pos2, line: Option<(egui::Pos2, egui::Pos2)>, circle: Option<(egui::Pos2, f32)>, tol: f32) -> Option<&'static str> {
+    let line_dist = line.map(|(a, b)| {
+        let ab = b - a;
+        let len_sq = ab.length_sq();
+        let t = if len_sq > 0.0 { ((pos - a).dot(ab) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
+        (pos - (a + ab * t)).length()
+    });
+    let circle_dist = circle.map(|(c, r)| ((pos - c).length() - r).abs());
+    match (line_dist.filter(|&d| d <= tol), circle_dist.filter(|&d| d <= tol)) {
+        (Some(ld), Some(cd)) => Some(if ld <= cd { "line" } else { "circle" }),
+        (Some(_), None) => Some("line"),
+        (None, Some(_)) => Some("circle"),
+        (None, None) => None,
+    }
+}
+
+/// Maps a pressed key event to a [`Move::Key`] name: built-in `enter`/`escape`/`select_all`, or
+/// an active action shortcut via `action_for` (plain keys are skipped while a text field has focus).
+pub fn match_key(
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+    wants_text: bool,
+    action_for: impl Fn(egui::Key, egui::Modifiers) -> Option<&'static str>,
+) -> Option<String> {
+    let cmd = modifiers.command || modifiers.ctrl;
+    if !cmd && !modifiers.alt {
+        if key == egui::Key::Enter {
+            return Some("enter".into());
+        }
+        if key == egui::Key::Escape {
+            return Some("escape".into());
+        }
+    }
+    if cmd && !modifiers.alt && !modifiers.shift && key == egui::Key::A {
+        return Some("select_all".into());
+    }
+    if wants_text && !cmd && !modifiers.alt {
+        return None;
+    }
+    action_for(key, modifiers).map(str::to_string)
+}
+
+/// Whether `name` is always on screen (menu bar, toolbar, or viewport) and can act as an `at`
+/// fallback when menus or popups are closed.
+fn is_always_shown(name: &str) -> bool {
+    name.starts_with("menu.") || matches!(name, "toolbar.material" | "toolbar.rule" | "view")
+}
+
+/// Parent menu or always-shown container for an action or popup place.
+pub fn parent_menu(name: &str) -> Option<&'static str> {
+    if name.starts_with("file.") {
+        Some("menu.file")
+    } else if name.starts_with("edit.") || name.starts_with("feature.") {
+        Some("menu.edit")
+    } else if name.starts_with("view.") || name.starts_with("tools.") {
+        Some("menu.view")
+    } else if name.starts_with("sketch.") || name.starts_with("model.") || name.starts_with("part.") || name.starts_with("sheet.") {
+        Some("menu.sketch")
+    } else if name == "toolbar.material.sheet" {
+        Some("toolbar.material")
+    } else if name == "toolbar.rule.sheet" {
+        Some("toolbar.rule")
+    } else if matches!(name, "form.ok" | "pattern.count" | "pattern.select" | "pattern.done") {
+        Some("view")
+    } else {
+        None
+    }
+}
+
+/// Suggests `Step::at` places from recorded `moves`, putting specific targets before always-shown
+/// fallbacks (`menu.*`, `toolbar.*`, `view`).
+pub fn suggest_at(moves: &[Move]) -> Vec<String> {
+    let mut specific: Vec<String> = Vec::new();
+    let mut fallback: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, item: &str| {
+        if !list.iter().any(|s| s == item) {
+            list.push(item.to_string());
+        }
+    };
+    for m in moves {
+        match m {
+            Move::Click(name) | Move::Point(name) => {
+                if is_always_shown(name) {
+                    push_unique(&mut fallback, name);
+                } else {
+                    push_unique(&mut specific, name);
+                    if let Some(parent) = parent_menu(name) {
+                        push_unique(&mut fallback, parent);
+                    }
+                }
+            }
+            Move::Key(name) if ACTIONS.iter().any(|a| a.name == name) => {
+                push_unique(&mut specific, name);
+                if let Some(parent) = parent_menu(name) {
+                    push_unique(&mut fallback, parent);
+                }
+            }
+            Move::Sketch(_) | Move::SketchMm(_) | Move::Curve(_) => {
+                push_unique(&mut fallback, "view");
+            }
+            Move::Key(_) | Move::Type(_) | Move::Put { .. } => {}
+        }
+    }
+    for item in fallback {
+        if !specific.iter().any(|s| s == &item) {
+            specific.push(item);
+        }
+    }
+    specific
+}
+
+/// Suggests a minimal [`Done`] condition from the diff between `before` and `after` window/model
+/// snapshots. Prefers model feature or sketch changes when present, otherwise picks the most
+/// meaningful changed key of `lesson_window()`.
+pub fn suggest_done(before_win: &Json, after_win: &Json, before_model: Option<&Json>, after_model: Option<&Json>) -> Done {
+    if let Some(model) = suggest_model_done(before_model, after_model) {
+        return Done { window: None, model: Some(model) };
+    }
+    Done { window: suggest_window_done(before_win, after_win), model: None }
+}
+
+fn collection_len(v: Option<&Json>) -> usize {
+    v.and_then(|v| v.as_array().map(Vec::len).or_else(|| v.as_object().map(serde_json::Map::len))).unwrap_or(0)
+}
+
+fn suggest_model_done(before: Option<&Json>, after: Option<&Json>) -> Option<Json> {
+    let after_features = after?.get("features")?.as_array()?;
+    let before_features = before.and_then(|m| m.get("features")).and_then(Json::as_array);
+
+    fn count_ops(features: &[Json]) -> BTreeMap<&str, usize> {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for f in features {
+            if let Some(op) = f.get("op").and_then(Json::as_str) {
+                *counts.entry(op).or_default() += 1;
+            }
+        }
+        counts
+    }
+
+    let before_ops = before_features.map(|f| count_ops(f)).unwrap_or_default();
+    let after_ops = count_ops(after_features);
+    // Prefer a newly added non-sketch feature (e.g. plate, extrude, flange).
+    for f in after_features.iter().rev() {
+        let Some(op) = f.get("op").and_then(Json::as_str) else { continue };
+        if op == "sketch" {
+            continue;
+        }
+        if after_ops.get(op).copied().unwrap_or(0) > before_ops.get(op).copied().unwrap_or(0) {
+            return Some(json!({"features": [{"op": op}]}));
+        }
+    }
+
+    // Otherwise check whether any sketch gained curves, patterns, dimensions, or constraints.
+    const SKETCH_KEYS: [&str; 7] = ["patterns", "dimensions", "circles", "arcs", "lines", "constraints", "groups"];
+    let before_sketches: BTreeMap<&str, &Json> = before_features
+        .into_iter()
+        .flatten()
+        .filter(|f| f.get("op").and_then(Json::as_str) == Some("sketch"))
+        .filter_map(|f| Some((f.get("name").and_then(Json::as_str)?, f.get("sketch")?)))
+        .collect();
+
+    for f in after_features.iter().rev() {
+        if f.get("op").and_then(Json::as_str) != Some("sketch") {
+            continue;
+        }
+        let Some(after_sk) = f.get("sketch") else { continue };
+        let before_sk = f.get("name").and_then(Json::as_str).and_then(|n| before_sketches.get(n).copied());
+        let mut diff = serde_json::Map::new();
+        for key in SKETCH_KEYS {
+            let b = collection_len(before_sk.and_then(|s| s.get(key)));
+            let a = collection_len(after_sk.get(key));
+            if a > b {
+                diff.insert(key.to_string(), json!({"at_least": a}));
+            }
+        }
+        if !diff.is_empty() {
+            return Some(json!({"features": [{"op": "sketch", "sketch": Json::Object(diff)}]}));
+        }
+    }
+    None
+}
+
+fn suggest_window_done(before: &Json, after: &Json) -> Option<Json> {
+    let b_obj = before.as_object()?;
+    let a_obj = after.as_object()?;
+
+    // 1. New library rules/materials created by the user.
+    let before_rules = b_obj.get("own_rules").and_then(Json::as_array).map_or(0, Vec::len);
+    if let Some(after_rules) = a_obj.get("own_rules").and_then(Json::as_array)
+        && after_rules.len() > before_rules
+    {
+        if after_rules[before_rules..].iter().any(|r| r.get("kind").and_then(Json::as_str) == Some("sheet")) {
+            return Some(json!({"own_rules": [{"kind": "sheet"}]}));
+        }
+        return Some(json!({"own_rules": {"at_least": after_rules.len()}}));
+    }
+    let before_mats = b_obj.get("own_materials").and_then(Json::as_array).map_or(0, Vec::len);
+    if let Some(after_mats) = a_obj.get("own_materials").and_then(Json::as_array)
+        && after_mats.len() > before_mats
+    {
+        return Some(json!({"own_materials": {"at_least": after_mats.len()}}));
+    }
+
+    // 2. Positive boolean transitions, in order of specificity.
+    for key in ["project_safe", "project", "saved", "model", "sheet_rule", "form", "pattern_picked", "pattern_menu", "sketch"] {
+        if a_obj.get(key) == Some(&Json::Bool(true)) && b_obj.get(key) != Some(&Json::Bool(true)) {
+            return Some(json!({key: true}));
+        }
+    }
+
+    // 3. Active mode/table/tool changes to a non-null string.
+    for key in ["table", "picking", "tool"] {
+        if let Some(val) = a_obj.get(key)
+            && val.is_string()
+            && b_obj.get(key) != Some(val)
+        {
+            return Some(json!({key: val}));
+        }
+    }
+
+    // 4. Sketch selection became non-empty / changed.
+    if let Some(after_sel) = a_obj.get("selected").and_then(Json::as_array)
+        && !after_sel.is_empty()
+        && b_obj.get("selected") != a_obj.get("selected")
+    {
+        return Some(json!({"selected": {"at_least": after_sel.len()}}));
+    }
+
+    // 5. Fallback: any key of WINDOW that changed (e.g. closing a sketch, form, or table).
+    for key in WINDOW {
+        if let Some(val) = a_obj.get(key)
+            && b_obj.get(key) != Some(val)
+        {
+            return Some(json!({key: val}));
+        }
+    }
+    None
+}
+
+/// Result of finishing a step recording session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordedStep {
+    pub show: Vec<Move>,
+    pub at: Vec<String>,
+    pub done: Done,
+}
+
+/// Captures user actions during lesson step recording into [`Move`]s, coalescing consecutive typed
+/// characters into a single [`Move::Type`].
+#[derive(Clone, Debug, Default)]
+pub struct Recorder {
+    pub moves: Vec<Move>,
+}
+
+impl Recorder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends a move, coalescing consecutive [`Move::Type`] entries.
+    pub fn push(&mut self, m: Move) {
+        if let Move::Type(text) = m {
+            if let Some(Move::Type(prev)) = self.moves.last_mut() {
+                prev.push_str(&text);
+            } else if !text.is_empty() {
+                self.moves.push(Move::Type(text));
+            }
+        } else {
+            self.moves.push(m);
+        }
+    }
+
+    /// Records typed text (ignoring empty strings and control characters).
+    pub fn record_text(&mut self, text: &str) {
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !clean.is_empty() {
+            self.push(Move::Type(clean));
+        }
+    }
+
+    /// Records a library write (`material` or `rule`) as [`Move::Put`].
+    pub fn record_put(&mut self, level: &str, element: Json) {
+        if matches!(level, "material" | "rule") {
+            self.push(Move::Put { level: level.to_string(), element });
+        }
+    }
+
+    /// Finalizes the recording, proposing `at` from the recorded moves and `done` from the
+    /// before/after state snapshots.
+    pub fn finish(self, before_win: &Json, after_win: &Json, before_model: Option<&Json>, after_model: Option<&Json>) -> RecordedStep {
+        let at = suggest_at(&self.moves);
+        let done = suggest_done(before_win, after_win, before_model, after_model);
+        RecordedStep { show: self.moves, at, done }
+    }
 }
 
 #[cfg(test)]
@@ -457,8 +896,8 @@ mod tests {
     fn every_lesson_of_the_repo_parses() {
         let all = read(&repo_lessons());
         assert!(!all.is_empty(), "the repo has no lessons");
-        for (file, lesson) in &all {
-            assert!(lesson.is_ok(), "{}: {:?}", file.display(), lesson.as_ref().err());
+        for item in &all {
+            assert!(item.lesson.is_ok(), "{}: {:?}", item.path.display(), item.lesson.as_ref().err());
         }
     }
 
@@ -474,9 +913,50 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), "ignored").unwrap();
         let all = read(&dir);
         std::fs::remove_dir_all(&dir).unwrap();
-        let names: Vec<_> = all.iter().map(|(f, _)| f.file_name().unwrap().to_string_lossy().to_string()).collect();
+        let names: Vec<_> = all.iter().map(|r| r.path.file_name().unwrap().to_string_lossy().to_string()).collect();
         assert_eq!(names, ["05-first.json", "10-a.json", "20-b.json"]);
-        assert!(all[0].1.is_ok() && all[1].1.is_err() && all[2].1.is_ok());
+        assert!(all[0].lesson.is_ok() && all[1].lesson.is_err() && all[2].lesson.is_ok());
+    }
+
+    #[test]
+    fn read_nested_chapters_and_skips_hidden() {
+        let dir = std::env::temp_dir().join(format!("datum-lessons-nested-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("01-basics/sub")).unwrap();
+        std::fs::create_dir_all(dir.join(".draft")).unwrap();
+        let good = lesson(&serde_json::from_str(OK_STEP).unwrap());
+        std::fs::write(dir.join("00-top.json"), &good).unwrap();
+        std::fs::write(dir.join("01-basics/01-intro.json"), &good).unwrap();
+        std::fs::write(dir.join("01-basics/sub/02-next.json"), &good).unwrap();
+        std::fs::write(dir.join(".draft/x.json"), &good).unwrap();
+        let all = read(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let summary: Vec<(Option<String>, String)> =
+            all.iter().map(|r| (r.group.clone(), r.path.file_name().unwrap().to_string_lossy().to_string())).collect();
+        assert_eq!(
+            summary,
+            [
+                (None, "00-top.json".to_string()),
+                (Some("01-basics".to_string()), "01-intro.json".to_string()),
+                (Some("01-basics/sub".to_string()), "02-next.json".to_string()),
+            ]
+        );
+        assert!(all.iter().all(|r| r.lesson.is_ok()));
+    }
+
+    #[test]
+    fn subgroups_returns_direct_children_sorted() {
+        let groups = ["02-advanced", "01-basics/sub/deep", "01-basics/alpha", "01-basics", "01-basics/sub"];
+        assert_eq!(
+            subgroups(groups, None),
+            [("01-basics".to_string(), "01-basics".to_string()), ("02-advanced".to_string(), "02-advanced".to_string()),]
+        );
+        assert_eq!(
+            subgroups(groups, Some("01-basics")),
+            [("alpha".to_string(), "01-basics/alpha".to_string()), ("sub".to_string(), "01-basics/sub".to_string()),]
+        );
+        assert_eq!(subgroups(groups, Some("01-basics/sub")), [("deep".to_string(), "01-basics/sub/deep".to_string())]);
+        assert!(subgroups(groups, Some("02-advanced")).is_empty());
     }
 
     /// The fallback of the mark: a step that names places has some name of a place the window fills
@@ -485,11 +965,11 @@ mod tests {
     /// happen in a window of their own (a table) and have no mark.
     #[test]
     fn every_step_with_places_names_an_always_shown_one() {
-        for (file, lesson) in read(&repo_lessons()) {
-            let lesson = lesson.unwrap();
+        for item in read(&repo_lessons()) {
+            let lesson = item.lesson.unwrap();
             for (k, step) in lesson.steps.iter().enumerate().filter(|(_, s)| !s.at.is_empty()) {
                 let shown = step.at.iter().any(|a| a.starts_with("menu.") || a.starts_with("toolbar.") || a == "view");
-                assert!(shown, "{} step {}: {:?} has no always-shown place", file.display(), k + 1, step.at);
+                assert!(shown, "{} step {}: {:?} has no always-shown place", item.path.display(), k + 1, step.at);
             }
         }
     }
@@ -538,10 +1018,10 @@ mod tests {
 
     #[test]
     fn a_put_step_of_the_repo_is_not_own() {
-        for (file, lesson) in read(&repo_lessons()) {
-            for (k, step) in lesson.unwrap().steps.iter().enumerate() {
+        for item in read(&repo_lessons()) {
+            for (k, step) in item.lesson.unwrap().steps.iter().enumerate() {
                 if step.show.iter().any(|m| matches!(m, Move::Put { .. })) {
-                    assert!(!step.own, "{} step {}: a put step is done by the window", file.display(), k + 1);
+                    assert!(!step.own, "{} step {}: a put step is done by the window", item.path.display(), k + 1);
                 }
             }
         }
@@ -820,5 +1300,325 @@ mod tests {
         let found = presses(&frames);
         let positions: Vec<_> = found.iter().map(|(_, p, down)| (*p, *down)).collect();
         assert_eq!(positions, [(pos(10.0, 20.0), true), (pos(10.0, 20.0), false), (pos(90.0, 20.0), true), (pos(90.0, 20.0), false)]);
+    }
+
+    #[test]
+    fn every_lesson_of_the_repo_round_trips() {
+        let all = read(&repo_lessons());
+        assert!(!all.is_empty(), "the repo has no lessons");
+        for item in &all {
+            let lesson = item.lesson.as_ref().unwrap_or_else(|e| panic!("{}: {e}", item.path.display()));
+            let json = lesson.to_json().unwrap_or_else(|e| panic!("{}: {e}", item.path.display()));
+            let reparsed = Lesson::parse(&json).unwrap_or_else(|e| panic!("{}: {e}", item.path.display()));
+            assert_eq!(&reparsed, lesson, "{}", item.path.display());
+        }
+    }
+
+    #[test]
+    fn synthetic_lesson_round_trips_and_omits_default_fields() {
+        let lesson = Lesson::new(
+            "Synthetic",
+            "",
+            vec![
+                Step { what: "Read this.".into(), ..Default::default() },
+                Step {
+                    what: "Do everything.".into(),
+                    why: "To exercise every field.".into(),
+                    hint: "Follow the hand.".into(),
+                    at: vec!["file.new".into(), "menu.file".into()],
+                    show: vec![
+                        Move::Point("view".into()),
+                        Move::Click("menu.file".into()),
+                        Move::Key("file.new".into()),
+                        Move::Key("enter".into()),
+                        Move::Type("42".into()),
+                        Move::Sketch([0.25, -0.5]),
+                        Move::SketchMm([0.0, 15.5]),
+                        Move::Curve("line".into()),
+                        Move::Put { level: "material".into(), element: json!({"name": "Steel", "density": 7850.0}) },
+                    ],
+                    own: true,
+                    done: Done { window: Some(json!({"model": true, "sketch": false})), model: Some(json!({"nodes": [{"op": "sketch"}]})) },
+                },
+                Step { what: "Only window done.".into(), done: Done { window: Some(json!({"saved": true})), model: None }, ..Default::default() },
+            ],
+        );
+
+        let text = lesson.to_json().unwrap();
+        let raw: Json = serde_json::from_str(&text).unwrap();
+        assert!(raw.get("about").is_none(), "empty about must be omitted: {text}");
+        let step0 = raw["steps"][0].as_object().unwrap();
+        for key in ["why", "hint", "at", "show", "own", "done"] {
+            assert!(!step0.contains_key(key), "default {key} must be omitted: {text}");
+        }
+        let step2_done = raw["steps"][2]["done"].as_object().unwrap();
+        assert!(!step2_done.contains_key("model"), "empty model must be omitted: {text}");
+
+        let reparsed = Lesson::parse(&text).unwrap();
+        assert_eq!(reparsed, lesson);
+    }
+
+    #[test]
+    fn to_json_refuses_invalid_lesson() {
+        let empty = Lesson::new("Empty", "", vec![]);
+        assert!(empty.to_json().is_err());
+
+        let bad_place = Lesson::new("Bad", "", vec![Step { what: "w".into(), at: vec!["no.such.place".into()], ..Default::default() }]);
+        let err = bad_place.to_json().unwrap_err();
+        assert!(err.contains("step 1") && err.contains("no.such.place"), "{err}");
+    }
+
+    #[test]
+    fn save_creates_nested_chapters_and_reads_back() {
+        let dir = std::env::temp_dir().join(format!("datum-lessons-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let top = Lesson::new("Top", "Intro", vec![Step { what: "Read".into(), ..Default::default() }]);
+        let nested = Lesson::new(
+            "Nested",
+            "",
+            vec![Step {
+                what: "New model".into(),
+                at: vec!["file.new".into(), "menu.file".into()],
+                done: Done { window: Some(json!({"model": true})), model: None },
+                ..Default::default()
+            }],
+        );
+
+        let top_path = save(&dir, None, "00-top", &top).unwrap();
+        let nested_path = save(&dir, Some("01-basics/sub"), "02-part.json", &nested).unwrap();
+        assert_eq!(top_path, dir.join("00-top.json"));
+        assert_eq!(nested_path, dir.join("01-basics/sub/02-part.json"));
+
+        // Invalid names, chapters, or lessons are rejected without writing.
+        assert!(save(&dir, Some("../escape"), "x", &top).is_err());
+        assert!(save(&dir, Some(".hidden"), "x", &top).is_err());
+        assert!(save(&dir, Some("01-basics/.sub"), "x", &top).is_err());
+        assert!(save(&dir, Some("a//b"), "x", &top).is_err());
+        assert!(save(&dir, None, "", &top).is_err());
+        assert!(save(&dir, None, "..", &top).is_err());
+        assert!(save(&dir, None, "a/b", &top).is_err());
+        assert!(save(&dir, Some("02-bad"), "empty", &Lesson::new("Empty", "", vec![])).is_err());
+        assert!(!dir.join("02-bad").exists());
+
+        let all = read(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].group, None);
+        assert_eq!(all[0].lesson.as_ref().unwrap(), &top);
+        assert_eq!(all[1].group.as_deref(), Some("01-basics/sub"));
+        assert_eq!(all[1].lesson.as_ref().unwrap(), &nested);
+    }
+
+    #[test]
+    fn sketch_pos_converts_and_round_trips_with_aim_formula() {
+        let rect = egui::Rect::from_min_max(pos(100.0, 50.0), pos(500.0, 250.0));
+        // Center -> [0, 0]
+        assert_eq!(sketch_pos(rect, pos(300.0, 150.0)), Some([0.0, 0.0]));
+        // Right and up (smaller screen y) -> positive x and positive y
+        let xy = sketch_pos(rect, pos(400.0, 100.0)).unwrap();
+        assert_eq!(xy, [0.5, 0.5]);
+        // Left and down -> negative x and negative y
+        let xy = sketch_pos(rect, pos(200.0, 200.0)).unwrap();
+        assert_eq!(xy, [-0.5, -0.5]);
+        // Outside rect -> None
+        assert_eq!(sketch_pos(rect, pos(50.0, 150.0)), None);
+        // Zero-sized rect -> None
+        assert_eq!(sketch_pos(egui::Rect::from_min_size(pos(0.0, 0.0), egui::vec2(0.0, 10.0)), pos(0.0, 5.0)), None);
+        // Round-trip back to pixel coordinates matches within 1 px
+        let p = pos(373.4, 118.6);
+        let [nx, ny] = sketch_pos(rect, p).unwrap();
+        let half = rect.size() * 0.5;
+        let back = rect.center() + egui::vec2(nx * half.x, -ny * half.y);
+        assert!((back - p).length() < 0.5, "back={back:?}, p={p:?}");
+    }
+
+    #[test]
+    fn pick_spot_prefers_specific_smallest_over_view() {
+        let mut spots = BTreeMap::new();
+        spots.insert("view", egui::Rect::from_min_max(pos(0.0, 0.0), pos(800.0, 600.0)));
+        spots.insert("menu.file", egui::Rect::from_min_max(pos(0.0, 0.0), pos(60.0, 24.0)));
+        spots.insert("sketch.done", egui::Rect::from_min_max(pos(10.0, 10.0), pos(90.0, 40.0)));
+        spots.insert("form.ok", egui::Rect::from_min_max(pos(20.0, 15.0), pos(50.0, 35.0)));
+
+        assert_eq!(pick_spot(&spots, pos(400.0, 300.0)), Some("view"));
+        assert_eq!(pick_spot(&spots, pos(70.0, 20.0)), Some("sketch.done"));
+        assert_eq!(pick_spot(&spots, pos(30.0, 20.0)), Some("form.ok"));
+        assert_eq!(pick_spot(&spots, pos(900.0, 900.0)), None);
+    }
+
+    #[test]
+    fn hit_curve_picks_closest_within_tolerance() {
+        let line = Some((pos(0.0, 0.0), pos(100.0, 0.0)));
+        let circle = Some((pos(50.0, 50.0), 30.0));
+        assert_eq!(hit_curve(pos(50.0, 4.0), line, circle, 10.0), Some("line"));
+        assert_eq!(hit_curve(pos(80.0, 50.0), line, circle, 10.0), Some("circle"));
+        // Inside circle center is 30 px from rim -> miss
+        assert_eq!(hit_curve(pos(50.0, 50.0), line, circle, 10.0), None);
+    }
+
+    #[test]
+    fn match_key_handles_builtins_actions_and_text_focus() {
+        let lookup = |k: egui::Key, m: egui::Modifiers| match (k, m.command) {
+            (egui::Key::L, false) => Some("sketch.line"),
+            (egui::Key::N, true) => Some("file.new"),
+            _ => None,
+        };
+        assert_eq!(match_key(egui::Key::Enter, egui::Modifiers::NONE, true, lookup).as_deref(), Some("enter"));
+        assert_eq!(match_key(egui::Key::Escape, egui::Modifiers::NONE, true, lookup).as_deref(), Some("escape"));
+        assert_eq!(match_key(egui::Key::A, egui::Modifiers::COMMAND, true, lookup).as_deref(), Some("select_all"));
+        assert_eq!(match_key(egui::Key::L, egui::Modifiers::NONE, false, lookup).as_deref(), Some("sketch.line"));
+        // Plain letter while typing in a text field is ignored so Event::Text records it.
+        assert_eq!(match_key(egui::Key::L, egui::Modifiers::NONE, true, lookup), None);
+        // Command shortcuts still work even when a text field has focus.
+        assert_eq!(match_key(egui::Key::N, egui::Modifiers::COMMAND, true, lookup).as_deref(), Some("file.new"));
+    }
+
+    #[test]
+    fn recorder_coalesces_typed_text_and_records_puts() {
+        let mut rec = Recorder::new();
+        rec.push(Move::Key("select_all".into()));
+        rec.record_text("5");
+        rec.record_text("0");
+        rec.record_text("\n\t");
+        rec.record_text("0");
+        rec.push(Move::Key("enter".into()));
+        rec.record_text("1");
+        rec.record_put("material", json!({"name": "Steel", "density": 7850}));
+        rec.record_put("unknown", json!({}));
+
+        assert_eq!(
+            rec.moves,
+            vec![
+                Move::Key("select_all".into()),
+                Move::Type("500".into()),
+                Move::Key("enter".into()),
+                Move::Type("1".into()),
+                Move::Put { level: "material".into(), element: json!({"name": "Steel", "density": 7850}) },
+            ]
+        );
+    }
+
+    #[test]
+    fn suggest_at_orders_specific_before_parent_menu() {
+        assert_eq!(suggest_at(&[Move::Click("menu.file".into()), Move::Click("file.new".into())]), vec!["file.new", "menu.file"]);
+        assert_eq!(suggest_at(&[Move::Key("sketch.new".into())]), vec!["sketch.new", "menu.sketch"]);
+        assert_eq!(suggest_at(&[Move::Key("view.material_table".into())]), vec!["view.material_table", "menu.view"]);
+        assert_eq!(suggest_at(&[Move::Key("edit.undo".into())]), vec!["edit.undo", "menu.edit"]);
+        assert_eq!(
+            suggest_at(&[Move::Click("toolbar.material".into()), Move::Click("toolbar.material.sheet".into())]),
+            vec!["toolbar.material.sheet", "toolbar.material"]
+        );
+        assert_eq!(suggest_at(&[Move::Sketch([0.1, 0.2]), Move::Curve("line".into())]), vec!["view"]);
+        assert!(suggest_at(&[Move::Put { level: "material".into(), element: json!({}) }]).is_empty());
+    }
+
+    #[test]
+    fn suggest_done_covers_window_and_model_transitions() {
+        let base_win = json!({
+            "model": false,
+            "sketch": false,
+            "tool": null,
+            "picking": null,
+            "form": false,
+            "sheet_rule": false,
+            "table": null,
+            "project": false,
+            "project_safe": false,
+            "own_materials": [],
+            "own_rules": [],
+            "selected": [],
+            "pattern_menu": false,
+            "pattern_picked": false,
+            "saved": false,
+        });
+
+        // No change -> empty Done
+        assert!(suggest_done(&base_win, &base_win, None, None).is_empty());
+
+        // New project (safe)
+        let mut w = base_win.clone();
+        w["project"] = json!(true);
+        w["project_safe"] = json!(true);
+        assert_eq!(suggest_done(&base_win, &w, None, None), Done { window: Some(json!({"project_safe": true})), model: None });
+
+        // New model
+        let mut w = base_win.clone();
+        w["model"] = json!(true);
+        assert_eq!(suggest_done(&base_win, &w, None, None), Done { window: Some(json!({"model": true})), model: None });
+
+        // Open materials table
+        let mut w2 = w.clone();
+        w2["table"] = json!("materials");
+        assert_eq!(suggest_done(&w, &w2, None, None), Done { window: Some(json!({"table": "materials"})), model: None });
+
+        // Add material
+        let mut w3 = w2.clone();
+        w3["own_materials"] = json!([{"name": "08ps", "density": 7850}]);
+        assert_eq!(suggest_done(&w2, &w3, None, None), Done { window: Some(json!({"own_materials": {"at_least": 1}})), model: None });
+
+        // Add sheet rule
+        let mut w4 = w3.clone();
+        w4["own_rules"] = json!([{"name": "2mm", "kind": "sheet"}]);
+        assert_eq!(suggest_done(&w3, &w4, None, None), Done { window: Some(json!({"own_rules": [{"kind": "sheet"}]})), model: None });
+
+        // Start picking sketch plane
+        let mut w5 = w4.clone();
+        w5["picking"] = json!("sketch");
+        assert_eq!(suggest_done(&w4, &w5, None, None), Done { window: Some(json!({"picking": "sketch"})), model: None });
+
+        // Enter empty sketch -> window.sketch = true (empty sketch does not emit model diff)
+        let mut w6 = w5.clone();
+        w6["picking"] = json!(null);
+        w6["sketch"] = json!(true);
+        let empty_sketch = json!({"features": [{"name": "sk1", "op": "sketch", "sketch": {"lines": {}, "circles": {}, "patterns": {}}}]});
+        assert_eq!(
+            suggest_done(&w5, &w6, Some(&json!({"features": []})), Some(&empty_sketch)),
+            Done { window: Some(json!({"sketch": true})), model: None }
+        );
+
+        // Draw 4 lines in sketch -> model sketch lines at_least 4
+        let rect_sketch = json!({"features": [{"name": "sk1", "op": "sketch", "sketch": {"lines": {"l1": {}, "l2": {}, "l3": {}, "l4": {}}, "circles": {}, "patterns": {}}}]});
+        assert_eq!(
+            suggest_done(&w6, &w6, Some(&empty_sketch), Some(&rect_sketch)),
+            Done { window: None, model: Some(json!({"features": [{"op": "sketch", "sketch": {"lines": {"at_least": 4}}}]})) }
+        );
+
+        // Finish sketch into plate -> model features [{"op": "plate"}]
+        let with_plate = json!({"features": [
+            {"name": "sk1", "op": "sketch", "sketch": {"lines": {"l1": {}, "l2": {}, "l3": {}, "l4": {}}}},
+            {"name": "p1", "op": "plate"}
+        ]});
+        let mut w7 = w6.clone();
+        w7["sketch"] = json!(false);
+        assert_eq!(
+            suggest_done(&w6, &w7, Some(&rect_sketch), Some(&with_plate)),
+            Done { window: None, model: Some(json!({"features": [{"op": "plate"}]})) }
+        );
+
+        // Save model
+        let mut w8 = w7.clone();
+        w8["saved"] = json!(true);
+        assert_eq!(suggest_done(&w7, &w8, Some(&with_plate), Some(&with_plate)), Done { window: Some(json!({"saved": true})), model: None });
+    }
+
+    #[test]
+    fn read_dir_for_prefers_lang_then_en_then_root() {
+        let dir = std::env::temp_dir().join(format!("datum-lessons-lang-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let top = Lesson::new("Root", "", vec![Step { what: "Read".into(), ..Default::default() }]);
+        save(&dir, None, "01-root", &top).unwrap();
+        // Neither ru nor en exists -> falls back to root.
+        assert_eq!(read_dir_for(&dir, "ru"), dir);
+        assert_eq!(save_dir_for(&dir, "ru"), dir.join("ru"));
+
+        // Add en -> unknown language falls back to en.
+        save(&save_dir_for(&dir, "en"), None, "01-en", &top).unwrap();
+        assert_eq!(read_dir_for(&dir, "de"), dir.join("en"));
+
+        // Add ru -> ru picks ru directly.
+        save(&save_dir_for(&dir, "ru"), None, "01-ru", &top).unwrap();
+        assert_eq!(read_dir_for(&dir, "ru"), dir.join("ru"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
