@@ -1041,8 +1041,7 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
             if outline {
                 continue;
             }
-            let shapes: Vec<FlatPiece> = pieces.iter().map(|p| p.0.clone()).collect();
-            match circle(&shapes) {
+            match hole_circle(pieces.iter().map(|p| &p.0)) {
                 Some(c) => holes.push((c, run_name(pieces.iter().map(|p| p.1)))),
                 None => holes.extend(pieces),
             }
@@ -1468,6 +1467,11 @@ impl Flat {
 fn joined(body: &Body, mut cycle: Vec<(FlatPiece, Vec2, Ix)>, out: &mut Vec<(FlatPiece, TopoId, [Vec2; 2])>) {
     let id = |x: Ix| body.faces()[x as usize].id;
     let n = cycle.len();
+    if let Some(circle) = circle(cycle.iter().map(|(piece, ..)| piece)) {
+        let name = run_name(cycle.iter().map(|(.., wall)| id(*wall)));
+        out.push((circle, name, [cycle[0].1; 2]));
+        return;
+    }
     // Either way round: the sketch's side runs its outline against the profile.
     let linked = |a: Ix, b: Ix| next_piece(id(a)) == id(b) || next_piece(id(b)) == id(a);
     // A curve across bend lines starts the run, not a piece of it.
@@ -1548,9 +1552,24 @@ fn centroid(body: &Body, x: Ix) -> Vec3 {
 }
 
 /// The circle a loop of arcs about one centre is: a hole cut by a circle, one punch.
-fn circle(pieces: &[FlatPiece]) -> Option<FlatPiece> {
-    let FlatPiece::Arc { center, radius, .. } = *pieces.first()? else { return None };
-    pieces.iter().all(|p| matches!(*p, FlatPiece::Arc { center: c, .. } if c == center)).then_some(FlatPiece::Circle { center, radius })
+fn hole_circle<'a>(mut pieces: impl Iterator<Item = &'a FlatPiece>) -> Option<FlatPiece> {
+    let &FlatPiece::Arc { center, radius, .. } = pieces.next()? else { return None };
+    pieces.all(|p| matches!(*p, FlatPiece::Arc { center: c, .. } if c == center)).then_some(FlatPiece::Circle { center, radius })
+}
+
+/// A closed contour of arcs on the same circle. Laying its pieces from different faces can
+/// move their centers and radii by the rounding of the rigid or cylindrical maps.
+fn circle<'a>(mut pieces: impl Iterator<Item = &'a FlatPiece>) -> Option<FlatPiece> {
+    use std::f64::consts::TAU;
+
+    let &FlatPiece::Arc { center, radius, start, end } = pieces.next()? else { return None };
+    let scale = radius.max(center.x.abs()).max(center.y.abs());
+    let sweep = pieces.try_fold((end - start).rem_euclid(TAU), |sum, piece| {
+        let &FlatPiece::Arc { center: c, radius: r, start, end } = piece else { return None };
+        let same = [c.x - center.x, c.y - center.y, r - radius].into_iter().all(|d| crate::sketch::within_rounding(d, scale));
+        same.then(|| sum + (end - start).rem_euclid(TAU))
+    })?;
+    crate::sketch::within_rounding(sweep - TAU, TAU).then_some(FlatPiece::Circle { center, radius })
 }
 
 impl Flat {

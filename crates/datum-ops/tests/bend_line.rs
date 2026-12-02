@@ -588,7 +588,10 @@ fn the_blank_of_a_bent_disc_has_the_full_diameter_on_both_sides() {
         let flat = datum_ops::unfold_side(&body, back, 0.5).unwrap();
         close(flat.size.x, 50.0);
         close(flat.size.y, 50.0);
-        assert_eq!(flat.outer.len(), flat.pieces.len());
+        assert_eq!(flat.outer.len(), 1);
+        assert_eq!(flat.counts(), [0, 0, 1]);
+        assert!(flat.dxf().lines().any(|line| line == "CIRCLE"));
+        assert!(!flat.dxf().lines().any(|line| line == "ARC"));
         assert_eq!(flat.bends.len(), 2);
     }
 }
