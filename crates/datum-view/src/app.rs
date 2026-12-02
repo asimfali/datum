@@ -1430,6 +1430,8 @@ struct Viewer {
     lesson_editor: crate::lesson_editor::LessonEditor,
     /// Active step recording session.
     lesson_record: Option<LessonRecord>,
+    /// Interactive "Pick on screen" highlight mode for the lesson editor.
+    lesson_pick_place: bool,
     /// Active single-step test run from the lesson editor.
     lesson_test: Option<StepTest>,
     /// The materials and the rules of the project itself, not of the program beside it.
@@ -2243,6 +2245,7 @@ impl Viewer {
             playing: None,
             lesson_editor: crate::lesson_editor::LessonEditor::default(),
             lesson_record: None,
+            lesson_pick_place: false,
             lesson_test: None,
             own_records: Default::default(),
             spots: BTreeMap::new(),
@@ -3193,7 +3196,8 @@ impl Viewer {
         use crate::lesson_editor::EditorAction;
         let rec_moves = self.lesson_record.as_ref().map(|r| r.recorder.moves.len());
         let testing = self.lesson_test.is_some();
-        let actions = self.lesson_editor.show(ctx, &self.i18n, &self.lessons, rec_moves, testing, self.lessons_dir.as_deref());
+        let actions =
+            self.lesson_editor.show(ctx, &self.i18n, &self.lessons, rec_moves, self.lesson_pick_place, testing, self.lessons_dir.as_deref());
         for action in actions {
             match action {
                 EditorAction::Save { group, name, lesson } => {
@@ -3239,6 +3243,12 @@ impl Viewer {
                     if let Some(rec) = self.lesson_record.take() {
                         self.restore_mark(ctx, rec.mark);
                     }
+                }
+                EditorAction::StartPickPlace => {
+                    self.lesson_pick_place = true;
+                }
+                EditorAction::CancelPickPlace => {
+                    self.lesson_pick_place = false;
                 }
                 EditorAction::TestStep(step) => {
                     let mark = self.take_mark();
@@ -3301,6 +3311,35 @@ impl Viewer {
                 self.lesson_editor.set_status(true, msg);
                 self.restore_mark(ctx, test.back);
             }
+        }
+    }
+
+    /// Captures a single click on any UI spot to add it to the lesson editor's highlight list
+    /// without triggering the clicked action (clicks on `menu.*` still open the menu so items inside
+    /// can be picked).
+    fn pick_place_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if !self.lesson_pick_place {
+            return;
+        }
+        if raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. })) {
+            self.lesson_pick_place = false;
+            raw.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Escape, .. }));
+            return;
+        }
+        let editor_rect = self.lesson_editor.rect;
+        let picked = raw.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
+                if !editor_rect.is_some_and(|r| r.contains(*pos)) =>
+            {
+                crate::lessons::pick_spot(&self.spots, *pos).filter(|name| !name.starts_with("menu."))
+            }
+            _ => None,
+        });
+        if let Some(name) = picked {
+            self.lesson_editor.add_highlight(name);
+            self.lesson_pick_place = false;
+            raw.events.retain(|e| !matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, .. }));
+            egui::Popup::close_all(ctx);
         }
     }
 
@@ -9579,6 +9618,8 @@ impl eframe::App for Viewer {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if self.lesson_test.is_some() {
             self.test_hand_input(ctx, raw);
+        } else if self.lesson_pick_place {
+            self.pick_place_input(ctx, raw);
         } else {
             self.hand_input(ctx, raw);
             self.record_input(ctx, raw);
@@ -9873,6 +9914,7 @@ mod tests {
             playing: None,
             lesson_editor: crate::lesson_editor::LessonEditor::default(),
             lesson_record: None,
+            lesson_pick_place: false,
             lesson_test: None,
             own_records: Default::default(),
             spots: BTreeMap::new(),
@@ -10066,6 +10108,8 @@ mod tests {
         let mut raw = std::mem::take(h.input_mut());
         if h.state().lesson_test.is_some() {
             h.state_mut().test_hand_input(&ctx, &mut raw);
+        } else if h.state().lesson_pick_place {
+            h.state_mut().pick_place_input(&ctx, &mut raw);
         } else {
             h.state_mut().hand_input(&ctx, &mut raw);
             h.state_mut().record_input(&ctx, &raw);

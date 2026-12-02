@@ -1,9 +1,10 @@
-//! Floating lesson editor window in `datum-view` (D173, D230).
+//! Floating lesson editor window in `datum-view` (D173, D230, D333).
 //! Allows creating, opening, editing, recording, testing, saving, and deleting `datum-lesson/1`
-//! lessons inside nested `lessons/` chapters.
+//! lessons inside nested `lessons/` chapters without hand-editing JSON.
 
 use std::path::{Path, PathBuf};
 
+use crate::actions::ACTIONS;
 use crate::i18n::I18n;
 use crate::lessons::{self, Done, Lesson, Move, RecordedStep, Step};
 
@@ -14,6 +15,8 @@ pub enum EditorAction {
     StartRecord,
     StopRecord,
     RollbackRecord,
+    StartPickPlace,
+    CancelPickPlace,
     TestStep(Step),
     RunFromStart(Lesson),
 }
@@ -36,7 +39,7 @@ pub struct LessonEditor {
     confirm_overwrite: Option<PathBuf>,
     confirm_delete: bool,
     status: Option<(bool, String)>,
-    /// Last rendered window rect so clicks inside the editor are ignored during step recording.
+    /// Last rendered window rect so clicks inside the editor are ignored during recording or picking.
     pub rect: Option<egui::Rect>,
 }
 
@@ -108,6 +111,21 @@ impl LessonEditor {
         self.sync_step_buffers();
     }
 
+    /// Adds a picked UI spot (and its always-shown parent menu fallback if any) to the selected step's highlight list.
+    pub fn add_highlight(&mut self, name: &str) {
+        if let Some(step) = self.steps.get_mut(self.selected) {
+            if !step.at.iter().any(|s| s == name) {
+                step.at.insert(0, name.to_string());
+            }
+            if let Some(parent) = lessons::parent_menu(name)
+                && !step.at.iter().any(|s| s == parent)
+            {
+                step.at.push(parent.to_string());
+            }
+        }
+        self.sync_step_buffers();
+    }
+
     /// Records the outcome of saving, deleting, or testing a step.
     pub fn set_status(&mut self, is_error: bool, message: impl Into<String>) {
         self.status = Some((is_error, message.into()));
@@ -158,12 +176,14 @@ impl LessonEditor {
     }
 
     /// Renders the floating lesson editor window and returns any requested actions.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ctx: &egui::Context,
         i18n: &I18n,
         all_lessons: &[lessons::Read],
         recording_moves: Option<usize>,
+        picking_place: bool,
         testing: bool,
         folder: Option<&Path>,
     ) -> Vec<EditorAction> {
@@ -174,6 +194,7 @@ impl LessonEditor {
         let mut actions = Vec::new();
         let mut open = self.open;
         let is_recording = recording_moves.is_some();
+        let busy = is_recording || testing || picking_place;
 
         let resp = egui::Window::new(i18n.t("lesson-editor-title", "Lesson Editor"))
             .id(egui::Id::new("datum_lesson_editor"))
@@ -181,14 +202,14 @@ impl LessonEditor {
             .collapsible(true)
             .resizable(true)
             .default_pos([16.0, 64.0])
-            .default_width(430.0)
+            .default_width(440.0)
             .show(ctx, |ui| {
                 // Top toolbar: New, Open, Save, Delete, Run.
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(!is_recording && !testing, egui::Button::new(i18n.t("lesson-editor-new", "New"))).clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new(i18n.t("lesson-editor-new", "New"))).clicked() {
                         self.reset_new();
                     }
-                    ui.add_enabled_ui(!is_recording && !testing, |ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
                         ui.menu_button(i18n.t("lesson-editor-open", "Open"), |ui| {
                             if all_lessons.is_empty() {
                                 ui.weak(i18n.t("lesson-editor-no-lessons", "No lessons"));
@@ -199,20 +220,14 @@ impl LessonEditor {
                         });
                     });
                     let valid = self.validation_error().is_none();
-                    if ui.add_enabled(!is_recording && !testing && valid, egui::Button::new(i18n.t("lesson-editor-save", "Save"))).clicked() {
+                    if ui.add_enabled(!busy && valid, egui::Button::new(i18n.t("lesson-editor-save", "Save"))).clicked() {
                         self.request_save(folder, &mut actions);
                     }
-                    if ui
-                        .add_enabled(
-                            !is_recording && !testing && self.loaded_path.is_some(),
-                            egui::Button::new(i18n.t("lesson-editor-delete", "Delete")),
-                        )
-                        .clicked()
-                    {
+                    if ui.add_enabled(!busy && self.loaded_path.is_some(), egui::Button::new(i18n.t("lesson-editor-delete", "Delete"))).clicked() {
                         self.confirm_delete = true;
                         self.confirm_overwrite = None;
                     }
-                    if ui.add_enabled(!is_recording && !testing && valid, egui::Button::new(i18n.t("lesson-editor-run", "Run lesson"))).clicked() {
+                    if ui.add_enabled(!busy && valid, egui::Button::new(i18n.t("lesson-editor-run", "Run lesson"))).clicked() {
                         actions.push(EditorAction::RunFromStart(self.build_lesson()));
                     }
                 });
@@ -294,28 +309,40 @@ impl LessonEditor {
 
                 ui.separator();
 
-                // Steps bar: select, add, delete, move up/down.
+                // Steps bar: select, add, delete, move left/right (ASCII glyphs guaranteed in every font).
                 ui.horizontal_wrapped(|ui| {
                     ui.label(i18n.t("lesson-editor-steps", "Steps"));
                     for i in 0..self.steps.len() {
-                        if ui.selectable_label(i == self.selected, format!("{}", i + 1)).clicked() && !is_recording {
+                        if ui.selectable_label(i == self.selected, format!("{}", i + 1)).clicked() && !busy {
                             self.select_step(i);
                         }
                     }
-                    if ui.add_enabled(!is_recording && !testing, egui::Button::new("+")).clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new("+")).on_hover_text(i18n.t("lesson-editor-step-add", "Add step")).clicked() {
                         let insert_at = self.selected + 1;
                         self.steps.insert(insert_at, Step::default());
                         self.select_step(insert_at);
                     }
-                    if ui.add_enabled(!is_recording && !testing && self.steps.len() > 1, egui::Button::new("−")).clicked() {
+                    if ui
+                        .add_enabled(!busy && self.steps.len() > 1, egui::Button::new("-"))
+                        .on_hover_text(i18n.t("lesson-editor-step-remove", "Remove step"))
+                        .clicked()
+                    {
                         self.steps.remove(self.selected);
                         self.select_step(self.selected.min(self.steps.len() - 1));
                     }
-                    if ui.add_enabled(!is_recording && !testing && self.selected > 0, egui::Button::new("↑")).clicked() {
+                    if ui
+                        .add_enabled(!busy && self.selected > 0, egui::Button::new("<"))
+                        .on_hover_text(i18n.t("lesson-editor-step-left", "Move step earlier"))
+                        .clicked()
+                    {
                         self.steps.swap(self.selected, self.selected - 1);
                         self.select_step(self.selected - 1);
                     }
-                    if ui.add_enabled(!is_recording && !testing && self.selected + 1 < self.steps.len(), egui::Button::new("↓")).clicked() {
+                    if ui
+                        .add_enabled(!busy && self.selected + 1 < self.steps.len(), egui::Button::new(">"))
+                        .on_hover_text(i18n.t("lesson-editor-step-right", "Move step later"))
+                        .clicked()
+                    {
                         self.steps.swap(self.selected, self.selected + 1);
                         self.select_step(self.selected + 1);
                     }
@@ -327,8 +354,11 @@ impl LessonEditor {
                 let mut read_only = self.steps[self.selected].done.is_empty();
                 let mut own = self.steps[self.selected].own;
                 let mut changed_read_only = false;
+                let mut remove_at: Option<usize> = None;
+                let mut remove_move: Option<usize> = None;
+                let mut clear_moves = false;
 
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
                     let step = &mut self.steps[self.selected];
                     ui.label(i18n.t("lesson-editor-what", "What to do"));
                     ui.add(egui::TextEdit::multiline(&mut step.what).desired_rows(2).desired_width(f32::INFINITY));
@@ -343,10 +373,12 @@ impl LessonEditor {
                         if ui.checkbox(&mut read_only, i18n.t("lesson-editor-read-only", "Read-only")).changed() {
                             changed_read_only = true;
                         }
-                        if ui.checkbox(&mut own, i18n.t("lesson-editor-own", "User choice (own)")).changed() {
+                        if ui.checkbox(&mut own, i18n.t("lesson-editor-own", "User choice")).changed() {
                             step.own = own;
                         }
                     });
+
+                    ui.add_space(4.0);
 
                     // Recording & step test controls.
                     ui.horizontal_wrapped(|ui| {
@@ -354,7 +386,7 @@ impl LessonEditor {
                             let n = count.to_string();
                             ui.colored_label(
                                 ui.visuals().error_fg_color,
-                                i18n.f("lesson-editor-recording", "Recording (moves: { $n })", &[("n", &n)]),
+                                i18n.f("lesson-editor-recording", "Recording (actions: { $n })", &[("n", &n)]),
                             );
                             if ui.button(i18n.t("lesson-editor-stop", "Stop")).clicked() {
                                 actions.push(EditorAction::StopRecord);
@@ -363,10 +395,10 @@ impl LessonEditor {
                                 actions.push(EditorAction::RollbackRecord);
                             }
                         } else {
-                            if ui.add_enabled(!testing, egui::Button::new(i18n.t("lesson-editor-record", "Record step"))).clicked() {
+                            if ui.add_enabled(!busy, egui::Button::new(i18n.t("lesson-editor-record", "Record step"))).clicked() {
                                 actions.push(EditorAction::StartRecord);
                             }
-                            let can_test = !testing && !step.show.is_empty() && self.show_error.is_none() && self.done_error.is_none();
+                            let can_test = !busy && !step.show.is_empty() && self.show_error.is_none() && self.done_error.is_none();
                             if ui.add_enabled(can_test, egui::Button::new(i18n.t("lesson-editor-test-step", "Test step"))).clicked() {
                                 actions.push(EditorAction::TestStep(step.clone()));
                             }
@@ -385,17 +417,75 @@ impl LessonEditor {
                         }
                     }
 
-                    // Advanced fields: at, show, done.
-                    egui::CollapsingHeader::new(i18n.t("lesson-editor-details", "at / show / done"))
+                    ui.separator();
+
+                    // Human-readable Highlight section with interactive "Pick on screen".
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(i18n.t("lesson-editor-highlight", "Highlight"));
+                        if picking_place {
+                            ui.colored_label(ui.visuals().warn_fg_color, i18n.t("lesson-editor-picking-place", "Click a button or menu…"));
+                            if ui.button(i18n.t("cancel", "Cancel")).clicked() {
+                                actions.push(EditorAction::CancelPickPlace);
+                            }
+                        } else if ui.add_enabled(!busy, egui::Button::new(i18n.t("lesson-editor-pick-place", "Pick on screen"))).clicked() {
+                            actions.push(EditorAction::StartPickPlace);
+                        }
+                    });
+                    if step.at.is_empty() {
+                        ui.weak(i18n.t("lesson-editor-highlight-empty", "None — filled on record or via Pick on screen"));
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for (idx, place) in step.at.iter().enumerate() {
+                                let label = place_label(i18n, place);
+                                if ui.small_button(format!("{label}  x")).clicked() && !busy {
+                                    remove_at = Some(idx);
+                                }
+                            }
+                        });
+                    }
+
+                    ui.add_space(4.0);
+
+                    // Human-readable Recorded Actions list ("What the hand will show").
+                    ui.horizontal(|ui| {
+                        ui.strong(i18n.t("lesson-editor-actions", "Recorded actions"));
+                        if !step.show.is_empty() && ui.add_enabled(!busy, egui::Button::new(i18n.t("lesson-editor-clear", "Clear")).small()).clicked()
+                        {
+                            clear_moves = true;
+                        }
+                    });
+                    if step.show.is_empty() {
+                        ui.weak(i18n.t("lesson-editor-actions-empty", "None — press Record step and perform the action"));
+                    } else {
+                        for (idx, m) in step.show.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}. {}", idx + 1, move_label(i18n, m)));
+                                if ui.add_enabled(!busy, egui::Button::new("x").small()).clicked() {
+                                    remove_move = Some(idx);
+                                }
+                            });
+                        }
+                    }
+
+                    ui.add_space(4.0);
+
+                    // Human-readable Completion summary.
+                    ui.strong(i18n.t("lesson-editor-completion", "Step completes when"));
+                    ui.label(done_summary(i18n, &step.done));
+
+                    ui.add_space(4.0);
+
+                    // Advanced raw JSON section, collapsed by default.
+                    egui::CollapsingHeader::new(i18n.t("lesson-editor-advanced", "Advanced (JSON)"))
                         .id_salt("lesson_editor_details")
-                        .default_open(true)
+                        .default_open(false)
                         .show(ui, |ui| {
-                            ui.label(i18n.t("lesson-editor-at", "Highlight (at)"));
+                            ui.label(i18n.t("lesson-editor-at", "at"));
                             if ui.add(egui::TextEdit::singleline(&mut self.at_text).desired_width(f32::INFINITY)).changed() {
                                 step.at = self.at_text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
                             }
 
-                            ui.label(i18n.t("lesson-editor-show", "Moves (show)"));
+                            ui.label(i18n.t("lesson-editor-show", "show"));
                             if ui
                                 .add(egui::TextEdit::multiline(&mut self.show_text).code_editor().desired_rows(3).desired_width(f32::INFINITY))
                                 .changed()
@@ -416,7 +506,7 @@ impl LessonEditor {
                             }
 
                             if !read_only {
-                                ui.label(i18n.t("lesson-editor-done", "Condition (done)"));
+                                ui.label(i18n.t("lesson-editor-done", "done"));
                                 if ui
                                     .add(egui::TextEdit::multiline(&mut self.done_text).code_editor().desired_rows(3).desired_width(f32::INFINITY))
                                     .changed()
@@ -438,6 +528,18 @@ impl LessonEditor {
                             }
                         });
                 });
+
+                if let Some(idx) = remove_at {
+                    self.steps[self.selected].at.remove(idx);
+                    self.sync_step_buffers();
+                }
+                if clear_moves {
+                    self.steps[self.selected].show.clear();
+                    self.sync_step_buffers();
+                } else if let Some(idx) = remove_move {
+                    self.steps[self.selected].show.remove(idx);
+                    self.sync_step_buffers();
+                }
 
                 ui.separator();
 
@@ -486,6 +588,124 @@ impl LessonEditor {
 fn non_empty(s: &str) -> Option<String> {
     let t = s.trim();
     (!t.is_empty()).then(|| t.to_string())
+}
+
+/// Localized human-readable label for a UI place or action name used in `at` / `show`.
+fn place_label(i18n: &I18n, name: &str) -> String {
+    if let Some(a) = ACTIONS.iter().find(|a| a.name == name) {
+        return i18n.label(a.act).to_string();
+    }
+    match name {
+        "menu.file" => i18n.f("lesson-editor-place-menu", "Menu \"{ $name }\"", &[("name", i18n.t("menu-file", "File"))]),
+        "menu.edit" => i18n.f("lesson-editor-place-menu", "Menu \"{ $name }\"", &[("name", i18n.t("menu-edit", "Edit"))]),
+        "menu.view" => i18n.f("lesson-editor-place-menu", "Menu \"{ $name }\"", &[("name", i18n.t("menu-view", "View"))]),
+        "menu.sketch" => i18n.f("lesson-editor-place-menu", "Menu \"{ $name }\"", &[("name", i18n.t("menu-sketch", "Sketch"))]),
+        "menu.help" => i18n.f("lesson-editor-place-menu", "Menu \"{ $name }\"", &[("name", i18n.t("menu-help", "Help"))]),
+        "toolbar.material" => i18n.t("lesson-editor-place-material", "Material list").to_string(),
+        "toolbar.material.sheet" => i18n.t("lesson-editor-place-material-sheet", "Sheet material").to_string(),
+        "toolbar.rule" => i18n.t("lesson-editor-place-rule", "Rule list").to_string(),
+        "toolbar.rule.sheet" => i18n.t("lesson-editor-place-rule-sheet", "Sheet rule").to_string(),
+        "view" => i18n.t("lesson-editor-place-view", "Viewport").to_string(),
+        "sketch.done" => i18n.t("lesson-editor-place-sketch-done", "Finish sketch").to_string(),
+        "form.ok" => i18n.t("ok", "OK").to_string(),
+        "pattern.count" => i18n.t("lesson-editor-place-pattern-count", "Pattern count").to_string(),
+        "pattern.select" => i18n.t("lesson-editor-place-pattern-select", "Select elements").to_string(),
+        "pattern.done" => i18n.t("done", "Done").to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// Localized human-readable description of a single recorded [`Move`].
+fn move_label(i18n: &I18n, m: &Move) -> String {
+    match m {
+        Move::Click(name) => i18n.f("lesson-editor-move-click", "Click: { $place }", &[("place", &place_label(i18n, name))]),
+        Move::Point(name) => i18n.f("lesson-editor-move-point", "Point at: { $place }", &[("place", &place_label(i18n, name))]),
+        Move::Key(name) => {
+            let key = match name.as_str() {
+                "enter" => "Enter".to_string(),
+                "escape" => "Esc".to_string(),
+                "select_all" => "Ctrl+A".to_string(),
+                _ => place_label(i18n, name),
+            };
+            i18n.f("lesson-editor-move-key", "Key: { $key }", &[("key", &key)])
+        }
+        Move::Type(text) => i18n.f("lesson-editor-move-type", "Type: \"{ $text }\"", &[("text", text)]),
+        Move::Sketch([x, y]) => {
+            let pos = format!("{x:.2}, {y:.2}");
+            i18n.f("lesson-editor-move-sketch", "Click in sketch ({ $pos })", &[("pos", &pos)])
+        }
+        Move::Curve(kind) => {
+            if kind == "circle" {
+                i18n.t("lesson-editor-move-circle", "Click circle in sketch").to_string()
+            } else {
+                i18n.t("lesson-editor-move-line", "Click line in sketch").to_string()
+            }
+        }
+        Move::Put { level, element } => {
+            let name = element.get("name").and_then(serde_json::Value::as_str).unwrap_or("…");
+            if level == "rule" {
+                i18n.f("lesson-editor-move-put-rule", "Save rule: { $name }", &[("name", name)])
+            } else {
+                i18n.f("lesson-editor-move-put-material", "Save material: { $name }", &[("name", name)])
+            }
+        }
+    }
+}
+
+/// Localized human-readable summary of a [`Done`] condition.
+fn done_summary(i18n: &I18n, done: &Done) -> String {
+    if done.is_empty() {
+        return i18n.t("lesson-editor-done-read", "Read-only step (learner presses Next)").to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(model) = &done.model
+        && let Some(features) = model.get("features").and_then(serde_json::Value::as_array)
+    {
+        for f in features {
+            let Some(op) = f.get("op").and_then(serde_json::Value::as_str) else { continue };
+            if op == "sketch"
+                && let Some(sk) = f.get("sketch").and_then(serde_json::Value::as_object)
+            {
+                for (k, v) in sk {
+                    let count = v.get("at_least").and_then(serde_json::Value::as_u64).unwrap_or(1).to_string();
+                    let kind = match k.as_str() {
+                        "lines" => i18n.t("lesson-editor-kind-lines", "lines"),
+                        "circles" => i18n.t("lesson-editor-kind-circles", "circles"),
+                        "arcs" => i18n.t("lesson-editor-kind-arcs", "arcs"),
+                        "patterns" => i18n.t("lesson-editor-kind-patterns", "patterns"),
+                        "dimensions" => i18n.t("lesson-editor-kind-dimensions", "dimensions"),
+                        _ => k.as_str(),
+                    };
+                    parts.push(i18n.f("lesson-editor-done-sketch-items", "Sketch has { $kind }: { $n }+", &[("kind", kind), ("n", &count)]));
+                }
+            } else {
+                parts.push(i18n.f("lesson-editor-done-feature", "Model has feature: { $op }", &[("op", op)]));
+            }
+        }
+    }
+    if let Some(win) = done.window.as_ref().and_then(serde_json::Value::as_object) {
+        for (k, v) in win {
+            let text = match (k.as_str(), v) {
+                ("model", serde_json::Value::Bool(true)) => i18n.t("lesson-editor-done-model", "Model is open").to_string(),
+                ("sketch", serde_json::Value::Bool(true)) => i18n.t("lesson-editor-done-sketch", "Sketch is open").to_string(),
+                ("picking", serde_json::Value::String(_)) => i18n.t("lesson-editor-done-picking", "Picking plane or face").to_string(),
+                ("sheet_rule", serde_json::Value::Bool(true)) => i18n.t("lesson-editor-done-sheet-rule", "Sheet rule is selected").to_string(),
+                ("saved", serde_json::Value::Bool(true)) => i18n.t("lesson-editor-done-saved", "Model is saved").to_string(),
+                ("project_safe" | "project", serde_json::Value::Bool(true)) => i18n.t("lesson-editor-done-project", "Project is open").to_string(),
+                ("table", serde_json::Value::String(_)) => i18n.t("lesson-editor-done-table", "Table window is open").to_string(),
+                ("own_materials", _) => i18n.t("lesson-editor-done-material", "Material added to library").to_string(),
+                ("own_rules", _) => i18n.t("lesson-editor-done-rule", "Rule added to library").to_string(),
+                ("pattern_menu", serde_json::Value::Bool(true)) => i18n.t("lesson-editor-done-pattern-menu", "Pattern menu is open").to_string(),
+                ("pattern_picked", serde_json::Value::Bool(true)) => {
+                    i18n.t("lesson-editor-done-pattern-picked", "Pattern elements selected").to_string()
+                }
+                ("form", serde_json::Value::Bool(true)) => i18n.t("lesson-editor-done-form", "Feature form is open").to_string(),
+                _ => format!("{k} = {v}"),
+            };
+            parts.push(text);
+        }
+    }
+    if parts.is_empty() { i18n.t("lesson-editor-done-custom", "Custom condition (see Advanced)").to_string() } else { parts.join(" · ") }
 }
 
 /// Renders the hierarchical `lessons/` tree inside the editor's "Open" menu, returning the index
