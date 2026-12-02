@@ -392,20 +392,20 @@ fn bend_dims() -> datum_ops::BendDims {
 }
 
 #[test]
-fn the_bend_allowance_comes_out_of_the_moving_panel() {
+fn the_bend_allowance_is_centered_on_the_strike_line() {
     let body = plate(60.0, 40.0);
     let sketch = on_top(&body, [20.0, 10.0], [20.0, 30.0]);
     let blank = datum_ops::bend_blank(&body, &sketch, "l1", bend_dims()).unwrap();
     close(blank.allowance, 1.5 * std::f64::consts::PI);
     assert_eq!([blank.fixed.len(), blank.bands.len(), blank.moving.len()], [1, 1, 1]);
-    close(blank.fixed[0].outer.area(), 40.0 * 40.0);
+    close(blank.fixed[0].outer.area(), 40.0 * (40.0 - blank.allowance * 0.5));
     close(blank.bands[0].outer.area(), 40.0 * blank.allowance);
-    close(blank.moving[0].outer.area(), 40.0 * (20.0 - blank.allowance));
+    close(blank.moving[0].outer.area(), 40.0 * (20.0 - blank.allowance * 0.5));
 
     let opposite = datum_ops::BendDims { left: Some(false), ..bend_dims() };
     let blank = datum_ops::bend_blank(&body, &sketch, "l1", opposite).unwrap();
-    close(blank.fixed[0].outer.area(), 20.0 * 40.0);
-    close(blank.moving[0].outer.area(), 40.0 * (40.0 - blank.allowance));
+    close(blank.fixed[0].outer.area(), 40.0 * (20.0 - blank.allowance * 0.5));
+    close(blank.moving[0].outer.area(), 40.0 * (40.0 - blank.allowance * 0.5));
 }
 
 #[test]
@@ -540,12 +540,12 @@ fn a_circle_cuts_across_the_new_bend_and_returns_to_the_blank() {
     };
     let cut = op(serde_json::json!({"op": "extrude", "wall": true, "mode": "cut", "through": true}));
     let feature = id("bend.cut");
-    let warning = datum_ops::near_bends(feature, &[&target, &sketch(24.0)], &cut).unwrap();
+    let warning = datum_ops::near_bends(feature, &[&target, &sketch(26.0)], &cut).unwrap();
     assert_eq!(warning.len(), 1);
     close(warning[0].clearance, 6.0);
-    close(warning[0].distance.unwrap(), 2.0);
+    close(warning[0].distance.unwrap(), 4.0 - 0.75 * std::f64::consts::PI);
 
-    let value = cut.eval(feature, &[&target, &sketch(20.0)]).unwrap();
+    let value = cut.eval(feature, &[&target, &sketch(22.0)]).unwrap();
     let cut_body = value.body().unwrap();
     cut_body.validate().unwrap();
     close(body.volume() - cut_body.volume(), 8.0 * std::f64::consts::PI);
@@ -562,7 +562,7 @@ fn a_cut_through_one_oblique_tab_keeps_the_other_tab() {
     let body = bend_body(&plate, [17.0, 36.0], [33.0, 6.0], false).unwrap();
     let target = Value::Body(body.clone());
     let sketch = op(serde_json::json!({"op": "sketch", "face": top(&body), "k_factor": 0.5,
-        "sketch": {"points": {"h": [16.2, 37.5]}, "circles": {"c": {"center": "h", "diameter": 2.0}}}}))
+        "sketch": {"points": {"h": [18.8, 37.5]}, "circles": {"c": {"center": "h", "diameter": 2.0}}}}))
     .eval(id("tab.cut.sketch"), &[&target])
     .unwrap();
     let cut = op(serde_json::json!({"op": "extrude", "wall": true, "mode": "cut", "through": true}));

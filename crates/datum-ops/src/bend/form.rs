@@ -27,7 +27,7 @@ pub(crate) fn form(feature: TopoId, body: &Body, sketch: &Placed, line: &str, di
     let [o, x, y, z] = sketch.frame;
     let along = x * axis.along.x + y * axis.along.y;
     let toward = z.cross(along) * if left { 1.0 } else { -1.0 };
-    let origin = imprint.layers(axis.a)[0];
+    let origin = imprint.layers(axis.a)[0] - toward * (blank.allowance * 0.5);
     let radii = if flip { [dims.radius + dims.thickness, dims.radius] } else { [dims.radius, dims.radius + dims.thickness] };
     let start = if flip { z } else { -z };
     let angle = dims.angle.to_radians();
@@ -109,7 +109,7 @@ pub(crate) fn form(feature: TopoId, body: &Body, sketch: &Placed, line: &str, di
 
     let uv = |p: Vec2| {
         let f = flat(&axis, p);
-        let u = tangencies.get(&key(p)).copied().unwrap_or(if left { f.y } else { -f.y });
+        let u = tangencies.get(&key(p)).copied().unwrap_or(blank.allowance * 0.5 + if left { f.y } else { -f.y });
         Vec2::new(u, f.x * if dev.axis.dot(along) > 0.0 { 1.0 } else { -1.0 })
     };
     let position = |region: Region, p: Vec2, layer: usize| match region {

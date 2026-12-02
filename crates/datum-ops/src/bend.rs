@@ -90,8 +90,7 @@ pub struct BendDims {
     pub k_factor: f64,
 }
 
-/// Lay out the material that will form the cylindrical bends. The sketch line is the tangency
-/// on the fixed panel, and the second tangency is inside the panel that moves.
+/// Lay out the material that will form the cylindrical bends, centered on the tool strike line.
 pub fn bend_blank(body: &Body, sketch: &Placed, line: &str, dims: BendDims) -> Result<BendBlank, BrepError> {
     let BendDims { left, angle, radius, thickness, k_factor } = dims;
     let (loops, axis) = bend_outline(body, sketch, line)?;
@@ -111,10 +110,31 @@ pub fn bend_blank(body: &Body, sketch: &Placed, line: &str, dims: BendDims) -> R
     if !(outer > radius && allowance > 0.0 && allowance.is_finite()) {
         return Err(err("the bend radii or allowance cannot be represented"));
     }
-    let offset = if left { allowance } else { -allowance };
-    let parallel = Axis::new(unflat(&axis, Vec2::new(0.0, offset)), unflat(&axis, Vec2::new(axis.at(axis.b), offset)))
-        .filter(|line| axis.side(line.a) == if left { Sign::Positive } else { Sign::Negative })
-        .ok_or_else(|| err("the bend allowance cannot be represented on this face"))?;
+    let half = if left { allowance * 0.5 } else { -allowance * 0.5 };
+    let parallel = |offset| {
+        Axis::new(unflat(&axis, Vec2::new(0.0, offset)), unflat(&axis, Vec2::new(axis.at(axis.b), offset)))
+            .filter(|line| axis.side(line.a) == if offset > 0.0 { Sign::Positive } else { Sign::Negative })
+            .ok_or_else(|| err("the bend allowance cannot be represented on this face"))
+    };
+    let entry = parallel(-half)?;
+    let parallel = parallel(half)?;
+    let entries = runs(&loops, &entry)?;
+    let center = runs(&loops, &axis)?;
+    let mut entry_runs = Vec::with_capacity(selected.len());
+    for run in &selected {
+        let overlaps = |a: &Run, b: &Run| {
+            let [lo, hi] = a.ends.map(|s| axis.at(s.point));
+            let [start, end] = b.ends.map(|s| axis.at(s.point));
+            lo.max(start) < hi.min(end)
+        };
+        let mut matches = entries.iter().filter(|e| overlaps(run, e));
+        let candidate = matches.next().ok_or_else(|| err("the first tangency does not reach the selected strip"))?;
+        if matches.next().is_some() || center.iter().filter(|r| overlaps(r, candidate)).count() != 1 {
+            return Err(err("the first tangency does not match a single selected strip"));
+        }
+        entry_runs.push(*candidate);
+    }
+    let selected = entry_runs;
 
     let mut blank = BendBlank { fixed: Vec::new(), bands: Vec::new(), moving: Vec::new(), allowance };
     for panel in partition(&loops, &selected, None)? {
@@ -450,6 +470,7 @@ fn unflat(axis: &Axis, p: Vec2) -> Vec2 {
 }
 
 /// A strip of the line over the material, with its ends' places along the line.
+#[derive(Clone, Copy)]
 struct Run {
     ends: [Stop; 2],
 }
