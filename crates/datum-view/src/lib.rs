@@ -14,6 +14,7 @@ mod fillet;
 mod flat;
 mod i18n;
 mod icons;
+mod lesson_editor;
 pub mod lessons;
 pub mod log;
 mod measure;

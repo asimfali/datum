@@ -188,14 +188,30 @@ fn beside_program(folder: &std::path::Path) -> bool {
     std::env::current_exe().ok().is_some_and(inside)
 }
 
-/// A lesson under way: its place in `lessons`, the step reached.
+/// A lesson under way: its place in `lessons` (or a draft from the editor), the step reached.
 struct Playing {
     lesson: usize,
+    draft: Option<crate::lessons::Lesson>,
     step: usize,
     /// The window's hand at work on the step.
     showing: Option<Showing>,
     /// The place the hand did not find, for the card to say.
     lost: Option<String>,
+}
+
+/// Active step recording session from the lesson editor.
+struct LessonRecord {
+    mark: Mark,
+    before_win: Json,
+    before_model: Option<Json>,
+    recorder: crate::lessons::Recorder,
+}
+
+/// Active single-step test run from the lesson editor, rolled back when finished.
+struct StepTest {
+    step: crate::lessons::Step,
+    hand: crate::lessons::Hand,
+    back: Mark,
 }
 
 /// The hand at work; `back`: to take it all back at the end, as it was then.
@@ -1406,8 +1422,16 @@ struct Viewer {
     maximized: bool,
     /// The lessons in the folder, read at the start (D230).
     lessons: Vec<crate::lessons::Read>,
+    /// Folder containing `lessons/` (beside the program by default).
+    lessons_dir: Option<PathBuf>,
     /// The lesson being played.
     playing: Option<Playing>,
+    /// Floating lesson editor window state.
+    lesson_editor: crate::lesson_editor::LessonEditor,
+    /// Active step recording session.
+    lesson_record: Option<LessonRecord>,
+    /// Active single-step test run from the lesson editor.
+    lesson_test: Option<StepTest>,
     /// The materials and the rules of the project itself, not of the program beside it.
     own_records: (Vec<Json>, Vec<Json>),
     /// This frame's places a lesson can point at, by action or place name.
@@ -2215,7 +2239,11 @@ impl Viewer {
             shown: 0,
             maximized: false,
             lessons: Vec::new(),
+            lessons_dir: crate::lessons::folder(),
             playing: None,
+            lesson_editor: crate::lesson_editor::LessonEditor::default(),
+            lesson_record: None,
+            lesson_test: None,
             own_records: Default::default(),
             spots: BTreeMap::new(),
         };
@@ -2783,15 +2811,15 @@ impl Viewer {
         true
     }
 
-    /// Reloads the list of lessons from the `lessons/` folder beside the program.
+    /// Reloads the list of lessons from `self.lessons_dir`.
     fn reload_lessons(&mut self) {
-        self.lessons = crate::lessons::folder().map_or_else(Vec::new, |d| crate::lessons::read(&d));
+        self.lessons = self.lessons_dir.as_deref().map_or_else(Vec::new, crate::lessons::read);
     }
 
     /// The lessons in the folder to start one from; what is wrong with those that cannot be read.
     fn lesson_list(&mut self, ui: &mut egui::Ui, as_menu: bool) {
         if self.lessons.is_empty() {
-            let folder = crate::lessons::folder().map_or_else(String::new, |f| f.display().to_string());
+            let folder = self.lessons_dir.as_deref().map_or_else(String::new, |f| f.display().to_string());
             ui.weak(self.i18n.f("lessons-none", "No lessons in { $path }", &[("path", &folder)]));
             return;
         }
@@ -2836,7 +2864,26 @@ impl Viewer {
         if self.close() {
             self.docs[self.active].next_rule = None;
             self.docs[self.active].material = None;
-            self.playing = Some(Playing { lesson, step: 0, showing: None, lost: None });
+            self.playing = Some(Playing { lesson, draft: None, step: 0, showing: None, lost: None });
+        }
+    }
+
+    /// Starts playing an in-memory draft lesson from the editor from its beginning.
+    fn start_draft_lesson(&mut self, lesson: crate::lessons::Lesson) {
+        if self.close() {
+            self.docs[self.active].next_rule = None;
+            self.docs[self.active].material = None;
+            self.playing = Some(Playing { lesson: 0, draft: Some(lesson), step: 0, showing: None, lost: None });
+        }
+    }
+
+    fn active_lesson<'a>(&'a self, p: &'a Playing) -> Option<&'a crate::lessons::Lesson> {
+        if let Some(draft) = &p.draft {
+            Some(draft)
+        } else if let Some(crate::lessons::Read { lesson: Ok(lesson), .. }) = self.lessons.get(p.lesson) {
+            Some(lesson)
+        } else {
+            None
         }
     }
 
@@ -2982,7 +3029,7 @@ impl Viewer {
     /// Sets the window's hand to the step reached; `back`: only to show it, taking it back after.
     fn start_hand(&mut self, ctx: &egui::Context, back: bool) {
         let Some(p) = &self.playing else { return };
-        let Some(crate::lessons::Read { lesson: Ok(lesson), .. }) = self.lessons.get(p.lesson) else { return };
+        let Some(lesson) = self.active_lesson(p) else { return };
         let Some(s) = lesson.steps.get(p.step) else { return };
         let moves = s.show.clone();
         let mark = back.then(|| self.take_mark());
@@ -3058,11 +3105,14 @@ impl Viewer {
 
     /// The card of the lesson being played, and the mark on where its step is.
     fn lesson_card(&mut self, ctx: &egui::Context) {
+        self.spots.insert("view", self.docs[self.active].viewport);
+        if let Some(test) = &self.lesson_test {
+            paint_hand(ctx, test.hand.cursor, test.hand.pressed.as_deref());
+        }
         let Some(playing) = &self.playing else { return };
-        let Some(crate::lessons::Read { lesson: Ok(lesson), .. }) = self.lessons.get(playing.lesson) else { return };
+        let Some(lesson) = self.active_lesson(playing) else { return };
         let (step, total) = (self.lesson_step(playing, lesson), lesson.steps.len());
         let now = lesson.steps.get(step);
-        self.spots.insert("view", self.docs[self.active].viewport);
         let hand = playing.showing.as_ref().map(|s| (s.hand.cursor, s.hand.pressed.clone()));
         let lost = playing.lost.clone();
         if let Some((at, pressed)) = &hand {
@@ -3136,6 +3186,217 @@ impl Viewer {
         if show || perform {
             self.start_hand(ctx, show);
         }
+    }
+
+    /// Renders the floating lesson editor window and executes any emitted actions.
+    fn show_lesson_editor(&mut self, ctx: &egui::Context) {
+        use crate::lesson_editor::EditorAction;
+        let rec_moves = self.lesson_record.as_ref().map(|r| r.recorder.moves.len());
+        let testing = self.lesson_test.is_some();
+        let actions = self.lesson_editor.show(ctx, &self.i18n, &self.lessons, rec_moves, testing, self.lessons_dir.as_deref());
+        for action in actions {
+            match action {
+                EditorAction::Save { group, name, lesson } => {
+                    let Some(dir) = self.lessons_dir.as_deref() else {
+                        self.lesson_editor.set_status(true, self.i18n.t("lesson-editor-no-folder", "Lessons folder is unavailable"));
+                        continue;
+                    };
+                    match crate::lessons::save(dir, group.as_deref(), &name, &lesson) {
+                        Ok(path) => {
+                            self.reload_lessons();
+                            let file = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                            let msg = self.i18n.f("lesson-editor-saved", "Saved: { $file }", &[("file", &file)]);
+                            self.lesson_editor.mark_saved(path, msg);
+                        }
+                        Err(e) => self.lesson_editor.set_status(true, e),
+                    }
+                }
+                EditorAction::Delete(path) => match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        self.reload_lessons();
+                        let file = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        self.lesson_editor.reset_new();
+                        let msg = self.i18n.f("lesson-editor-deleted", "Deleted: { $file }", &[("file", &file)]);
+                        self.lesson_editor.set_status(false, msg);
+                    }
+                    Err(e) => self.lesson_editor.set_status(true, format!("{}: {e}", path.display())),
+                },
+                EditorAction::StartRecord => {
+                    let mark = self.take_mark();
+                    let before_win = self.lesson_window();
+                    let before_model = self.docs[self.active].model.as_ref().map(|m| m.inspect.clone());
+                    self.lesson_record = Some(LessonRecord { mark, before_win, before_model, recorder: crate::lessons::Recorder::new() });
+                }
+                EditorAction::StopRecord => {
+                    if let Some(rec) = self.lesson_record.take() {
+                        let after_win = self.lesson_window();
+                        let after_model = self.docs[self.active].model.as_ref().map(|m| m.inspect.clone());
+                        let recorded = rec.recorder.finish(&rec.before_win, &after_win, rec.before_model.as_ref(), after_model.as_ref());
+                        self.lesson_editor.apply_recorded(recorded);
+                    }
+                }
+                EditorAction::RollbackRecord => {
+                    if let Some(rec) = self.lesson_record.take() {
+                        self.restore_mark(ctx, rec.mark);
+                    }
+                }
+                EditorAction::TestStep(step) => {
+                    let mark = self.take_mark();
+                    let cursor = ctx.pointer_latest_pos().unwrap_or_else(|| ctx.content_rect().center());
+                    let moves = step.show.clone();
+                    self.lesson_test = Some(StepTest { step, hand: crate::lessons::Hand::new(moves, cursor), back: mark });
+                }
+                EditorAction::RunFromStart(lesson) => {
+                    self.start_draft_lesson(lesson);
+                }
+            }
+        }
+    }
+
+    /// Drives a single-step test run from the lesson editor, reports whether `done` matched, and rolls back.
+    fn test_hand_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        use crate::lessons::Tick;
+        use egui::Event;
+        let Some(mut test) = self.lesson_test.take() else { return };
+        let stop = raw.events.iter().any(|e| matches!(e, Event::Key { key: egui::Key::Escape, pressed: true, .. }));
+        raw.events.retain(|e| {
+            !matches!(
+                e,
+                Event::PointerMoved(_)
+                    | Event::MouseMoved(_)
+                    | Event::PointerButton { .. }
+                    | Event::PointerGone
+                    | Event::MouseWheel { .. }
+                    | Event::Zoom(_)
+                    | Event::Key { .. }
+                    | Event::Text(_)
+            )
+        });
+        let tick =
+            if stop { Tick::Finished } else { test.hand.tick(raw.predicted_dt, self.docs[self.active].busy, |m| self.aim(ctx, m), &mut raw.events) };
+        match tick {
+            Tick::Going => {
+                ctx.request_repaint();
+                self.lesson_test = Some(test);
+            }
+            Tick::Put(level, element) => {
+                self.send(Request::Command("put_library", json!({"level": level, "element": element})));
+                ctx.request_repaint();
+                self.lesson_test = Some(test);
+            }
+            Tick::Finished => {
+                if !stop {
+                    if test.step.done.is_empty() {
+                        self.lesson_editor.set_status(false, self.i18n.t("lesson-editor-test-read-only", "Step played (read-only)"));
+                    } else if self.step_done(&test.step) {
+                        self.lesson_editor.set_status(false, self.i18n.t("lesson-editor-test-passed", "Step passed: done matched"));
+                    } else {
+                        self.lesson_editor.set_status(true, self.i18n.t("lesson-editor-test-failed", "Step did not match done"));
+                    }
+                }
+                self.restore_mark(ctx, test.back);
+            }
+            Tick::Lost(what) => {
+                let msg = self.i18n.f("lesson-editor-test-lost", "Place not found: { $what }", &[("what", &what)]);
+                self.lesson_editor.set_status(true, msg);
+                self.restore_mark(ctx, test.back);
+            }
+        }
+    }
+
+    /// Captures user input into the active lesson step recorder (ignoring clicks inside the editor window).
+    fn record_input(&mut self, ctx: &egui::Context, raw: &egui::RawInput) {
+        use crate::lessons::Move;
+        if self.lesson_record.is_none() || self.lesson_test.is_some() || self.playing.as_ref().is_some_and(|p| p.showing.is_some()) {
+            return;
+        }
+        let editor_rect = self.lesson_editor.rect;
+        let wants_text = ctx.egui_wants_keyboard_input();
+        let mut recorded_moves: Vec<Move> = Vec::new();
+        for event in &raw.events {
+            match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
+                    if editor_rect.is_some_and(|r| r.contains(*pos)) {
+                        continue;
+                    }
+                    match crate::lessons::pick_spot(&self.spots, *pos) {
+                        Some(name) if name != "view" => recorded_moves.push(Move::Click(name.to_string())),
+                        spot => {
+                            let rect = self.docs[self.active].sketch_rect;
+                            if let Some(sk) = &self.docs[self.active].sketch
+                                && rect.contains(*pos)
+                            {
+                                let curve = if sk.draft.tool == crate::draw::Tool::Select { self.hit_first_sketch_curve(*pos) } else { None };
+                                if let Some(kind) = curve {
+                                    recorded_moves.push(Move::Curve(kind.to_string()));
+                                } else if let Some(xy) = crate::lessons::sketch_pos(rect, *pos) {
+                                    recorded_moves.push(Move::Sketch(xy));
+                                }
+                            } else if spot == Some("view") {
+                                recorded_moves.push(Move::Click("view".to_string()));
+                            }
+                        }
+                    }
+                }
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
+                    if let Some(name) = crate::lessons::match_key(*key, *modifiers, wants_text, |k, m| self.action_for_key(k, m)) {
+                        recorded_moves.push(Move::Key(name));
+                    }
+                }
+                egui::Event::Text(text) => {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        recorded_moves.push(Move::Type(clean));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(rec) = &mut self.lesson_record {
+            for m in recorded_moves {
+                rec.recorder.push(m);
+            }
+        }
+    }
+
+    fn action_for_key(&self, key: egui::Key, modifiers: egui::Modifiers) -> Option<&'static str> {
+        let cmd = modifiers.command || modifiers.ctrl;
+        ACTIONS.iter().find_map(|a| {
+            if !self.available(a) {
+                return None;
+            }
+            let k = self.keys.get(a.act)?;
+            let k_cmd = k.modifiers.command || k.modifiers.ctrl;
+            if k.logical_key == key && k_cmd == cmd && k.modifiers.shift == modifiers.shift && k.modifiers.alt == modifiers.alt {
+                Some(a.name)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn hit_first_sketch_curve(&self, pos: egui::Pos2) -> Option<&'static str> {
+        let sk = self.docs[self.active].sketch.as_ref()?;
+        let p = sk.placed.as_ref().ok()?;
+        let rect = self.docs[self.active].sketch_rect;
+        let h = f64::from(rect.height());
+        let to_screen = |pt: [f64; 2]| {
+            let (dx, dy) = sk.camera.offset(pt, h);
+            rect.center() + egui::vec2(dx as f32, dy as f32)
+        };
+        let line = p.lines.values().find(|l| !l.construction).and_then(|l| {
+            let a = p.solved.points.get(&l.from)?;
+            let b = p.solved.points.get(&l.to)?;
+            Some((to_screen([a.x, a.y]), to_screen([b.x, b.y])))
+        });
+        let circle = p.circles.values().find(|c| !c.construction).and_then(|c| {
+            let o = p.solved.points.get(&c.center)?;
+            let r = 0.5 * c.diameter.value()?;
+            let c_px = to_screen([o.x, o.y]);
+            let rim_px = to_screen([o.x + r, o.y]);
+            Some((c_px, (rim_px - c_px).length()))
+        });
+        crate::lessons::hit_curve(pos, line, circle, 12.0)
     }
 
     fn part_library_focused(&self, ctx: &egui::Context) -> bool {
@@ -3718,6 +3979,13 @@ impl Viewer {
 
     /// Sends a command to document `i`'s session: its own worker answers, not the active tab's.
     fn send_to(&mut self, i: usize, mut r: Request) {
+        if i == self.active
+            && let Some(rec) = &mut self.lesson_record
+            && let Request::Command("put_library", params) = &r
+            && let (Some(level), Some(element)) = (params.get("level").and_then(Json::as_str), params.get("element"))
+        {
+            rec.recorder.record_put(level, element.clone());
+        }
         if let Some(component) = &self.docs[i].forming_owner
             && let Request::Command("edit_sketch" | "edit_metadata", params) = &mut r
         {
@@ -9053,7 +9321,14 @@ impl Viewer {
         });
         self.spots.insert("menu.sketch", r.response.rect);
         let r = ui.menu_button(self.i18n.t("menu-help", "Help").to_string(), |ui| {
-            ui.menu_button(self.i18n.t("menu-lessons", "Lessons").to_string(), |ui| self.lesson_list(ui, true));
+            ui.menu_button(self.i18n.t("menu-lessons", "Lessons").to_string(), |ui| {
+                self.lesson_list(ui, true);
+                ui.separator();
+                if ui.button(self.i18n.t("menu-lesson-editor", "Lesson Editor…")).clicked() {
+                    self.lesson_editor.open = true;
+                    ui.close();
+                }
+            });
             ui.hyperlink_to(format!("Datum {}", env!("CARGO_PKG_VERSION")), env!("CARGO_PKG_REPOSITORY"));
             ui.weak(self.i18n.f("help-log", "Problems are logged to { $path }", &[("path", &crate::log::path().display().to_string())]));
             if let Some(p) = &self.settings {
@@ -9302,7 +9577,12 @@ impl eframe::App for Viewer {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.hand_input(ctx, raw);
+        if self.lesson_test.is_some() {
+            self.test_hand_input(ctx, raw);
+        } else {
+            self.hand_input(ctx, raw);
+            self.record_input(ctx, raw);
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -9412,6 +9692,7 @@ impl Viewer {
             self.leave();
         }
         self.lesson_card(ui.ctx());
+        self.show_lesson_editor(ui.ctx());
         self.ui_ms = smooth(self.ui_ms, start.elapsed().as_secs_f64() * 1e3);
     }
 }
@@ -9588,7 +9869,11 @@ mod tests {
             shown: 0,
             maximized: false,
             lessons: Vec::new(),
+            lessons_dir: crate::lessons::folder(),
             playing: None,
+            lesson_editor: crate::lesson_editor::LessonEditor::default(),
+            lesson_record: None,
+            lesson_test: None,
             own_records: Default::default(),
             spots: BTreeMap::new(),
         };
@@ -9617,7 +9902,7 @@ mod tests {
         let text = r#"{"format": "datum-lesson/1", "title": "t", "steps": [
             {"what": "w", "show": [{"key": "enter"}], "done": {"window": {"form": true}}}]}"#;
         v.lessons = vec![crate::lessons::Read { group: None, path: "a.json".into(), lesson: crate::lessons::Lesson::parse(text) }];
-        v.playing = Some(Playing { lesson: 0, step: 0, showing: None, lost: None });
+        v.playing = Some(Playing { lesson: 0, draft: None, step: 0, showing: None, lost: None });
         let ctx = egui::Context::default();
         v.start_hand(&ctx, true);
         assert!(inbox.try_iter().any(|r| matches!(r, Request::Mark)), "a model to come back to");
@@ -9659,7 +9944,7 @@ mod tests {
     fn lesson_with_escape(v: &mut Viewer) {
         let text = r#"{"format": "datum-lesson/1", "title": "t", "steps": [{"what": "w", "show": [{"point": "view"}]}]}"#;
         v.lessons = vec![crate::lessons::Read { group: None, path: "a.json".into(), lesson: crate::lessons::Lesson::parse(text) }];
-        v.playing = Some(Playing { lesson: 0, step: 0, showing: None, lost: None });
+        v.playing = Some(Playing { lesson: 0, draft: None, step: 0, showing: None, lost: None });
     }
 
     fn press_esc(v: &mut Viewer, ctx: &egui::Context) {
@@ -10066,7 +10351,7 @@ mod tests {
         let lesson = v.lessons[0].lesson.as_ref().unwrap();
         assert!(!v.step_done(&lesson.steps[0]));
         v.docs[v.active].busy = false;
-        let playing = Playing { lesson: 0, step: 0, showing: None, lost: None };
+        let playing = Playing { lesson: 0, draft: None, step: 0, showing: None, lost: None };
         assert_eq!(v.lesson_step(&playing, lesson), 0);
     }
 
@@ -14721,7 +15006,7 @@ mod tests {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         v.docs.push(document("parametric.json").0);
         v.active = 0;
-        v.playing = Some(Playing { lesson: 0, step: 0, showing: None, lost: None });
+        v.playing = Some(Playing { lesson: 0, draft: None, step: 0, showing: None, lost: None });
         v.activate(0);
         assert!(v.playing.is_some(), "showing the same tab keeps it");
         v.activate(1);

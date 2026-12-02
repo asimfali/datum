@@ -4,7 +4,7 @@
 
 ## Задача
 
-**Редактор уроков и иерархия `lessons/` (срезы 1–3).** Срез 1: обход глав/подглав через `library::json_files_in` (D259) и `lessons::subgroups`, меню и стартовый экран (Windows `d0c39b80` принят). Срез 2 (`0ca94c4`): `Serialize`, `Lesson::to_json`, `lessons::save`, `reload_lessons`, round-trip тесты. Срез 3: `take_mark`/`restore_mark` в `app.rs`, `Recorder`, `sketch_pos`, `pick_spot`, `hit_curve`, `match_key`, `suggest_at`, `suggest_done` и unit-тесты в `lessons.rs`. [План](status/lesson-editor.md).
+**Редактор уроков и иерархия `lessons/` (срезы 1–4).** Срез 1: обход глав/подглав (D259), меню и стартовый экран (Windows `d0c39b80` принят). Срез 2 (`0ca94c4`): `Serialize`, `Lesson::to_json`, `lessons::save`, `reload_lessons`. Срез 3 (`1819721`): `take_mark`/`restore_mark`, `Recorder`, `suggest_at`, `suggest_done`. Срез 4: плавающее окно `lesson_editor.rs`, меню «Справка → Уроки → Редактор уроков…», запись шага в `raw_input_hook`/`send_to`, «Проверить шаг» и «Прогнать урок», локализация `ru.ftl`. [План](status/lesson-editor.md).
 
 **Правка листа со штампами (D330–D332).** Эскиз на обеих сторонах, замкнутый вырез или один рез вдоль открытой цепочки на плоской стенке вне штампа. Внешний фланец сохраняет формовку и оба реза. Кейс автора — `Детали/stamp.json`. [План](status/stamp-component.md).
 
@@ -28,7 +28,7 @@
 
 ## Следующий шаг
 
-- Редактор уроков (`feat/lesson-editor`): срез 4 — окно редактора уроков в `datum-view`, подключение `Recorder` к `raw_input_hook`/`send_to`, локализация `ru.ftl`. [План](status/lesson-editor.md).
+- Редактор уроков (`feat/lesson-editor`): срез 5 — интеграционный тест `egui_kittest`, запись решения в `architecture/decisions.md` и ручная приёмка. [План](status/lesson-editor.md).
 - Постановка штампа (D327). Отпускание или тап по грани фиксирует место. Стрелки и физическая `M` меняют вид, `Enter` или щелчок в 3D подтверждает. Постановка принята в Windows-сборке `be4e08ee` и вошла в 0.5.6. Семейства и продолжение построения приняты в `33cec459`, открыты в PR #305.
 - D312 этап 1 готов: `bend_strips` в `crates/datum-ops/src/bend.rs`, 18 тестов. Дальше ревью PR, 3D (`Op::Bend`) и приёмка на `bend.json`. [План](status/bend-by-line.md).
 
