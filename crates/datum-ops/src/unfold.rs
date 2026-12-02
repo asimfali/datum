@@ -1467,11 +1467,8 @@ impl Flat {
 fn joined(body: &Body, mut cycle: Vec<(FlatPiece, Vec2, Ix)>, out: &mut Vec<(FlatPiece, TopoId, [Vec2; 2])>) {
     let id = |x: Ix| body.faces()[x as usize].id;
     let n = cycle.len();
-    if let Some(circle) = circle(cycle.iter().map(|(piece, ..)| piece)) {
-        let name = run_name(cycle.iter().map(|(.., wall)| id(*wall)));
-        out.push((circle, name, [cycle[0].1; 2]));
-        return;
-    }
+    let first = out.len();
+    let whole = circle(cycle.iter().map(|(piece, ..)| piece));
     // Either way round: the sketch's side runs its outline against the profile.
     let linked = |a: Ix, b: Ix| next_piece(id(a)) == id(b) || next_piece(id(b)) == id(a);
     // A curve across bend lines starts the run, not a piece of it.
@@ -1515,6 +1512,13 @@ fn joined(body: &Body, mut cycle: Vec<(FlatPiece, Vec2, Ix)>, out: &mut Vec<(Fla
         };
         out.push((piece, name, ends));
         k = last + 1;
+    }
+    if out.len() > first + 1
+        && let Some(whole) = whole
+    {
+        let name = run_name(cycle.iter().map(|(.., wall)| id(*wall)));
+        out.truncate(first);
+        out.push((whole, name, [cycle[0].1; 2]));
     }
 }
 
