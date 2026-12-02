@@ -595,3 +595,24 @@ fn the_blank_of_a_bent_disc_has_the_full_diameter_on_both_sides() {
         assert_eq!(flat.bends.len(), 2);
     }
 }
+
+#[test]
+fn a_sketch_bend_turns_a_panel_by_180_degrees() {
+    let body = plate(60.0, 40.0);
+    let sketch = Value::Sketch(Box::new(on_top(&body, [20.0, 10.0], [20.0, 30.0])));
+    for flip in [false, true] {
+        let bent = op(serde_json::json!({"op": "bend", "line": "l1", "angle": 180, "flip": flip,
+            "radius": 2, "thickness": 2, "k_factor": 0.5}))
+        .eval(id("half_turn"), &[&Value::Body(body.clone()), &sketch])
+        .unwrap();
+        let bent = bent.body().unwrap();
+        bent.validate().unwrap();
+        close(bent.volume(), body.volume());
+        for back in [false, true] {
+            let flat = datum_ops::unfold_side(bent, back, 0.5).unwrap();
+            assert_eq!(flat.bends.len(), 2);
+            close(flat.size.x.max(flat.size.y), 60.0);
+            assert!(flat.overlaps.is_empty());
+        }
+    }
+}

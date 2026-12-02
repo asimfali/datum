@@ -39,8 +39,11 @@ pub(crate) fn form(feature: TopoId, body: &Body, sketch: &Placed, line: &str, di
     };
     let exit = blank.allowance;
     let rot = Rigid::rotation(dev.axis, angle);
-    let moving_start = dev.point(Vec2::new(exit, 0.0), radii[0]);
-    let moving_normal = rot.apply_vector(z);
+    let half_turn = dims.angle == 180.0;
+    let exit_radial = if half_turn { -start } else { dev.radial(exit) };
+    let moving_start = dev.origin + exit_radial * radii[0];
+    let moving_normal = if half_turn { -z } else { rot.apply_vector(z) };
+    let moving_direction = if half_turn { -toward } else { rot.apply_vector(toward) };
     let original = |p: Vec3| {
         let q = p - o;
         key(Vec2::new(q.dot(x), q.dot(y)))
@@ -117,7 +120,8 @@ pub(crate) fn form(feature: TopoId, body: &Body, sketch: &Placed, line: &str, di
         Region::Bend => dev.point(uv(p), radii[layer]),
         Region::Moving => {
             let q = uv(p);
-            dev.point(Vec2::new(exit, q.y), radii[layer]) + rot.apply_vector(toward) * (q.x - exit)
+            let at = dev.origin + dev.axis * q.y + exit_radial * radii[layer];
+            at + moving_direction * (q.x - exit)
         }
     };
     let mut vertices = BTreeMap::new();

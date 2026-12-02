@@ -3026,21 +3026,22 @@ fn a_wall_leaning_in_cuts_the_steeper_back() {
 fn a_half_turn_flange_returns_parallel_to_the_sheet() {
     let base = plate();
     let edge = wall_edge(&base, 0, 100.0, T);
+    let r = T / 1000.0;
     for flip in [false, true] {
         let folded = flange(&base, std::slice::from_ref(&edge), serde_json::json!({"angle": 180, "height": 15, "flip": flip})).unwrap();
         folded.validate().unwrap();
-        let area = 15.0 * T + std::f64::consts::PI * ((R + T).powi(2) - R.powi(2)) * 0.5;
+        let area = 15.0 * T + std::f64::consts::PI * ((r + T).powi(2) - r.powi(2)) * 0.5;
         assert!(close(folded.volume() - base.volume(), 60.0 * area));
         let (lo, hi) = folded.bounds();
         if flip {
-            assert!(close(-lo.z, 2.0 * (R + T) - T));
+            assert!(close(-lo.z, 2.0 * (r + T) - T));
         } else {
-            assert!(close(hi.z, 2.0 * (R + T)));
+            assert!(close(hi.z, 2.0 * (r + T)));
         }
         for back in [false, true] {
             let flat = unfold_side(&folded, back, 0.5).unwrap();
             assert_eq!(flat.bends.len(), 2);
-            assert!(close(flat.size.x.max(flat.size.y), 100.0 + 15.0 + std::f64::consts::PI * (R + 0.5 * T)));
+            assert!(close(flat.size.x.max(flat.size.y), 100.0 + 15.0 + std::f64::consts::PI * (r + 0.5 * T)));
             assert!(flat.overlaps.is_empty());
         }
     }

@@ -100,10 +100,10 @@ pub fn bend_blank(body: &Body, sketch: &Placed, line: &str, dims: BendDims) -> R
         left <= right
     });
     let err = |msg: &str| BrepError::Degenerate(format!("bend: {msg}"));
-    if !(angle > 0.0 && angle < 180.0 && radius > 0.0 && radius.is_finite() && thickness > 0.0 && thickness.is_finite())
+    if !(angle > 0.0 && angle <= 180.0 && radius > 0.0 && radius.is_finite() && thickness > 0.0 && thickness.is_finite())
         || !(0.0..=1.0).contains(&k_factor)
     {
-        return Err(err("expected an angle between 0 and 180 degrees, positive radius and thickness, and a K-factor in [0, 1]"));
+        return Err(err("expected an angle greater than 0 and at most 180 degrees, positive radius and thickness, and a K-factor in [0, 1]"));
     }
     let outer = radius + thickness;
     let allowance = angle.to_radians() * crate::unfold::neutral(radius, outer, k_factor);
