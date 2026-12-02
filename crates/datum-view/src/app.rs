@@ -2914,13 +2914,9 @@ impl Viewer {
         }
     }
 
-    /// Sets the window's hand to the step reached; `back`: only to show it, taking it back after.
-    fn start_hand(&mut self, ctx: &egui::Context, back: bool) {
-        let Some(p) = &self.playing else { return };
-        let Some(crate::lessons::Read { lesson: Ok(lesson), .. }) = self.lessons.get(p.lesson) else { return };
-        let Some(s) = lesson.steps.get(p.step) else { return };
-        let moves = s.show.clone();
-        let mark = back.then(|| Mark {
+    /// Captures the current window and session state so a hand preview or step recording can roll back.
+    fn take_mark(&mut self) -> Mark {
+        let mark = Mark {
             model: self.docs[self.active].model.is_some(),
             sketch: self.docs[self.active].sketch.as_ref().map(|sk| SketchMark {
                 feature: sk.feature.clone(),
@@ -2933,10 +2929,63 @@ impl Viewer {
             table: self.docs[self.active].table.as_ref().map(|t| t.0),
             next_rule: self.docs[self.active].next_rule.clone(),
             material: self.docs[self.active].material.clone(),
-        });
-        if mark.as_ref().is_some_and(|m| m.model) {
+        };
+        if mark.model {
             self.send(Request::Mark);
         }
+        mark
+    }
+
+    /// Restores the window and session state previously captured by [`take_mark`].
+    fn restore_mark(&mut self, ctx: &egui::Context, mark: Mark) {
+        egui::Popup::close_all(ctx);
+        // Still in the same sketch: it stays open, as the engineer left it.
+        let kept = mark.sketch.as_ref().is_some_and(|m| self.docs[self.active].sketch.as_ref().is_some_and(|sk| sk.feature == m.feature));
+        if kept {
+            self.close_extrusion();
+            self.close_revolve();
+            self.close_trim();
+            self.close_rib();
+            self.close_edge_finish();
+            self.close_loft();
+            self.close_mirror();
+        } else {
+            self.leave();
+        }
+        self.docs[self.active].picking = mark.picking;
+        if self.docs[self.active].table.as_ref().map(|t| t.0) != mark.table {
+            self.docs[self.active].table = None;
+            if let Some(source) = mark.table {
+                self.toggle_table(source);
+            }
+        }
+        self.docs[self.active].next_rule = mark.next_rule;
+        self.docs[self.active].material = mark.material;
+        if mark.model {
+            self.send(Request::Back);
+            if let Some(m) = mark.sketch {
+                match &mut self.docs[self.active].sketch {
+                    Some(sk) if kept => {
+                        (sk.selected, sk.draft, sk.camera) = (m.selected, m.draft, m.camera);
+                        sk.field = None;
+                        self.docs[self.active].menu = mark.menu;
+                    }
+                    _ => self.enter(m.feature),
+                }
+            }
+        } else {
+            self.send(Request::Close);
+            crate::dock::close(&mut self.dock, crate::dock::Pane::Flat);
+        }
+    }
+
+    /// Sets the window's hand to the step reached; `back`: only to show it, taking it back after.
+    fn start_hand(&mut self, ctx: &egui::Context, back: bool) {
+        let Some(p) = &self.playing else { return };
+        let Some(crate::lessons::Read { lesson: Ok(lesson), .. }) = self.lessons.get(p.lesson) else { return };
+        let Some(s) = lesson.steps.get(p.step) else { return };
+        let moves = s.show.clone();
+        let mark = back.then(|| self.take_mark());
         let cursor = ctx.pointer_latest_pos().unwrap_or_else(|| ctx.content_rect().center());
         if let Some(p) = &mut self.playing {
             p.lost = None;
@@ -2988,48 +3037,13 @@ impl Viewer {
 
     /// The hand's work over: shown only, the window comes back to where it was.
     fn end_hand(&mut self, ctx: &egui::Context, showing: Showing, lost: Option<String>) {
-        egui::Popup::close_all(ctx);
         if let Some(p) = &mut self.playing {
             p.lost = lost;
         }
-        let Some(mark) = showing.back else { return };
-        // Still in the same sketch: it stays open, as the engineer left it.
-        let kept = mark.sketch.as_ref().is_some_and(|m| self.docs[self.active].sketch.as_ref().is_some_and(|sk| sk.feature == m.feature));
-        if kept {
-            self.close_extrusion();
-            self.close_revolve();
-            self.close_trim();
-            self.close_rib();
-            self.close_edge_finish();
-            self.close_loft();
-            self.close_mirror();
+        if let Some(mark) = showing.back {
+            self.restore_mark(ctx, mark);
         } else {
-            self.leave();
-        }
-        self.docs[self.active].picking = mark.picking;
-        if self.docs[self.active].table.as_ref().map(|t| t.0) != mark.table {
-            self.docs[self.active].table = None;
-            if let Some(source) = mark.table {
-                self.toggle_table(source);
-            }
-        }
-        self.docs[self.active].next_rule = mark.next_rule;
-        self.docs[self.active].material = mark.material;
-        if mark.model {
-            self.send(Request::Back);
-            if let Some(m) = mark.sketch {
-                match &mut self.docs[self.active].sketch {
-                    Some(sk) if kept => {
-                        (sk.selected, sk.draft, sk.camera) = (m.selected, m.draft, m.camera);
-                        sk.field = None;
-                        self.docs[self.active].menu = mark.menu;
-                    }
-                    _ => self.enter(m.feature),
-                }
-            }
-        } else {
-            self.send(Request::Close);
-            crate::dock::close(&mut self.dock, crate::dock::Pane::Flat);
+            egui::Popup::close_all(ctx);
         }
     }
 
