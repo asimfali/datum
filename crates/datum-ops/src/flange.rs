@@ -271,11 +271,14 @@ pub fn flanges(feature: TopoId, target: &Body, edges: &[String], dims: FlangeDim
     if edges.is_empty() {
         return Err(BrepError::Sketch("a flange takes the edges of the sheet it stands on: `edges`".into()));
     }
-    if dims.to_face.is_none() && !(dims.angle > 0.0 && dims.angle < 180.0) {
-        return Err(BrepError::Degenerate(format!("a flange turns by more than 0° and less than 180°, got {}", dims.angle)));
+    if dims.to_face.is_none() && !(dims.angle > 0.0 && dims.angle <= 180.0) {
+        return Err(BrepError::Degenerate(format!("a flange turns by more than 0° and at most 180°, got {}", dims.angle)));
     }
     if dims.to_face.is_none() && !(dims.radius > 0.0 && dims.height > 0.0 && dims.radius.is_finite() && dims.height.is_finite()) {
         return Err(BrepError::Degenerate("a flange needs a positive height and bend radius".into()));
+    }
+    if dims.to_face.is_none() && dims.angle == 180.0 && dims.flush {
+        return Err(BrepError::Unsupported("a 180° flange has no flush intersection of the two parallel outer surfaces".into()));
     }
     let ids: Vec<TopoId> = edges
         .iter()
@@ -1905,7 +1908,7 @@ impl Shape {
         if t.is_nan() || t <= 0.0 {
             return Err(BrepError::Invalid("flange: the inner edge is not inside the sheet's thickness".into()));
         }
-        let turn = libm::sincos(angle.to_radians());
+        let turn = if angle == 180.0 { (0.0, -1.0) } else { libm::sincos(angle.to_radians()) };
         // Turning `n` toward `up`: about `w` or `-w`.
         let axis = if w.cross(n).dot(up) > 0.0 { w } else { w * -1.0 };
         // One axis for the bend's both sides, through the inner edge's start `radius` up, the end
@@ -1924,7 +1927,11 @@ impl Shape {
         // refused. Square to the sheet: the bend rises `R − c·cos a` to the wall's highest face
         // (`c` the inner radius leaning out, the outer leaning in), the wall `sin a` a unit.
         let big = r + shape.t;
-        let (wall, bend) = if dims.angle == 90.0 {
+        // At 180° the straight return is parallel to the sheet. Its length is measured
+        // from the second tangency because the two outer planes do not intersect.
+        let (wall, bend) = if dims.angle == 180.0 {
+            (dims.height, 0.0)
+        } else if dims.angle == 90.0 {
             (dims.height - big, big)
         } else if dims.along {
             let set_back = big * libm::tan(0.5 * a);

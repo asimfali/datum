@@ -6679,7 +6679,9 @@ impl Viewer {
             .show(ctx, |ui| {
                 uses_note(ui, note.as_ref());
                 ui.horizontal(|ui| {
-                    ui.label(self.i18n.t("flange-height", "Height"));
+                    let half_turn = !f.reaches && f.angle.trim().parse::<f64>() == Ok(180.0);
+                    ui.label(if half_turn { self.i18n.t("flange-return-length", "Return length") } else { self.i18n.t("flange-height", "Height") })
+                        .on_hover_text(self.i18n.t("flange-return-hint", "At 180°, measured along the straight return from the end of the bend"));
                     // The free edge at a plane, that is the height.
                     let r = ui.add_enabled(
                         f.to[2].0.is_empty(),

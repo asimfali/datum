@@ -222,7 +222,8 @@ pub enum Op {
     /// (the part's rule's, put here when the model is built) turning by `angle` degrees (an end:
     /// toward the sheet's front side; a wall: outward; `flip`: the other way), and a wall beyond
     /// it, `height` from the outer surface of the sheet square to it, up to the flange's highest
-    /// point (D229; `height_along`: along the flange from where its outer surface meets the
+    /// point (D229). At 180°, `height` is the straight return length from the second tangency.
+    /// `height_along`: along the flange from where its outer surface meets the
     /// sheet's, D205). The input: the sheet, then the work planes named in `to`.
     Flange {
         edges: Vec<String>,

@@ -106,6 +106,11 @@
     "flange": "2022c6e4883baabd7d2f109c8de5a0fb50e7e32a3c84794a151f5abaed5034f6",
     "outline": "1d78bc1b6571e71f659511bb7f99d3346ee88893e31b58093f5a39d9c9d3db10"
   },
+  "flange_180.json": {
+    "hem": "b6e0c28e569c9d3573209f3d9da995263ba31488b8d8c02e31321cbe7f4559ec",
+    "outline": "150b164e60feb4c05e8dd243a9fb2bfc3be0614798fb4662560b74254cae4d7d",
+    "plate": "91d45b9defc8a875a7fe6ce28f1c58c1e750cd1ecb252ec250f531ba81e34981"
+  },
   "loft-01-line.json": {
     "loft": "5240c92f4682d577ece230154cc0f967b10aa42c3a2cb16b8eead4568f4039ea",
     "plane_b": "9e1ac466c141c13eb126064cae1f24f210f581976f6f5ec49416ed3d4dcffecb",
