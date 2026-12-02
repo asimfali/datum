@@ -574,3 +574,21 @@ fn a_cut_through_one_oblique_tab_keeps_the_other_tab() {
     assert_eq!(flat.counts(), [8, 0, 1]);
     assert_eq!(flat.bends.len(), 4);
 }
+
+#[test]
+fn the_blank_of_a_bent_disc_has_the_full_diameter_on_both_sides() {
+    let s = op(serde_json::json!({"op": "sketch", "sketch": {
+        "points": {}, "circles": {"c": {"center": "origin", "diameter": 50.0}}
+    }}))
+    .eval(id("disc.sketch"), &[])
+    .unwrap();
+    let value = op(serde_json::json!({"op": "plate", "thickness": 2.0})).eval(id("disc"), &[&s]).unwrap();
+    let body = bend_body(value.body().unwrap(), [1.5, 15.0], [5.7, -13.0], false).unwrap();
+    for back in [false, true] {
+        let flat = datum_ops::unfold_side(&body, back, 0.5).unwrap();
+        close(flat.size.x, 50.0);
+        close(flat.size.y, 50.0);
+        assert_eq!(flat.outer.len(), flat.pieces.len());
+        assert_eq!(flat.bends.len(), 2);
+    }
+}

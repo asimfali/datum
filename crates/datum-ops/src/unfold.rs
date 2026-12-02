@@ -1273,12 +1273,29 @@ fn chords_of(p: &FlatPiece, [from, to]: [Vec2; 2]) -> Vec<[Vec2; 2]> {
     points.windows(2).map(|w| [w[0], w[1]]).collect()
 }
 
-/// The points that fix a piece's extent in its box: its ends, or the centre of an arc or circle.
+/// Endpoints and axis extrema of the piece, for the blank's bounding box.
 fn key_points(p: &FlatPiece) -> Vec<Vec2> {
-    match p {
-        FlatPiece::Line(a, b) => vec![*a, *b],
-        FlatPiece::Arc { center, .. } | FlatPiece::Circle { center, .. } => vec![*center],
-        FlatPiece::Polyline(pts) => pts.clone(),
+    let on = |c: Vec2, r: f64, x: f64, y: f64| Vec2::new(c.x + r * x, c.y + r * y);
+    match *p {
+        FlatPiece::Line(a, b) => vec![a, b],
+        FlatPiece::Arc { center, radius, start, end } => {
+            use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+            let at = |a| {
+                let (s, c) = libm::sincos(a);
+                on(center, radius, c, s)
+            };
+            let sweep = (end - start).rem_euclid(TAU);
+            let mut points = vec![at(start), at(end)];
+            for (angle, x, y) in [(0.0, 1.0, 0.0), (FRAC_PI_2, 0.0, 1.0), (PI, -1.0, 0.0), (-FRAC_PI_2, 0.0, -1.0)] {
+                if (angle - start).rem_euclid(TAU) <= sweep {
+                    points.push(on(center, radius, x, y));
+                }
+            }
+            points
+        }
+        FlatPiece::Circle { center, radius } => vec![on(center, radius, -1.0, -1.0), on(center, radius, 1.0, 1.0)],
+        FlatPiece::Polyline(ref pts) => pts.clone(),
     }
 }
 
