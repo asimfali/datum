@@ -30,6 +30,7 @@ fn reference_models_export_or_say_why_not() {
             // Round holes and slots in a rolled sheet, or across a bend (a round relief too, D229):
             // circles of the development, not circles in 3D.
             let inexact: &[&str] = match name.as_str() {
+                "bend" => &["bend1"], // The oblique rims roll into splines in STEP.
                 "rolled_perforation" => &["perforated", "slotted"],
                 "rolled_holes" => &["perforated"],
                 "sheet_bend_cut" | "sheet_rims_cut" => &["punched"],

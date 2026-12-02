@@ -1695,6 +1695,7 @@ impl Session {
         let made = || {
             crate::levels::body_chain(&self.graph, ix).find_map(|n| match &self.graph.nodes()[n as usize].op {
                 Op::Flange { k_factor: Some(k), .. }
+                | Op::Bend { k_factor: Some(k), .. }
                 | Op::Trim { k_factor: Some(k), .. }
                 | Op::Saddle { k_factor: Some(k) }
                 | Op::Component { k_factor: Some(k), .. }

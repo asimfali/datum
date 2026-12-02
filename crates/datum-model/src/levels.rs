@@ -407,6 +407,7 @@ impl Doc {
             .filter_map(|(ix, n)| match n.op {
                 Op::Sheet { .. } | Op::Loft { .. } | Op::Plate { .. } | Op::Rolled { .. } => Some((ix, self.rule(&n.name, level)?)),
                 Op::Flange { .. }
+                | Op::Bend { .. }
                 | Op::Trim { .. }
                 | Op::Saddle { .. }
                 | Op::BranchHole { .. }
@@ -466,6 +467,9 @@ impl Doc {
                     }
                 }
                 Op::Extrude { kerf, .. } => *kerf = crate::library::of_thickness(&rule.element["kerf"], t).ok().map(Num::Value).or(kerf.take()),
+                Op::Bend { thickness, radius, k_factor, .. } => {
+                    (*thickness, *radius, *k_factor) = (Some(Num::Value(t)), Some(Num::Value(r)), Some(k_of(&ks, ix as NodeIx)));
+                }
                 Op::Flange { radius, relief_diameter, k_factor, corner_gap, bend_relief_width, bend_relief_depth, .. } => {
                     *radius = Some(Num::Value(r));
                     *k_factor = Some(k_of(&ks, ix as NodeIx));

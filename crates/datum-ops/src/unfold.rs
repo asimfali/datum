@@ -1074,8 +1074,7 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
     };
     let outer = cycles.iter().max_by(|p, q| area(p).total_cmp(&area(q))).cloned().unwrap_or(0..0);
     let shift = |p: Vec2| Vec2::new(p.x - lo.x, p.y - lo.y);
-    // Each seam between two strips, from its lowest end to its highest (along X when it runs more
-    // that way): a bend line. Named by the strips in the order X grows across it, or else from
+    // Each tangency between strips is a bend line. Named by the strips in the order X grows across it, or else from
     // the strip it is laid off, so a name stays when the tree is rooted elsewhere. Those across X
     // first, by X, then the others by Y.
     let first_id = |st: &[Ix]| st.iter().map(|&x| id(x)).min();
@@ -1084,27 +1083,44 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
     for node in &nodes {
         let Some((p, _)) = node.parent else { continue };
         let parent = &nodes[p].faces;
-        let seam: Vec<Vec2> = node
-            .faces
-            .iter()
-            .flat_map(|&x| body.face_loops(x))
-            .flat_map(|l| body.loop_half_edges(l))
-            .filter(|&h| parent.contains(&face_of(he(h).twin)))
-            .flat_map(|h| [at[&he(h).origin], at[&he(body.next(h)).origin]])
-            .collect();
-        let box_ = bounds(seam.iter().copied());
-        let across_x = box_.1.y - box_.0.y >= box_.1.x - box_.0.x;
-        let key = |q: &&Vec2| if across_x { q.y } else { q.x };
-        let (Some(&low), Some(&high)) = (seam.iter().min_by(|a, b| key(a).total_cmp(&key(b))), seam.iter().max_by(|a, b| key(a).total_cmp(&key(b))))
-        else {
-            continue;
-        };
-        // Which way the strip goes on from the line, on the blank.
+        // A cut can interrupt a tangency of the same two panels without changing its guide.
+        // When the same cylinder carries separate coplanar panels, each tab needs its own guide
+        // on both sides of the bend.
+        let cylindrical = |f: Ix| matches!(body.faces()[f as usize].surface, Surface::Cylinder(_));
+        let bend = if cylindrical(node.faces[0]) { &node.faces } else { parent };
+        let separate_panels = bend.len() > 1
+            && cylindrical(bend[0])
+            && beside(body, bend, &BTreeSet::new()).iter().any(|s| s.len() > 1 && matches!(body.faces()[s[0] as usize].surface, Surface::Plane(_)));
+        let mut seams: BTreeMap<Option<TopoId>, Vec<Vec2>> = BTreeMap::new();
+        for &x in &node.faces {
+            for h in body.face_loops(x).flat_map(|l| body.loop_half_edges(l)) {
+                let y = face_of(he(h).twin);
+                if !parent.contains(&y) {
+                    continue;
+                }
+                let cylinder = separate_panels.then(|| if cylindrical(x) { x } else { y });
+                seams.entry(cylinder.map(id)).or_default().extend([at[&he(h).origin], at[&he(body.next(h)).origin]]);
+            }
+        }
         let on = centroid_laid(&node.faces, &at, body);
-        let swap = across_x && on.x < low.x;
         let (Some(first), Some(second)) = (first_id(parent), first_id(&node.faces)) else { continue };
-        let name = if swap { bend_id(second, first) } else { bend_id(first, second) };
-        bend_lines.push((!across_x, if across_x { low.x } else { low.y }, [shift(low), shift(high)], name));
+        let split = seams.len() > 1;
+        for (cylinder, seam) in seams {
+            let box_ = bounds(seam.iter().copied());
+            let across_x = box_.1.y - box_.0.y >= box_.1.x - box_.0.x;
+            let key = |q: &&Vec2| if across_x { q.y } else { q.x };
+            let (Some(&low), Some(&high)) =
+                (seam.iter().min_by(|a, b| key(a).total_cmp(&key(b))), seam.iter().max_by(|a, b| key(a).total_cmp(&key(b))))
+            else {
+                continue;
+            };
+            let base = if across_x && on.x < low.x { bend_id(second, first) } else { bend_id(first, second) };
+            let name = match cylinder {
+                Some(face) if split => TopoId::derive("flat.bend.segment").id(base).id(face).finish(),
+                _ => base,
+            };
+            bend_lines.push((!across_x, if across_x { low.x } else { low.y }, [shift(low), shift(high)], name));
+        }
     }
     bend_lines.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let (bends, bend_ids): (Vec<[Vec2; 2]>, Vec<TopoId>) = bend_lines.into_iter().map(|(_, _, line, name)| (line, name)).unzip();

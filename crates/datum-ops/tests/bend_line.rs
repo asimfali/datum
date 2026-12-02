@@ -342,3 +342,235 @@ fn an_unknown_line_is_refused() {
 fn a_line_along_an_edge_is_refused() {
     assert!(degenerate(&holed(), [12.0, 30.0], [38.0, 30.0]).starts_with("bend: "));
 }
+
+#[test]
+fn an_open_cut_separates_two_panels_on_the_moving_side() {
+    // The cut in the author's model extends beyond the right edge of the 50 × 40 plate.
+    let body = with_hole(&plate(50.0, 40.0), [8.0, 8.0, 54.0, 35.0]);
+    let sketch = on_top(&body, [17.0, 36.0], [33.0, 6.0]);
+    let panels = datum_ops::bend_panels(&body, &sketch, "l1").unwrap();
+    assert_eq!(panels.len(), 3);
+    assert_eq!(panels.iter().filter(|p| p.left).count(), 2);
+    assert_eq!(panels.iter().map(|p| p.seams.iter().flatten().count()).sum::<usize>(), 4);
+    close(panels.iter().map(|p| p.outer.area()).sum(), 50.0 * 40.0 - 42.0 * 27.0);
+
+    // End the segment inside the cut. The lower tab remains part of the fixed panel.
+    let sketch = on_top(&body, [17.0, 36.0], [25.0, 21.0]);
+    let panels = datum_ops::bend_panels(&body, &sketch, "l1").unwrap();
+    assert_eq!(panels.len(), 2);
+    assert_eq!(panels.iter().filter(|p| p.left).count(), 1);
+    close(panels.iter().map(|p| p.outer.area()).sum(), 50.0 * 40.0 - 42.0 * 27.0);
+}
+
+#[test]
+fn a_strip_to_a_closed_hole_leaves_the_panel_connected() {
+    let body = holed();
+    let sketch = on_top(&body, [11.0, 30.0], [50.0, 4.0]);
+    assert!(matches!(datum_ops::bend_panels(&body, &sketch, "l1"), Err(BrepError::Degenerate(m)) if m.contains("do not separate")));
+
+    let sketch = on_top(&body, [2.0, 36.0], [50.0, 4.0]);
+    let panels = datum_ops::bend_panels(&body, &sketch, "l1").unwrap();
+    assert_eq!(panels.len(), 2);
+    assert_eq!(panels.iter().filter(|p| p.left).count(), 1);
+    close(panels.iter().map(|p| p.outer.area()).sum(), 60.0 * 40.0 - 30.0 * 20.0);
+}
+
+#[test]
+fn a_hole_off_the_bend_stays_in_its_panel() {
+    let body = with_round_hole(&plate(60.0, 40.0), [20.0, 20.0], 10.0);
+    let sketch = on_top(&body, [30.0, 10.0], [30.0, 20.0]);
+    let panels = datum_ops::bend_panels(&body, &sketch, "l1").unwrap();
+    let left = panels.iter().find(|p| p.left).unwrap();
+    let right = panels.iter().find(|p| !p.left).unwrap();
+    assert_eq!(left.holes.len(), 1);
+    assert!(right.holes.is_empty());
+    close(left.holes[0].area(), -25.0 * std::f64::consts::PI);
+}
+
+fn bend_dims() -> datum_ops::BendDims {
+    datum_ops::BendDims { left: None, angle: 90.0, radius: 2.0, thickness: 2.0, k_factor: 0.5 }
+}
+
+#[test]
+fn the_bend_allowance_comes_out_of_the_moving_panel() {
+    let body = plate(60.0, 40.0);
+    let sketch = on_top(&body, [20.0, 10.0], [20.0, 30.0]);
+    let blank = datum_ops::bend_blank(&body, &sketch, "l1", bend_dims()).unwrap();
+    close(blank.allowance, 1.5 * std::f64::consts::PI);
+    assert_eq!([blank.fixed.len(), blank.bands.len(), blank.moving.len()], [1, 1, 1]);
+    close(blank.fixed[0].outer.area(), 40.0 * 40.0);
+    close(blank.bands[0].outer.area(), 40.0 * blank.allowance);
+    close(blank.moving[0].outer.area(), 40.0 * (20.0 - blank.allowance));
+
+    let opposite = datum_ops::BendDims { left: Some(false), ..bend_dims() };
+    let blank = datum_ops::bend_blank(&body, &sketch, "l1", opposite).unwrap();
+    close(blank.fixed[0].outer.area(), 20.0 * 40.0);
+    close(blank.moving[0].outer.area(), 40.0 * (40.0 - blank.allowance));
+}
+
+#[test]
+fn each_tab_gets_its_own_band_and_matching_tangencies() {
+    let body = with_hole(&plate(50.0, 40.0), [8.0, 8.0, 54.0, 35.0]);
+    let dims = datum_ops::BendDims { left: Some(true), ..bend_dims() };
+    for (to, count) in [([33.0, 6.0], 2), ([25.0, 21.0], 1)] {
+        let sketch = on_top(&body, [17.0, 36.0], to);
+        let blank = datum_ops::bend_blank(&body, &sketch, "l1", dims).unwrap();
+        assert_eq!([blank.fixed.len(), blank.bands.len(), blank.moving.len()], [1, count, count]);
+        let area: f64 = blank.fixed.iter().chain(&blank.bands).chain(&blank.moving).map(|p| p.outer.area()).sum();
+        close(area, 50.0 * 40.0 - 42.0 * 27.0);
+        for seam in 0..count {
+            let matches = |panels: &[datum_ops::BendPanel]| panels.iter().flat_map(|p| p.seams.iter()).filter(|&&s| s == Some(seam)).count();
+            assert_eq!([matches(&blank.fixed), matches(&blank.bands), matches(&blank.moving)], [1, 2, 1]);
+        }
+    }
+}
+
+#[test]
+fn a_tab_shorter_than_its_bend_allowance_is_refused() {
+    let body = plate(60.0, 40.0);
+    let sketch = on_top(&body, [2.0, 10.0], [2.0, 30.0]);
+    assert!(matches!(
+        datum_ops::bend_blank(&body, &sketch, "l1", bend_dims()),
+        Err(BrepError::Degenerate(m)) if m.contains("second tangency")
+    ));
+}
+
+#[test]
+fn the_tab_tangencies_split_the_same_wall_on_both_layers() {
+    let body = with_hole(&plate(50.0, 40.0), [8.0, 8.0, 54.0, 35.0]);
+    let sketch = on_top(&body, [17.0, 36.0], [33.0, 6.0]);
+    let imprint = datum_ops::bend_imprint(&body, &sketch, "l1", bend_dims()).unwrap();
+    assert_eq!(imprint.faces[0], sketch.face.unwrap());
+    assert_ne!(imprint.faces[0], imprint.faces[1]);
+    assert_eq!(imprint.blank.bands.len(), 2);
+    for band in &imprint.blank.bands {
+        for (edge, &seam) in band.seams.iter().enumerate() {
+            let rim = imprint.rim(band, 0, edge);
+            if seam.is_some() {
+                assert!(rim.is_none());
+                continue;
+            }
+            let rim = rim.unwrap();
+            assert_ne!(rim.edges[0], rim.edges[1]);
+            let [from, to] = [band.outer.points[edge], band.outer.points[(edge + 1) % band.outer.points.len()]];
+            let [start, end] = [imprint.layers(from), imprint.layers(to)];
+            for layer in 0..2 {
+                let [a, b] = rim.vertices[layer].map(|id| body.vertices().iter().find(|v| v.id == id).unwrap().point);
+                for p in [start[layer], end[layer]] {
+                    let cross = (p - a).cross(b - a);
+                    close(cross.dot(cross).sqrt(), 0.0);
+                    assert!((p - a).dot(b - a) >= 0.0 && (b - p).dot(b - a) >= 0.0);
+                }
+            }
+            close(start[0].z - start[1].z, 2.0);
+        }
+    }
+}
+
+#[test]
+fn an_off_axis_hole_keeps_its_cylindrical_wall_references() {
+    let body = with_round_hole(&plate(60.0, 40.0), [40.0, 20.0], 10.0);
+    let sketch = on_top(&body, [20.0, 10.0], [20.0, 30.0]);
+    let imprint = datum_ops::bend_imprint(&body, &sketch, "l1", bend_dims()).unwrap();
+    let fixed = &imprint.blank.fixed[0];
+    let hole = &fixed.holes[0];
+    for edge in 0..hole.points.len() {
+        let wall = imprint.rim(fixed, 1, edge).unwrap().wall;
+        let surface = body.faces().iter().find(|f| f.id == wall).unwrap().surface;
+        assert!(matches!(surface, datum_brep::Surface::Cylinder(_)));
+    }
+}
+
+#[test]
+fn the_imprint_refuses_a_thickness_different_from_the_body() {
+    let body = plate(60.0, 40.0);
+    let sketch = on_top(&body, [20.0, 10.0], [20.0, 30.0]);
+    let dims = datum_ops::BendDims { thickness: 1.0, ..bend_dims() };
+    assert!(
+        matches!(datum_ops::bend_imprint(&body, &sketch, "l1", dims), Err(BrepError::Unsupported(m)) if m.contains("corresponding front and back rims"))
+    );
+}
+
+fn bend_body(body: &Body, a: [f64; 2], b: [f64; 2], flip: bool) -> Result<Body, BrepError> {
+    let sketch = on_top(body, a, b);
+    op(serde_json::json!({"op": "bend", "line": "l1", "radius": 2.0, "thickness": 2.0, "k_factor": 0.5, "flip": flip}))
+        .eval(id("bend"), &[&Value::Body(body.clone()), &Value::Sketch(Box::new(sketch))])
+        .map(|value| value.body().unwrap().clone())
+}
+
+#[test]
+fn bend_builds_and_develops_a_straight_sheet_in_both_directions() {
+    let plate = plate(60.0, 40.0);
+    for flip in [false, true] {
+        let body = bend_body(&plate, [20.0, 10.0], [20.0, 30.0], flip).unwrap();
+        body.validate().unwrap();
+        close(body.volume(), plate.volume());
+        let flat = datum_ops::unfold_side(&body, false, 0.5).unwrap();
+        assert_eq!(flat.bends.len(), 2);
+        assert_eq!(flat.polylines(), 0);
+        assert_eq!(flat.counts(), [4, 0, 0]);
+    }
+}
+
+#[test]
+fn bend_builds_one_or_two_oblique_tabs() {
+    let plate = with_hole(&plate(50.0, 40.0), [8.0, 8.0, 54.0, 35.0]);
+    for (to, count) in [([33.0, 6.0], 2), ([25.0, 21.0], 1)] {
+        let body = bend_body(&plate, [17.0, 36.0], to, false).unwrap();
+        body.validate().unwrap();
+        assert_eq!(body.shell_vertices().len(), 1);
+        let flat = datum_ops::unfold_side(&body, false, 0.5).unwrap();
+        assert_eq!(flat.bends.len(), 2 * count);
+        assert!(flat.overlaps.is_empty());
+        assert_eq!(flat.counts(), [8, 0, 0]);
+        assert_eq!(body.faces().iter().filter(|f| matches!(f.surface, datum_brep::Surface::Cylinder(_))).count(), 2 * count);
+    }
+}
+
+#[test]
+fn a_circle_cuts_across_the_new_bend_and_returns_to_the_blank() {
+    let body = bend_body(&plate(60.0, 40.0), [20.0, 10.0], [20.0, 30.0], false).unwrap();
+    let face = top(&body);
+    let target = Value::Body(body.clone());
+    let sketch = |x| {
+        op(serde_json::json!({"op": "sketch", "face": face, "k_factor": 0.5,
+            "sketch": {"points": {"h": [x, 20.0]}, "circles": {"c": {"center": "h", "diameter": 4.0}}}}))
+        .eval(id("bend.cut.sketch"), &[&target])
+        .unwrap()
+    };
+    let cut = op(serde_json::json!({"op": "extrude", "wall": true, "mode": "cut", "through": true}));
+    let feature = id("bend.cut");
+    let warning = datum_ops::near_bends(feature, &[&target, &sketch(24.0)], &cut).unwrap();
+    assert_eq!(warning.len(), 1);
+    close(warning[0].clearance, 6.0);
+    close(warning[0].distance.unwrap(), 2.0);
+
+    let value = cut.eval(feature, &[&target, &sketch(20.0)]).unwrap();
+    let cut_body = value.body().unwrap();
+    cut_body.validate().unwrap();
+    close(body.volume() - cut_body.volume(), 8.0 * std::f64::consts::PI);
+    for back in [false, true] {
+        let flat = datum_ops::unfold_side(cut_body, back, 0.5).unwrap();
+        assert_eq!(flat.counts(), [4, 0, 1]);
+        assert_eq!(flat.bends.len(), 2);
+    }
+}
+
+#[test]
+fn a_cut_through_one_oblique_tab_keeps_the_other_tab() {
+    let plate = with_hole(&plate(50.0, 40.0), [8.0, 8.0, 54.0, 35.0]);
+    let body = bend_body(&plate, [17.0, 36.0], [33.0, 6.0], false).unwrap();
+    let target = Value::Body(body.clone());
+    let sketch = op(serde_json::json!({"op": "sketch", "face": top(&body), "k_factor": 0.5,
+        "sketch": {"points": {"h": [16.2, 37.5]}, "circles": {"c": {"center": "h", "diameter": 2.0}}}}))
+    .eval(id("tab.cut.sketch"), &[&target])
+    .unwrap();
+    let cut = op(serde_json::json!({"op": "extrude", "wall": true, "mode": "cut", "through": true}));
+    let value = cut.eval(id("tab.cut"), &[&target, &sketch]).unwrap();
+    let cut_body = value.body().unwrap();
+    cut_body.validate().unwrap();
+    close(body.volume() - cut_body.volume(), 2.0 * std::f64::consts::PI);
+    let flat = datum_ops::unfold_side(cut_body, false, 0.5).unwrap();
+    assert_eq!(flat.counts(), [8, 0, 1]);
+    assert_eq!(flat.bends.len(), 4);
+}

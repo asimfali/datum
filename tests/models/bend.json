@@ -1,0 +1,210 @@
+{
+  "format": "datum/1",
+  "features": [
+    {
+      "name": "sketch1",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [
+          {
+            "points": [
+              "p1",
+              "origin"
+            ],
+            "type": "coincident"
+          },
+          {
+            "line": "l1",
+            "type": "horizontal"
+          },
+          {
+            "line": "l3",
+            "type": "vertical"
+          },
+          {
+            "line": "l4",
+            "type": "horizontal"
+          },
+          {
+            "line": "l2",
+            "type": "vertical"
+          },
+          {
+            "line": "l1",
+            "type": "length",
+            "value": 50.0
+          },
+          {
+            "line": "l2",
+            "type": "length",
+            "value": 40.0
+          }
+        ],
+        "lines": {
+          "l1": {
+            "from": "p1",
+            "to": "p2"
+          },
+          "l2": {
+            "from": "p4",
+            "to": "p1"
+          },
+          "l3": {
+            "from": "p2",
+            "to": "p3"
+          },
+          "l4": {
+            "from": "p3",
+            "to": "p4"
+          }
+        },
+        "points": {
+          "p1": [
+            0.0,
+            0.0
+          ],
+          "p2": [
+            9.683257918552036,
+            0.0
+          ],
+          "p3": [
+            9.683257918552036,
+            7.586726998491704
+          ],
+          "p4": [
+            0.0,
+            7.586726998491704
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "sketch1"
+      ],
+      "name": "plate1",
+      "op": "plate",
+      "thickness": 2
+    },
+    {
+      "face": "38be82401c2aee62fb8866e88be8ce1e",
+      "inputs": [
+        "plate1"
+      ],
+      "name": "sketch2",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [],
+        "lines": {
+          "l1": {
+            "from": "p1",
+            "to": "p2"
+          }
+        },
+        "points": {
+          "p1": [
+            17.187028657616892,
+            36.25942684766214
+          ],
+          "p2": [
+            33.23529411764706,
+            6.16892911010558
+          ]
+        }
+      }
+    },
+    {
+      "face": "38be82401c2aee62fb8866e88be8ce1e",
+      "inputs": [
+        "plate1"
+      ],
+      "name": "sketch3",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [
+          {
+            "line": "l1",
+            "type": "horizontal"
+          },
+          {
+            "line": "l3",
+            "type": "vertical"
+          },
+          {
+            "line": "l4",
+            "type": "horizontal"
+          },
+          {
+            "line": "l2",
+            "type": "vertical"
+          }
+        ],
+        "lines": {
+          "l1": {
+            "from": "p1",
+            "to": "p2"
+          },
+          "l2": {
+            "from": "p4",
+            "to": "p1"
+          },
+          "l3": {
+            "from": "p2",
+            "to": "p3"
+          },
+          "l4": {
+            "from": "p3",
+            "to": "p4"
+          }
+        },
+        "points": {
+          "p1": [
+            54.19306184012066,
+            35.09803921568627
+          ],
+          "p2": [
+            8.3710407239819,
+            35.09803921568627
+          ],
+          "p3": [
+            8.3710407239819,
+            8.17496229260935
+          ],
+          "p4": [
+            54.19306184012066,
+            8.17496229260935
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "plate1",
+        "sketch3"
+      ],
+      "mode": "cut",
+      "name": "extrude1",
+      "op": "extrude",
+      "through": true,
+      "wall": true,
+      "z0": 0.0
+    },
+    {
+      "inputs": [
+        "extrude1",
+        "sketch2"
+      ],
+      "name": "bend1",
+      "op": "bend",
+      "line": "l1",
+      "radius": 2,
+      "thickness": 2,
+      "k_factor": 0.44
+    }
+  ],
+  "parts": {
+    "plate1": {
+      "rule": "Лист 2 мм"
+    }
+  }
+}
