@@ -10060,11 +10060,16 @@ mod tests {
         assert!(v.aim(&ctx, &line).is_none(), "off the view");
     }
 
-    /// One frame of the whole window: the hand's input, as `raw_input_hook` takes it.
+    /// One frame of the whole window: the hand's input and step recording, as `raw_input_hook` takes it.
     fn window_frame(h: &mut egui_kittest::Harness<'_, Viewer>) {
         let ctx = h.ctx.clone();
         let mut raw = std::mem::take(h.input_mut());
-        h.state_mut().hand_input(&ctx, &mut raw);
+        if h.state().lesson_test.is_some() {
+            h.state_mut().test_hand_input(&ctx, &mut raw);
+        } else {
+            h.state_mut().hand_input(&ctx, &mut raw);
+            h.state_mut().record_input(&ctx, &raw);
+        }
         *h.input_mut() = raw;
         h.step();
     }
@@ -10177,6 +10182,85 @@ mod tests {
         }
         drop(h);
         let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn lesson_editor_records_saves_and_plays_in_nested_chapter() {
+        use egui_kittest::kittest::Queryable;
+
+        let pid = std::process::id();
+        let project = std::env::temp_dir().join(format!("datum-lesson-editor-proj-{pid}"));
+        let lessons_dir = std::env::temp_dir().join(format!("datum-lesson-editor-dir-{pid}"));
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&lessons_dir);
+        std::fs::create_dir_all(project.join("part")).unwrap();
+        std::fs::write(project.join(datum_model::workspace::PROJECT_FILE), "{}").unwrap();
+
+        let mut h = lesson_window_harness(&project);
+        {
+            let v = h.state_mut();
+            v.lessons_dir = Some(lessons_dir.clone());
+            v.reload_lessons();
+            v.lesson_editor.open = true;
+            v.lesson_editor.title = "Тестовый урок".into();
+            v.lesson_editor.about = "Записан в редакторе".into();
+            v.lesson_editor.group = "01-basics/sub".into();
+            v.lesson_editor.file_name = "01-recorded".into();
+            v.lesson_editor.steps[0].what = "Создайте новую модель".into();
+        }
+        window_until(&mut h, "initial settle", |v| !v.docs[v.active].busy && v.docs[v.active].model.is_none());
+        window_frame(&mut h);
+        assert!(h.state().lesson_editor.rect.is_some(), "editor window must render");
+
+        // Start recording via the editor button.
+        h.get_by_label("Записать шаг").click();
+        window_frame(&mut h);
+        assert!(h.state().lesson_record.is_some(), "recording started");
+
+        // Perform Ctrl+N (New model) while recording.
+        let mods = egui::Modifiers::COMMAND | egui::Modifiers::CTRL;
+        h.input_mut().events.push(egui::Event::Key { key: egui::Key::N, physical_key: None, pressed: true, repeat: false, modifiers: mods });
+        window_frame(&mut h);
+        h.input_mut().events.push(egui::Event::Key { key: egui::Key::N, physical_key: None, pressed: false, repeat: false, modifiers: mods });
+        window_until(&mut h, "new model created during recording", |v| !v.docs[v.active].busy && v.docs[v.active].model.is_some());
+
+        // Stop recording: editor populates show, at, and done automatically.
+        h.get_by_label("Стоп").click();
+        window_frame(&mut h);
+        assert!(h.state().lesson_record.is_none(), "recording stopped");
+        let step = &h.state().lesson_editor.steps[0];
+        assert_eq!(step.show, vec![crate::lessons::Move::Key("file.new".into())]);
+        assert_eq!(step.at, vec!["file.new", "menu.file"]);
+        assert_eq!(step.done, crate::lessons::Done { window: Some(json!({"model": true})), model: None });
+        assert_eq!(h.state().lesson_editor.validation_error(), None);
+
+        // Save into the nested chapter and verify reload.
+        h.get_by_label("Сохранить").click();
+        window_frame(&mut h);
+        let expected_path = lessons_dir.join("01-basics/sub/01-recorded.json");
+        assert!(expected_path.exists(), "saved lesson file must exist at {}", expected_path.display());
+        assert_eq!(h.state().lessons.len(), 1);
+        assert_eq!(h.state().lessons[0].group.as_deref(), Some("01-basics/sub"));
+        assert_eq!(h.state().lessons[0].lesson.as_ref().unwrap().title, "Тестовый урок");
+
+        // Close editor and play the saved lesson from the beginning through Hand.
+        h.state_mut().lesson_editor.open = false;
+        h.state_mut().start_lesson(0);
+        window_until(&mut h, "saved lesson starts", |v| !v.docs[v.active].busy && v.docs[v.active].model.is_none());
+        let ctx = h.ctx.clone();
+        h.state_mut().start_hand(&ctx, false);
+        window_until(&mut h, "saved lesson step played", |v| {
+            v.playing.as_ref().is_some_and(|p| p.showing.is_none()) && !v.docs[v.active].busy && v.docs[v.active].model.is_some()
+        });
+        for _ in 0..3 {
+            window_frame(&mut h);
+        }
+        assert_eq!(h.state().playing.as_ref().unwrap().lost, None);
+        assert_eq!(h.state().playing.as_ref().unwrap().step, 1);
+
+        drop(h);
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&lessons_dir);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 ## Задача
 
-**Редактор уроков и иерархия `lessons/` (срезы 1–4).** Срез 1: обход глав/подглав (D259), меню и стартовый экран (Windows `d0c39b80` принят). Срез 2 (`0ca94c4`): `Serialize`, `Lesson::to_json`, `lessons::save`, `reload_lessons`. Срез 3 (`1819721`): `take_mark`/`restore_mark`, `Recorder`, `suggest_at`, `suggest_done`. Срез 4: плавающее окно `lesson_editor.rs`, меню «Справка → Уроки → Редактор уроков…», запись шага в `raw_input_hook`/`send_to`, «Проверить шаг» и «Прогнать урок», локализация `ru.ftl`. [План](status/lesson-editor.md).
+**Редактор уроков и иерархия `lessons/` (D333, срезы 1–5).** Иерархия глав (D259), сериализация `datum-lesson/1` (`0ca94c4`), запись шага `Recorder`/`suggest_at`/`suggest_done` (`1819721`), плавающее окно `lesson_editor.rs` и `ru.ftl` (`ec2b500`), интеграционный тест `lesson_editor_records_saves_and_plays_in_nested_chapter`. Далее — ручная приёмка автором и PR. [План](status/lesson-editor.md).
 
 **Правка листа со штампами (D330–D332).** Эскиз на обеих сторонах, замкнутый вырез или один рез вдоль открытой цепочки на плоской стенке вне штампа. Внешний фланец сохраняет формовку и оба реза. Кейс автора — `Детали/stamp.json`. [План](status/stamp-component.md).
 
@@ -28,7 +28,7 @@
 
 ## Следующий шаг
 
-- Редактор уроков (`feat/lesson-editor`): срез 5 — интеграционный тест `egui_kittest`, запись решения в `architecture/decisions.md` и ручная приёмка. [План](status/lesson-editor.md).
+- Редактор уроков (`feat/lesson-editor`, D333): ручная приёмка автором (запись реального урока в подпапку `lessons/` и его прохождение) и PR. [План](status/lesson-editor.md).
 - Постановка штампа (D327). Отпускание или тап по грани фиксирует место. Стрелки и физическая `M` меняют вид, `Enter` или щелчок в 3D подтверждает. Постановка принята в Windows-сборке `be4e08ee` и вошла в 0.5.6. Семейства и продолжение построения приняты в `33cec459`, открыты в PR #305.
 - D312 этап 1 готов: `bend_strips` в `crates/datum-ops/src/bend.rs`, 18 тестов. Дальше ревью PR, 3D (`Op::Bend`) и приёмка на `bend.json`. [План](status/bend-by-line.md).
 
