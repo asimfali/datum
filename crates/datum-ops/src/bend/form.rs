@@ -28,7 +28,8 @@ pub(crate) fn form(feature: TopoId, body: &Body, sketch: &Placed, line: &str, di
     let along = x * axis.along.x + y * axis.along.y;
     let toward = z.cross(along) * if left { 1.0 } else { -1.0 };
     let origin = imprint.layers(axis.a)[0] - toward * (blank.allowance * 0.5);
-    let radii = if flip { [dims.radius + dims.thickness, dims.radius] } else { [dims.radius, dims.radius + dims.thickness] };
+    let radius = crate::sheet::bend_radius(dims.angle, dims.radius, dims.thickness);
+    let radii = if flip { [radius + dims.thickness, radius] } else { [radius, radius + dims.thickness] };
     let start = if flip { z } else { -z };
     let angle = dims.angle.to_radians();
     let dev = Development {

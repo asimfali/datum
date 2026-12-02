@@ -188,6 +188,12 @@ fn sweep_sheet(
     Ok(extrude(&[Region { outer: ring, holes: Vec::new(), caps }], z0, z1)?.transformed(&Rigid::frame(o, x, y, z)))
 }
 
+/// The inner radius of a bend, with a small clearance for a flattened hem.
+pub(crate) fn bend_radius(angle: f64, radius: f64, thickness: f64) -> f64 {
+    // The gap between the layers is t / 500 so the folded sheet stays a manifold solid.
+    if angle == 180.0 { thickness / 1000.0 } else { radius }
+}
+
 /// The closed section, beginning on the right of the path and returning on its left.
 pub(crate) fn bend_profile(
     feature: TopoId,

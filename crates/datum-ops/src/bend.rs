@@ -105,6 +105,7 @@ pub fn bend_blank(body: &Body, sketch: &Placed, line: &str, dims: BendDims) -> R
     {
         return Err(err("expected an angle greater than 0 and at most 180 degrees, positive radius and thickness, and a K-factor in [0, 1]"));
     }
+    let radius = crate::sheet::bend_radius(angle, radius, thickness);
     let outer = radius + thickness;
     let allowance = angle.to_radians() * crate::unfold::neutral(radius, outer, k_factor);
     if !(outer > radius && allowance > 0.0 && allowance.is_finite()) {

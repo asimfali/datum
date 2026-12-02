@@ -597,7 +597,7 @@ fn the_blank_of_a_bent_disc_has_the_full_diameter_on_both_sides() {
 }
 
 #[test]
-fn a_sketch_bend_turns_a_panel_by_180_degrees() {
+fn a_sketch_bend_at_180_degrees_flattens_the_hem() {
     let body = plate(60.0, 40.0);
     let sketch = Value::Sketch(Box::new(on_top(&body, [20.0, 10.0], [20.0, 30.0])));
     for flip in [false, true] {
@@ -607,11 +607,26 @@ fn a_sketch_bend_turns_a_panel_by_180_degrees() {
         .unwrap();
         let bent = bent.body().unwrap();
         bent.validate().unwrap();
+        datum_brep::tessellate(bent).unwrap();
+        let (lo, hi) = bent.bounds();
+        close(hi.z - lo.z, 4.004);
+        let radii: Vec<_> = bent
+            .faces()
+            .iter()
+            .filter_map(|face| match face.surface {
+                datum_brep::Surface::Cylinder(c) if !c.convex => Some(c.radius),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(radii.len(), 1);
+        close(radii[0], 0.002);
         close(bent.volume(), body.volume());
         for back in [false, true] {
             let flat = datum_ops::unfold_side(bent, back, 0.5).unwrap();
             assert_eq!(flat.bends.len(), 2);
+            assert_eq!(flat.counts(), [4, 0, 0]);
             close(flat.size.x.max(flat.size.y), 60.0);
+            close(flat.size.x.min(flat.size.y), 40.0);
             assert!(flat.overlaps.is_empty());
         }
     }

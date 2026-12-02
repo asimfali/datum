@@ -1909,9 +1909,7 @@ impl Shape {
         if t.is_nan() || t <= 0.0 {
             return Err(BrepError::Invalid("flange: the inner edge is not inside the sheet's thickness".into()));
         }
-        // A flattened hem keeps a small inner cylinder so the contacting layers remain a
-        // manifold solid. Its nominal clearance is one five-hundredth of the sheet thickness.
-        let radius = if angle == 180.0 { t / 1000.0 } else { radius };
+        let radius = crate::sheet::bend_radius(angle, radius, t);
         let turn = if angle == 180.0 { (0.0, -1.0) } else { libm::sincos(angle.to_radians()) };
         // Turning `n` toward `up`: about `w` or `-w`.
         let axis = if w.cross(n).dot(up) > 0.0 { w } else { w * -1.0 };
