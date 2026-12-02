@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use crate::actions::ACTIONS;
@@ -53,46 +53,50 @@ const WINDOW: [&str; 15] = [
 /// The keys a lesson may press by name, not being an action's.
 const KEYS: [&str; 3] = ["enter", "escape", "select_all"];
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lesson {
     format: String,
     pub title: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub about: String,
     pub steps: Vec<Step>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
     /// What to do.
     pub what: String,
     /// Why: the designer's thought behind it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub why: String,
     /// For one who is stuck.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hint: String,
     /// Where it is: the first of these on screen is marked, so an action in a closed menu can
     /// name the menu next.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at: Vec<String>,
     /// What the window does to show the step, or to do it for the engineer.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub show: Vec<Move>,
     /// The choice is the engineer's and made in a system dialog (a folder, a file): the window
     /// shows where, and cannot do it for them.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub own: bool,
     /// What the window (`window`) and the model's `inspect` (`model`) must look like, by
     /// [`matches`]. Neither: a step to read, done by its button.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Done::is_empty")]
     pub done: Done,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// One move of the window's hand (D230).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Move {
     /// The cursor goes to this place and stays.
@@ -133,25 +137,43 @@ impl Step {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Done {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<Json>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Json>,
 }
 
+impl Done {
+    /// Whether this step has no completion condition (a step to read, advanced by its button).
+    pub fn is_empty(&self) -> bool {
+        self.window.is_none() && self.model.is_none()
+    }
+}
+
 impl Lesson {
+    /// Creates a new lesson in the current `datum-lesson/1` format.
+    pub fn new(title: impl Into<String>, about: impl Into<String>, steps: Vec<Step>) -> Self {
+        Self { format: FORMAT.to_string(), title: title.into(), about: about.into(), steps }
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let lesson: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
         lesson.check()?;
         Ok(lesson)
     }
 
+    /// Validates and serializes the lesson as pretty-printed `datum-lesson/1` JSON.
+    pub fn to_json(&self) -> Result<String, String> {
+        self.check()?;
+        serde_json::to_string_pretty(self).map_err(|e| e.to_string())
+    }
+
     /// What in the lesson the window would lead nowhere with, in its author's words: a lesson
     /// gone stale says so instead of leading into nothing.
-    fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), String> {
         if self.format != FORMAT {
             return Err(format!("format {:?}, this Datum reads {FORMAT:?}", self.format));
         }
@@ -352,6 +374,39 @@ pub fn read(dir: &Path) -> Vec<Read> {
             Read { group, path, lesson }
         })
         .collect()
+}
+
+/// Resolves the path of a lesson file in `dir`, optionally under a nested chapter `group`
+/// (`/`-separated). Rejects empty/dot/hidden chapter segments and invalid file names.
+pub fn path_for(dir: &Path, group: Option<&str>, name: &str) -> Result<PathBuf, String> {
+    let stem = name.trim();
+    let stem = stem.strip_suffix(".json").unwrap_or(stem).trim();
+    if stem.is_empty() || stem == "." || stem == ".." || stem.contains('/') || stem.contains('\\') {
+        return Err(format!("`{name}` is not a lesson file name"));
+    }
+    let file = datum_model::library::file_name(stem);
+    let folder = match group.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(g) => {
+            if g.split('/').any(|s| s.starts_with('.')) {
+                return Err(format!("`{g}` has a hidden chapter folder starting with `.`"));
+            }
+            dir.join(datum_model::library::group_path(g)?)
+        }
+        None => dir.to_path_buf(),
+    };
+    Ok(folder.join(file))
+}
+
+/// Validates, serializes, and saves `lesson` to `dir/<group>/<name>.json`, creating any missing
+/// chapter subfolders.
+pub fn save(dir: &Path, group: Option<&str>, name: &str, lesson: &Lesson) -> Result<PathBuf, String> {
+    let path = path_for(dir, group, name)?;
+    let json = lesson.to_json()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::write(&path, format!("{json}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
 }
 
 /// The direct child groups under `prefix` (none: top-level groups), sorted deterministically:
@@ -879,5 +934,112 @@ mod tests {
         let found = presses(&frames);
         let positions: Vec<_> = found.iter().map(|(_, p, down)| (*p, *down)).collect();
         assert_eq!(positions, [(pos(10.0, 20.0), true), (pos(10.0, 20.0), false), (pos(90.0, 20.0), true), (pos(90.0, 20.0), false)]);
+    }
+
+    #[test]
+    fn every_lesson_of_the_repo_round_trips() {
+        let all = read(&repo_lessons());
+        assert!(!all.is_empty(), "the repo has no lessons");
+        for item in &all {
+            let lesson = item.lesson.as_ref().unwrap_or_else(|e| panic!("{}: {e}", item.path.display()));
+            let json = lesson.to_json().unwrap_or_else(|e| panic!("{}: {e}", item.path.display()));
+            let reparsed = Lesson::parse(&json).unwrap_or_else(|e| panic!("{}: {e}", item.path.display()));
+            assert_eq!(&reparsed, lesson, "{}", item.path.display());
+        }
+    }
+
+    #[test]
+    fn synthetic_lesson_round_trips_and_omits_default_fields() {
+        let lesson = Lesson::new(
+            "Synthetic",
+            "",
+            vec![
+                Step { what: "Read this.".into(), ..Default::default() },
+                Step {
+                    what: "Do everything.".into(),
+                    why: "To exercise every field.".into(),
+                    hint: "Follow the hand.".into(),
+                    at: vec!["file.new".into(), "menu.file".into()],
+                    show: vec![
+                        Move::Point("view".into()),
+                        Move::Click("menu.file".into()),
+                        Move::Key("file.new".into()),
+                        Move::Key("enter".into()),
+                        Move::Type("42".into()),
+                        Move::Sketch([0.25, -0.5]),
+                        Move::Curve("line".into()),
+                        Move::Put { level: "material".into(), element: json!({"name": "Steel", "density": 7850.0}) },
+                    ],
+                    own: true,
+                    done: Done { window: Some(json!({"model": true, "sketch": false})), model: Some(json!({"nodes": [{"op": "sketch"}]})) },
+                },
+                Step { what: "Only window done.".into(), done: Done { window: Some(json!({"saved": true})), model: None }, ..Default::default() },
+            ],
+        );
+
+        let text = lesson.to_json().unwrap();
+        let raw: Json = serde_json::from_str(&text).unwrap();
+        assert!(raw.get("about").is_none(), "empty about must be omitted: {text}");
+        let step0 = raw["steps"][0].as_object().unwrap();
+        for key in ["why", "hint", "at", "show", "own", "done"] {
+            assert!(!step0.contains_key(key), "default {key} must be omitted: {text}");
+        }
+        let step2_done = raw["steps"][2]["done"].as_object().unwrap();
+        assert!(!step2_done.contains_key("model"), "empty model must be omitted: {text}");
+
+        let reparsed = Lesson::parse(&text).unwrap();
+        assert_eq!(reparsed, lesson);
+    }
+
+    #[test]
+    fn to_json_refuses_invalid_lesson() {
+        let empty = Lesson::new("Empty", "", vec![]);
+        assert!(empty.to_json().is_err());
+
+        let bad_place = Lesson::new("Bad", "", vec![Step { what: "w".into(), at: vec!["no.such.place".into()], ..Default::default() }]);
+        let err = bad_place.to_json().unwrap_err();
+        assert!(err.contains("step 1") && err.contains("no.such.place"), "{err}");
+    }
+
+    #[test]
+    fn save_creates_nested_chapters_and_reads_back() {
+        let dir = std::env::temp_dir().join(format!("datum-lessons-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let top = Lesson::new("Top", "Intro", vec![Step { what: "Read".into(), ..Default::default() }]);
+        let nested = Lesson::new(
+            "Nested",
+            "",
+            vec![Step {
+                what: "New model".into(),
+                at: vec!["file.new".into(), "menu.file".into()],
+                done: Done { window: Some(json!({"model": true})), model: None },
+                ..Default::default()
+            }],
+        );
+
+        let top_path = save(&dir, None, "00-top", &top).unwrap();
+        let nested_path = save(&dir, Some("01-basics/sub"), "02-part.json", &nested).unwrap();
+        assert_eq!(top_path, dir.join("00-top.json"));
+        assert_eq!(nested_path, dir.join("01-basics/sub/02-part.json"));
+
+        // Invalid names, chapters, or lessons are rejected without writing.
+        assert!(save(&dir, Some("../escape"), "x", &top).is_err());
+        assert!(save(&dir, Some(".hidden"), "x", &top).is_err());
+        assert!(save(&dir, Some("01-basics/.sub"), "x", &top).is_err());
+        assert!(save(&dir, Some("a//b"), "x", &top).is_err());
+        assert!(save(&dir, None, "", &top).is_err());
+        assert!(save(&dir, None, "..", &top).is_err());
+        assert!(save(&dir, None, "a/b", &top).is_err());
+        assert!(save(&dir, Some("02-bad"), "empty", &Lesson::new("Empty", "", vec![])).is_err());
+        assert!(!dir.join("02-bad").exists());
+
+        let all = read(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].group, None);
+        assert_eq!(all[0].lesson.as_ref().unwrap(), &top);
+        assert_eq!(all[1].group.as_deref(), Some("01-basics/sub"));
+        assert_eq!(all[1].lesson.as_ref().unwrap(), &nested);
     }
 }

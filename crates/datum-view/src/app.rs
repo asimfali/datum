@@ -2214,7 +2214,7 @@ impl Viewer {
             fillet_presets_editor: None,
             shown: 0,
             maximized: false,
-            lessons: crate::lessons::folder().map_or_else(Vec::new, |d| crate::lessons::read(&d)),
+            lessons: Vec::new(),
             playing: None,
             own_records: Default::default(),
             spots: BTreeMap::new(),
@@ -2226,6 +2226,7 @@ impl Viewer {
             v.reload_library();
         }
         v.reload_library_records();
+        v.reload_lessons();
         v
     }
 
@@ -2780,6 +2781,11 @@ impl Viewer {
         self.send(Request::Close);
         crate::dock::close(&mut self.dock, crate::dock::Pane::Flat);
         true
+    }
+
+    /// Reloads the list of lessons from the `lessons/` folder beside the program.
+    fn reload_lessons(&mut self) {
+        self.lessons = crate::lessons::folder().map_or_else(Vec::new, |d| crate::lessons::read(&d));
     }
 
     /// The lessons in the folder to start one from; what is wrong with those that cannot be read.
