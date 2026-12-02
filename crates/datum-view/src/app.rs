@@ -2814,9 +2814,10 @@ impl Viewer {
         true
     }
 
-    /// Reloads the list of lessons from `self.lessons_dir`.
+    /// Reloads the list of lessons from `self.lessons_dir` for the current UI language.
     fn reload_lessons(&mut self) {
-        self.lessons = self.lessons_dir.as_deref().map_or_else(Vec::new, crate::lessons::read);
+        self.lessons =
+            self.lessons_dir.as_deref().map_or_else(Vec::new, |d| crate::lessons::read(&crate::lessons::read_dir_for(d, self.i18n.code())));
     }
 
     /// The lessons in the folder to start one from; what is wrong with those that cannot be read.
@@ -2920,7 +2921,7 @@ impl Viewer {
     }
 
     /// What move `m` of the hand comes to now; none while its place is not on screen.
-    fn aim(&self, ctx: &egui::Context, m: &crate::lessons::Move) -> Option<crate::lessons::Aim> {
+    fn aim(&mut self, ctx: &egui::Context, m: &crate::lessons::Move) -> Option<crate::lessons::Aim> {
         use crate::lessons::{Aim, Move};
         match m {
             Move::Point(name) | Move::Click(name) => self.spots.get(name.as_str()).map(|r| Aim::Spot(r.center())),
@@ -2941,6 +2942,14 @@ impl Viewer {
                 self.docs[self.active].sketch.as_ref()?;
                 let half = self.docs[self.active].sketch_rect.size() * 0.5;
                 Some(Aim::Spot(self.docs[self.active].sketch_rect.center() + egui::vec2(x * half.x, -y * half.y)))
+            }
+            Move::SketchMm(pt) => {
+                let rect = self.docs[self.active].sketch_rect;
+                let sk = self.docs[self.active].sketch.as_mut()?;
+                sk.camera.follow(*pt, f64::from(rect.width()), f64::from(rect.height()));
+                let (dx, dy) = sk.camera.offset(*pt, f64::from(rect.height()));
+                let spot = rect.center() + egui::vec2(dx as f32, dy as f32);
+                rect.contains(spot).then_some(Aim::Spot(spot))
             }
             Move::Curve(kind) => {
                 let sk = self.docs[self.active].sketch.as_ref()?;
@@ -3196,12 +3205,12 @@ impl Viewer {
         use crate::lesson_editor::EditorAction;
         let rec_moves = self.lesson_record.as_ref().map(|r| r.recorder.moves.len());
         let testing = self.lesson_test.is_some();
-        let actions =
-            self.lesson_editor.show(ctx, &self.i18n, &self.lessons, rec_moves, self.lesson_pick_place, testing, self.lessons_dir.as_deref());
+        let save_dir = self.lessons_dir.as_deref().map(|d| crate::lessons::save_dir_for(d, self.i18n.code()));
+        let actions = self.lesson_editor.show(ctx, &self.i18n, &self.lessons, rec_moves, self.lesson_pick_place, testing, save_dir.as_deref());
         for action in actions {
             match action {
                 EditorAction::Save { group, name, lesson } => {
-                    let Some(dir) = self.lessons_dir.as_deref() else {
+                    let Some(dir) = save_dir.as_deref() else {
                         self.lesson_editor.set_status(true, self.i18n.t("lesson-editor-no-folder", "Lessons folder is unavailable"));
                         continue;
                     };
@@ -3343,15 +3352,25 @@ impl Viewer {
         }
     }
 
-    /// Captures user input into the active lesson step recorder (ignoring clicks inside the editor window).
+    /// Captures user input into the active lesson step recorder (ignoring clicks/typing inside the
+    /// editor window, suppressing localized characters from shortcut presses, recording sketch clicks
+    /// in pan/zoom-independent millimetres, and auto-selecting form text before typing).
     fn record_input(&mut self, ctx: &egui::Context, raw: &egui::RawInput) {
         use crate::lessons::Move;
         if self.lesson_record.is_none() || self.lesson_test.is_some() || self.playing.as_ref().is_some_and(|p| p.showing.is_some()) {
             return;
         }
         let editor_rect = self.lesson_editor.rect;
-        let wants_text = ctx.egui_wants_keyboard_input();
+        let editor_focus = self.lesson_editor.has_focus;
+        let wants_text = ctx.egui_wants_keyboard_input() && !editor_focus;
+        let in_sketch_field = self.docs[self.active].sketch.as_ref().is_some_and(|sk| sk.field.is_some());
+        let last_is_type_or_select = self
+            .lesson_record
+            .as_ref()
+            .and_then(|r| r.recorder.moves.last())
+            .is_some_and(|m| matches!(m, Move::Type(_)) || matches!(m, Move::Key(k) if k == "select_all"));
         let mut recorded_moves: Vec<Move> = Vec::new();
+        let mut key_consumed_text = false;
         for event in &raw.events {
             match event {
                 egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
@@ -3368,23 +3387,51 @@ impl Viewer {
                                 let curve = if sk.draft.tool == crate::draw::Tool::Select { self.hit_first_sketch_curve(*pos) } else { None };
                                 if let Some(kind) = curve {
                                     recorded_moves.push(Move::Curve(kind.to_string()));
-                                } else if let Some(xy) = crate::lessons::sketch_pos(rect, *pos) {
-                                    recorded_moves.push(Move::Sketch(xy));
+                                } else {
+                                    let d = *pos - rect.center();
+                                    let h = f64::from(rect.height());
+                                    let pt = sk.camera.at(f64::from(d.x), f64::from(d.y), h);
+                                    let snapped = if libm::hypot(pt[0], pt[1]) / sk.camera.per_pixel(h) <= 10.0 {
+                                        [0.0, 0.0]
+                                    } else {
+                                        [(pt[0] * 10.0).round() / 10.0, (pt[1] * 10.0).round() / 10.0]
+                                    };
+                                    recorded_moves.push(Move::SketchMm(snapped));
                                 }
                             } else if spot == Some("view") {
-                                recorded_moves.push(Move::Click("view".to_string()));
+                                // Picking a sketch plane in 3D: Enter always chooses XY regardless of 3D camera orbit.
+                                if self.docs[self.active].picking == Some(Purpose::Sketch) {
+                                    recorded_moves.push(Move::Key("enter".to_string()));
+                                } else {
+                                    recorded_moves.push(Move::Click("view".to_string()));
+                                }
                             }
                         }
                     }
                 }
                 egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
+                    if editor_focus {
+                        continue;
+                    }
                     if let Some(name) = crate::lessons::match_key(*key, *modifiers, wants_text, |k, m| self.action_for_key(k, m)) {
+                        if !matches!(name.as_str(), "enter" | "escape" | "select_all") {
+                            key_consumed_text = true;
+                        }
                         recorded_moves.push(Move::Key(name));
                     }
                 }
                 egui::Event::Text(text) => {
+                    if editor_focus || key_consumed_text || !(wants_text || in_sketch_field) {
+                        continue;
+                    }
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
+                        // In a form text field (e.g. extrusion depth), replace the default value instead of appending to it.
+                        let already_typing = last_is_type_or_select
+                            || recorded_moves.last().is_some_and(|m| matches!(m, Move::Type(_)) || matches!(m, Move::Key(k) if k == "select_all"));
+                        if wants_text && !in_sketch_field && !already_typing {
+                            recorded_moves.push(Move::Key("select_all".to_string()));
+                        }
                         recorded_moves.push(Move::Type(clean));
                     }
                 }
@@ -9236,6 +9283,7 @@ impl Viewer {
             self.language = code.to_string();
             self.language_chosen = true;
             self.i18n = crate::i18n::I18n::chosen(Some(code));
+            self.reload_lessons();
         }
     }
 
@@ -10261,14 +10309,15 @@ mod tests {
         window_frame(&mut h);
         assert!(h.state().lesson_record.is_some(), "recording started");
 
-        // Perform Ctrl+N (New model) while recording.
+        // Perform Ctrl+N (New model) while recording, plus a stray localized Text event as Windows emits.
         let mods = egui::Modifiers::COMMAND | egui::Modifiers::CTRL;
         h.input_mut().events.push(egui::Event::Key { key: egui::Key::N, physical_key: None, pressed: true, repeat: false, modifiers: mods });
+        h.input_mut().events.push(egui::Event::Text("т".into()));
         window_frame(&mut h);
         h.input_mut().events.push(egui::Event::Key { key: egui::Key::N, physical_key: None, pressed: false, repeat: false, modifiers: mods });
         window_until(&mut h, "new model created during recording", |v| !v.docs[v.active].busy && v.docs[v.active].model.is_some());
 
-        // Stop recording: editor populates show, at, and done automatically.
+        // Stop recording: editor populates show, at, and done automatically (no stray "т").
         h.get_by_label("Стоп").click();
         window_frame(&mut h);
         assert!(h.state().lesson_record.is_none(), "recording stopped");
@@ -10278,10 +10327,10 @@ mod tests {
         assert_eq!(step.done, crate::lessons::Done { window: Some(json!({"model": true})), model: None });
         assert_eq!(h.state().lesson_editor.validation_error(), None);
 
-        // Save into the nested chapter and verify reload.
+        // Save into the language-specific nested chapter and verify reload.
         h.get_by_label("Сохранить").click();
         window_frame(&mut h);
-        let expected_path = lessons_dir.join("01-basics/sub/01-recorded.json");
+        let expected_path = lessons_dir.join("ru/01-basics/sub/01-recorded.json");
         assert!(expected_path.exists(), "saved lesson file must exist at {}", expected_path.display());
         assert_eq!(h.state().lessons.len(), 1);
         assert_eq!(h.state().lessons[0].group.as_deref(), Some("01-basics/sub"));

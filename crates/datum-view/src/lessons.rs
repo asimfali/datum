@@ -112,6 +112,9 @@ pub enum Move {
     /// its half width and half height, up positive. The zoom depends on the window: millimetres
     /// might be off screen, and an empty sketch has nothing to place by.
     Sketch([f32; 2]),
+    /// The cursor goes to this point in sketch coordinates (millimetres) and clicks, independent of
+    /// pan/zoom (the camera follows the point if it lies off screen).
+    SketchMm([f64; 2]),
     /// The cursor goes to the sketch's first curve of this kind (`line`, `circle`) and clicks,
     /// wherever the engineer drew it.
     Curve(String),
@@ -283,7 +286,7 @@ impl Hand {
 
     /// One frame of `dt` seconds. It waits while `busy`, as a person looks before going on; `aim`
     /// says what a move comes to now, none while its place is not on screen. Input goes to `out`.
-    pub fn tick(&mut self, dt: f32, busy: bool, aim: impl Fn(&Move) -> Option<Aim>, out: &mut Vec<egui::Event>) -> Tick {
+    pub fn tick(&mut self, dt: f32, busy: bool, mut aim: impl FnMut(&Move) -> Option<Aim>, out: &mut Vec<egui::Event>) -> Tick {
         let click =
             |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         match std::mem::replace(&mut self.phase, Phase::Next) {
@@ -364,6 +367,27 @@ pub struct Read {
     pub group: Option<String>,
     pub path: PathBuf,
     pub lesson: Result<Lesson, String>,
+}
+
+/// Resolves the directory to read lessons from for language `lang`:
+/// prefers `base/<lang>` if it exists and has lessons, then `base/en`, falling back to `base`.
+pub fn read_dir_for(base: &Path, lang: &str) -> PathBuf {
+    let lang_dir = base.join(lang);
+    if !datum_model::library::json_files_in(&lang_dir).is_empty() {
+        return lang_dir;
+    }
+    if lang != "en" {
+        let en_dir = base.join("en");
+        if !datum_model::library::json_files_in(&en_dir).is_empty() {
+            return en_dir;
+        }
+    }
+    base.to_path_buf()
+}
+
+/// Resolves the directory to save lessons into for language `lang`: `base/<lang>`.
+pub fn save_dir_for(base: &Path, lang: &str) -> PathBuf {
+    base.join(lang)
 }
 
 /// The lessons of `dir`, including nested chapters, in deterministic order (D259).
@@ -563,7 +587,7 @@ pub fn suggest_at(moves: &[Move]) -> Vec<String> {
                     push_unique(&mut fallback, parent);
                 }
             }
-            Move::Sketch(_) | Move::Curve(_) => {
+            Move::Sketch(_) | Move::SketchMm(_) | Move::Curve(_) => {
                 push_unique(&mut fallback, "view");
             }
             Move::Key(_) | Move::Type(_) | Move::Put { .. } => {}
@@ -1299,6 +1323,7 @@ mod tests {
                         Move::Key("enter".into()),
                         Move::Type("42".into()),
                         Move::Sketch([0.25, -0.5]),
+                        Move::SketchMm([0.0, 15.5]),
                         Move::Curve("line".into()),
                         Move::Put { level: "material".into(), element: json!({"name": "Steel", "density": 7850.0}) },
                     ],
@@ -1565,5 +1590,25 @@ mod tests {
         let mut w8 = w7.clone();
         w8["saved"] = json!(true);
         assert_eq!(suggest_done(&w7, &w8, Some(&with_plate), Some(&with_plate)), Done { window: Some(json!({"saved": true})), model: None });
+    }
+
+    #[test]
+    fn read_dir_for_prefers_lang_then_en_then_root() {
+        let dir = std::env::temp_dir().join(format!("datum-lessons-lang-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let top = Lesson::new("Root", "", vec![Step { what: "Read".into(), ..Default::default() }]);
+        save(&dir, None, "01-root", &top).unwrap();
+        // Neither ru nor en exists -> falls back to root.
+        assert_eq!(read_dir_for(&dir, "ru"), dir);
+        assert_eq!(save_dir_for(&dir, "ru"), dir.join("ru"));
+
+        // Add en -> unknown language falls back to en.
+        save(&save_dir_for(&dir, "en"), None, "01-en", &top).unwrap();
+        assert_eq!(read_dir_for(&dir, "de"), dir.join("en"));
+
+        // Add ru -> ru picks ru directly.
+        save(&save_dir_for(&dir, "ru"), None, "01-ru", &top).unwrap();
+        assert_eq!(read_dir_for(&dir, "ru"), dir.join("ru"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -41,6 +41,8 @@ pub struct LessonEditor {
     status: Option<(bool, String)>,
     /// Last rendered window rect so clicks inside the editor are ignored during recording or picking.
     pub rect: Option<egui::Rect>,
+    /// Whether any text input inside the editor currently has keyboard focus.
+    pub has_focus: bool,
 }
 
 impl Default for LessonEditor {
@@ -63,6 +65,7 @@ impl Default for LessonEditor {
             confirm_delete: false,
             status: None,
             rect: None,
+            has_focus: false,
         };
         ed.sync_step_buffers();
         ed
@@ -154,6 +157,9 @@ impl LessonEditor {
         if self.title.trim().is_empty() {
             return Some("title is empty".into());
         }
+        if let Some(k) = self.steps.iter().position(|s| s.what.trim().is_empty()) {
+            return Some(format!("step {}: `what` is empty", k + 1));
+        }
         self.build_lesson().check().err()
     }
 
@@ -189,10 +195,12 @@ impl LessonEditor {
     ) -> Vec<EditorAction> {
         if !self.open {
             self.rect = None;
+            self.has_focus = false;
             return Vec::new();
         }
         let mut actions = Vec::new();
         let mut open = self.open;
+        let mut editor_focus = false;
         let is_recording = recording_moves.is_some();
         let busy = is_recording || testing || picking_place;
 
@@ -283,27 +291,31 @@ impl LessonEditor {
                 // Lesson header: title, about, chapter, file name.
                 egui::Grid::new("lesson_editor_header").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                     ui.label(i18n.t("lesson-editor-lesson-title", "Title"));
-                    ui.add(egui::TextEdit::singleline(&mut self.title).desired_width(f32::INFINITY));
+                    editor_focus |= ui.add(egui::TextEdit::singleline(&mut self.title).desired_width(f32::INFINITY)).has_focus();
                     ui.end_row();
 
                     ui.label(i18n.t("lesson-editor-about", "About"));
-                    ui.add(egui::TextEdit::singleline(&mut self.about).desired_width(f32::INFINITY));
+                    editor_focus |= ui.add(egui::TextEdit::singleline(&mut self.about).desired_width(f32::INFINITY)).has_focus();
                     ui.end_row();
 
                     ui.label(i18n.t("lesson-editor-chapter", "Chapter"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.group)
-                            .hint_text(i18n.t("lesson-editor-chapter-hint", "e.g. 01-basics/sub"))
-                            .desired_width(f32::INFINITY),
-                    );
+                    editor_focus |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.group)
+                                .hint_text(i18n.t("lesson-editor-chapter-hint", "e.g. 01-basics/sub"))
+                                .desired_width(f32::INFINITY),
+                        )
+                        .has_focus();
                     ui.end_row();
 
                     ui.label(i18n.t("lesson-editor-file", "File"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.file_name)
-                            .hint_text(i18n.t("lesson-editor-file-hint", "e.g. 04-my-lesson"))
-                            .desired_width(f32::INFINITY),
-                    );
+                    editor_focus |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.file_name)
+                                .hint_text(i18n.t("lesson-editor-file-hint", "e.g. 04-my-lesson"))
+                                .desired_width(f32::INFINITY),
+                        )
+                        .has_focus();
                     ui.end_row();
                 });
 
@@ -361,13 +373,13 @@ impl LessonEditor {
                 egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
                     let step = &mut self.steps[self.selected];
                     ui.label(i18n.t("lesson-editor-what", "What to do"));
-                    ui.add(egui::TextEdit::multiline(&mut step.what).desired_rows(2).desired_width(f32::INFINITY));
+                    editor_focus |= ui.add(egui::TextEdit::multiline(&mut step.what).desired_rows(2).desired_width(f32::INFINITY)).has_focus();
 
                     ui.label(i18n.t("lesson-editor-why", "Why"));
-                    ui.add(egui::TextEdit::multiline(&mut step.why).desired_rows(2).desired_width(f32::INFINITY));
+                    editor_focus |= ui.add(egui::TextEdit::multiline(&mut step.why).desired_rows(2).desired_width(f32::INFINITY)).has_focus();
 
                     ui.label(i18n.t("lesson-editor-hint", "Hint"));
-                    ui.add(egui::TextEdit::singleline(&mut step.hint).desired_width(f32::INFINITY));
+                    editor_focus |= ui.add(egui::TextEdit::singleline(&mut step.hint).desired_width(f32::INFINITY)).has_focus();
 
                     ui.horizontal(|ui| {
                         if ui.checkbox(&mut read_only, i18n.t("lesson-editor-read-only", "Read-only")).changed() {
@@ -481,15 +493,17 @@ impl LessonEditor {
                         .default_open(false)
                         .show(ui, |ui| {
                             ui.label(i18n.t("lesson-editor-at", "at"));
-                            if ui.add(egui::TextEdit::singleline(&mut self.at_text).desired_width(f32::INFINITY)).changed() {
+                            let r_at = ui.add(egui::TextEdit::singleline(&mut self.at_text).desired_width(f32::INFINITY));
+                            editor_focus |= r_at.has_focus();
+                            if r_at.changed() {
                                 step.at = self.at_text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
                             }
 
                             ui.label(i18n.t("lesson-editor-show", "show"));
-                            if ui
-                                .add(egui::TextEdit::multiline(&mut self.show_text).code_editor().desired_rows(3).desired_width(f32::INFINITY))
-                                .changed()
-                            {
+                            let r_show =
+                                ui.add(egui::TextEdit::multiline(&mut self.show_text).code_editor().desired_rows(3).desired_width(f32::INFINITY));
+                            editor_focus |= r_show.has_focus();
+                            if r_show.changed() {
                                 let t = self.show_text.trim();
                                 if t.is_empty() {
                                     step.show.clear();
@@ -507,10 +521,10 @@ impl LessonEditor {
 
                             if !read_only {
                                 ui.label(i18n.t("lesson-editor-done", "done"));
-                                if ui
-                                    .add(egui::TextEdit::multiline(&mut self.done_text).code_editor().desired_rows(3).desired_width(f32::INFINITY))
-                                    .changed()
-                                {
+                                let r_done =
+                                    ui.add(egui::TextEdit::multiline(&mut self.done_text).code_editor().desired_rows(3).desired_width(f32::INFINITY));
+                                editor_focus |= r_done.has_focus();
+                                if r_done.changed() {
                                     let t = self.done_text.trim();
                                     if t.is_empty() {
                                         step.done = Done::default();
@@ -560,6 +574,7 @@ impl LessonEditor {
 
         self.open = open;
         self.rect = resp.map(|r| r.response.rect);
+        self.has_focus = editor_focus;
         actions
     }
 
@@ -632,6 +647,10 @@ fn move_label(i18n: &I18n, m: &Move) -> String {
         Move::Type(text) => i18n.f("lesson-editor-move-type", "Type: \"{ $text }\"", &[("text", text)]),
         Move::Sketch([x, y]) => {
             let pos = format!("{x:.2}, {y:.2}");
+            i18n.f("lesson-editor-move-sketch", "Click in sketch ({ $pos })", &[("pos", &pos)])
+        }
+        Move::SketchMm([x, y]) => {
+            let pos = format!("{x:.1}, {y:.1} mm");
             i18n.f("lesson-editor-move-sketch", "Click in sketch ({ $pos })", &[("pos", &pos)])
         }
         Move::Curve(kind) => {
