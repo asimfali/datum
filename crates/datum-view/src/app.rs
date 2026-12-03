@@ -1879,7 +1879,7 @@ impl MirrorForm {
 }
 
 fn is_mirror_cut(f: &Json) -> bool {
-    f["op"] == "extrude" && f["mode"] == "cut" && f["through"] == true && f["wall"] == true && f["blank_only"] != true
+    f["op"] == "mirror_cuts" || (f["op"] == "extrude" && f["mode"] == "cut" && f["through"] == true && f["wall"] == true && f["blank_only"] != true)
 }
 
 /// Whether `inspect`'s feature `name` is a turned copy of a part (D247).
@@ -14256,19 +14256,37 @@ mod tests {
     }
 
     #[test]
-    fn mirroring_selected_cuts_keeps_the_sources_while_picking_the_plane() {
+    fn a_cut_and_its_mirror_are_both_selectable_by_the_rim() {
+        let file = "mirror_sheet_cuts.json";
+        let (mut v, _) = viewer(file);
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models").join(file);
+        session.execute("open", &json!({"path": path.display().to_string()})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let model = v.docs[0].model.as_mut().unwrap();
+        model.scene = pic.scene;
+        model.bodies = pic.bodies;
+        model.feature_values = pic.feature_values;
+        let face = model.feature_values["sketch3"].sketch().unwrap().face.unwrap();
+        let hit = crate::scene::Hit { body: 0, face, normal: datum_math::Vec3::ZERO, distance: 0.0 };
+        let owners: std::collections::BTreeSet<_> = model.cut_rims(hit).iter().filter_map(|&(_, wall)| model.face_element(wall)).collect();
+        assert_eq!(owners, ["extrude1", "mirror1"].into());
+    }
+
+    #[test]
+    fn mirroring_a_cut_and_its_mirror_keeps_both_sources_while_picking_the_plane() {
         use datum_math::Vec3;
 
-        let (mut v, inbox) = viewer("sheet_cut_over_cut.json");
+        let (mut v, inbox) = viewer("mirror_sheet_cuts.json");
         let d = &mut v.docs[0];
         d.selection_mode = SelectionMode::Elements;
         d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
         d.camera.fit(Some(crate::origin::held(None)), 1.0);
         let model = d.model.as_mut().unwrap();
-        model.bodies = vec!["joined".into()];
-        model.begun = vec!["l".into()];
-        v.select_model_object(Some(ModelSelection::Element("holed".into())), false);
-        v.select_model_object(Some(ModelSelection::Element("joined".into())), true);
+        model.bodies = vec!["mirror1".into()];
+        model.begun = vec!["plate1".into()];
+        v.select_model_object(Some(ModelSelection::Element("extrude1".into())), false);
+        v.select_model_object(Some(ModelSelection::Element("mirror1".into())), true);
         let mut h = egui_kittest::Harness::builder().with_size([600.0, 600.0]).build_ui_state(
             |ui, v: &mut Viewer| {
                 v.shortcuts(ui);
@@ -14295,7 +14313,7 @@ mod tests {
         assert!(matches!(doc.under, Some(Under::Origin(1))), "at={at:?}, viewport={:?}, under={:?}", doc.viewport, doc.under);
         click_with(&mut h, at, egui::Modifiers::NONE);
 
-        let expected = json!({"name": "mirror1", "body": "joined", "sources": ["holed", "joined"], "base": "xz"});
+        let expected = json!({"name": "mirror2", "body": "mirror1", "sources": ["extrude1", "mirror1"], "base": "xz"});
         assert_eq!(h.state().docs[0].mirror.as_ref().map(MirrorForm::params), Some(("mirror_cuts", expected.clone())));
         assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("mirror_cuts", p))) if p == expected)));
         h.state_mut().docs[0].model.as_mut().unwrap().preview = Some((expected.clone(), Ok(json!({}))));

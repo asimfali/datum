@@ -201,7 +201,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "mirror_cuts",
-        description: "Mirror one or more through cuts of a sheet into its current body. Select an origin plane (base), a work plane (support), or a planar face (face, with support when the face is on another body).",
+        description: "Mirror one or more through cuts or previous cut mirrors of a sheet into its current body. Select an origin plane (base), a work plane (support), or a planar face (face, with support when the face is on another body).",
         params: || {
             json!({
                 "type": "object",
@@ -2258,12 +2258,6 @@ impl Session {
             if !history.contains(&ix) {
                 return Err(format!("`{source}` is outside the history of `{body}`"));
             }
-            let node = &self.graph.nodes()[ix as usize];
-            if !matches!(node.op, Op::Extrude { mode: datum_ops::Mode::Cut, through: true, wall: true, blank_only: false, .. })
-                || node.inputs.len() != 2
-            {
-                return Err(format!("`{source}` must be a through cut of sheet metal"));
-            }
             chosen.insert(ix);
         }
         let base = p.get("base");
@@ -2274,9 +2268,9 @@ impl Session {
         }
         let mut inputs = vec![body.to_string()];
         for ix in chosen {
-            let node = &self.graph.nodes()[ix as usize];
-            inputs.push(node.name.clone());
-            inputs.extend(node.inputs.iter().map(|&ix| self.graph.nodes()[ix as usize].name.clone()));
+            for [after, before, sketch] in self.mirror_cut_sources(ix)? {
+                inputs.extend([after, before, sketch].map(|ix| self.graph.nodes()[ix as usize].name.clone()));
+            }
         }
         if let Some(support) = support {
             inputs.push(support.to_string());
@@ -2294,6 +2288,39 @@ impl Session {
         }
         let ix = add_feature(&mut self.graph, fields)?;
         Ok(self.rebuild_recording(ix))
+    }
+
+    fn mirror_cut_sources(&self, ix: NodeIx) -> Result<Vec<[NodeIx; 3]>, String> {
+        let node = &self.graph.nodes()[ix as usize];
+        match (&node.op, node.inputs.as_slice()) {
+            (Op::Extrude { mode: datum_ops::Mode::Cut, through: true, wall: true, blank_only: false, .. }, &[before, sketch]) => {
+                Ok(vec![[ix, before, sketch]])
+            }
+            (Op::MirrorCuts { external_plane, .. }, [before, rest @ ..]) => {
+                let end = rest.len() - usize::from(*external_plane);
+                let (sources, remainder) = rest[..end].as_chunks::<3>();
+                if !remainder.is_empty() || sources.is_empty() {
+                    return Err(format!("`{}` has invalid mirror inputs", node.name));
+                }
+                // Compare the previous mirror to its own input body once per affected face.
+                // Multiple original cuts on one face share that comparison.
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::new();
+                for &[_, _, sketch] in sources {
+                    let face = self.last.results[sketch as usize]
+                        .as_ref()
+                        .ok()
+                        .and_then(|value| value.sketch())
+                        .and_then(|placed| placed.face)
+                        .ok_or_else(|| format!("`{}` has lost the face of a source cut", node.name))?;
+                    if seen.insert(face) {
+                        out.push([ix, *before, sketch]);
+                    }
+                }
+                Ok(out)
+            }
+            _ => Err(format!("`{}` must be a through cut of sheet metal or a previous mirror of cuts", node.name)),
+        }
     }
 
     /// Rebuilds after feature `ix` was added or edited. A sketch projection given without `at`
