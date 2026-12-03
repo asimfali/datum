@@ -2252,8 +2252,8 @@ fn rules_of<'a>(rules: &'a [Json], material: Option<&str>, kind: Option<&str>) -
 }
 
 /// Whether the sketch feature `sketch` lies on a face of a sheet metal part: the body its first
-/// input belongs to began with a sheet-metal feature. Cuts, flanges and components lead down to
-/// the body they modify.
+/// input belongs to began with a sheet-metal feature. Operations modifying it lead down to the
+/// body they modify.
 fn on_sheet(features: &[Json], sketch: &str) -> bool {
     let first_input = |f: &Json| f["inputs"][0].as_str().map(String::from);
     let by_name = |name: &str| features.iter().find(|f| f["name"].as_str() == Some(name));
@@ -2261,9 +2261,9 @@ fn on_sheet(features: &[Json], sketch: &str) -> bool {
     // A chain is no longer than the features; the bound only stops a malformed model.
     for _ in features {
         let Some(f) = at.as_deref().and_then(by_name) else { return false };
-        // An extrusion into the body or a flange on it (D205): the same sheet beneath.
+        // Operations in the sheet history take their current body as the first input.
         if (f["op"] == "extrude" && f["mode"].as_str().is_some_and(|m| m != "new"))
-            || matches!(f["op"].as_str(), Some("flange" | "bend" | "rib" | "component"))
+            || matches!(f["op"].as_str(), Some("flange" | "bend" | "rib" | "component" | "mirror_cuts" | "pattern_cuts"))
         {
             at = first_input(f);
         } else {
@@ -15560,6 +15560,30 @@ mod tests {
         assert!(v.sketch_in_3d().is_none());
         v.docs[v.active].sketch.as_mut().unwrap().json["flat"] = Json::Null;
         assert!(v.sketch_in_3d().is_some());
+    }
+
+    #[test]
+    fn e_on_the_blank_after_a_pattern_stays_a_sheet_operation() {
+        let (mut v, _) = viewer("symmetric_plate.json");
+        let m = v.docs[v.active].model.as_mut().unwrap();
+        m.inspect["features"] = json!([
+            {"name": "plate1", "op": "plate", "inputs": ["outline"]},
+            {"name": "mirror1", "op": "mirror_cuts", "inputs": ["plate1"]},
+            {"name": "pattern1", "op": "pattern_cuts", "inputs": ["mirror1"]},
+            {"name": "sketch1", "op": "sketch", "inputs": ["pattern1"], "flat": "front"},
+        ]);
+        let sketch = m.inspect["features"][3].clone();
+        let context = Context { id: datum_brep::TopoId(0), inputs: Vec::new(), sources: Vec::new() };
+        v.docs[v.active].sketch = Some(SketchEdit::new("sketch1".into(), context, sketch, BTreeMap::new(), None));
+        v.extrude(egui::Pos2::ZERO);
+        let form = v.docs[v.active].extrusion.as_mut().unwrap();
+        assert!(matches!(form.kind, Kind::SheetCut));
+        for mode in ["cut", "join"] {
+            form.mode = Some(mode);
+            let (_, p) = form.params("sketch1", true, None);
+            assert_eq!(p["mode"], mode);
+            assert!(p.get("z1").is_none(), "{p}");
+        }
     }
 
     /// A profile off the blank adds metal by default, one within it cuts; a tab meets the edge.
