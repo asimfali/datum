@@ -443,6 +443,14 @@
     "tabs_far_end": "a3d3323eff0041936150694aefdc4d86b75167e6558d005875f2057badaf313c",
     "tabs_free_end": "41dd3a4488b6e0deff61361a7678a4e98d79acd6301b3d0661764461cbf13315"
   },
+  "sheet_pattern_cuts.json": {
+    "blank": "c10f36b587e7bfa1959aa9495ddba198f9a6068e5eebd83aec8650ffb0befdf0",
+    "grid": "336591a6b0d80a9b1740faa3f6f131a190a4dc8fcab3bf13e93386d4a013f509",
+    "hole_sketch": "6152b90a33ee36cd751aeaf34fe9ecbf1bd85f3c171451885d71739229fdb226",
+    "l": "221893f35071e6b6944b904d641f3c39cc0e64fd16dc1904baad530defc22c9b",
+    "path": "e70db42597975c87e3bb6c69b335b16eda72abd7dcd88719f14340afa318c211",
+    "punched": "ad063e020cc6a18e9089062a09567f8e5f53b5f770126c4df09ce12b4cb2680b"
+  },
   "sheet_profile_tabs.json": {
     "blank": "403e3d31d6662ca9051adaca8dd34c5a77f46d9b94e112e349d98b94255cedfc",
     "path": "aba22dc5ddfb28fe2de63966635300f6ad21933e42584e686e7b0f6beb9f184d",

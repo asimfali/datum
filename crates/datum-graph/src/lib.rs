@@ -174,8 +174,8 @@ impl Graph {
                 Op::Flange { to_face: Some(t), .. } => n.inputs.iter().skip(1).position(|&i| self.nodes[i as usize].name == t.from).map(|j| j + 1),
                 _ => None,
             };
-            // A mirror of cuts consumes the current sheet and reads its historical cuts and plane.
-            let inputs = if matches!(n.op, Op::MirrorCuts { .. }) { &n.inputs[..1] } else { &n.inputs };
+            // Cut transforms consume the current sheet and read their other inputs.
+            let inputs = if matches!(n.op, Op::MirrorCuts { .. } | Op::PatternCuts { .. }) { &n.inputs[..1] } else { &n.inputs };
             for (j, &i) in inputs.iter().enumerate() {
                 if Some(j) != read {
                     users[i as usize].push(k as NodeIx);
@@ -290,7 +290,7 @@ impl Evaluation {
             let mut seen = std::collections::BTreeSet::new();
             while let Some(i) = todo.pop() {
                 let node = &graph.nodes[i as usize];
-                let inputs = if matches!(node.op, Op::MirrorCuts { .. }) { &node.inputs[..1] } else { &node.inputs };
+                let inputs = if matches!(node.op, Op::MirrorCuts { .. } | Op::PatternCuts { .. }) { &node.inputs[..1] } else { &node.inputs };
                 for &j in inputs.iter().filter(|&&j| seen.insert(j)) {
                     match &self.results[j as usize] {
                         Err(_) => todo.push(j),
@@ -403,7 +403,28 @@ impl<'a> Run<'a> {
         if node.enabled.resolve(&lookup).map_err(|e| EvalError::Parameter(format!("enabled: {e}")))? == 0.0 {
             return inputs.into_iter().next().ok_or(EvalError::Disabled);
         }
-        let op = node.op.resolve(&lookup).map_err(EvalError::Parameter)?;
+        let mut op = node.op.resolve(&lookup).map_err(EvalError::Parameter)?;
+        if matches!(op.as_ref(), Op::PatternCuts { .. })
+            && let Op::PatternCuts { profiles, .. } = op.to_mut()
+        {
+            let (sources, rest) = node.inputs[1..].as_chunks::<2>();
+            if !rest.is_empty() {
+                return Err(EvalError::Op(BrepError::Invalid("a cut grid needs pairs of source cuts and sketches".into())));
+            }
+            profiles.reserve(sources.len());
+            for &[cut, sketch] in sources {
+                let source = &self.graph.nodes[cut as usize];
+                let enabled = source.enabled.resolve(&lookup).map_err(|e| EvalError::Parameter(format!("enabled: {e}")))?;
+                let Op::Extrude { mode: datum_ops::Mode::Cut, through: true, wall: true, blank_only: false, profiles: selection, .. } = &source.op
+                else {
+                    return Err(EvalError::Op(BrepError::LostReference(format!("`{}` is no longer a through cut of sheet metal", source.name))));
+                };
+                if enabled == 0.0 || !matches!(source.inputs.as_slice(), [_, s] if *s == sketch) {
+                    return Err(EvalError::Op(BrepError::LostReference(format!("`{}` is disabled or uses a different sketch", source.name))));
+                }
+                profiles.push((source.id, selection.clone()));
+            }
+        }
         let mut h = blake3::Hasher::new();
         h.update(&node.id.0.to_le_bytes());
         op.hash_params(&mut h);

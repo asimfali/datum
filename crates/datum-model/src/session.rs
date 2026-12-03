@@ -219,6 +219,27 @@ const COMMANDS: &[Command] = &[
         run: |s, p| s.mirror_cuts(p),
     },
     Command {
+        name: "pattern_cuts",
+        description: "Repeat through cuts on a sheet blank along its standard axes. Give the selected cut features as sources. \
+                      The counts include the original cell. The body defaults to the current body containing the sources.",
+        params: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "body": {"type": "string"},
+                    "sources": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                    "count_x": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+                    "count_y": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+                    "step_x": {"type": ["number", "string"]},
+                    "step_y": {"type": ["number", "string"]}
+                },
+                "required": ["name", "sources", "count_x", "count_y", "step_x", "step_y"], "additionalProperties": false
+            })
+        },
+        run: |s, p| s.pattern_cuts(p),
+    },
+    Command {
         name: "extrude",
         description: "Extrude sketch `sketch` as feature `name` (D185). `mode` is required: `new` makes a body of its own; `join`, `cut` \
                       and `intersect` change a target body: `body` (the feature that began it, or its last), else the body whose \
@@ -2239,6 +2260,74 @@ impl Session {
         let failed: Vec<Value> = self.failures().collect();
         Ok(json!({"renamed": {"from": from, "to": to}, "features_with_ids_found_again": found_again, "lost": lost, "failed": failed,
                   "computed": summary["computed"]}))
+    }
+
+    fn pattern_cuts(&mut self, p: &Map<String, Value>) -> Result<Value, String> {
+        let name = text(p, "name")?;
+        let sources = p.get("sources").and_then(Value::as_array).filter(|sources| !sources.is_empty()).ok_or("choose at least one through cut")?;
+        let chosen = sources
+            .iter()
+            .map(|source| self.find(source.as_str().ok_or("pattern sources must be feature names")?))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let finals = self.last.finals(&self.graph);
+        let contains_sources = |target| {
+            let history: BTreeSet<_> = crate::levels::body_chain(&self.graph, target).collect();
+            chosen.is_subset(&history)
+        };
+        let target = if p.contains_key("body") {
+            let body = text(p, "body")?;
+            let target = self.find(body)?;
+            if !finals.contains(&target) || !contains_sources(target) {
+                return Err(format!("`{body}` must be the current body containing all the source cuts"));
+            }
+            target
+        } else {
+            let mut targets = finals.into_iter().filter(|&target| contains_sources(target));
+            let target = targets.next().ok_or("the source cuts must belong to one current body")?;
+            if targets.next().is_some() {
+                return Err("the source cuts belong to several bodies: give `body`".into());
+            }
+            target
+        };
+        let nodes = self.graph.nodes();
+        let body = nodes[target as usize].name.as_str();
+        self.body(body)?;
+        let mut inputs = vec![body];
+        for ix in chosen {
+            let node = &nodes[ix as usize];
+            let (Op::Extrude { mode: datum_ops::Mode::Cut, through: true, wall: true, blank_only: false, .. }, [before, sketch]) =
+                (&node.op, node.inputs.as_slice())
+            else {
+                return Err(format!("`{}` must be a through cut of sheet metal", node.name));
+            };
+            self.value(&node.name)?;
+            if self.last.results[ix as usize]
+                .as_ref()
+                .ok()
+                .zip(self.last.results[*before as usize].as_ref().ok())
+                .is_some_and(|(cut, input)| Arc::ptr_eq(cut, input))
+            {
+                return Err(format!("`{}` is disabled", node.name));
+            }
+            inputs.extend([node.name.as_str(), nodes[*sketch as usize].name.as_str()]);
+        }
+        let mut fields = Map::from_iter([("name".into(), json!(name)), ("op".into(), json!("pattern_cuts")), ("inputs".into(), json!(inputs))]);
+        for key in ["count_x", "count_y"] {
+            let value = p
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|&value| value > 0)
+                .ok_or_else(|| format!("`{key}` must be an integer between 1 and {}", u32::MAX))?;
+            fields.insert(key.into(), json!(value));
+        }
+        for key in ["step_x", "step_y"] {
+            let value =
+                p.get(key).filter(|value| value.is_number() || value.is_string()).ok_or_else(|| format!("`{key}` must be a number or expression"))?;
+            fields.insert(key.into(), value.clone());
+        }
+        let ix = add_feature(&mut self.graph, fields)?;
+        Ok(self.rebuild_recording(ix))
     }
 
     fn mirror_cuts(&mut self, p: &Map<String, Value>) -> Result<Value, String> {

@@ -356,6 +356,111 @@ fn sheet_with_cut() -> Session {
 }
 
 #[test]
+fn a_sheet_cut_pattern_uses_a_parameter_and_follows_its_source_sketch() {
+    let mut s = sheet_with_cut();
+    run(&mut s, "edit_sketch", json!({"name": "sketch3", "points": {"p1": [0, 0]}}));
+    run(&mut s, "set_parameter", json!({"name": "pitch", "value": 10}));
+    let reply = run(
+        &mut s,
+        "pattern_cuts",
+        json!({"name": "pattern1", "sources": ["extrude1", "extrude1"], "count_x": 2, "count_y": 2, "step_x": "pitch", "step_y": 12}),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_eq!(parts(&mut s), ["plate1"]);
+    assert_eq!(feature(&mut s, "pattern1")["inputs"], json!(["extrude1", "extrude1", "sketch3"]));
+    let difference = |s: &mut Session| volume(s, "plate1") - volume(s, "pattern1");
+    assert!((difference(&mut s) - 72.0 * std::f64::consts::PI).abs() < 1e-7);
+
+    let original_hash = feature(&mut s, "pattern1")["status"]["hash"].clone();
+    run(&mut s, "set_parameter", json!({"name": "pitch", "value": 11}));
+    assert_ne!(feature(&mut s, "pattern1")["status"]["hash"], original_hash);
+    run(&mut s, "edit_sketch", json!({"name": "sketch3", "circles": {"c1": {"center": "p1", "diameter": 8}}}));
+    assert!((difference(&mut s) - 128.0 * std::f64::consts::PI).abs() < 1e-7);
+    run(&mut s, "edit", json!({"name": "extrude1", "profiles": ["c1"]}));
+    run(&mut s, "edit_sketch", json!({"name": "sketch3", "points": {"p2": [4, -5]}, "circles": {"c2": {"center": "p2", "diameter": 4}}}));
+    run(&mut s, "edit", json!({"name": "extrude1", "profiles": ["c2"]}));
+    assert!((difference(&mut s) - 32.0 * std::f64::consts::PI).abs() < 1e-7);
+}
+
+#[test]
+fn a_grid_repeats_all_selected_cuts_as_one_cell() {
+    let mut s = sheet_with_cut();
+    let face = feature(&mut s, "sketch3")["face"].as_str().unwrap().to_string();
+    run(&mut s, "edit_sketch", json!({"name": "sketch3", "points": {"p1": [0, -12]}}));
+    run(
+        &mut s,
+        "add",
+        json!({"name": "second_sketch", "op": "sketch", "inputs": ["extrude1"], "face": face,
+            "sketch": {"points": {"p": [0, 12]}, "circles": {"c": {"center": "p", "diameter": 4}}}}),
+    );
+    run(
+        &mut s,
+        "add",
+        json!({"name": "second_cut", "op": "extrude", "inputs": ["extrude1", "second_sketch"], "mode": "cut", "through": true, "wall": true}),
+    );
+    let reply = run(
+        &mut s,
+        "pattern_cuts",
+        json!({"name": "grid", "body": "second_cut", "sources": ["second_cut", "extrude1"],
+            "count_x": 2, "count_y": 1, "step_x": 15, "step_y": 0}),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_eq!(feature(&mut s, "grid")["inputs"], json!(["second_cut", "extrude1", "sketch3", "second_cut", "second_sketch"]));
+    let node = s.graph().find("grid").unwrap() as usize;
+    let body = s.evaluation().results[node].as_ref().unwrap().body().unwrap();
+    assert_eq!(datum_ops::unfold(body, &face, 0.44).unwrap().counts()[2], 4);
+}
+
+#[test]
+fn a_grid_cut_crosses_a_bend_and_keeps_its_ids_when_expanded() {
+    use std::collections::BTreeSet;
+
+    use datum_brep::Surface;
+    use datum_ops::FlatPiece;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_pattern_cuts.json");
+    let mut s = Session::default();
+    let reply = run(&mut s, "open", json!({"path": path}));
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let circles = |s: &Session| {
+        let node = s.graph().find("blank").unwrap() as usize;
+        let blank = s.evaluation().results[node].as_ref().unwrap().flat().unwrap();
+        blank
+            .pieces
+            .iter()
+            .zip(&blank.ids)
+            .filter_map(|(piece, &id)| matches!(piece, FlatPiece::Circle { .. }).then_some(id))
+            .collect::<BTreeSet<_>>()
+    };
+    let bend_walls = |s: &Session, feature| {
+        let node = s.graph().find(feature).unwrap() as usize;
+        let body = s.evaluation().results[node].as_ref().unwrap().body().unwrap();
+        body.faces().iter().filter_map(|face| matches!(face.surface, Surface::Wall(_)).then_some(face.id)).collect::<BTreeSet<_>>()
+    };
+    assert!(bend_walls(&s, "punched").is_empty());
+    let full_circles = circles(&s);
+    assert_eq!(full_circles.len(), 6);
+    let full_bend_walls = bend_walls(&s, "grid");
+    let blank = s.graph().find("blank").unwrap() as usize;
+    let flat = s.evaluation().results[blank].as_ref().unwrap().flat().unwrap();
+    assert!(!full_bend_walls.is_empty(), "pieces {:?}, bends {:?}", flat.pieces, flat.bends);
+
+    let reply = run(&mut s, "edit", json!({"name": "grid", "count_y": 1}));
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let row_circles = circles(&s);
+    let row_bend_walls = bend_walls(&s, "grid");
+    assert_eq!(row_circles.len(), 3);
+    assert!(!row_bend_walls.is_empty());
+
+    let reply = run(&mut s, "edit", json!({"name": "grid", "count_y": 2}));
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_eq!(circles(&s), full_circles);
+    assert_eq!(bend_walls(&s, "grid"), full_bend_walls);
+    assert!(row_circles.is_subset(&full_circles));
+    assert!(row_bend_walls.is_subset(&full_bend_walls));
+}
+
+#[test]
 fn a_mirrored_sheet_cut_updates_the_blank_and_follows_the_source() {
     let mut s = sheet_with_cut();
     run(&mut s, "add", json!({"name": "symmetry", "op": "plane", "base": "yz"}));

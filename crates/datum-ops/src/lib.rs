@@ -85,6 +85,17 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         external_plane: bool,
     },
+    /// Repeat selected sheet-cut profiles along the blank axes. The first input is the
+    /// current sheet, followed by pairs of source cuts and their sketches.
+    PatternCuts {
+        count_x: Num,
+        count_y: Num,
+        step_x: Num,
+        step_y: Num,
+        /// The evaluator reads the live selections from the source cuts.
+        #[serde(skip)]
+        profiles: Vec<(TopoId, Vec<String>)>,
+    },
     /// A polygon in the XY plane extruded from `z0` to `z1`. No inputs.
     Prism { polygon: Vec<Vec2>, z0: Num, z1: Num },
     /// Round or bevel selected corners of a part's cross-section. Face selections add their
@@ -736,6 +747,7 @@ impl Op {
         match self {
             Self::Mirror { .. } => "mirror",
             Self::MirrorCuts { .. } => "mirror_cuts",
+            Self::PatternCuts { .. } => "pattern_cuts",
             Self::Prism { .. } => "prism",
             Self::EdgeFinish { .. } => "edge_finish",
             Self::Transform { .. } => "transform",
@@ -780,6 +792,7 @@ impl Op {
             Self::Extrude { .. } => 1..=3,
             Self::Mirror { .. } => 1..=2,
             Self::MirrorCuts { .. } => 4..=usize::MAX,
+            Self::PatternCuts { .. } => 3..=usize::MAX,
             Self::Transform { .. }
             | Self::EdgeFinish { .. }
             | Self::PatternGrid { .. }
@@ -817,6 +830,13 @@ impl Op {
         let r3 = |v: &[Num; 3], field: &str| -> Result<[Num; 3], String> { Ok([r(&v[0], field)?, r(&v[1], field)?, r(&v[2], field)?]) };
         Ok(Cow::Owned(match self {
             Self::Mirror { .. } | Self::MirrorCuts { .. } => self.clone(),
+            Self::PatternCuts { count_x, count_y, step_x, step_y, profiles } => Self::PatternCuts {
+                count_x: r(count_x, "count_x")?,
+                count_y: r(count_y, "count_y")?,
+                step_x: r(step_x, "step_x")?,
+                step_y: r(step_y, "step_y")?,
+                profiles: profiles.clone(),
+            },
             Self::Prism { polygon, z0, z1 } => Self::Prism { polygon: polygon.clone(), z0: r(z0, "z0")?, z1: r(z1, "z1")? },
             Self::Transform { translate, axis, angle_deg } => {
                 Self::Transform { translate: r3(translate, "translate")?, axis: *axis, angle_deg: r(angle_deg, "angle_deg")? }
@@ -1032,6 +1052,7 @@ impl Op {
             // `Debug` spells every field exactly, as for a sketch.
             Self::Mirror { .. }
             | Self::MirrorCuts { .. }
+            | Self::PatternCuts { .. }
             | Self::EdgeFinish { .. }
             | Self::Sheet { .. }
             | Self::Loft { .. }
@@ -1165,6 +1186,7 @@ impl Op {
             | Self::Rolled { .. }
             | Self::Mirror { .. }
             | Self::MirrorCuts { .. }
+            | Self::PatternCuts { .. }
             | Self::Rib { .. }
             | Self::Bend { .. }
             | Self::Trim { .. }
@@ -1207,6 +1229,18 @@ impl Op {
                 let sources = &values[1..end];
                 let plane = mirror_plane(body, *base, face.as_deref(), values.get(end).copied())?;
                 mirror_cuts::mirror_cuts(feature, body, sources, &plane)?
+            }
+            Self::PatternCuts { count_x, count_y, step_x, step_y, profiles } => {
+                let target = values[0].body().ok_or_else(|| BrepError::Sketch("a pattern of cuts takes a sheet".into()))?;
+                if profiles.len() * 2 != values.len() - 1 {
+                    return Err(BrepError::Invalid("a pattern of cuts needs live profile selections for each source cut".into()));
+                }
+                let sources = profiles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (id, profiles))| Ok((*id, sketch(2 + 2 * i)?, profiles.as_slice())))
+                    .collect::<Result<Vec<_>, BrepError>>()?;
+                bent::pattern_cuts(feature, target, &sources, [count(count_x)?, count(count_y)?], Vec2::new(num(step_x)?, num(step_y)?))?
             }
             Self::Boolean { kind, through } => boolean(feature, *kind, *through, &inputs)?,
             Self::PatternGrid { count: n, step } => {
