@@ -6110,19 +6110,12 @@ impl Viewer {
                 }
             }
         };
-        if !sketched {
-            if let Some(ModelSelection::Element(name)) = &selection_hover
-                && let Some(at) = r.hover_pos()
-            {
-                let title = m.inspect["features"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|f| f["name"] == *name)
-                    .and_then(|f| f["title"].as_str())
-                    .unwrap_or(name);
-                painter.text(at + egui::vec2(12.0, 14.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(13.0), ui.visuals().text_color());
-            }
+        if let Some(ModelSelection::Element(name)) = &selection_hover
+            && let Some(at) = r.hover_pos()
+        {
+            let title =
+                m.inspect["features"].as_array().into_iter().flatten().find(|f| f["name"] == *name).and_then(|f| f["title"].as_str()).unwrap_or(name);
+            painter.text(at + egui::vec2(12.0, 14.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(13.0), ui.visuals().text_color());
         }
         if !sketched {
             for (feature, face) in &self.docs[self.active].flange_edges {
