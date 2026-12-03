@@ -522,30 +522,33 @@ impl Model {
         features[*owners.get(&id)?]["name"].as_str()
     }
 
-    /// Edges between a flat face's holes and the walls created by through cuts.
+    /// Edge picking on a flat face can reach the walls of its holes and added tabs.
     fn cut_rims(&self, hit: crate::scene::Hit) -> &[CutRim] {
         let rims = self.cut_rims.get_or_init(|| {
             let mut rims = BTreeMap::new();
-            let cuts: std::collections::BTreeSet<_> = self.inspect["features"]
+            let sheet_ops: BTreeMap<_, _> = self.inspect["features"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|f| is_mirror_cut(f) || f["op"] == "pattern_cuts")
-                .filter_map(|f| f["name"].as_str())
+                .filter(|f| is_pattern_source(f) || f["op"] == "pattern_cuts")
+                .filter_map(|f| Some((f["name"].as_str()?, f["mode"] == "join")))
                 .collect();
-            if cuts.is_empty() {
+            if sheet_ops.is_empty() {
                 return rims;
             }
+            let has_growth = sheet_ops.values().any(|&grows| grows);
             for (index, name) in self.bodies.iter().enumerate() {
                 let Some(body) = self.feature_values.get(name).and_then(|v| v.body()) else { continue };
                 let chord = body.chord();
-                for face in body.faces().iter().filter(|f| f.loop_count > 1 && f.surface.plane().is_some()) {
+                for face in body.faces().iter().filter(|f| (has_growth || f.loop_count > 1) && f.surface.plane().is_some()) {
                     let mut rim = Vec::new();
-                    for h in (face.first_loop + 1..face.first_loop + face.loop_count).flat_map(|l| body.loop_half_edges(l)) {
+                    let first = if has_growth { face.first_loop } else { face.first_loop + 1 };
+                    let edges = (first..face.first_loop + face.loop_count).flat_map(|l| body.loop_half_edges(l).map(move |h| (l, h)));
+                    for (l, h) in edges {
                         let half = body.half_edges()[h as usize];
                         let opposite = body.half_edges()[half.twin as usize];
                         let wall = body.faces()[body.loops()[opposite.loop_ix as usize].face as usize].id;
-                        if self.face_element(wall).is_some_and(|name| cuts.contains(name)) {
+                        if self.face_element(wall).and_then(|name| sheet_ops.get(name)).is_some_and(|&grows| grows || l != face.first_loop) {
                             let points = datum_brep::edge_points(body, half.edge, chord);
                             rim.extend(points.windows(2).map(|pair| ([pair[0], pair[1]], wall)));
                         }
@@ -1894,12 +1897,16 @@ impl MirrorForm {
     }
 }
 
-fn is_sheet_cut(f: &Json) -> bool {
-    f["op"] == "extrude" && f["mode"] == "cut" && f["through"] == true && f["wall"] == true && f["blank_only"] != true
+fn is_sheet_wall_extrusion(f: &Json) -> bool {
+    f["op"] == "extrude" && f["through"] == true && f["wall"] == true && f["blank_only"] != true
 }
 
 fn is_mirror_cut(f: &Json) -> bool {
-    f["op"] == "mirror_cuts" || is_sheet_cut(f)
+    f["op"] == "mirror_cuts" || (f["mode"] == "cut" && is_sheet_wall_extrusion(f))
+}
+
+fn is_pattern_source(f: &Json) -> bool {
+    is_mirror_cut(f) || (f["mode"] == "join" && is_sheet_wall_extrusion(f))
 }
 
 struct CutPatternForm {
@@ -5956,7 +5963,7 @@ impl Viewer {
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map_or(hit.face, |(face, _)| face);
         let name = m.face_element(face)?;
-        if pattern_picking && !m.inspect["features"].as_array()?.iter().any(|f| f["name"] == name && is_sheet_cut(f)) {
+        if pattern_picking && !m.inspect["features"].as_array()?.iter().any(|f| f["name"] == name && is_pattern_source(f)) {
             return None;
         }
         Some(ModelSelection::Element(name.into()))
@@ -7712,7 +7719,7 @@ impl Viewer {
     }
 
     fn open_cut_pattern(&mut self, at: egui::Pos2) {
-        let target = if self.docs[self.active].selection_mode == SelectionMode::Elements { self.cut_target(is_sheet_cut) } else { None };
+        let target = if self.docs[self.active].selection_mode == SelectionMode::Elements { self.cut_target(is_pattern_source) } else { None };
         self.leave();
         let name = self.feature_name("pattern");
         let d = &mut self.docs[self.active];
@@ -7744,7 +7751,7 @@ impl Viewer {
 
     fn cut_pattern_window(&mut self, ctx: &egui::Context) {
         let picking = self.docs[self.active].cut_pattern.as_ref().is_some_and(|f| f.picking);
-        let picked = picking.then(|| self.cut_target(is_sheet_cut));
+        let picked = picking.then(|| self.cut_target(is_pattern_source));
         let d = &mut self.docs[self.active];
         let Some(f) = d.cut_pattern.as_mut() else { return };
         if let Some(target) = picked {
@@ -7783,7 +7790,7 @@ impl Viewer {
                         ui.weak(self.i18n.f("pattern-picked", "{ $n } picked", &[("n", &count)]));
                     });
                     if f.picking && f.target.is_none() && !d.model_selection.is_empty() {
-                        ui.colored_label(ui.visuals().error_fg_color, self.i18n.t("pattern-sheet-source", "Select cuts from the same sheet"));
+                        ui.colored_label(ui.visuals().error_fg_color, self.i18n.t("pattern-sheet-source", "Select operations from the same sheet"));
                     }
                 }
                 let params = f.params();
@@ -9918,7 +9925,7 @@ impl Viewer {
                 let document = &self.docs[self.active];
                 document.sketch.is_some()
                     || document.cut_pattern.is_some()
-                    || document.model.as_ref().is_some_and(|m| m.inspect["features"].as_array().into_iter().flatten().any(is_sheet_cut))
+                    || document.model.as_ref().is_some_and(|m| m.inspect["features"].as_array().into_iter().flatten().any(is_pattern_source))
             }
             Act::Group => self.docs[self.active].sketch.as_ref().is_some_and(|sk| !sk.selected.is_empty() && sk.selected_group().is_none()),
             Act::Mirror => self.docs[self.active].sketch.as_ref().is_some_and(|sk| !sk.selected.is_empty()),
@@ -14562,7 +14569,7 @@ mod tests {
     }
 
     #[test]
-    fn a_opens_a_sheet_pattern_before_the_cut_is_selected() {
+    fn a_opens_a_sheet_pattern_and_ctrl_adds_the_mirror_to_its_source_cut() {
         use datum_math::Vec3;
 
         let (mut v, inbox) = viewer("mirror_sheet_cuts.json");
@@ -14576,22 +14583,23 @@ mod tests {
         m.scene = pic.scene;
         m.bodies = pic.bodies;
         m.feature_values = pic.feature_values;
-        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0));
         d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
-        d.camera.fit(m.scene.bounds, 2.0);
-        let (anchor, radius) = sphere(&m.scene);
-        let (vp, _) = d.camera.matrices(anchor, 2.0, radius);
+        d.fitted = false;
         let sketch = m.feature_values["sketch3"].sketch().unwrap();
         let p = sketch.solved.points["p1"];
         let [origin, x, y, _] = sketch.frame;
-        let rim = on_screen(&vp, origin + x * (p.x + 3.1) + y * p.y - anchor, rect).unwrap();
+        let rim = origin + x * (p.x + 3.1) + y * p.y;
+        let reflected_rim = Vec3::new(-rim.x, rim.y, rim.z);
         let mut h = egui_kittest::Harness::builder().with_size([650.0, 450.0]).build_ui_state(
             |ui, v: &mut Viewer| {
                 v.shortcuts(ui);
                 v.cut_pattern_window(ui.ctx());
+                v.viewport(ui, None);
             },
             v,
         );
+        h.hover_at(egui::pos2(8.0, 8.0));
+        h.run();
         h.key_press(egui::Key::A);
         h.run();
         assert!(h.state().docs[0].model_selection.is_empty());
@@ -14601,12 +14609,16 @@ mod tests {
         h.get_by_label("Select elements").click();
         h.run();
         assert!(h.state().docs[0].cut_pattern.as_ref().unwrap().picking);
-        let hit = h.state().model_selection_at(rect, rim);
-        assert!(hit == Some(ModelSelection::Element("extrude1".into())));
-        h.state_mut().select_model_object(hit, false);
-        h.run();
-        let expected =
-            json!({"name": "pattern1", "body": "mirror1", "sources": ["extrude1"], "count_x": 2, "count_y": 1, "step_x": 10.0, "step_y": 10.0});
+        let d = &h.state().docs[0];
+        let rect = d.viewport;
+        let (anchor, radius) = sphere(&d.model.as_ref().unwrap().scene);
+        let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+        for (i, (point, name)) in [(rim, "extrude1"), (reflected_rim, "mirror1")].into_iter().enumerate() {
+            let at = on_screen(&vp, point - anchor, rect).unwrap();
+            assert!(h.state().model_selection_at(rect, at) == Some(ModelSelection::Element(name.into())), "at {at:?}, wanted {name}");
+            click_with(&mut h, at, if i == 0 { egui::Modifiers::NONE } else { egui::Modifiers::CTRL });
+        }
+        let expected = json!({"name": "pattern1", "body": "mirror1", "sources": ["extrude1", "mirror1"], "count_x": 2, "count_y": 1, "step_x": 10.0, "step_y": 10.0});
         assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("pattern_cuts", p))) if p == expected)));
         let m = h.state_mut().docs[0].model.as_mut().unwrap();
         m.preview = Some((expected.clone(), Ok(json!({}))));
@@ -14618,6 +14630,50 @@ mod tests {
         assert!(h.state().docs[0].cut_pattern.is_none());
         assert!(h.state().docs[0].selection_mode == SelectionMode::Bodies);
         assert!(h.state().docs[0].model_selection.is_empty());
+    }
+
+    #[test]
+    fn a_sheet_pattern_picks_a_growth_operation_on_the_tabs_outer_rim() {
+        use datum_math::Vec3;
+
+        let (mut v, _) = viewer("mirror_sheet_cuts.json");
+        let mut session = Session::default();
+        let rectangle = |[a, b, c, d]: [[f64; 2]; 4]| {
+            json!({"points": {"a": a, "b": b, "c": c, "d": d},
+                "lines": {"ab": {"from": "a", "to": "b"}, "bc": {"from": "b", "to": "c"}, "cd": {"from": "c", "to": "d"}, "da": {"from": "d", "to": "a"}}})
+        };
+        for fields in [
+            json!({"name": "outline", "op": "sketch", "sketch": rectangle([[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [0.0, 50.0]])}),
+            json!({"name": "plate", "op": "plate", "inputs": ["outline"], "thickness": 2.0}),
+            json!({"name": "tab", "op": "sketch", "inputs": ["plate"], "flat": "front", "k_factor": 0.5,
+                "sketch": rectangle([[30.0, 50.0], [50.0, 50.0], [50.0, 70.0], [30.0, 70.0]])}),
+            json!({"name": "grow", "op": "extrude", "inputs": ["plate", "tab"], "mode": "join", "wall": true, "through": true}),
+        ] {
+            let result = session.execute("add", &fields).unwrap();
+            assert!(result["failed"].as_array().is_none_or(Vec::is_empty), "{result}");
+        }
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        d.selection_mode = SelectionMode::Bodies;
+        let m = d.model.as_mut().unwrap();
+        m.inspect = pic.inspect;
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0));
+        d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        d.camera.fit(m.scene.bounds, 2.0);
+        let (anchor, radius) = sphere(&m.scene);
+        let (vp, _) = d.camera.matrices(anchor, 2.0, radius);
+        let at = on_screen(&vp, Vec3::new(40.0, 69.8, 0.0) - anchor, rect).unwrap();
+        assert!(v.available(Act::Pattern.action()));
+        v.open_cut_pattern(egui::Pos2::ZERO);
+        v.docs[0].cut_pattern.as_mut().unwrap().picking = true;
+        let hit = v.model_selection_at(rect, at);
+        assert!(hit == Some(ModelSelection::Element("grow".into())));
+        v.select_model_object(hit, false);
+        let target = v.cut_target(is_pattern_source).unwrap();
+        assert_eq!((target.body, target.sources), ("grow".into(), vec!["grow".into()]));
     }
 
     #[test]

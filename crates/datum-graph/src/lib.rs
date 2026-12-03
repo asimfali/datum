@@ -20,6 +20,7 @@ use std::{
 
 use datum_brep::{BrepError, TopoId};
 use datum_math::expr::{ExprError, Num, parameter_values};
+use datum_ops::{Mode, PatternSource};
 pub use datum_ops::{Op, Value};
 
 pub type NodeIx = u32;
@@ -415,14 +416,27 @@ impl<'a> Run<'a> {
             for &[cut, sketch] in sources {
                 let source = &self.graph.nodes[cut as usize];
                 let enabled = source.enabled.resolve(&lookup).map_err(|e| EvalError::Parameter(format!("enabled: {e}")))?;
-                let Op::Extrude { mode: datum_ops::Mode::Cut, through: true, wall: true, blank_only: false, profiles: selection, .. } = &source.op
-                else {
-                    return Err(EvalError::Op(BrepError::LostReference(format!("`{}` is no longer a through cut of sheet metal", source.name))));
-                };
-                if enabled == 0.0 || !matches!(source.inputs.as_slice(), [_, s] if *s == sketch) {
-                    return Err(EvalError::Op(BrepError::LostReference(format!("`{}` is disabled or uses a different sketch", source.name))));
+                let lost = || EvalError::Op(BrepError::LostReference(format!("`{}` is disabled or has changed its pattern source", source.name)));
+                if enabled == 0.0 {
+                    return Err(lost());
                 }
-                profiles.push((source.id, selection.clone()));
+                let kind = match (&source.op, source.inputs.as_slice()) {
+                    (Op::Extrude { mode: mode @ (Mode::Cut | Mode::Join), through: true, wall: true, blank_only: false, profiles, .. }, [_, s])
+                        if *s == sketch =>
+                    {
+                        PatternSource::Extrude { profiles: profiles.clone(), grow: *mode == Mode::Join }
+                    }
+                    (Op::MirrorCuts { external_plane, .. }, [before, rest @ ..])
+                        if rest[..rest.len() - usize::from(*external_plane)].as_chunks::<3>().0.iter().any(|pair| pair[2] == sketch) =>
+                    {
+                        let before_body = self.results[*before as usize].get().and_then(|v| v.as_ref().ok()).ok_or_else(lost)?;
+                        let index = inputs.len();
+                        inputs.push(before_body.clone());
+                        PatternSource::Mirror { before: index }
+                    }
+                    _ => return Err(lost()),
+                };
+                profiles.push((source.id, kind));
             }
         }
         let mut h = blake3::Hasher::new();

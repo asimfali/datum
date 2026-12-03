@@ -58,6 +58,13 @@ pub use sketch::{
 };
 pub use unfold::{Flat, FlatPiece, LineCut, POLYLINE_DEVIATION, sheet_sides, unfold, unfold_side};
 
+/// Live source data resolved by the graph before evaluating a sheet pattern.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatternSource {
+    Extrude { profiles: Vec<String>, grow: bool },
+    Mirror { before: usize },
+}
+
 /// In JSON the kind is the `"op"` field: `{"op": "prism", "polygon": [[0, 0], …], "z0": 0, "z1": 3}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -94,7 +101,7 @@ pub enum Op {
         step_y: Num,
         /// The evaluator reads the live selections from the source cuts.
         #[serde(skip)]
-        profiles: Vec<(TopoId, Vec<String>)>,
+        profiles: Vec<(TopoId, PatternSource)>,
     },
     /// A polygon in the XY plane extruded from `z0` to `z1`. No inputs.
     Prism { polygon: Vec<Vec2>, z0: Num, z1: Num },
@@ -1232,13 +1239,42 @@ impl Op {
             }
             Self::PatternCuts { count_x, count_y, step_x, step_y, profiles } => {
                 let target = values[0].body().ok_or_else(|| BrepError::Sketch("a pattern of cuts takes a sheet".into()))?;
-                if profiles.len() * 2 != values.len() - 1 {
-                    return Err(BrepError::Invalid("a pattern of cuts needs live profile selections for each source cut".into()));
-                }
                 let sources = profiles
                     .iter()
                     .enumerate()
-                    .map(|(i, (id, profiles))| Ok((*id, sketch(2 + 2 * i)?, profiles.as_slice())))
+                    .map(|(i, (id, source))| {
+                        let sketch = values
+                            .get(2 + 2 * i)
+                            .and_then(|v| v.sketch())
+                            .ok_or_else(|| BrepError::Invalid("a sheet pattern needs a sketch for every source".into()))?;
+                        let id = TopoId::derive("cut_grid.source").id(feature).id(*id).finish();
+                        let (rings, grow) = match source {
+                            PatternSource::Extrude { profiles, grow } => {
+                                if !self::sketch::open_chains(sketch)?.is_empty() {
+                                    return Err(BrepError::Unsupported("a sheet pattern source must use closed profiles".into()));
+                                }
+                                let selected = chosen(id, sketch, profiles)?;
+                                let rings = self::sketch::profile_loops(id, &selected)?.into_iter().map(|found| found.ring).collect();
+                                (rings, *grow)
+                            }
+                            PatternSource::Mirror { before } => {
+                                let body_at = |ix| {
+                                    values
+                                        .get(ix)
+                                        .and_then(|v: &&Value| v.body())
+                                        .ok_or_else(|| BrepError::Invalid("a mirrored pattern source needs its before and after bodies".into()))
+                                };
+                                let mut rings = mirror_cuts::added_holes(target, body_at(*before)?, body_at(1 + 2 * i)?, sketch)?;
+                                let derive = |tag, topo| TopoId::derive(tag).id(id).id(topo).finish();
+                                for ring in &mut rings {
+                                    ring.vertices.iter_mut().for_each(|v| *v = [derive("grid.entry", v[0]), derive("grid.exit", v[0])]);
+                                    ring.sides.iter_mut().for_each(|v| *v = derive("grid.wall", *v));
+                                }
+                                (rings, false)
+                            }
+                        };
+                        Ok(bent::PatternProfile { sketch, rings, grow })
+                    })
                     .collect::<Result<Vec<_>, BrepError>>()?;
                 bent::pattern_cuts(feature, target, &sources, [count(count_x)?, count(count_y)?], Vec2::new(num(step_x)?, num(step_y)?))?
             }

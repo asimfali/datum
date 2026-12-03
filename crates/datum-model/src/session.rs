@@ -220,7 +220,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "pattern_cuts",
-        description: "Repeat through cuts on a sheet blank along its standard axes. Give the selected cut features as sources. \
+        description: "Repeat through cuts, cut mirrors and additions on a sheet blank along its standard axes. Give the selected features as sources. \
                       The counts include the original cell. The body defaults to the current body containing the sources.",
         params: || {
             json!({
@@ -2264,7 +2264,7 @@ impl Session {
 
     fn pattern_cuts(&mut self, p: &Map<String, Value>) -> Result<Value, String> {
         let name = text(p, "name")?;
-        let sources = p.get("sources").and_then(Value::as_array).filter(|sources| !sources.is_empty()).ok_or("choose at least one through cut")?;
+        let sources = p.get("sources").and_then(Value::as_array).filter(|sources| !sources.is_empty()).ok_or("choose at least one sheet feature")?;
         let chosen = sources
             .iter()
             .map(|source| self.find(source.as_str().ok_or("pattern sources must be feature names")?))
@@ -2278,14 +2278,14 @@ impl Session {
             let body = text(p, "body")?;
             let target = self.find(body)?;
             if !finals.contains(&target) || !contains_sources(target) {
-                return Err(format!("`{body}` must be the current body containing all the source cuts"));
+                return Err(format!("`{body}` must be the current body containing all the source features"));
             }
             target
         } else {
             let mut targets = finals.into_iter().filter(|&target| contains_sources(target));
-            let target = targets.next().ok_or("the source cuts must belong to one current body")?;
+            let target = targets.next().ok_or("the source features must belong to one current body")?;
             if targets.next().is_some() {
-                return Err("the source cuts belong to several bodies: give `body`".into());
+                return Err("the source features belong to several bodies: give `body`".into());
             }
             target
         };
@@ -2295,21 +2295,31 @@ impl Session {
         let mut inputs = vec![body];
         for ix in chosen {
             let node = &nodes[ix as usize];
-            let (Op::Extrude { mode: datum_ops::Mode::Cut, through: true, wall: true, blank_only: false, .. }, [before, sketch]) =
-                (&node.op, node.inputs.as_slice())
-            else {
-                return Err(format!("`{}` must be a through cut of sheet metal", node.name));
+            let before = match (&node.op, node.inputs.as_slice()) {
+                (
+                    Op::Extrude { mode: datum_ops::Mode::Cut | datum_ops::Mode::Join, through: true, wall: true, blank_only: false, .. },
+                    [before, sketch],
+                ) => {
+                    inputs.extend([node.name.as_str(), nodes[*sketch as usize].name.as_str()]);
+                    *before
+                }
+                (Op::MirrorCuts { .. }, [before, ..]) => {
+                    for [_, _, sketch] in self.mirror_cut_sources(ix)? {
+                        inputs.extend([node.name.as_str(), nodes[sketch as usize].name.as_str()]);
+                    }
+                    *before
+                }
+                _ => return Err(format!("`{}` must be a through cut, cut mirror or addition of sheet metal", node.name)),
             };
             self.value(&node.name)?;
             if self.last.results[ix as usize]
                 .as_ref()
                 .ok()
-                .zip(self.last.results[*before as usize].as_ref().ok())
-                .is_some_and(|(cut, input)| Arc::ptr_eq(cut, input))
+                .zip(self.last.results[before as usize].as_ref().ok())
+                .is_some_and(|(source, input)| Arc::ptr_eq(source, input))
             {
                 return Err(format!("`{}` is disabled", node.name));
             }
-            inputs.extend([node.name.as_str(), nodes[*sketch as usize].name.as_str()]);
         }
         let mut fields = Map::from_iter([("name".into(), json!(name)), ("op".into(), json!("pattern_cuts")), ("inputs".into(), json!(inputs))]);
         for key in ["count_x", "count_y"] {

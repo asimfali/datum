@@ -412,6 +412,50 @@ fn a_grid_repeats_all_selected_cuts_as_one_cell() {
 }
 
 #[test]
+fn a_grid_repeats_the_reflected_cut_of_a_mirror() {
+    let mut s = sheet_with_mirror();
+    let face = feature(&mut s, "sketch3")["face"].as_str().unwrap().to_string();
+    run(&mut s, "edit_sketch", json!({"name": "sketch3", "points": {"p1": [-22, 0]}}));
+    let reply = run(&mut s, "pattern_cuts", json!({"name": "grid", "sources": ["mirror1"], "count_x": 1, "count_y": 2, "step_x": 0, "step_y": 12}));
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_eq!(feature(&mut s, "grid")["inputs"], json!(["mirror1", "mirror1", "sketch3"]));
+    let node = s.graph().find("grid").unwrap() as usize;
+    let body = s.evaluation().results[node].as_ref().unwrap().body().unwrap();
+    let flat = datum_ops::unfold(body, &face, 0.44).unwrap();
+    assert_eq!(flat.counts()[2], 3);
+    let [o, u, v, _] = flat.frame.unwrap();
+    assert!(flat.pieces.iter().any(|piece| {
+        let datum_ops::FlatPiece::Circle { center, .. } = piece else { return false };
+        let world = o + u * center.x + v * center.y;
+        (world.x - 22.0).abs() < 1e-8 && (world.y - 12.0).abs() < 1e-8
+    }));
+}
+
+#[test]
+fn a_grid_repeats_a_sheet_addition() {
+    let mut s = sheet_with_cut();
+    let face = feature(&mut s, "sketch3")["face"].as_str().unwrap().to_string();
+    let reply = run(
+        &mut s,
+        "add",
+        json!({"name": "tab_sketch", "op": "sketch", "inputs": ["extrude1"], "face": face, "sketch": rectangle(-42.0, -4.0, -36.0, 4.0)}),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let reply = run(
+        &mut s,
+        "add",
+        json!({"name": "tab", "op": "extrude", "inputs": ["extrude1", "tab_sketch"], "mode": "join", "through": true, "wall": true}),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let reply = run(&mut s, "pattern_cuts", json!({"name": "grid", "sources": ["tab"], "count_x": 1, "count_y": 2, "step_x": 0, "step_y": 14}));
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_eq!(feature(&mut s, "grid")["inputs"], json!(["tab", "tab", "tab_sketch"]));
+    let original = volume(&mut s, "tab") - volume(&mut s, "extrude1");
+    assert!((original - 32.0).abs() < 1e-7);
+    assert!((volume(&mut s, "grid") - volume(&mut s, "tab") - original).abs() < 1e-7);
+}
+
+#[test]
 fn a_grid_cut_crosses_a_bend_and_keeps_its_ids_when_expanded() {
     use std::collections::BTreeSet;
 
