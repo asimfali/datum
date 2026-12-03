@@ -1198,7 +1198,13 @@ fn stamp_dimensions(ui: &mut egui::Ui, keep: &mut Keep, i18n: &crate::i18n::I18n
 
 /// Identity of the loaded geometry (its `Arc`'s address), view-projection matrix, eye, and
 /// picture width, height and whether smooth.
-type Drawn = (usize, [f32; 16], [f32; 4], [u32; 3]);
+type Drawn = (usize, [f32; 16], [f32; 4], [u32; 3], Option<usize>);
+
+struct ElementHighlight {
+    geometry: Arc<Geometry>,
+    elements: Vec<(String, bool)>,
+    faces: Arc<crate::scene::Part>,
+}
 
 /// A feature's title being typed in its row.
 struct Renaming {
@@ -1410,6 +1416,7 @@ struct Viewer {
     /// What the picture shows: identity of the geometry, camera matrices, size and samples.
     /// The renderer holds that same Arc, so resetting the renderer must reset this too.
     drawn: Option<Drawn>,
+    element_highlight: Option<ElementHighlight>,
     /// Smoothed time between frames, and of the window's own work in a frame, milliseconds.
     frame_ms: f64,
     ui_ms: f64,
@@ -2323,6 +2330,7 @@ impl Viewer {
             renderer: None,
             texture: None,
             drawn: None,
+            element_highlight: None,
             frame_ms: 0.0,
             ui_ms: 0.0,
             adapter,
@@ -5913,13 +5921,48 @@ impl Viewer {
         // GPU; once it stops, the view is drawn smooth again.
         let moving = self.drawn.is_some_and(|d| (d.1, d.2) != (view_projection, eye));
         let smooth_now = self.smooth && !moving;
-        let drawn = (Arc::as_ptr(&self.docs[self.active].geometry) as usize, view_projection, eye, [w, h, u32::from(smooth_now)]);
+        let document = &self.docs[self.active];
+        let elements: Vec<_> = document
+            .model_selection
+            .iter()
+            .map(|s| (s, true))
+            .chain(selection_hover.iter().filter(|s| !document.model_selection.contains(s)).map(|s| (s, false)))
+            .filter_map(|(s, selected)| match s {
+                ModelSelection::Element(name) if !sketched && m.feature_values.get(name).is_some_and(|v| v.body().is_some()) => {
+                    Some((name.clone(), selected))
+                }
+                _ => None,
+            })
+            .collect();
+        let highlight = if elements.is_empty() || rs.is_none() {
+            self.element_highlight = None;
+            None
+        } else {
+            if self.element_highlight.as_ref().is_none_or(|old| !Arc::ptr_eq(&old.geometry, &document.geometry) || old.elements != elements) {
+                let faces = crate::scene::highlight_faces(&m.scene, |face| {
+                    let name = m.face_element(face)?;
+                    elements
+                        .iter()
+                        .find(|(element, _)| element == name)
+                        .map(|(_, selected)| if *selected { [235, 127, 55, 255] } else { [225, 161, 110, 255] })
+                });
+                self.element_highlight = Some(ElementHighlight { geometry: document.geometry.clone(), elements, faces: Arc::new(faces) });
+            }
+            self.element_highlight.as_ref().map(|cached| cached.faces.clone())
+        };
+        let drawn = (
+            Arc::as_ptr(&document.geometry) as usize,
+            view_projection,
+            eye,
+            [w, h, u32::from(smooth_now)],
+            highlight.as_ref().map(|p| Arc::as_ptr(p) as usize),
+        );
         // No GPU (the lessons' test on a machine without one): all but the picture works.
         if self.drawn != Some(drawn)
             && let Some(rs) = rs
         {
             let renderer = self.renderer.get_or_insert_with(|| Renderer::new(&rs.device));
-            let frame = Frame { geometry: self.docs[self.active].geometry.clone(), view_projection, eye };
+            let frame = Frame { geometry: document.geometry.clone(), highlight, view_projection, eye };
             let encoder = renderer.draw(&rs.device, &rs.queue, &frame, w, h, smooth_now);
             // Submitted before egui's own commands of this frame, which show the picture.
             rs.queue.submit([encoder.finish()]);
@@ -6043,10 +6086,10 @@ impl Viewer {
             }
         }
         // The edges picked for a flange, and the face under the cursor while one is asked for.
-        let tint_faces = |body: usize, alpha: u8, includes: &dyn Fn(datum_brep::TopoId) -> bool| {
+        let tint = |face: datum_brep::TopoId, body: usize, alpha: u8| {
             let mesh = &m.scene.bodies[body];
             let mut tint = egui::Mesh::default();
-            for t in mesh.triangles.iter().zip(&mesh.faces).filter(|(_, id)| includes(**id)).map(|(t, _)| t) {
+            for t in mesh.triangles.iter().zip(&mesh.faces).filter(|(_, id)| **id == face).map(|(t, _)| t) {
                 let corners: Option<Vec<egui::Pos2>> = t.iter().map(|&q| on_screen(&view_projection, q - anchor, rect)).collect();
                 if let Some(c) = corners {
                     let base = tint.vertices.len() as u32;
@@ -6060,25 +6103,14 @@ impl Viewer {
                 painter.add(egui::Shape::mesh(tint));
             }
             // An end's long edges too: it is picked by them.
-            for (_, _, [a, b]) in m.ends.iter().filter(|e| e.0 == body && includes(e.1)) {
+            for (_, _, [a, b]) in m.ends.iter().filter(|e| e.0 == body && e.1 == face) {
                 if let (Some(a), Some(b)) = (on_screen(&view_projection, *a - anchor, rect), on_screen(&view_projection, *b - anchor, rect)) {
                     painter
                         .line_segment([a, b], egui::Stroke::new(3.0, egui::Color32::from_rgba_unmultiplied(235, 110, 20, alpha.saturating_add(80))));
                 }
             }
         };
-        let tint = |face, body, alpha| tint_faces(body, alpha, &|id| id == face);
         if !sketched {
-            for (selection, alpha) in
-                selected.iter().map(|s| (s, 100)).chain(selection_hover.iter().filter(|s| !selected.contains(s)).map(|s| (s, 55)))
-            {
-                let ModelSelection::Element(name) = selection else { continue };
-                if m.feature_values.get(name).is_some_and(|v| v.body().is_some()) {
-                    for index in 0..m.scene.bodies.len() {
-                        tint_faces(index, alpha, &|id| m.face_element(id) == Some(name));
-                    }
-                }
-            }
             if let Some(ModelSelection::Element(name)) = &selection_hover
                 && let Some(at) = r.hover_pos()
             {
@@ -10408,6 +10440,7 @@ mod tests {
             renderer: None,
             texture: None,
             drawn: None,
+            element_highlight: None,
             frame_ms: 0.0,
             ui_ms: 0.0,
             adapter: String::new(),

@@ -85,6 +85,7 @@ pub const BACKGROUND: [f64; 3] = [0.93, 0.94, 0.96];
 #[derive(Clone)]
 pub struct Frame {
     pub geometry: Arc<Geometry>,
+    pub(crate) highlight: Option<Arc<Part>>,
     /// View-projection matrix, column-major, for vertices relative to the anchor.
     pub view_projection: [f32; 16],
     /// Where the light comes from (see [`crate::camera::Camera::matrices`]): the eye relative to
@@ -102,6 +103,8 @@ pub struct Renderer {
     bind: wgpu::BindGroup,
     /// The uploaded geometry: what it is, triangles and lines.
     buffers: Option<(Arc<Geometry>, [Vertices; 3])>,
+    highlight: Option<(Arc<Part>, Vertices)>,
+    visible_highlight: Vec<Range<u32>>,
     /// Index ranges of triangles and lines in view in the frame being drawn.
     visible: [Vec<Range<u32>>; 3],
     target: Option<Target>,
@@ -239,7 +242,7 @@ impl Renderer {
             )
         };
         let pipelines = [1, SAMPLES].map(|n| [triangles(n), lines(n), contours(n)]);
-        Self { pipelines, uniform, bind, buffers: None, visible: Default::default(), target: None }
+        Self { pipelines, uniform, bind, buffers: None, highlight: None, visible_highlight: Vec::new(), visible: Default::default(), target: None }
     }
 
     /// Draws `frame` into the picture, `width × height` (made anew when the size changes),
@@ -301,37 +304,46 @@ impl Renderer {
         // have no counter in common, so equal numbers would keep a tab showing another's
         // geometry. The identity holds because a rebuilt model is a new Arc: Geometry is
         // never changed in place (no interior mutability, no Arc::make_mut on it).
+        let buffer = |bytes: &[u8], usage| {
+            let b = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("datum_view_geometry"),
+                size: bytes.len() as u64,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&b, 0, bytes);
+            b
+        };
+        let limit = device.limits().max_buffer_size;
+        let part = |p: &Part, stride: u64| {
+            split(p, stride, limit)
+                .into_iter()
+                .map(|(idx, vtx)| {
+                    let indices: Vec<u8> = p.indices[idx.start as usize..idx.end as usize].iter().flat_map(|i| i.to_le_bytes()).collect();
+                    let vertices = &p.vertices[(u64::from(vtx.start) * stride) as usize..(u64::from(vtx.end) * stride) as usize];
+                    Block {
+                        vertices: buffer(vertices, wgpu::BufferUsages::VERTEX),
+                        indices: buffer(&indices, wgpu::BufferUsages::INDEX),
+                        first_index: idx.start,
+                        end_index: idx.end,
+                        first_vertex: vtx.start,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
         if self.buffers.as_ref().is_none_or(|(g, _)| !Arc::ptr_eq(g, &frame.geometry)) {
-            let buffer = |bytes: &[u8], usage| {
-                let b = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("datum_view_geometry"),
-                    size: bytes.len() as u64,
-                    usage: usage | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                queue.write_buffer(&b, 0, bytes);
-                b
-            };
-            let limit = device.limits().max_buffer_size;
-            let part = |p: &Part, stride: u64| {
-                split(p, stride, limit)
-                    .into_iter()
-                    .map(|(idx, vtx)| {
-                        let indices: Vec<u8> = p.indices[idx.start as usize..idx.end as usize].iter().flat_map(|i| i.to_le_bytes()).collect();
-                        let vertices = &p.vertices[(u64::from(vtx.start) * stride) as usize..(u64::from(vtx.end) * stride) as usize];
-                        Block {
-                            vertices: buffer(vertices, wgpu::BufferUsages::VERTEX),
-                            indices: buffer(&indices, wgpu::BufferUsages::INDEX),
-                            first_index: idx.start,
-                            end_index: idx.end,
-                            first_vertex: vtx.start,
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            };
             let g = &frame.geometry;
             self.buffers =
                 Some((frame.geometry.clone(), [part(&g.triangles, TRIANGLE_VERTEX), part(&g.lines, LINE_VERTEX), part(&g.contours, CONTOUR_VERTEX)]));
+        }
+        match &frame.highlight {
+            Some(p) => {
+                if self.highlight.as_ref().is_none_or(|(old, _)| !Arc::ptr_eq(old, p)) {
+                    self.highlight = Some((p.clone(), part(p, TRIANGLE_VERTEX)));
+                }
+                self.visible_highlight = visible(p, &frame.view_projection);
+            }
+            None => self.highlight = None,
         }
         self.visible = [&frame.geometry.triangles, &frame.geometry.lines, &frame.geometry.contours].map(|p| visible(p, &frame.view_projection));
         let mut u = Vec::with_capacity(80);
@@ -344,16 +356,25 @@ impl Renderer {
     fn paint(&self, pass: &mut wgpu::RenderPass<'_>, pipelines: &[wgpu::RenderPipeline; 3]) {
         let Some((_, parts)) = &self.buffers else { return };
         pass.set_bind_group(0, &self.bind, &[]);
-        for ((pipeline, blocks), ranges) in pipelines.iter().zip(parts).zip(&self.visible) {
+        for (i, ((pipeline, blocks), ranges)) in pipelines.iter().zip(parts).zip(&self.visible).enumerate() {
             pass.set_pipeline(pipeline);
-            for b in blocks {
-                pass.set_vertex_buffer(0, b.vertices.slice(..));
-                pass.set_index_buffer(b.indices.slice(..), wgpu::IndexFormat::Uint32);
-                for r in ranges {
-                    let (start, end) = (r.start.max(b.first_index), r.end.min(b.end_index));
-                    if start < end {
-                        pass.draw_indexed(start - b.first_index..end - b.first_index, -(b.first_vertex as i32), 0..1);
-                    }
+            Self::paint_part(pass, blocks, ranges);
+            if i == 0
+                && let Some((_, blocks)) = &self.highlight
+            {
+                Self::paint_part(pass, blocks, &self.visible_highlight);
+            }
+        }
+    }
+
+    fn paint_part(pass: &mut wgpu::RenderPass<'_>, blocks: &[Block], ranges: &[Range<u32>]) {
+        for b in blocks {
+            pass.set_vertex_buffer(0, b.vertices.slice(..));
+            pass.set_index_buffer(b.indices.slice(..), wgpu::IndexFormat::Uint32);
+            for r in ranges {
+                let (start, end) = (r.start.max(b.first_index), r.end.min(b.end_index));
+                if start < end {
+                    pass.draw_indexed(start - b.first_index..end - b.first_index, -(b.first_vertex as i32), 0..1);
                 }
             }
         }
