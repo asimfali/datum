@@ -456,6 +456,69 @@ fn a_grid_repeats_a_sheet_addition() {
 }
 
 #[test]
+fn a_grid_grows_the_sheet_across_bends_and_develops_the_full_tabs() {
+    use datum_brep::{Body, Surface};
+    use datum_ops::{Flat, FlatPiece};
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_pattern_join_bends.json");
+    let mut s = Session::default();
+    let reply = run(&mut s, "open", json!({"path": path}));
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let face = feature(&mut s, "sketch2")["face"].as_str().unwrap().to_string();
+    fn body<'a>(s: &'a Session, name: &str) -> &'a Body {
+        let node = s.graph().find(name).unwrap() as usize;
+        s.evaluation().results[node].as_ref().unwrap().body().unwrap()
+    }
+    let reaches_past_the_bend_edge = |body: &Body| {
+        body.faces().iter().any(|face| {
+            matches!(face.surface, Surface::Cylinder(_))
+                && body.loop_half_edges(face.first_loop).any(|h| body.point(body.half_edges()[h as usize].origin).z > 20.0 + 1e-7)
+        })
+    };
+    let area = |flat: &Flat| {
+        assert!(flat.pieces[flat.outer.clone()].iter().all(|piece| matches!(piece, FlatPiece::Line(..))));
+        flat.ends[flat.outer.clone()].iter().map(|[a, b]| a.x * b.y - a.y * b.x).sum::<f64>().abs() * 0.5
+    };
+    let base = body(&s, "sheet1");
+    let original = body(&s, "extrude1");
+    assert!(!reaches_past_the_bend_edge(original));
+    let blank_area = area(&datum_ops::unfold(base, &face, 0.44).unwrap());
+    let tab_area = area(&datum_ops::unfold(original, &face, 0.44).unwrap()) - blank_area;
+    assert!(tab_area > 0.0);
+    let expected = blank_area + 4.0 * tab_area;
+    let assert_grid = |s: &Session| {
+        assert!(reaches_past_the_bend_edge(body(s, "grid")));
+        let node = s.graph().find("blank").unwrap() as usize;
+        let flat = s.evaluation().results[node].as_ref().unwrap().flat().unwrap();
+        let actual = area(flat);
+        assert!((actual - expected).abs() < 1e-7, "expected {expected}, got {actual}");
+    };
+    assert_grid(&s);
+    let reply = run(&mut s, "edit", json!({"name": "grid", "step_x": -12}));
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_grid(&s);
+
+    // The join and the grid both extend the cylindrical strip when the profile crosses a tangent line.
+    run(
+        &mut s,
+        "add",
+        json!({"name": "across_bend", "op": "sketch", "inputs": ["sheet1"], "face": face, "k_factor": 0.44,
+            "sketch": rectangle(20.0, -66.0, 29.0, -59.0)}),
+    );
+    let reply = run(
+        &mut s,
+        "add",
+        json!({"name": "single_join", "op": "extrude", "inputs": ["sheet1", "across_bend"],
+            "mode": "join", "through": true, "wall": true}),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let single = body(&s, "single_join");
+    assert!(reaches_past_the_bend_edge(single));
+    let single_area = area(&datum_ops::unfold(single, &face, 0.44).unwrap());
+    assert!((single_area - blank_area - 63.0).abs() < 1e-7);
+}
+
+#[test]
 fn a_grid_cut_crosses_a_bend_and_keeps_its_ids_when_expanded() {
     use std::collections::BTreeSet;
 

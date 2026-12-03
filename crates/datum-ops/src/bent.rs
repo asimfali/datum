@@ -518,19 +518,20 @@ fn cut_with_outline(
         seams: vec![Vec::new(); blank.seams.len()],
         rims: loops.iter().map(|o| vec![Vec::new(); o.edges.len()]).collect(),
     };
+    // A chain partitions the blank even beyond its existing side edges. Other strips are
+    // located by their outlines, which say nothing about ownership outside the existing metal.
+    let extend_bends = grow && blank.strips.iter().all(|s| s.span.is_some());
     for l in &profiles {
-        blank.split(feature, l, &loops, &keep, &mut parts)?;
+        blank.split(feature, l, &loops, &keep, extend_bends, &mut parts)?;
     }
     let Parts { pieces, seams, rims: crossings } = parts;
-    // An addition goes on one wall in its plane, the wall one face.
-    if grow
-        && let Some(p) = pieces.iter().find(|p| {
-            let st = &blank.strips[p.strip];
-            p.strip != pieces[0].strip || !matches!(st.lay, Lay::Plane { .. }) || st.faces.iter().any(|f| f.len() > 1)
-        })
-    {
-        let st = &blank.strips[p.strip];
-        return Err(later(if st.faces.iter().any(|f| f.len() > 1) { "a wall a cut divided" } else { "across a bend line" }));
+    if grow {
+        if pieces.iter().any(|p| blank.strips[p.strip].faces.iter().any(|faces| faces.len() > 1)) {
+            return Err(later("a wall a cut divided"));
+        }
+        if !extend_bends && pieces.iter().any(|p| p.strip != pieces[0].strip || !matches!(blank.strips[p.strip].lay, Lay::Plane { .. })) {
+            return Err(later("across a bend on a branching blank"));
+        }
     }
     let he = |h: Ix| target.half_edges()[h as usize];
     let rims: Vec<Rim> = loops
@@ -603,7 +604,7 @@ fn cut_with_outline(
                 }
                 // Out of the body (into the hole) is left of the profile on the blank: of the
                 // development too unless it is mirrored.
-                Surface::Wall(if map.mirrored() { piece.reversed() } else { piece })
+                Surface::Wall(if map.mirrored() != grow { piece.reversed() } else { piece })
             }
         };
         let around = if grow { vec![v[0], v[1], w[1], w[0]] } else { vec![v[0], w[0], w[1], v[1]] };
@@ -1151,6 +1152,17 @@ impl Seam {
     fn oblique(&self) -> bool {
         self.a.x != self.b.x && self.a.y != self.b.y
     }
+
+    /// Continue a bend through the part of the profile beyond the original rim.
+    fn extended_to(&self, (lo, hi): (Vec2, Vec2)) -> (Vec2, Vec2) {
+        if self.a.x == self.b.x {
+            (Vec2::new(self.a.x, self.a.y.min(lo.y)), Vec2::new(self.b.x, self.b.y.max(hi.y)))
+        } else if self.a.y == self.b.y {
+            (Vec2::new(self.a.x.min(lo.x), self.a.y), Vec2::new(self.b.x.max(hi.x), self.b.y))
+        } else {
+            (self.a, self.b)
+        }
+    }
 }
 
 /// A closed loop of the blank's edges (its outline or a cut in it), and for each edge the
@@ -1539,7 +1551,15 @@ impl Blank {
     /// Profile `l` cut into pieces at the bend lines and at the edges of the blank's outline
     /// `outer` (D202), each crossing kept with its line or edge; only the pieces `keep` takes by
     /// their middle (a cut's on the metal, an addition's off it).
-    fn split(&self, feature: TopoId, l: &ProfileLoop, loops: &[Outline], keep: &dyn Fn(Vec2) -> bool, out: &mut Parts) -> Result<(), BrepError> {
+    fn split(
+        &self,
+        feature: TopoId,
+        l: &ProfileLoop,
+        loops: &[Outline],
+        keep: &dyn Fn(Vec2) -> bool,
+        extend_bends: bool,
+        out: &mut Parts,
+    ) -> Result<(), BrepError> {
         let Parts { pieces, seams, rims } = out;
         let n = l.points.len();
         let mut last: Option<TopoId> = None;
@@ -1556,13 +1576,14 @@ impl Blank {
             })
             .collect();
         let mut ends: Vec<[bool; 2]> = Vec::with_capacity(n);
+        let bounds = extend_bends.then(|| l.bounds());
         for k in 0..n {
             let mut on_sheet = [false; 2];
             let (a, b, arc) = (l.points[k], l.points[(k + 1) % n], l.arc(k));
             let radius = arc.map_or(0.0, |c| libm::hypot(a.x - c.center.x, a.y - c.center.y));
             let mut cuts: Vec<(f64, Vec2, Line)> = Vec::new();
             for (j, seam) in self.seams.iter().enumerate() {
-                let (p, q) = (seam.a, seam.b);
+                let (p, q) = bounds.map_or((seam.a, seam.b), |b| seam.extended_to(b));
                 if orient2d(p, q, a) == Sign::Zero
                     && datum_brep::overlap((a, a), (Vec2::new(p.x.min(q.x), p.y.min(q.y)), Vec2::new(p.x.max(q.x), p.y.max(q.y))))
                 {
@@ -1777,6 +1798,22 @@ impl Blank {
                 let (pu, pv) = (at(u), at(v));
                 let d = Vec2::new(pv.x - pu.x, pv.y - pu.y);
                 let along = |p: Vec2| ((p.x - pu.x) * d.x + (p.y - pu.y) * d.y) / (d.x * d.x + d.y * d.y);
+                if *grow {
+                    // The existing seam stays. Join new pieces of the same seam only where
+                    // the added profile covers its continuation past the old endpoints.
+                    let mut extension: Vec<_> =
+                        seams[j].iter().map(|(p, ids)| (along(*p), *p, ids[side])).filter(|(t, _, _)| *t < 0.0 || *t > 1.0).collect();
+                    extension.extend([(0.0, pu, id(u)), (1.0, pv, id(v))]);
+                    extension.sort_by(|p, q| p.0.total_cmp(&q.0));
+                    for w in extension.windows(2) {
+                        let [(t0, p, from), (t1, q, to)] = [w[0], w[1]];
+                        let middle = Vec2::new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y));
+                        if (t0 == 0.0 && t1 == 1.0) || profiles.iter().any(|p| p.winding(middle) != 0) {
+                            link(from, to, p, None)?;
+                        }
+                    }
+                    continue;
+                }
                 if seams[j].iter().any(|c| c.0 == pu || c.0 == pv) {
                     return Err(BrepError::Degenerate("a profile crosses a bend line at a corner of the sheet".into()));
                 }
