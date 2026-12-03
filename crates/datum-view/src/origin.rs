@@ -159,7 +159,7 @@ fn outlined(points: &[Pos2], fill: Color32, stroke: Stroke) -> Vec<egui::Shape> 
     std::iter::once(egui::Shape::mesh(mesh)).chain(edges).collect()
 }
 
-/// Draws `squares`, see-through, `lit` the one a click or Enter would take; `clip` takes a
+/// Draws `squares`, see-through, `lit` highlights selected planes; `clip` takes a
 /// point of the model to clip coordinates, `screen` those in front of the eye to the screen.
 /// Work planes are bluish, origin planes yellowish, as in Inventor.
 pub fn paint(
@@ -168,7 +168,7 @@ pub fn paint(
     screen: impl Fn([f32; 4]) -> Pos2,
     squares: &[Square],
     half: f64,
-    lit: Option<usize>,
+    lit: impl Fn(usize) -> bool,
     work: bool,
 ) {
     for (k, s) in squares.iter().enumerate() {
@@ -176,12 +176,13 @@ pub fn paint(
         let corners = [(-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (1.0, 1.0)].map(|(a, b)| clip(s.middle + (s.x * a + s.y * b) * half));
         let shown: Vec<Pos2> = in_front(&corners).into_iter().map(&screen).collect();
         let Some(&label) = shown.first() else { continue };
-        let (fill, line) = match (lit == Some(k), work) {
+        let lit = lit(k);
+        let (fill, line) = match (lit, work) {
             (true, _) => (Color32::from_rgba_unmultiplied(235, 110, 20, 70), Color32::from_rgb(220, 100, 20)),
             (false, true) => (Color32::from_rgba_unmultiplied(90, 140, 220, 30), Color32::from_rgb(80, 120, 200)),
             (false, false) => (Color32::from_rgba_unmultiplied(240, 190, 60, 30), Color32::from_rgb(200, 160, 60)),
         };
-        painter.extend(outlined(&shown, fill, Stroke::new(if lit == Some(k) { 2.0 } else { 1.0 }, line)));
+        painter.extend(outlined(&shown, fill, Stroke::new(if lit { 2.0 } else { 1.0 }, line)));
         painter.text(label + egui::vec2(4.0, 4.0), egui::Align2::LEFT_TOP, &s.name, egui::FontId::proportional(12.0), line);
     }
 }

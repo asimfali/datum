@@ -370,6 +370,7 @@ struct FeatureOutline {
 /// What the background thread hands the window after each rebuild.
 struct Model {
     feature_outline: Option<FeatureOutline>,
+    face_elements: std::sync::OnceLock<BTreeMap<datum_brep::TopoId, usize>>,
     /// `inspect` of the session: features with status, parameters with values.
     inspect: Json,
     scene: Scene,
@@ -475,6 +476,28 @@ impl EdgeBase {
 }
 
 impl Model {
+    /// The first evaluated feature to carry this face's stable identity.
+    fn face_element(&self, id: datum_brep::TopoId) -> Option<&str> {
+        let features = self.inspect["features"].as_array()?;
+        let owners = self.face_elements.get_or_init(|| {
+            let mut remaining: std::collections::BTreeSet<_> = self.scene.bodies.iter().flat_map(|m| m.faces.iter().copied()).collect();
+            let mut owners = BTreeMap::new();
+            for (index, feature) in features.iter().enumerate() {
+                let Some(body) = feature["name"].as_str().and_then(|name| self.feature_values.get(name)).and_then(|v| v.body()) else {
+                    continue;
+                };
+                for face in body.faces().iter().filter(|face| remaining.remove(&face.id)) {
+                    owners.insert(face.id, index);
+                }
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+            owners
+        });
+        features[*owners.get(&id)?]["name"].as_str()
+    }
+
     fn update_feature_outline(&mut self, selected: Option<&str>) {
         if self.feature_outline.as_ref().map(|outline| outline.name.as_str()) == selected {
             return;
@@ -846,6 +869,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 feature_values,
                 shown_sketches,
                 feature_outline: None,
+                face_elements: Default::default(),
                 ends,
                 uses,
                 contours,
@@ -1253,6 +1277,22 @@ impl TreeRows {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SelectionMode {
+    Elements,
+    #[default]
+    Bodies,
+    Auxiliary,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ModelSelection {
+    Element(String),
+    Body(String),
+    Origin(usize),
+    Plane(String),
+}
+
 /// One open model: its session's channels, its picture, and everything the engineer does
 /// with it.
 struct Document {
@@ -1275,6 +1315,8 @@ struct Document {
     offsets: BTreeMap<String, String>,
     /// The feature tree's selected row and the title being typed.
     tree: TreeRows,
+    selection_mode: SelectionMode,
+    model_selection: Vec<ModelSelection>,
     /// Why the window refused what was asked, before the model was asked.
     local_error: Option<String>,
     /// The table window, while it is open (D178): what it shows and its editor.
@@ -2157,6 +2199,8 @@ impl Document {
             edits: BTreeMap::new(),
             offsets: BTreeMap::new(),
             tree: TreeRows::default(),
+            selection_mode: SelectionMode::default(),
+            model_selection: Vec::new(),
             new_parameter: Default::default(),
             local_error: None,
             table: None,
@@ -4441,6 +4485,7 @@ impl Viewer {
             }
             ui.separator();
             self.material_and_rule(ui);
+            self.selection_mode_menu(ui);
         });
         let dropped = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| p.extension().is_some_and(|e| e == "json")));
         if let Some(p) = dropped {
@@ -4488,6 +4533,30 @@ impl Viewer {
         let part = self.active_part();
         let rule = self.toolbar_rule(part.as_deref())?;
         self.rules.iter().any(|r| r["name"] == rule && r["kind"] == "sheet").then(|| rule.to_string())
+    }
+
+    fn selection_mode_menu(&mut self, ui: &mut egui::Ui) {
+        let d = &mut self.docs[self.active];
+        let label = |mode| match mode {
+            SelectionMode::Elements => self.i18n.t("selection-mode-elements", "Elements"),
+            SelectionMode::Bodies => self.i18n.t("selection-mode-bodies", "Bodies"),
+            SelectionMode::Auxiliary => self.i18n.t("selection-mode-auxiliary", "Auxiliary geometry"),
+        };
+        let before = d.selection_mode;
+        ui.add_enabled_ui(d.model.is_some() && d.sketch.is_none(), |ui| {
+            egui::ComboBox::from_id_salt("model-selection-mode")
+                .selected_text(label(before))
+                .show_ui(ui, |ui| {
+                    for mode in [SelectionMode::Elements, SelectionMode::Bodies, SelectionMode::Auxiliary] {
+                        ui.selectable_value(&mut d.selection_mode, mode, label(mode));
+                    }
+                })
+                .response
+                .on_hover_text(self.i18n.t("selection-mode-label", "Selection mode"));
+        });
+        if d.selection_mode != before {
+            d.model_selection.clear();
+        }
     }
 
     /// The toolbar's material and rule of the active part, or of the next new part.
@@ -4597,6 +4666,19 @@ impl Viewer {
             d.geometry = m.geometry.clone();
             if let Some(p) = m.inspect["parameters"].as_object() {
                 d.edits = p.iter().map(|(n, v)| (n.clone(), definition(&v["definition"]))).collect();
+            }
+            if m.opened || m.closed {
+                d.model_selection.clear();
+                d.selection_mode = SelectionMode::default();
+            } else {
+                d.model_selection.retain(|selection| match selection {
+                    ModelSelection::Element(name) => m.feature_values.contains_key(name),
+                    ModelSelection::Body(name) => m.bodies.contains(name),
+                    ModelSelection::Origin(_) => true,
+                    ModelSelection::Plane(name) => {
+                        m.inspect["features"].as_array().into_iter().flatten().any(|f| f["name"] == *name && f["status"]["plane"].is_object())
+                    }
+                });
             }
             d.offsets = offsets(&m.inspect);
         }
@@ -5655,13 +5737,34 @@ impl Viewer {
         }
     }
 
-    /// The model click selects an existing tree row. Tool pickers keep their own selections.
-    fn select_feature_at(&mut self, rect: egui::Rect, cursor: egui::Pos2) {
-        let work = self.work_planes();
-        let d = &mut self.docs[self.active];
-        let Some(m) = &d.model else { return };
+    /// Resolve the visible object allowed by the document's selection mode.
+    fn model_selection_at(&self, rect: egui::Rect, cursor: egui::Pos2) -> Option<ModelSelection> {
+        let d = &self.docs[self.active];
+        let m = d.model.as_ref()?;
         let (anchor, radius) = sphere(&m.scene);
         let aspect = f64::from(rect.width() / rect.height().max(1.0));
+        let offset = cursor - rect.center();
+        let x = f64::from(2.0 * offset.x / rect.width().max(1.0));
+        let y = f64::from(-2.0 * offset.y / rect.height().max(1.0));
+        let (origin, dir) = d.camera.ray(x, y, aspect, anchor, radius);
+        let hit = m.scene.pick(origin, dir);
+        match d.selection_mode {
+            SelectionMode::Bodies => return Some(ModelSelection::Body(m.bodies.get(hit?.body)?.clone())),
+            SelectionMode::Auxiliary => {
+                let work = self.work_planes();
+                let squares: Vec<_> = work.iter().map(|(_, s)| s.clone()).collect();
+                let size = crate::origin::half(m.scene.bounds);
+                let base = crate::origin::hit(&crate::origin::origin_squares(), origin, dir, size).map(|(t, i)| (t, ModelSelection::Origin(i)));
+                let plane = crate::origin::hit(&squares, origin, dir, size).map(|(t, i)| (t, ModelSelection::Plane(work[i].0.clone())));
+                return [base, plane]
+                    .into_iter()
+                    .flatten()
+                    .filter(|(t, _)| hit.is_none_or(|face| *t <= face.distance))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, selection)| selection);
+            }
+            SelectionMode::Elements => {}
+        }
         let (vp, _) = d.camera.matrices(anchor, aspect, radius);
         let project = |p| on_screen(&vp, p - anchor, rect);
         let on_segment = |[a, b]: [datum_math::Vec3; 2]| {
@@ -5680,17 +5783,25 @@ impl Viewer {
             Some((spot["of"].as_str()?, project(*p)?.distance(cursor)))
         });
         let sketch = curves.chain(points).filter(|(_, dist)| *dist < 6.0).min_by(|a, b| a.1.total_cmp(&b.1));
-        let offset = cursor - rect.center();
-        let x = f64::from(2.0 * offset.x / rect.width().max(1.0));
-        let y = f64::from(-2.0 * offset.y / rect.height().max(1.0));
-        let (origin, dir) = d.camera.ray(x, y, aspect, anchor, radius);
-        let body = || m.scene.pick(origin, dir).and_then(|hit| m.bodies.get(hit.body)).map(String::as_str);
-        let plane = || {
-            let squares: Vec<_> = work.iter().map(|(_, s)| s.clone()).collect();
-            crate::origin::hit(&squares, origin, dir, crate::origin::half(m.scene.bounds)).map(|(_, i)| work[i].0.as_str())
-        };
-        d.tree.additional.clear();
-        d.tree.selected = sketch.map(|(name, _)| name).or_else(body).or_else(plane).map(String::from);
+        if let Some((name, _)) = sketch {
+            return Some(ModelSelection::Element(name.into()));
+        }
+        let hit = hit?;
+        m.face_element(hit.face).map(|name| ModelSelection::Element(name.into()))
+    }
+
+    fn select_model_object(&mut self, hit: Option<ModelSelection>, toggle: bool) {
+        let d = &mut self.docs[self.active];
+        if !toggle {
+            d.model_selection.clear();
+        }
+        if let Some(hit) = hit {
+            if let Some(index) = d.model_selection.iter().position(|selected| *selected == hit) {
+                d.model_selection.remove(index);
+            } else {
+                d.model_selection.push(hit);
+            }
+        }
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
@@ -5726,7 +5837,7 @@ impl Viewer {
             && !self.waits_for_sketch()
             && !self.loft_is_picking()
             && !self.edge_finish_is_picking()
-            && !ui.input(|i| i.modifiers.any() || i.key_down(egui::Key::Space));
+            && !ui.input(|i| i.modifiers.alt || i.modifiers.shift || i.key_down(egui::Key::Space));
         let (loft_hover, edge_hover) = if placing_stamp {
             (None, None)
         } else if self.loft_is_picking() {
@@ -5764,17 +5875,27 @@ impl Viewer {
             }
             self.docs[self.active].fitted = true;
         }
-        if select_feature
-            && r.clicked()
-            && !r.double_clicked()
-            && let Some(cursor) = r.interact_pointer_pos()
-        {
-            self.select_feature_at(rect, cursor);
+        let selection_hover = r.hover_pos().filter(|_| select_feature).and_then(|at| self.model_selection_at(rect, at));
+        if select_feature {
+            if r.clicked()
+                && !r.double_clicked()
+                && let Some(at) = r.interact_pointer_pos()
+            {
+                let hit = if r.hover_pos() == Some(at) { selection_hover.clone() } else { self.model_selection_at(rect, at) };
+                self.select_model_object(hit, ui.input(|i| i.modifiers.command || i.modifiers.ctrl));
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.docs[self.active].model_selection.clear();
+            }
         }
         if !sketched {
             let d = &mut self.docs[self.active];
             if let Some(m) = &mut d.model {
-                m.update_feature_outline(d.tree.selected.as_deref());
+                let sketch = d.model_selection.iter().find_map(|selection| match selection {
+                    ModelSelection::Element(name) if m.feature_values.get(name).is_some_and(|v| v.sketch().is_some()) => Some(name.as_str()),
+                    _ => None,
+                });
+                m.update_feature_outline(sketch.or(d.tree.selected.as_deref()));
             }
         }
         let Some(m) = &self.docs[self.active].model else { return };
@@ -5848,6 +5969,23 @@ impl Viewer {
                 painter.circle_filled(at, 4.0, colour);
             }
         }
+        let selected = &self.docs[self.active].model_selection;
+        let project = |p| on_screen(&view_projection, p - anchor, rect);
+        for (selection, colour) in selected
+            .iter()
+            .map(|s| (s, egui::Color32::from_rgb(235, 110, 20)))
+            .chain(selection_hover.iter().filter(|s| !selected.contains(s)).map(|s| (s, crate::draw::DRAFT)))
+        {
+            if let ModelSelection::Body(name) = selection
+                && let Some(ix) = m.bodies.iter().position(|body| body == name)
+            {
+                for &[a, b] in &m.scene.bodies[ix].edges {
+                    if let (Some(a), Some(b)) = (project(a), project(b)) {
+                        painter.line_segment([a, b], egui::Stroke::new(2.5, colour));
+                    }
+                }
+            }
+        }
         if let Some(cursor) = r.hover_pos().or(r.interact_pointer_pos()) {
             self.edge_finish_hints(ui, &painter, cursor);
         }
@@ -5866,20 +6004,26 @@ impl Viewer {
         let (clip, screen) = (|q| crate::camera::clip(&view_projection, q - anchor), |c| in_rect(c, rect));
         let (names, work): (Vec<_>, Vec<_>) = self.work_planes().into_iter().unzip();
         if !sketched {
-            let lit = match (self.docs[self.active].picking, self.docs[self.active].under) {
-                (Some(_), Some(Under::Work(k))) => Some(k),
-                _ => self.docs[self.active].tree.selected.as_ref().and_then(|name| names.iter().position(|n| n == name)),
+            let lit = |k| match (self.docs[self.active].picking, self.docs[self.active].under) {
+                (Some(_), Some(Under::Work(under))) => k == under,
+                _ => {
+                    selection_hover.iter().chain(selected).any(|s| match s {
+                        ModelSelection::Plane(name) => names.get(k) == Some(name),
+                        _ => false,
+                    }) || self.docs[self.active].tree.selected.as_ref().is_some_and(|name| names.get(k) == Some(name))
+                }
             };
             crate::origin::paint(&painter, clip, screen, &work, size, lit, true);
         }
-        // The origin planes while picking, and with no body yet: what work planes and sketches
-        // are placed by.
-        if self.docs[self.active].picking.is_some_and(|p| p != Purpose::Flange) || (!sketched && m.scene.bodies.is_empty()) {
+        if self.docs[self.active].picking.is_some_and(|p| p != Purpose::Flange)
+            || (!sketched && (m.scene.bodies.is_empty() || self.docs[self.active].selection_mode == SelectionMode::Auxiliary))
+        {
             let lit = self.docs[self.active].picking.and_then(|purpose| match self.docs[self.active].under {
                 Some(Under::Origin(k)) => Some(k),
                 Some(_) => None,
                 None => (purpose == Purpose::Sketch).then_some(crate::origin::FIRST),
             });
+            let lit = |k| lit == Some(k) || selection_hover.iter().chain(selected).any(|s| matches!(s, ModelSelection::Origin(i) if *i == k));
             crate::origin::paint(&painter, clip, screen, &crate::origin::origin_squares(), size, lit, false);
         }
         if !sketched {
@@ -5899,10 +6043,10 @@ impl Viewer {
             }
         }
         // The edges picked for a flange, and the face under the cursor while one is asked for.
-        let tint = |face: datum_brep::TopoId, body: usize, alpha: u8| {
+        let tint_faces = |body: usize, alpha: u8, includes: &dyn Fn(datum_brep::TopoId) -> bool| {
             let mesh = &m.scene.bodies[body];
             let mut tint = egui::Mesh::default();
-            for t in mesh.triangles.iter().zip(&mesh.faces).filter(|(_, id)| **id == face).map(|(t, _)| t) {
+            for t in mesh.triangles.iter().zip(&mesh.faces).filter(|(_, id)| includes(**id)).map(|(t, _)| t) {
                 let corners: Option<Vec<egui::Pos2>> = t.iter().map(|&q| on_screen(&view_projection, q - anchor, rect)).collect();
                 if let Some(c) = corners {
                     let base = tint.vertices.len() as u32;
@@ -5912,15 +6056,42 @@ impl Viewer {
                     tint.add_triangle(base, base + 1, base + 2);
                 }
             }
-            painter.add(egui::Shape::mesh(tint));
+            if !tint.is_empty() {
+                painter.add(egui::Shape::mesh(tint));
+            }
             // An end's long edges too: it is picked by them.
-            for (_, _, [a, b]) in m.ends.iter().filter(|e| e.0 == body && e.1 == face) {
+            for (_, _, [a, b]) in m.ends.iter().filter(|e| e.0 == body && includes(e.1)) {
                 if let (Some(a), Some(b)) = (on_screen(&view_projection, *a - anchor, rect), on_screen(&view_projection, *b - anchor, rect)) {
                     painter
                         .line_segment([a, b], egui::Stroke::new(3.0, egui::Color32::from_rgba_unmultiplied(235, 110, 20, alpha.saturating_add(80))));
                 }
             }
         };
+        let tint = |face, body, alpha| tint_faces(body, alpha, &|id| id == face);
+        if !sketched {
+            for (selection, alpha) in
+                selected.iter().map(|s| (s, 100)).chain(selection_hover.iter().filter(|s| !selected.contains(s)).map(|s| (s, 55)))
+            {
+                let ModelSelection::Element(name) = selection else { continue };
+                if m.feature_values.get(name).is_some_and(|v| v.body().is_some()) {
+                    for index in 0..m.scene.bodies.len() {
+                        tint_faces(index, alpha, &|id| m.face_element(id) == Some(name));
+                    }
+                }
+            }
+            if let Some(ModelSelection::Element(name)) = &selection_hover
+                && let Some(at) = r.hover_pos()
+            {
+                let title = m.inspect["features"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|f| f["name"] == *name)
+                    .and_then(|f| f["title"].as_str())
+                    .unwrap_or(name);
+                painter.text(at + egui::vec2(12.0, 14.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(13.0), ui.visuals().text_color());
+            }
+        }
         if !sketched {
             for (feature, face) in &self.docs[self.active].flange_edges {
                 if let Some(body) = m.bodies.iter().position(|b| b == feature) {
@@ -5975,7 +6146,7 @@ impl Viewer {
                 }
             }
             for (_, square) in self.work_planes().iter().filter(|(n, _)| u.planes.contains(n)) {
-                crate::origin::paint(&painter, clip, screen, std::slice::from_ref(square), size, Some(0), true);
+                crate::origin::paint(&painter, clip, screen, std::slice::from_ref(square), size, |k| k == 0, true);
             }
             // The faces it reaches of other bodies (D305).
             for (feature, face) in &u.faces {
@@ -6253,7 +6424,12 @@ impl Viewer {
         }
         // A click on a body in 3D (no pick asked for) takes its part for the toolbar's material and
         // rule, and brings its flat pattern forward (D164).
-        if self.docs[self.active].picking.is_none() && self.sketch_in_3d().is_none() && r.clicked() {
+        if self.docs[self.active].picking.is_none()
+            && !waiting
+            && self.docs[self.active].selection_mode == SelectionMode::Bodies
+            && self.sketch_in_3d().is_none()
+            && r.clicked()
+        {
             let d = &mut self.docs[self.active];
             if let (Some(m), Some((x, y))) = (&d.model, offset) {
                 let (anchor, radius) = sphere(&m.scene);
@@ -7207,7 +7383,11 @@ impl Viewer {
 
     /// The feature a mirror goes from: the only part, else the part clicked last.
     fn mirror_body(&self) -> Option<String> {
-        let m = self.docs[self.active].model.as_ref()?;
+        let document = &self.docs[self.active];
+        if document.selection_mode != SelectionMode::Bodies {
+            return None;
+        }
+        let m = document.model.as_ref()?;
         let mut parts = m.bodies.iter().zip(&m.begun).filter(|(_, b)| !is_turned_copy(&m.inspect, b));
         let first = parts.next()?;
         match parts.next() {
@@ -10149,6 +10329,7 @@ mod tests {
                 feature_values: BTreeMap::new(),
                 shown_sketches: Vec::new(),
                 feature_outline: None,
+                face_elements: Default::default(),
                 ends: Vec::new(),
                 uses: None,
                 contours: Vec::new(),
@@ -10162,6 +10343,8 @@ mod tests {
             new_parameter: Default::default(),
             offsets: planes,
             tree: TreeRows::default(),
+            selection_mode: SelectionMode::default(),
+            model_selection: Vec::new(),
             local_error: None,
             table: None,
             path: None,
@@ -12388,9 +12571,45 @@ mod tests {
         let (anchor, radius) = sphere(&m.scene);
         let (vp, _) = d.camera.matrices(anchor, 2.0, radius);
         for (point, expected) in [(Vec3::new(150.0, 10.0, 0.0), "loose"), (Vec3::new(40.0, 20.0, 0.0), "plate")] {
-            v.select_feature_at(rect, on_screen(&vp, point - anchor, rect).unwrap());
-            assert_eq!(v.docs[0].tree.selected.as_deref(), Some(expected));
+            v.docs[0].selection_mode = if expected == "loose" { SelectionMode::Elements } else { SelectionMode::Bodies };
+            let hit = v.model_selection_at(rect, on_screen(&vp, point - anchor, rect).unwrap());
+            let expected = if expected == "loose" { ModelSelection::Element(expected.into()) } else { ModelSelection::Body(expected.into()) };
+            assert!(hit == Some(expected));
         }
+    }
+
+    #[test]
+    fn model_selection_distinguishes_an_operation_its_body_and_an_origin_plane() {
+        use datum_math::Vec3;
+
+        let (mut v, _) = viewer("pocket_boss.json");
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/pocket_boss.json");
+        session.execute("open", &json!({"path": path.display().to_string()})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        let m = d.model.as_mut().unwrap();
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        let mesh = &m.scene.bodies[0];
+        assert!(mesh.faces.iter().any(|&id| m.face_element(id) == Some("pockets")));
+        assert!(mesh.faces.iter().any(|&id| m.face_element(id) == Some("plate")));
+
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0));
+        d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        d.camera.fit(m.scene.bounds, 2.0);
+        let (anchor, radius) = sphere(&m.scene);
+        let (vp, _) = d.camera.matrices(anchor, 2.0, radius);
+        let outside = on_screen(&vp, Vec3::new(-5.0, 10.0, 0.0) - anchor, rect).unwrap();
+        assert!(v.model_selection_at(rect, outside).is_none());
+        v.docs[0].selection_mode = SelectionMode::Auxiliary;
+        let plane = v.model_selection_at(rect, outside);
+        assert!(matches!(plane, Some(ModelSelection::Origin(_))));
+        v.select_model_object(plane.clone(), false);
+        assert_eq!(v.docs[0].model_selection.len(), 1);
+        v.select_model_object(plane, true);
+        assert!(v.docs[0].model_selection.is_empty());
     }
 
     #[test]
