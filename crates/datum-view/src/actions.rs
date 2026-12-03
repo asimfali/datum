@@ -330,8 +330,8 @@ pub const ACTIONS: [Action; 67] = [
     action(
         Act::MirrorPart,
         "part.mirror",
-        "Mirror part",
-        "Click the part, M, then a plane or a plane face: a new part reflected across it; tick Turn for the same part half a turn about an axis of the plane, to see it and take geometry from it",
+        "Mirror",
+        "Select a part or through cuts in one sheet, press M, then click a plane or a flat face. Mirror a part or turn it half a turn in Bodies mode. Mirror cuts into the same sheet in Elements mode.",
         plain(Key::M),
         Model,
     ),

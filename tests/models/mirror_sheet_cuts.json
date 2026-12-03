@@ -1,0 +1,188 @@
+{
+  "format": "datum/1",
+  "features": [
+    {
+      "name": "sketch1",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [
+          {
+            "points": [
+              "p5",
+              "origin"
+            ],
+            "type": "coincident"
+          },
+          {
+            "line": "l1",
+            "type": "horizontal"
+          },
+          {
+            "line": "l5",
+            "type": "vertical"
+          },
+          {
+            "line": "l6",
+            "type": "horizontal"
+          },
+          {
+            "line": "l3",
+            "type": "vertical"
+          },
+          {
+            "line": "l2",
+            "point": "p5",
+            "type": "midpoint"
+          },
+          {
+            "line": "l4",
+            "point": "p5",
+            "type": "midpoint"
+          },
+          {
+            "line": "l3",
+            "type": "length",
+            "value": 50.0
+          },
+          {
+            "line": "l1",
+            "type": "length",
+            "value": 80.0
+          }
+        ],
+        "lines": {
+          "l1": {
+            "from": "p1",
+            "to": "p2"
+          },
+          "l2": {
+            "construction": true,
+            "from": "p1",
+            "to": "p3"
+          },
+          "l3": {
+            "from": "p4",
+            "to": "p1"
+          },
+          "l4": {
+            "construction": true,
+            "from": "p2",
+            "to": "p4"
+          },
+          "l5": {
+            "from": "p2",
+            "to": "p3"
+          },
+          "l6": {
+            "from": "p3",
+            "to": "p4"
+          }
+        },
+        "points": {
+          "p1": [
+            -13.322743075810681,
+            -9.60495415490827
+          ],
+          "p2": [
+            13.322743075810681,
+            -9.60495415490827
+          ],
+          "p3": [
+            13.322743075810681,
+            9.60495415490827
+          ],
+          "p4": [
+            -13.322743075810681,
+            9.60495415490827
+          ],
+          "p5": [
+            0.0,
+            0.0
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "sketch1"
+      ],
+      "name": "plate1",
+      "op": "plate",
+      "thickness": 2
+    },
+    {
+      "face": "38be82401c2aee62fb8866e88be8ce1e",
+      "inputs": [
+        "plate1"
+      ],
+      "name": "sketch2",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [],
+        "lines": {},
+        "points": {}
+      }
+    },
+    {
+      "face": "38be82401c2aee62fb8866e88be8ce1e",
+      "inputs": [
+        "plate1"
+      ],
+      "name": "sketch3",
+      "op": "sketch",
+      "sketch": {
+        "circles": {
+          "c1": {
+            "center": "p1",
+            "diameter": 6.0
+          }
+        },
+        "constraints": [],
+        "lines": {},
+        "points": {
+          "p1": [
+            -32.85671191553545,
+            -17.06184012066365
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "plate1",
+        "sketch3"
+      ],
+      "mode": "cut",
+      "name": "extrude1",
+      "op": "extrude",
+      "through": true,
+      "wall": true,
+      "z0": 0.0
+    },
+    {
+      "name": "mirror1",
+      "op": "mirror_cuts",
+      "inputs": [
+        "extrude1",
+        "extrude1",
+        "plate1",
+        "sketch3"
+      ],
+      "base": "yz"
+    },
+    {
+      "name": "flat",
+      "op": "unfold",
+      "inputs": [
+        "mirror1"
+      ],
+      "face": "38be82401c2aee62fb8866e88be8ce1e",
+      "k_factor": 0.44
+    }
+  ],
+  "parts": {
+    "plate1": {
+      "rule": "Лист 2 мм"
+    }
+  }
+}
