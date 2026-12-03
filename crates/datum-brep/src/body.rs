@@ -90,9 +90,24 @@ pub struct Body {
     /// Curves of edges, in edge order.
     pub(crate) curves: Vec<Curve>,
     pub(crate) hash: [u8; 32],
+    /// Output face and its source for operations that explicitly partition incoming faces.
+    /// A missing source assigns the face to the operation that produced this body.
+    pub(crate) face_sources: Vec<(TopoId, Option<TopoId>)>,
 }
 
 impl Body {
+    /// Immediate face provenance supplied by the operation that built this body.
+    pub fn face_sources(&self) -> &[(TopoId, Option<TopoId>)] {
+        &self.face_sources
+    }
+
+    /// Attaches deterministic operation provenance without changing geometric identity.
+    pub fn with_face_sources(mut self, mut sources: Vec<(TopoId, Option<TopoId>)>) -> Self {
+        sources.sort_unstable_by_key(|(face, _)| *face);
+        self.face_sources = sources;
+        self
+    }
+
     pub fn vertices(&self) -> &[Vertex] {
         &self.vertices
     }

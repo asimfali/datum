@@ -476,21 +476,42 @@ impl EdgeBase {
 }
 
 impl Model {
-    /// The first evaluated feature to carry this face's stable identity.
+    /// The operation that owns a visible face, including partitions that retain an input ID.
     fn face_element(&self, id: datum_brep::TopoId) -> Option<&str> {
         let features = self.inspect["features"].as_array()?;
         let owners = self.face_elements.get_or_init(|| {
-            let mut remaining: std::collections::BTreeSet<_> = self.scene.bodies.iter().flat_map(|m| m.faces.iter().copied()).collect();
+            let evaluated: Vec<_> = features
+                .iter()
+                .enumerate()
+                .filter_map(|(index, feature)| {
+                    let body = self.feature_values.get(feature["name"].as_str()?)?.body()?;
+                    let sources = if feature["op"] == "bend"
+                        && !feature["inputs"][0]
+                            .as_str()
+                            .and_then(|input| self.feature_values.get(input))
+                            .and_then(|value| value.body())
+                            .is_some_and(|input| std::ptr::eq(input, body))
+                    {
+                        body.face_sources()
+                    } else {
+                        &[]
+                    };
+                    Some((index, body, sources))
+                })
+                .collect();
+            let mut needed: std::collections::BTreeSet<_> = self.scene.bodies.iter().flat_map(|m| m.faces.iter().copied()).collect();
+            needed.extend(evaluated.iter().flat_map(|(_, _, sources)| sources.iter().filter_map(|(_, source)| *source)));
             let mut owners = BTreeMap::new();
-            for (index, feature) in features.iter().enumerate() {
-                let Some(body) = feature["name"].as_str().and_then(|name| self.feature_values.get(name)).and_then(|v| v.body()) else {
-                    continue;
-                };
-                for face in body.faces().iter().filter(|face| remaining.remove(&face.id)) {
-                    owners.insert(face.id, index);
-                }
-                if remaining.is_empty() {
-                    break;
+            for (index, body, sources) in evaluated {
+                // Resolve all input owners before assigning any output faces, including reused IDs.
+                let inherited: Vec<_> = sources
+                    .iter()
+                    .filter(|(face, _)| needed.contains(face))
+                    .map(|(face, source)| (*face, source.and_then(|source| owners.get(&source).copied()).unwrap_or(index)))
+                    .collect();
+                owners.extend(inherited);
+                for face in body.faces().iter().filter(|face| needed.contains(&face.id)) {
+                    owners.entry(face.id).or_insert(index);
                 }
             }
             owners
@@ -12636,6 +12657,41 @@ mod tests {
         assert_eq!(v.docs[0].model_selection.len(), 1);
         v.select_model_object(plane, true);
         assert!(v.docs[0].model_selection.is_empty());
+    }
+
+    #[test]
+    fn a_round_sheet_bend_selects_the_moving_panel_and_its_rim_together() {
+        let file = "bend_round_plate.json";
+        let (mut v, _) = viewer(file);
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models").join(file);
+        session.execute("open", &json!({"path": path.display().to_string()})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let m = v.docs[0].model.as_mut().unwrap();
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        let bent = m.feature_values["bend1"].body().unwrap();
+        let plate = m.feature_values["plate1"].body().unwrap();
+
+        let mut split_rim_stays_with_plate = false;
+        let mut reused_rim_moves_with_bend = false;
+        for face in bent.faces() {
+            let owner = m.face_element(face.id);
+            match face.surface {
+                datum_brep::Surface::Cylinder(c) if c.axis.x == 0.0 && c.axis.y == 0.0 => {
+                    assert_eq!(owner, Some("plate1"), "a vertical rim is on the fixed panel");
+                    split_rim_stays_with_plate |= !plate.faces().iter().any(|original| original.id == face.id);
+                }
+                datum_brep::Surface::Cylinder(_) | datum_brep::Surface::Wall(_) => {
+                    assert_eq!(owner, Some("bend1"), "a rotated rim or the bend surface follows the bend");
+                    reused_rim_moves_with_bend |= plate.faces().iter().any(|original| original.id == face.id);
+                }
+                _ => {}
+            }
+        }
+        assert!(split_rim_stays_with_plate);
+        assert!(reused_rim_moves_with_bend);
     }
 
     #[test]

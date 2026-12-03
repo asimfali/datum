@@ -100,7 +100,8 @@ pub fn build_with_curves(mut vertices: Vec<Vertex>, faces: Vec<FaceSpec>, curves
         .map(|(f, (spec, lps))| Face { id: spec.id, surface: spec.surface, first_loop: first_loop[f], loop_count: lps.len() as Ix, hash: [0; 32] })
         .collect();
 
-    let mut body = Body { vertices, half_edges, edges: Vec::new(), loops, faces: out_faces, curves: Vec::new(), hash: [0; 32] };
+    let mut body =
+        Body { vertices, half_edges, edges: Vec::new(), loops, faces: out_faces, curves: Vec::new(), hash: [0; 32], face_sources: Vec::new() };
     link_edges(&mut body)?;
     attach_curves(&mut body, curves)?;
     body.rehash();
