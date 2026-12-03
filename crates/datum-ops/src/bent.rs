@@ -102,6 +102,7 @@ pub(crate) fn pattern_cuts(
         return Ok(target.clone());
     }
     let mut result = None;
+    let mut sources = BTreeMap::new();
     let mut first_blank = Some(blank);
     for (grow, cell) in groups {
         let body = result.as_ref().unwrap_or(target);
@@ -113,9 +114,25 @@ pub(crate) fn pattern_cuts(
         if grow && blank.seams.iter().any(Seam::oblique) {
             return Err(BrepError::Unsupported("adding sheet metal on a blank with oblique bend lines".into()));
         }
-        result = Some(apply_grid(feature, body, &blank, &cell, [nx, ny], step, grow)?);
+        let next = apply_grid(feature, body, &blank, &cell, [nx, ny], step, grow)?;
+        let inherited: Vec<_> = next
+            .face_sources()
+            .iter()
+            .map(|&(face, parent)| {
+                let source = parent.and_then(|id| sources.get(&id).copied().unwrap_or(Some(id)));
+                (face, source.filter(|id| target.faces().binary_search_by_key(id, |f| f.id).is_ok()))
+            })
+            .collect();
+        sources.extend(inherited);
+        result = Some(next);
     }
-    Ok(result.unwrap_or_else(|| target.clone()))
+    Ok(result.map_or_else(
+        || target.clone(),
+        |body| {
+            sources.retain(|id, _| body.faces().binary_search_by_key(id, |face| face.id).is_ok());
+            body.with_face_sources(sources.into_iter().collect())
+        },
+    ))
 }
 
 fn source_face_on(body: &Body, sketch: &Placed) -> Result<Ix, BrepError> {
@@ -619,16 +636,20 @@ fn cut_with_outline(
     let mut split: Vec<CurveSpec> = Vec::new();
     let crossed: BTreeSet<usize> = cuts.pieces.iter().map(|p| p.strip).chain(cuts.rims.iter().map(|r| r.strip)).chain(around).collect();
     let mut rebuilt: BTreeSet<Ix> = BTreeSet::new();
+    let mut sources = Vec::new();
     for &i in &crossed {
         for side in 0..2 {
-            faces.extend(blank.rebuilt(target, i, side, &cuts, &mut split)?);
+            faces.extend(blank.rebuilt(target, i, side, &cuts, &mut split, &mut sources)?);
             rebuilt.extend(blank.strips[i].faces[side].iter().copied());
         }
     }
     // The faces across the sheet's thickness the profiles cross: its edges and ends.
     let beyond: BTreeSet<Ix> = cuts.rims.iter().map(|r| r.beyond).collect();
     for &t in &beyond {
-        faces.extend(blank.rim_face(target, t, &cuts, &split)?);
+        let rim = blank.rim_face(target, t, &cuts, &split)?;
+        let parent = target.faces()[t as usize].id;
+        sources.extend(rim.iter().filter(|face| face.id != parent).map(|face| (face.id, Some(parent))));
+        faces.extend(rim);
         rebuilt.insert(t);
     }
     rebuilt.extend(gone);
@@ -662,7 +683,9 @@ fn cut_with_outline(
         vertices.retain(|v| used.contains(&v.id));
         curves.retain(|c| edges.contains(&(c.from.min(c.to), c.from.max(c.to))));
     }
-    build_with_curves(vertices, faces, curves)
+    let body = build_with_curves(vertices, faces, curves)?;
+    sources.retain(|(id, _)| body.faces().binary_search_by_key(id, |f| f.id).is_ok());
+    Ok(body.with_face_sources(sources))
 }
 
 /// How close a profile of a cut of sheet metal comes to a bend: `distance` on the blank from it
@@ -1694,7 +1717,15 @@ impl Blank {
     /// profile within it a hole. A face the profiles cross from one bend line to the other comes
     /// out in pieces (D201): the piece with the face's first vertex keeps its ID, the others take
     /// one from it and their lowest vertex; every hole goes to the piece around it.
-    fn rebuilt(&self, target: &Body, i: usize, side: usize, cuts: &Cuts, curves: &mut Vec<CurveSpec>) -> Result<Vec<FaceSpec>, BrepError> {
+    fn rebuilt(
+        &self,
+        target: &Body,
+        i: usize,
+        side: usize,
+        cuts: &Cuts,
+        curves: &mut Vec<CurveSpec>,
+        sources: &mut Vec<(TopoId, Option<TopoId>)>,
+    ) -> Result<Vec<FaceSpec>, BrepError> {
         let Cuts { open, grow, pieces, seams, rims, profiles } = cuts;
         let members = &self.strips[i].faces[side];
         let he = |h: Ix| target.half_edges()[h as usize];
@@ -1896,6 +1927,9 @@ impl Blank {
                     let lowest = cycle.iter().min().copied().unwrap_or(spec.id);
                     TopoId::derive("sheet.divided").id(spec.id).id(lowest).finish()
                 };
+                if face != spec.id {
+                    sources.push((face, Some(spec.id)));
+                }
                 out.push(FaceSpec { id: face, surface: spec.surface, loops });
             }
         }

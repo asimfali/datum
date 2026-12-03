@@ -488,12 +488,13 @@ impl Model {
                 .enumerate()
                 .filter_map(|(index, feature)| {
                     let body = self.feature_values.get(feature["name"].as_str()?)?.body()?;
-                    let sources = if feature["op"] == "bend"
+                    let partitions = matches!(feature["op"].as_str(), Some("bend" | "pattern_cuts")) || is_sheet_wall_extrusion(feature);
+                    let sources = if partitions
                         && !feature["inputs"][0]
                             .as_str()
                             .and_then(|input| self.feature_values.get(input))
                             .and_then(|value| value.body())
-                            .is_some_and(|input| std::ptr::eq(input, body))
+                            .is_some_and(|input| input.hash() == body.hash())
                     {
                         body.face_sources()
                     } else {
@@ -14674,6 +14675,102 @@ mod tests {
         v.select_model_object(hit, false);
         let target = v.cut_target(is_pattern_source).unwrap();
         assert_eq!((target.body, target.sources), ("grow".into(), vec!["grow".into()]));
+    }
+
+    #[test]
+    fn sheet_pattern_on_the_bent_test16_tab_preserves_the_old_rim_owner() {
+        use datum_math::Vec3;
+
+        let fixture = "sheet_pattern_join_bends.json";
+        let (mut v, inbox) = viewer(fixture);
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models").join(fixture);
+        session.execute("open", &json!({"path": path})).unwrap();
+        for name in ["blank", "grid"] {
+            session.execute("remove", &json!({"name": name})).unwrap();
+        }
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        d.selection_mode = SelectionMode::Elements;
+        d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        d.fitted = false;
+        let m = d.model.as_mut().unwrap();
+        m.inspect = pic.inspect;
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        assert_eq!(m.bodies, ["extrude1"]);
+        let mesh = &m.scene.bodies[0];
+        let tab = mesh
+            .triangles
+            .iter()
+            .zip(&mesh.faces)
+            .find_map(|(&[a, b, c], &id)| {
+                (a.z.min(b.z).min(c.z) > 20.0 && m.face_element(id) == Some("extrude1")).then_some((a + b + c) * (1.0 / 3.0))
+            })
+            .expect("the added tab has a pickable face");
+        let old_rim: Vec<_> = mesh.triangles.iter().zip(&mesh.faces).filter(|(triangle, _)| triangle.iter().all(|p| p.z == 20.0)).collect();
+        assert!(!old_rim.is_empty());
+        assert!(old_rim.iter().all(|(_, id)| m.face_element(**id) == Some("sheet1")), "the old rim belongs to the sheet");
+        let old_rim: Vec<_> = old_rim.into_iter().map(|(&[a, b, c], _)| (a + b + c) * (1.0 / 3.0)).collect();
+        let mut h = egui_kittest::Harness::builder().with_size([760.0, 620.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.cut_pattern_window(ui.ctx());
+                v.viewport(ui, None);
+            },
+            v,
+        );
+        h.hover_at(egui::pos2(8.0, 8.0));
+        h.run();
+        let d = &h.state().docs[0];
+        let rect = d.viewport;
+        let (anchor, radius) = sphere(&d.model.as_ref().unwrap().scene);
+        let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+        let old = old_rim
+            .iter()
+            .find_map(|&p| {
+                let at = on_screen(&vp, p - anchor, rect)?;
+                (h.state().model_selection_at(rect, at) == Some(ModelSelection::Element("sheet1".into()))).then_some(at)
+            })
+            .expect("the old rim has a pickable face");
+        click_with(&mut h, old, egui::Modifiers::NONE);
+        h.hover_at(egui::pos2(8.0, 8.0));
+        h.run();
+        h.key_press(egui::Key::A);
+        h.run();
+        assert!(h.state().docs[0].cut_pattern.as_ref().unwrap().target.is_none());
+        h.get_by_label("Select elements").click();
+        h.run();
+        let d = &h.state().docs[0];
+        let rect = d.viewport;
+        let (anchor, radius) = sphere(&d.model.as_ref().unwrap().scene);
+        let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+        let at = on_screen(&vp, tab - anchor, rect).unwrap();
+        assert!(h.state().model_selection_at(rect, at) == Some(ModelSelection::Element("extrude1".into())));
+        click_with(&mut h, at, egui::Modifiers::NONE);
+        let f = h.state_mut().docs[0].cut_pattern.as_mut().unwrap();
+        f.counts[0] = "4".into();
+        f.steps[0] = "12".into();
+        h.run();
+        let params = inbox
+            .try_iter()
+            .filter_map(|r| match r {
+                Request::Preview(Some(("pattern_cuts", p))) => Some(p),
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        assert_eq!(params["sources"], json!(["extrude1"]));
+        assert_eq!(params["count_x"], 4);
+        assert_eq!(params["step_x"], 12.0);
+        let result = session.trial("pattern_cuts", &params, |_, reply| previewed(reply.clone(), &params["name"])).unwrap();
+        let modeled = result.expect("a copy of the test16 tab builds");
+        h.state_mut().docs[0].model.as_mut().unwrap().preview = Some((params.clone(), Ok(modeled)));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("pattern_cuts", p) if p == params)));
     }
 
     #[test]
