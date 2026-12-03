@@ -14,6 +14,7 @@ mod edge_finish;
 mod flange;
 mod loft;
 mod mirror;
+mod mirror_cuts;
 mod pattern;
 mod revolve;
 mod rib;
@@ -73,6 +74,16 @@ pub enum Op {
         face: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<TurnAxis>,
+    },
+    /// Mirror cuts into the first input. Each source contributes the cut result, its prior
+    /// body, and its sketch, in that order. An external plane or face holder is last.
+    MirrorCuts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<OriginPlane>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        external_plane: bool,
     },
     /// A polygon in the XY plane extruded from `z0` to `z1`. No inputs.
     Prism { polygon: Vec<Vec2>, z0: Num, z1: Num },
@@ -724,6 +735,7 @@ impl Op {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Mirror { .. } => "mirror",
+            Self::MirrorCuts { .. } => "mirror_cuts",
             Self::Prism { .. } => "prism",
             Self::EdgeFinish { .. } => "edge_finish",
             Self::Transform { .. } => "transform",
@@ -767,6 +779,7 @@ impl Op {
             Self::Plane { .. } => 0..=3,
             Self::Extrude { .. } => 1..=3,
             Self::Mirror { .. } => 1..=2,
+            Self::MirrorCuts { .. } => 4..=usize::MAX,
             Self::Transform { .. }
             | Self::EdgeFinish { .. }
             | Self::PatternGrid { .. }
@@ -803,7 +816,7 @@ impl Op {
         let r = |n: &Num, field: &str| n.resolve(lookup).map(Num::Value).map_err(|e| format!("`{field}`: {e}"));
         let r3 = |v: &[Num; 3], field: &str| -> Result<[Num; 3], String> { Ok([r(&v[0], field)?, r(&v[1], field)?, r(&v[2], field)?]) };
         Ok(Cow::Owned(match self {
-            Self::Mirror { .. } => self.clone(),
+            Self::Mirror { .. } | Self::MirrorCuts { .. } => self.clone(),
             Self::Prism { polygon, z0, z1 } => Self::Prism { polygon: polygon.clone(), z0: r(z0, "z0")?, z1: r(z1, "z1")? },
             Self::Transform { translate, axis, angle_deg } => {
                 Self::Transform { translate: r3(translate, "translate")?, axis: *axis, angle_deg: r(angle_deg, "angle_deg")? }
@@ -1018,6 +1031,7 @@ impl Op {
             }
             // `Debug` spells every field exactly, as for a sketch.
             Self::Mirror { .. }
+            | Self::MirrorCuts { .. }
             | Self::EdgeFinish { .. }
             | Self::Sheet { .. }
             | Self::Loft { .. }
@@ -1150,6 +1164,7 @@ impl Op {
             | Self::Revolve { .. }
             | Self::Rolled { .. }
             | Self::Mirror { .. }
+            | Self::MirrorCuts { .. }
             | Self::Rib { .. }
             | Self::Bend { .. }
             | Self::Trim { .. }
@@ -1183,20 +1198,15 @@ impl Op {
             }
             Self::Mirror { base, face, turn } => {
                 let body = values[0].body().ok_or_else(|| BrepError::Sketch("a mirror takes a body".into()))?;
-                let plane = match (base, face, values.get(1)) {
-                    (Some(b), None, None) => b.plane(),
-                    (None, None, Some(v)) => *v
-                        .plane()
-                        .ok_or_else(|| BrepError::Sketch("a mirror takes a work plane as its second input, or a body with `face`".into()))?,
-                    (None, Some(f), holder) => face_plane(
-                        holder
-                            .map_or(Some(body), |v| v.body())
-                            .ok_or_else(|| BrepError::Sketch("a mirror across a face takes the body of the face".into()))?,
-                        f,
-                    )?,
-                    _ => return Err(BrepError::Sketch("a mirror goes across one thing: an origin plane (`base`), a work plane, or a face".into())),
-                };
+                let plane = mirror_plane(body, *base, face.as_deref(), values.get(1).copied())?;
                 mirror::mirror(body, &plane, *turn)?
+            }
+            Self::MirrorCuts { base, face, external_plane } => {
+                let body = values[0].body().ok_or_else(|| BrepError::Sketch("a mirror of cuts takes a target body".into()))?;
+                let end = values.len() - usize::from(*external_plane);
+                let sources = &values[1..end];
+                let plane = mirror_plane(body, *base, face.as_deref(), values.get(end).copied())?;
+                mirror_cuts::mirror_cuts(feature, body, sources, &plane)?
             }
             Self::Boolean { kind, through } => boolean(feature, *kind, *through, &inputs)?,
             Self::PatternGrid { count: n, step } => {
@@ -1657,6 +1667,22 @@ pub fn blank_cut(feature: TopoId, body: &Body, sketch: &Value, op: &Op) -> Resul
 }
 
 /// An extrusion (see [`Op::Extrude`]), its numbers evaluated.
+fn mirror_plane(body: &Body, base: Option<OriginPlane>, face: Option<&str>, holder: Option<&Value>) -> Result<SketchPlane, BrepError> {
+    match (base, face, holder) {
+        (Some(base), None, None) => Ok(base.plane()),
+        (None, None, Some(value)) => {
+            value.plane().copied().ok_or_else(|| BrepError::Sketch("a mirror takes a work plane as its second input, or a body with `face`".into()))
+        }
+        (None, Some(face), holder) => face_plane(
+            holder
+                .map_or(Some(body), |value| value.body())
+                .ok_or_else(|| BrepError::Sketch("a mirror across a face takes the body of the face".into()))?,
+            face,
+        ),
+        _ => Err(BrepError::Sketch("a mirror goes across one thing: an origin plane (`base`), a work plane, or a face".into())),
+    }
+}
+
 fn extrude(feature: TopoId, values: &[&Value], op: &Op) -> Result<Body, BrepError> {
     let Op::Extrude { z0, z1, symmetric, mode, through, wall, profiles, blank_only, kerf } = op else {
         return Err(BrepError::Invalid("not an extrusion".into()));

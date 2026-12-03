@@ -293,3 +293,31 @@ fn flange_face_finishes_only_free_corners() {
         assert!(finished["faces"].as_array().unwrap().iter().any(|f| f["id"] == bend && f.get("cylinder").is_some()), "bend {bend} lost: {finished}");
     }
 }
+
+#[test]
+fn a_perforated_sheet_face_selects_its_four_outer_corners() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/mirror_sheet_cuts.json");
+    let mut s = Session::default();
+    run(&mut s, "open", json!({"path": path}));
+    let reply = run(
+        &mut s,
+        "mirror_cuts",
+        json!({
+            "name": "mirror2", "body": "mirror1", "sources": ["extrude1", "mirror1"], "base": "xz"
+        }),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let face = feature(&mut s, "sketch3")["face"].as_str().unwrap().to_string();
+    let face_id = datum_brep::TopoId::parse(&face).unwrap();
+    let index = s.graph().find("mirror2").unwrap() as usize;
+    let body = s.evaluation().results[index].as_ref().unwrap().body().unwrap();
+    assert_eq!(datum_ops::edge_finish_face(body, face_id).unwrap().len(), 4);
+
+    let reply =
+        run(&mut s, "add", json!({"name": "finish", "op": "edge_finish", "inputs": ["mirror2"], "faces": [face], "size": 2, "mode": "fillet"}));
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let index = s.graph().find("finish").unwrap() as usize;
+    let body = s.evaluation().results[index].as_ref().unwrap().body().unwrap();
+    assert_eq!(datum_ops::unfold(body, &face, 0.44).unwrap().counts(), [4, 4, 4]);
+}

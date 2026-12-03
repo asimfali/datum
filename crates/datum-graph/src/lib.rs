@@ -174,7 +174,9 @@ impl Graph {
                 Op::Flange { to_face: Some(t), .. } => n.inputs.iter().skip(1).position(|&i| self.nodes[i as usize].name == t.from).map(|j| j + 1),
                 _ => None,
             };
-            for (j, &i) in n.inputs.iter().enumerate() {
+            // A mirror of cuts consumes the current sheet and reads its historical cuts and plane.
+            let inputs = if matches!(n.op, Op::MirrorCuts { .. }) { &n.inputs[..1] } else { &n.inputs };
+            for (j, &i) in inputs.iter().enumerate() {
                 if Some(j) != read {
                     users[i as usize].push(k as NodeIx);
                 }
@@ -287,7 +289,9 @@ impl Evaluation {
             let mut todo = vec![f];
             let mut seen = std::collections::BTreeSet::new();
             while let Some(i) = todo.pop() {
-                for &j in graph.nodes[i as usize].inputs.iter().filter(|&&j| seen.insert(j)) {
+                let node = &graph.nodes[i as usize];
+                let inputs = if matches!(node.op, Op::MirrorCuts { .. }) { &node.inputs[..1] } else { &node.inputs };
+                for &j in inputs.iter().filter(|&&j| seen.insert(j)) {
                     match &self.results[j as usize] {
                         Err(_) => todo.push(j),
                         Ok(v) if v.body().is_some() && users[j as usize].iter().all(|&u| failed(u)) => out.push((j, f)),

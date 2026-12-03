@@ -498,6 +498,32 @@ impl Geometry {
     }
 }
 
+/// Selected triangles in the same coordinates and winding as the model's depth-tested faces.
+pub(crate) fn highlight_faces(scene: &Scene, colour: impl Fn(TopoId) -> Option<[u8; 4]>) -> Part {
+    let anchor = scene.anchor();
+    let (lo, hi) = scene.bounds.unwrap_or((Vec3::ZERO, Vec3::ZERO));
+    let mut colours = Vec::new();
+    let mut order = Vec::new();
+    for (body, mesh) in scene.bodies.iter().enumerate() {
+        for (index, (&face, triangle)) in mesh.faces.iter().zip(&mesh.triangles).enumerate() {
+            if let Some(colour) = colour(face) {
+                let middle = (triangle[0] + triangle[1] + triangle[2]) * (1.0 / 3.0);
+                order.push((morton(middle, lo, hi - lo), body as u32, colours.len() as u32));
+                colours.push((index, colour));
+            }
+        }
+    }
+    Part::new(order, |body, item| {
+        let mesh = &scene.bodies[body as usize];
+        let (index, colour) = colours[item as usize];
+        [0, 1, 2].map(|k| {
+            let p = mesh.triangles[index][k] - anchor;
+            let n = mesh.normals[index][k];
+            vertex::<28>(&[p.x as f32, p.y as f32, p.z as f32, n[0], n[1], n[2]], colour)
+        })
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

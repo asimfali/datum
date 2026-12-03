@@ -56,7 +56,7 @@ impl Offscreen {
     fn frame(&self, scene: &Scene, geometry: &Arc<Geometry>, camera: &Camera) -> Frame {
         let radius = scene.bounds.map_or(1.0, |(lo, hi)| (hi - lo).dot(hi - lo).sqrt() * 0.5);
         let (view_projection, eye) = camera.matrices(scene.anchor(), f64::from(self.width) / f64::from(self.height), radius);
-        Frame { geometry: geometry.clone(), view_projection, eye }
+        Frame { geometry: geometry.clone(), highlight: None, view_projection, eye }
     }
 }
 
@@ -64,7 +64,12 @@ impl Offscreen {
 pub fn picture(scene: &Scene, camera: &Camera, width: u32, height: u32) -> Result<Vec<u8>, String> {
     let mut o = Offscreen::new(width, height)?;
     let frame = o.frame(scene, &Arc::new(Geometry::new(scene, scene.anchor())), camera);
-    let mut encoder = o.draw(&frame, true);
+    pixels(&mut o, &frame)
+}
+
+fn pixels(o: &mut Offscreen, frame: &Frame) -> Result<Vec<u8>, String> {
+    let (width, height) = (o.width, o.height);
+    let mut encoder = o.draw(frame, true);
     let row = width * 4;
     let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let read = o.device.create_buffer(&wgpu::BufferDescriptor {
@@ -156,4 +161,36 @@ fn png(rgba: &[u8], width: u32, height: u32, out: impl std::io::Write) -> Result
     e.set_depth(png::BitDepth::Eight);
     let mut w = e.write_header().map_err(|e| e.to_string())?;
     w.write_image_data(rgba).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::scene::{BodyMesh, highlight_faces};
+    use datum_brep::{TopoId, cuboid};
+    use datum_math::Vec3;
+
+    #[test]
+    fn element_highlight_respects_the_depth_of_other_bodies() {
+        let Ok(mut target) = Offscreen::new(96, 96) else { return };
+        let front = cuboid(TopoId::derive("front").finish(), Vec3::new(-4.0, -4.0, 0.0), Vec3::new(4.0, 4.0, 1.0)).unwrap();
+        let back = cuboid(TopoId::derive("back").finish(), Vec3::new(-2.0, -2.0, -3.0), Vec3::new(2.0, 2.0, -2.0)).unwrap();
+        let scene = Scene {
+            bodies: vec![Arc::new(BodyMesh::new(&front, false)), Arc::new(BodyMesh::new(&back, false))],
+            bounds: Some((Vec3::new(-4.0, -4.0, -3.0), Vec3::new(4.0, 4.0, 1.0))),
+            ..Scene::default()
+        };
+        let mut camera = Camera::default();
+        camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        camera.fit(scene.bounds, 1.0);
+        let geometry = Arc::new(Geometry::new(&scene, scene.anchor()));
+        let mut frame = target.frame(&scene, &geometry, &camera);
+        let baseline = pixels(&mut target, &frame).unwrap();
+        for (body, changes_picture) in [(&back, false), (&front, true)] {
+            frame.highlight =
+                Some(Arc::new(highlight_faces(&scene, |id| body.faces().iter().any(|face| face.id == id).then_some([235, 127, 55, 255]))));
+            assert_eq!(pixels(&mut target, &frame).unwrap() != baseline, changes_picture);
+        }
+    }
 }

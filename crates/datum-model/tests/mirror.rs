@@ -340,3 +340,150 @@ fn a_reflected_sheet_with_a_cut_on_its_blank_only_says_so() {
     let other = flat["flats"].as_array().unwrap().iter().find(|f| f["feature"] == "other").unwrap();
     assert!(other["error"].as_str().is_some_and(|e| e.contains("on its blank")), "{other}");
 }
+
+fn sheet_with_mirror() -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/mirror_sheet_cuts.json");
+    let mut s = Session::default();
+    run(&mut s, "open", json!({"path": path}));
+    run(&mut s, "remove", json!({"name": "flat"}));
+    s
+}
+
+fn sheet_with_cut() -> Session {
+    let mut s = sheet_with_mirror();
+    run(&mut s, "remove", json!({"name": "mirror1"}));
+    s
+}
+
+#[test]
+fn a_mirrored_sheet_cut_updates_the_blank_and_follows_the_source() {
+    let mut s = sheet_with_cut();
+    run(&mut s, "add", json!({"name": "symmetry", "op": "plane", "base": "yz"}));
+    let reply = run(
+        &mut s,
+        "mirror_cuts",
+        json!({
+            "name": "mirror1", "body": "extrude1", "sources": ["extrude1"], "support": "symmetry"
+        }),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_eq!(parts(&mut s), ["plate1"]);
+    let face = feature(&mut s, "sketch3")["face"].as_str().unwrap().to_string();
+    let circles = |s: &Session| {
+        let node = s.graph().find("mirror1").unwrap() as usize;
+        let body = s.evaluation().results[node].as_ref().unwrap().body().unwrap();
+        datum_ops::unfold(body, &face, 0.44).unwrap().counts()[2]
+    };
+    let difference = |s: &mut Session| volume(s, "plate1") - volume(s, "mirror1");
+    assert_eq!(circles(&s), 2);
+    let original_loss = difference(&mut s);
+    assert!((original_loss - 36.0 * std::f64::consts::PI).abs() < 1e-7);
+    let initial_hash = feature(&mut s, "mirror1")["status"]["hash"].clone();
+    run(&mut s, "edit_sketch", json!({"name": "sketch3", "points": {"p1": [-30, -14]}}));
+    assert_ne!(feature(&mut s, "mirror1")["status"]["hash"], initial_hash);
+    assert_eq!(circles(&s), 2);
+    run(&mut s, "edit_sketch", json!({"name": "sketch3", "circles": {"c1": {"center": "p1", "diameter": 8}}}));
+    assert_eq!(circles(&s), 2);
+    assert!((difference(&mut s) - 64.0 * std::f64::consts::PI).abs() < 1e-7);
+}
+
+#[test]
+fn a_mirror_of_cuts_can_read_a_planar_face_of_another_body() {
+    let mut s = sheet_with_cut();
+    run(&mut s, "add", json!({"name": "reference", "op": "prism", "polygon": [[0, 60], [5, 60], [5, 70], [0, 70]], "z0": 0, "z1": 4}));
+    let face = run(&mut s, "query_faces", json!({"name": "reference", "normal": [-1, 0, 0]}))["faces"][0]["id"].clone();
+    let reply = run(
+        &mut s,
+        "mirror_cuts",
+        json!({
+            "name": "mirror1", "body": "extrude1", "sources": ["extrude1"], "support": "reference", "face": face
+        }),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_eq!(parts(&mut s), ["plate1", "reference"]);
+    assert!((volume(&mut s, "extrude1") - volume(&mut s, "mirror1") - 18.0 * std::f64::consts::PI).abs() < 1e-7);
+}
+
+#[test]
+fn two_selected_cuts_become_one_feature_in_sheet_history() {
+    let mut s = sheet_with_cut();
+    let face = feature(&mut s, "sketch3")["face"].clone();
+    run(
+        &mut s,
+        "add",
+        json!({"name": "sketch4", "op": "sketch", "inputs": ["extrude1"], "face": face,
+            "sketch": {"points": {"p1": [-25, 12]}, "circles": {"c1": {"center": "p1", "diameter": 4}}}}),
+    );
+    run(&mut s, "add", json!({"name": "extrude2", "op": "extrude", "inputs": ["extrude1", "sketch4"], "mode": "cut", "through": true, "wall": true}));
+    let reply = run(
+        &mut s,
+        "mirror_cuts",
+        json!({
+            "name": "mirror1", "body": "extrude2", "sources": ["extrude2", "extrude1"], "base": "yz"
+        }),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_eq!(parts(&mut s), ["plate1"]);
+    assert_eq!(feature(&mut s, "mirror1")["inputs"], json!(["extrude2", "extrude1", "plate1", "sketch3", "extrude2", "extrude1", "sketch4"]));
+    let node = s.graph().find("mirror1").unwrap() as usize;
+    let body = s.evaluation().results[node].as_ref().unwrap().body().unwrap();
+    assert_eq!(datum_ops::unfold(body, face.as_str().unwrap(), 0.44).unwrap().counts()[2], 4);
+
+    let reply = run(
+        &mut s,
+        "mirror_cuts",
+        json!({
+            "name": "mirror2", "body": "mirror1", "sources": ["mirror1"], "base": "xz"
+        }),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let node = s.graph().find("mirror2").unwrap() as usize;
+    let body = s.evaluation().results[node].as_ref().unwrap().body().unwrap();
+    assert_eq!(datum_ops::unfold(body, face.as_str().unwrap(), 0.44).unwrap().counts()[2], 6);
+}
+
+#[test]
+fn an_original_cut_and_its_mirror_can_be_reflected_together_on_the_other_axis() {
+    let mut s = sheet_with_mirror();
+    let face = feature(&mut s, "sketch3")["face"].as_str().unwrap().to_string();
+    let reply = run(
+        &mut s,
+        "mirror_cuts",
+        json!({
+            "name": "mirror2", "body": "mirror1", "sources": ["extrude1", "mirror1"], "base": "xz"
+        }),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_eq!(parts(&mut s), ["plate1"]);
+    assert_eq!(feature(&mut s, "mirror2")["inputs"], json!(["mirror1", "extrude1", "plate1", "sketch3", "mirror1", "extrude1", "sketch3"]));
+
+    let assert_holes = |s: &Session, x: f64, y: f64, radius: f64| {
+        let node = s.graph().find("mirror2").unwrap() as usize;
+        let body = s.evaluation().results[node].as_ref().unwrap().body().unwrap();
+        let flat = datum_ops::unfold(body, &face, 0.44).unwrap();
+        assert_eq!(flat.counts()[2], 4);
+        let [o, u, v, _] = flat.frame.unwrap();
+        for a in [-x, x] {
+            for b in [-y, y] {
+                assert!(
+                    flat.pieces.iter().any(|piece| {
+                        let datum_ops::FlatPiece::Circle { center, radius: actual } = piece else { return false };
+                        let world = o + u * center.x + v * center.y;
+                        (world.x - a).abs() < 1e-8 && (world.y - b).abs() < 1e-8 && (actual - radius).abs() < 1e-8
+                    }),
+                    "expected a hole at ({a}, {b}) in {:?}",
+                    flat.pieces
+                );
+            }
+        }
+    };
+    assert_holes(&s, 32.85671191553545, 17.06184012066365, 3.0);
+    run(
+        &mut s,
+        "edit_sketch",
+        json!({
+            "name": "sketch3", "points": {"p1": [-30, -14]}, "circles": {"c1": {"center": "p1", "diameter": 8}}
+        }),
+    );
+    assert_holes(&s, 30.0, 14.0, 4.0);
+}

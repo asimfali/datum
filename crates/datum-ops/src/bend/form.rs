@@ -127,6 +127,7 @@ pub(crate) fn form(feature: TopoId, body: &Body, sketch: &Placed, line: &str, di
     };
     let mut vertices = BTreeMap::new();
     let mut faces = Vec::new();
+    let mut face_sources = Vec::new();
     let mut curves = Vec::new();
     for (region, panels) in regions {
         for (panel_index, panel) in panels.iter().enumerate() {
@@ -171,6 +172,7 @@ pub(crate) fn form(feature: TopoId, body: &Body, sketch: &Placed, line: &str, di
                             let to = position(region, q, 0);
                             Surface::Plane(Plane { origin: from, normal: (to - from).cross(normal) })
                         };
+                        face_sources.push((id, (region == Region::Fixed).then_some(rim.wall)));
                         faces.push(FaceSpec { id, surface, loops: vec![vec![a[0], a[1], b[1], b[0]]] });
                     }
                 }
@@ -205,9 +207,10 @@ pub(crate) fn form(feature: TopoId, body: &Body, sketch: &Placed, line: &str, di
                         normal: if layer == 0 { normal } else { -normal },
                     })
                 };
+                face_sources.push((id, (region == Region::Fixed).then_some(source)));
                 faces.push(FaceSpec { id, surface, loops });
             }
         }
     }
-    build_with_curves(vertices.into_iter().map(|(id, point)| Vertex { id, point }).collect(), faces, curves)
+    Ok(build_with_curves(vertices.into_iter().map(|(id, point)| Vertex { id, point }).collect(), faces, curves)?.with_face_sources(face_sources))
 }

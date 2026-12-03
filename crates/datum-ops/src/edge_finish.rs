@@ -259,15 +259,12 @@ pub(crate) fn finish(feature: TopoId, body: &Body, edge: TopoId, size: f64, mode
 }
 
 /// Return the straight corner edges normal to a planar face, in its outer boundary order.
-/// The cap must be a single outer loop (holes are refused). Vertices on curved runs and
-/// cylinder seams are skipped, so the face can select the remaining corners of a flange.
+/// Inner loops are omitted from selection. Vertices on curved runs and cylinder seams are
+/// skipped, so the face can select the remaining corners of a flange.
 pub fn edge_finish_face(body: &Body, face: TopoId) -> Result<Vec<TopoId>, BrepError> {
     let bad = || BrepError::Unsupported("edge finish: expected an unambiguous planar face with straight convex corners".into());
     let cap = body.faces().iter().find(|f| f.id == face).ok_or_else(bad)?;
     let normal = cap.surface.plane().ok_or_else(bad)?.normal;
-    if cap.loop_count != 1 {
-        return Err(bad());
-    }
     let boundary: Vec<_> = body.loop_half_edges(cap.first_loop).collect();
     if boundary.len() < 3 {
         return Err(bad());
