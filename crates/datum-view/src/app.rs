@@ -884,8 +884,8 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
             Some((command, params)) => match session.trial(command, params, |s, reply| (picture(s, &mut meshes), reply.clone())) {
                 Ok((p, reply)) => {
                     let reply = previewed(reply, &params["name"]);
-                    let p =
-                        if (edge_preview || stamp_preview || cut_pattern_preview) && reply.is_err() { committed(&session, &mut meshes) } else { p };
+                    let keep_body = edge_preview || stamp_preview || cut_pattern_preview || *command == "mirror_cuts";
+                    let p = if keep_body && reply.is_err() { committed(&session, &mut meshes) } else { p };
                     (p, Some((params.clone(), reply)))
                 }
                 Err(e) => (committed(&session, &mut meshes), Some((params.clone(), Err(e)))),
@@ -1842,6 +1842,7 @@ impl TrimForm {
     }
 }
 
+#[derive(Clone)]
 struct PartTarget {
     body: String,
     sources: Vec<String>,
@@ -1851,7 +1852,7 @@ struct PartTarget {
 struct MirrorForm {
     name: String,
     target: PartTarget,
-    /// The fields naming the plane: `base`, or `inputs` after the part, or `face`.
+    /// The fields selecting the plane: `auto`, `base`, `face` or `inputs` for its support.
     plane: Json,
     plane_label: String,
     turn: bool,
@@ -1874,7 +1875,7 @@ impl MirrorForm {
         }
         if !self.target.sources.is_empty() {
             let mut p = json!({"name": self.name, "body": self.target.body, "sources": self.target.sources});
-            for key in ["base", "face"] {
+            for key in ["auto", "base", "face"] {
                 if let Some(value) = self.plane.get(key) {
                     p[key] = value.clone();
                 }
@@ -1904,6 +1905,10 @@ fn is_sheet_wall_extrusion(f: &Json) -> bool {
 
 fn is_mirror_cut(f: &Json) -> bool {
     f["op"] == "mirror_cuts" || (f["mode"] == "cut" && is_sheet_wall_extrusion(f))
+}
+
+fn is_mirror_source(f: &Json) -> bool {
+    matches!(f["op"].as_str(), Some("flange" | "pattern_cuts")) || is_mirror_cut(f)
 }
 
 fn is_pattern_source(f: &Json) -> bool {
@@ -2264,7 +2269,7 @@ fn on_sheet(features: &[Json], sketch: &str) -> bool {
         let Some(f) = at.as_deref().and_then(by_name) else { return false };
         // Operations in the sheet history take their current body as the first input.
         if (f["op"] == "extrude" && f["mode"].as_str().is_some_and(|m| m != "new"))
-            || matches!(f["op"].as_str(), Some("flange" | "bend" | "rib" | "component" | "mirror_cuts" | "pattern_cuts"))
+            || matches!(f["op"].as_str(), Some("flange" | "bend" | "rib" | "component" | "mirror_cuts" | "mirror_flange" | "pattern_cuts"))
         {
             at = first_input(f);
         } else {
@@ -5630,6 +5635,9 @@ impl Viewer {
                             }
                         });
                     }
+                    None if matches!(op, "mirror_cuts" | "mirror_flange") => {
+                        tree.label(ui, &self.i18n, f, Icon::Done, self.i18n.label(Act::MirrorPart));
+                    }
                     // Changed in the form it was made in, its values in it.
                     None if matches!(
                         op,
@@ -6589,6 +6597,7 @@ impl Viewer {
                         && !m
                             .bodies
                             .get(f.body)
+                            .filter(|name| d.mirror.as_ref().is_none_or(|form| form.name != name.as_str()))
                             .and_then(|name| m.feature_values.get(name))
                             .and_then(|value| value.body())
                             .and_then(|b| b.faces().binary_search_by_key(&f.face, |face| face.id).ok().map(|i| b.faces()[i].surface))
@@ -7626,16 +7635,25 @@ impl Viewer {
         }
     }
 
-    /// All selected cuts must belong to the history of one current body.
-    fn mirror_target(&self) -> Option<PartTarget> {
+    /// Selected operations must come from one body and may include a single flange for the default plane.
+    fn mirror_target(&self) -> Option<(PartTarget, bool)> {
         let d = &self.docs[self.active];
         if d.selection_mode == SelectionMode::Bodies {
-            return Some(PartTarget { body: self.mirror_body()?, sources: Vec::new() });
+            return Some((PartTarget { body: self.mirror_body()?, sources: Vec::new() }, false));
         }
         if d.selection_mode != SelectionMode::Elements {
             return None;
         }
-        self.cut_target(is_mirror_cut)
+        let target = self.cut_target(is_mirror_source)?;
+        let features = d.model.as_ref()?.inspect["features"].as_array()?;
+        let mut selected = features.iter().filter(|f| f["name"].as_str().is_some_and(|name| target.sources.iter().any(|source| source == name)));
+        let flanges = selected.clone().filter(|f| f["op"] == "flange").count();
+        let works = match flanges {
+            0 => selected.all(is_mirror_cut),
+            1 => selected.all(|f| f["op"] != "mirror_cuts"),
+            _ => false,
+        };
+        works.then_some((target, flanges == 1))
     }
 
     fn cut_target(&self, eligible: fn(&Json) -> bool) -> Option<PartTarget> {
@@ -7692,16 +7710,9 @@ impl Viewer {
         self.docs[self.active].flange_edges.clear();
         self.docs[self.active].picking = None;
         self.docs[self.active].under = None;
-        self.docs[self.active].mirror = Some(MirrorForm {
-            name: self.feature_name("mirror"),
-            target,
-            plane,
-            plane_label,
-            turn: false,
-            axis: datum_ops::TurnAxis::Y,
-            editing: false,
-            sent: None,
-        });
+        let name = self.docs[self.active].mirror.take().map_or_else(|| self.feature_name("mirror"), |form| form.name);
+        self.docs[self.active].mirror =
+            Some(MirrorForm { name, target, plane, plane_label, turn: false, axis: datum_ops::TurnAxis::Y, editing: false, sent: None });
     }
 
     /// Drops the mirror form, and the preview it made.
@@ -7841,11 +7852,14 @@ impl Viewer {
     fn mirror_window(&mut self, ctx: &egui::Context) {
         let note = self.uses_note();
         let d = &mut self.docs[self.active];
+        if d.picking == Some(Purpose::Mirror) {
+            return;
+        }
         let Some(f) = &mut d.mirror else { return };
         let (command, params) = f.params();
         let preview = d.model.as_ref().and_then(|m| m.preview.as_ref()).filter(|(p, _)| *p == params).map(|(_, r)| r);
         let ok = preview.is_some_and(Result::is_ok);
-        let (mut add, mut cancel) = (false, false);
+        let (mut add, mut cancel, mut pick_plane) = (false, false, false);
         egui::Window::new(self.i18n.label(Act::MirrorPart))
             .collapsible(false)
             .resizable(false)
@@ -7866,7 +7880,10 @@ impl Viewer {
                         });
                     });
                 } else {
-                    ui.label(format!("{}: {}", self.i18n.t("mirror-cuts", "Cuts"), f.target.sources.join(", ")));
+                    ui.label(format!("{}: {}", self.i18n.t("mirror-elements", "Elements"), f.target.sources.join(", ")));
+                    if f.plane["auto"] == true {
+                        pick_plane = ui.button(self.i18n.t("mirror-choose-plane", "Choose plane")).clicked();
+                    }
                 }
                 if let Some(Err(why)) = preview {
                     ui.colored_label(ui.visuals().error_fg_color, why);
@@ -7879,6 +7896,11 @@ impl Viewer {
         let (enter, esc) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
         if cancel || esc {
             self.docs[self.active].mirror = None;
+            self.send(Request::Preview(None));
+        } else if pick_plane {
+            d.mirror_target = Some(f.target.clone());
+            f.sent = None;
+            self.pick(Purpose::Mirror);
             self.send(Request::Preview(None));
         } else if (add || enter) && ok {
             self.docs[self.active].mirror = None;
@@ -8341,7 +8363,7 @@ impl Viewer {
                             Act::Rib => self.i18n.t("rib-pick", "Draw the rib's path in a sketch on a flat wall of the sheet first"),
                             Act::Loft => self.i18n.t("loft-require-rule", "Choose a sheet-metal rule"),
                             Act::MirrorPart if self.docs[self.active].selection_mode == SelectionMode::Elements => {
-                                self.i18n.t("mirror-pick-cuts", "Select one or more through cuts in the same sheet")
+                                self.i18n.t("mirror-pick-elements", "Select through cuts from one sheet, or a flange with its cuts and patterns")
                             }
                             Act::MirrorPart => self.i18n.t("mirror-pick", "Click the part first"),
                             _ => self.i18n.t("extrude-contour-hint", "Select a contour or a chain, then E"),
@@ -9899,7 +9921,7 @@ impl Viewer {
                 let d = &self.docs[self.active];
                 d.model.as_ref().is_some_and(|m| match d.selection_mode {
                     SelectionMode::Bodies => m.begun.iter().any(|b| !is_turned_copy(&m.inspect, b)),
-                    SelectionMode::Elements => m.inspect["features"].as_array().into_iter().flatten().any(is_mirror_cut),
+                    SelectionMode::Elements => m.inspect["features"].as_array().into_iter().flatten().any(is_mirror_source),
                     SelectionMode::Auxiliary => false,
                 })
             }
@@ -10069,12 +10091,19 @@ impl Viewer {
                 if cancel {
                     return;
                 }
-                if let Some(target) = self.mirror_target() {
-                    self.pick(Purpose::Mirror);
-                    self.docs[self.active].mirror_target = Some(target);
-                } else {
-                    let at = ui.input(|i| i.pointer.latest_pos()).unwrap_or_else(|| ui.max_rect().center());
-                    self.docs[self.active].contour_hint = Some((at, std::time::Instant::now(), Act::MirrorPart));
+                match self.mirror_target() {
+                    Some((target, true)) => {
+                        let label = self.i18n.t("mirror-auto-plane", "Midplane between the edges").to_string();
+                        self.open_mirror(target, json!({"auto": true}), label);
+                    }
+                    Some((target, false)) => {
+                        self.pick(Purpose::Mirror);
+                        self.docs[self.active].mirror_target = Some(target);
+                    }
+                    None => {
+                        let at = ui.input(|i| i.pointer.latest_pos()).unwrap_or_else(|| ui.max_rect().center());
+                        self.docs[self.active].contour_hint = Some((at, std::time::Instant::now(), Act::MirrorPart));
+                    }
                 }
             }
             Act::Branch => {
@@ -14570,6 +14599,83 @@ mod tests {
     }
 
     #[test]
+    fn mirror_flange_group_previews_the_ctrl_selection_and_opens_the_manual_picker() {
+        let fixture = "sheet_mirror_flange_group.json";
+        let (mut v, inbox) = viewer(fixture);
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models").join(fixture);
+        session.execute("open", &json!({"path": path})).unwrap();
+        for name in ["blank", "mirror1"] {
+            session.execute("remove", &json!({"name": name})).unwrap();
+        }
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        d.selection_mode = SelectionMode::Elements;
+        let [_, right, up, _] = pic.feature_values["sketch2"].sketch().unwrap().frame;
+        d.camera.set(right, up);
+        d.fitted = false;
+        let m = d.model.as_mut().unwrap();
+        m.inspect = pic.inspect;
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        assert_eq!(m.bodies, ["pattern1"]);
+        v.select_model_object(Some(ModelSelection::Element("pattern1".into())), false);
+        assert!(v.mirror_target().is_none());
+        v.select_model_object(None, false);
+        let mut h = egui_kittest::Harness::builder().with_size([850.0, 650.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.mirror_window(ui.ctx());
+                v.viewport(ui, None);
+            },
+            v,
+        );
+        h.run();
+        let names = ["flange1", "extrude1", "pattern1"];
+        for (i, name) in names.iter().enumerate() {
+            let d = &h.state().docs[0];
+            let m = d.model.as_ref().unwrap();
+            let rect = d.viewport;
+            let (anchor, radius) = sphere(&m.scene);
+            let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+            let mesh = &m.scene.bodies[0];
+            let at = mesh
+                .triangles
+                .iter()
+                .zip(&mesh.faces)
+                .filter(|(_, id)| m.face_element(**id) == Some(*name))
+                .filter_map(|(&[a, b, c], _)| on_screen(&vp, (a + b + c) * (1.0 / 3.0) - anchor, rect))
+                .flat_map(|at| [0.0, -2.0, 2.0].into_iter().flat_map(move |x| [0.0, -2.0, 2.0].map(|y| at + egui::vec2(x, y))))
+                .find(|&at| h.state().model_selection_at(rect, at) == Some(ModelSelection::Element((*name).into())))
+                .unwrap_or_else(|| panic!("{name} has a pickable face or rim"));
+            click_with(&mut h, at, if i == 0 { egui::Modifiers::NONE } else { egui::Modifiers::CTRL });
+        }
+        h.key_press(egui::Key::M);
+        h.run();
+        let expected = json!({"name": "mirror1", "body": "pattern1", "sources": names, "auto": true});
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("mirror_cuts", p))) if p == expected)));
+        let trial = session.trial("mirror_cuts", &expected, |_, reply| previewed(reply.clone(), &expected["name"])).unwrap().unwrap();
+        h.state_mut().docs[0].model.as_mut().unwrap().preview = Some((expected.clone(), Err("No unique partner edge".into())));
+        h.run();
+        h.get_by_label("No unique partner edge");
+        h.get_by_label("Choose plane").click();
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(None))));
+        assert!(h.state().docs[0].picking == Some(Purpose::Mirror));
+        assert_eq!(h.state().docs[0].mirror_target.as_ref().unwrap().sources, names);
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().docs[0].picking.is_none());
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("mirror_cuts", p))) if p == expected)));
+        h.state_mut().docs[0].model.as_mut().unwrap().preview = Some((expected.clone(), Ok(trial)));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("mirror_cuts", p) if p == expected)));
+    }
+
+    #[test]
     fn a_opens_a_sheet_pattern_and_ctrl_adds_the_mirror_to_its_source_cut() {
         use datum_math::Vec3;
 
@@ -15667,9 +15773,10 @@ mod tests {
             {"name": "plate1", "op": "plate", "inputs": ["outline"]},
             {"name": "mirror1", "op": "mirror_cuts", "inputs": ["plate1"]},
             {"name": "pattern1", "op": "pattern_cuts", "inputs": ["mirror1"]},
-            {"name": "sketch1", "op": "sketch", "inputs": ["pattern1"], "flat": "front"},
+            {"name": "mirror2", "op": "mirror_flange", "inputs": ["pattern1"]},
+            {"name": "sketch1", "op": "sketch", "inputs": ["mirror2"], "flat": "front"},
         ]);
-        let sketch = m.inspect["features"][3].clone();
+        let sketch = m.inspect["features"][4].clone();
         let context = Context { id: datum_brep::TopoId(0), inputs: Vec::new(), sources: Vec::new() };
         v.docs[v.active].sketch = Some(SketchEdit::new("sketch1".into(), context, sketch, BTreeMap::new(), None));
         v.extrude(egui::Pos2::ZERO);

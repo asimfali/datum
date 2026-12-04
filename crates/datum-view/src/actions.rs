@@ -331,7 +331,7 @@ pub const ACTIONS: [Action; 67] = [
         Act::MirrorPart,
         "part.mirror",
         "Mirror",
-        "Select a part or through cuts in one sheet, press M, then click a plane or a flat face. Mirror a part or turn it half a turn in Bodies mode. Mirror cuts into the same sheet in Elements mode.",
+        "Select a part or sheet operations, press M, then click a plane or a flat face. A selected flange proposes a midplane. Mirror a part or turn it half a turn in Bodies mode. Mirror operations into the same sheet in Elements mode.",
         plain(Key::M),
         Model,
     ),

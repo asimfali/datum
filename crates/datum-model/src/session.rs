@@ -201,7 +201,8 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "mirror_cuts",
-        description: "Mirror one or more through cuts or previous cut mirrors of a sheet into its current body. Select an origin plane (base), a work plane (support), or a planar face (face, with support when the face is on another body).",
+        description: "Mirror selected sheet features into the current body. Select through cuts or cut mirrors, or one flange and a contiguous run of cuts or cut patterns after it. \
+                      Select an origin plane (base), a work plane (support), a planar face (face, with support when on another body), or use auto with a flange.",
         params: || {
             json!({
                 "type": "object",
@@ -211,7 +212,8 @@ const COMMANDS: &[Command] = &[
                     "sources": {"type": "array", "minItems": 1, "items": {"type": "string"}},
                     "base": {"type": "string", "enum": ["xy", "xz", "yz"]},
                     "support": {"type": "string"},
-                    "face": {"type": "string"}
+                    "face": {"type": "string"},
+                    "auto": {"type": "boolean"}
                 },
                 "required": ["name", "body", "sources"], "additionalProperties": false
             })
@@ -2349,7 +2351,7 @@ impl Session {
         if !self.last.finals(&self.graph).contains(&target) || self.last.results[target as usize].as_ref().ok().and_then(|v| v.body()).is_none() {
             return Err(format!("`{body}` must be the current body of the sheet"));
         }
-        let sources = p.get("sources").and_then(Value::as_array).filter(|sources| !sources.is_empty()).ok_or("choose at least one through cut")?;
+        let sources = p.get("sources").and_then(Value::as_array).filter(|sources| !sources.is_empty()).ok_or("choose at least one sheet feature")?;
         let mut chosen = BTreeSet::new();
         for source in sources {
             let source = source.as_str().ok_or("mirror sources must be feature names")?;
@@ -2362,21 +2364,56 @@ impl Session {
         let base = p.get("base");
         let face = p.get("face");
         let support = p.get("support").map(|_| text(p, "support")).transpose()?;
-        if (base.is_some() && (support.is_some() || face.is_some())) || (base.is_none() && support.is_none() && face.is_none()) {
+        let auto = p.get("auto").map(|v| v.as_bool().ok_or("`auto` must be a boolean")).transpose()?.unwrap_or(false);
+        let has_plane = base.is_some() || support.is_some() || face.is_some();
+        if (base.is_some() && (support.is_some() || face.is_some())) || auto == has_plane {
             return Err("choose one mirror plane: an origin plane, a work plane or a planar face".into());
         }
-        let mut inputs = vec![body.to_string()];
-        for ix in chosen {
-            for [after, before, sketch] in self.mirror_cut_sources(ix)? {
-                inputs.extend([after, before, sketch].map(|ix| self.graph.nodes()[ix as usize].name.clone()));
-            }
+        let flange_at = history.iter().position(|ix| chosen.contains(ix) && matches!(self.graph.nodes()[*ix as usize].op, Op::Flange { .. }));
+        if auto && flange_at.is_none() {
+            return Err("automatic mirroring requires a flange".into());
         }
+        let mut inputs = vec![body.to_string()];
+        let op = if let Some(at) = flange_at {
+            let nodes = self.graph.nodes();
+            let flange = &nodes[history[at] as usize];
+            let before = flange.inputs[0];
+            let newer = &history[..at];
+            let after = newer.iter().position(|ix| chosen.contains(ix)).map_or(&[][..], |i| &newer[i..]);
+            if after.len() + 1 != chosen.len() || after.iter().any(|ix| !chosen.contains(ix)) {
+                return Err("select the flange and consecutive operations after it in the same body history".into());
+            }
+            inputs.extend([nodes[before as usize].name.clone(), flange.name.clone()]);
+            let is_cut = |ix: NodeIx| {
+                matches!(nodes[ix as usize].op, Op::Extrude { mode: datum_ops::Mode::Cut, through: true, wall: true, blank_only: false, .. })
+            };
+            for &ix in after.iter().rev() {
+                let node = &nodes[ix as usize];
+                let cut_pattern = matches!(node.op, Op::PatternCuts { .. }) && {
+                    let (sources, remainder) = node.inputs[1..].as_chunks::<2>();
+                    remainder.is_empty()
+                        && sources.iter().all(|&[source, _]| is_cut(source) || matches!(nodes[source as usize].op, Op::MirrorCuts { .. }))
+                };
+                if !is_cut(ix) && !cut_pattern {
+                    return Err(format!("`{}` must be a through cut or a pattern of through cuts", node.name));
+                }
+                inputs.push(node.name.clone());
+            }
+            "mirror_flange"
+        } else {
+            for ix in chosen {
+                for [after, before, sketch] in self.mirror_cut_sources(ix)? {
+                    inputs.extend([after, before, sketch].map(|ix| self.graph.nodes()[ix as usize].name.clone()));
+                }
+            }
+            "mirror_cuts"
+        };
         if let Some(support) = support {
             inputs.push(support.to_string());
         }
         let mut fields = Map::from_iter([
             ("name".into(), json!(name)),
-            ("op".into(), json!("mirror_cuts")),
+            ("op".into(), json!(op)),
             ("inputs".into(), json!(inputs)),
             ("external_plane".into(), json!(support.is_some())),
         ]);

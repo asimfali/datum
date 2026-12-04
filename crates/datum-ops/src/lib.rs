@@ -15,6 +15,7 @@ mod flange;
 mod loft;
 mod mirror;
 mod mirror_cuts;
+mod mirror_flange;
 mod pattern;
 mod revolve;
 mod rib;
@@ -91,6 +92,17 @@ pub enum Op {
         face: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         external_plane: bool,
+    },
+    /// Reflect one flange and its selected holes onto another edge of the same sheet.
+    MirrorFlange {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<OriginPlane>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        external_plane: bool,
+        #[serde(skip)]
+        flange: Option<Box<Op>>,
     },
     /// Repeat selected sheet-cut profiles along the blank axes. The first input is the
     /// current sheet, followed by pairs of source cuts and their sketches.
@@ -754,6 +766,7 @@ impl Op {
         match self {
             Self::Mirror { .. } => "mirror",
             Self::MirrorCuts { .. } => "mirror_cuts",
+            Self::MirrorFlange { .. } => "mirror_flange",
             Self::PatternCuts { .. } => "pattern_cuts",
             Self::Prism { .. } => "prism",
             Self::EdgeFinish { .. } => "edge_finish",
@@ -799,6 +812,7 @@ impl Op {
             Self::Extrude { .. } => 1..=3,
             Self::Mirror { .. } => 1..=2,
             Self::MirrorCuts { .. } => 4..=usize::MAX,
+            Self::MirrorFlange { .. } => 3..=usize::MAX,
             Self::PatternCuts { .. } => 3..=usize::MAX,
             Self::Transform { .. }
             | Self::EdgeFinish { .. }
@@ -836,7 +850,7 @@ impl Op {
         let r = |n: &Num, field: &str| n.resolve(lookup).map(Num::Value).map_err(|e| format!("`{field}`: {e}"));
         let r3 = |v: &[Num; 3], field: &str| -> Result<[Num; 3], String> { Ok([r(&v[0], field)?, r(&v[1], field)?, r(&v[2], field)?]) };
         Ok(Cow::Owned(match self {
-            Self::Mirror { .. } | Self::MirrorCuts { .. } => self.clone(),
+            Self::Mirror { .. } | Self::MirrorCuts { .. } | Self::MirrorFlange { .. } => self.clone(),
             Self::PatternCuts { count_x, count_y, step_x, step_y, profiles } => Self::PatternCuts {
                 count_x: r(count_x, "count_x")?,
                 count_y: r(count_y, "count_y")?,
@@ -1059,6 +1073,7 @@ impl Op {
             // `Debug` spells every field exactly, as for a sketch.
             Self::Mirror { .. }
             | Self::MirrorCuts { .. }
+            | Self::MirrorFlange { .. }
             | Self::PatternCuts { .. }
             | Self::EdgeFinish { .. }
             | Self::Sheet { .. }
@@ -1193,6 +1208,7 @@ impl Op {
             | Self::Rolled { .. }
             | Self::Mirror { .. }
             | Self::MirrorCuts { .. }
+            | Self::MirrorFlange { .. }
             | Self::PatternCuts { .. }
             | Self::Rib { .. }
             | Self::Bend { .. }
@@ -1236,6 +1252,20 @@ impl Op {
                 let sources = &values[1..end];
                 let plane = mirror_plane(body, *base, face.as_deref(), values.get(end).copied())?;
                 mirror_cuts::mirror_cuts(feature, body, sources, &plane)?
+            }
+            Self::MirrorFlange { base, face, external_plane, flange } => {
+                let flange = flange.as_deref().ok_or_else(|| BrepError::Invalid("a flange mirror needs its live source operation".into()))?;
+                let end = values.len() - usize::from(*external_plane);
+                if end < 3 {
+                    return Err(BrepError::Invalid("a flange mirror needs the sheet before and after the source flange".into()));
+                }
+                let plane = if base.is_some() || face.is_some() || *external_plane {
+                    let body = values[0].body().ok_or_else(|| BrepError::Sketch("a flange mirror takes a sheet".into()))?;
+                    Some(mirror_plane(body, *base, face.as_deref(), values.get(end).copied())?)
+                } else {
+                    None
+                };
+                mirror_flange::mirror_flange(feature, &values[..end], flange, plane)?
             }
             Self::PatternCuts { count_x, count_y, step_x, step_y, profiles } => {
                 let target = values[0].body().ok_or_else(|| BrepError::Sketch("a pattern of cuts takes a sheet".into()))?;

@@ -52,6 +52,76 @@ fn parts(s: &mut Session) -> Vec<String> {
     run(s, "levels", json!({}))["parts"].as_array().unwrap().iter().map(|p| p["part"].as_str().unwrap().to_string()).collect()
 }
 
+#[test]
+fn a_mirrored_flange_follows_the_selected_group_and_its_edits() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_mirror_flange_group.json");
+    let mut s = Session::default();
+    let reply = run(&mut s, "open", json!({"path": path}));
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    run(&mut s, "remove", json!({"name": "blank"}));
+    run(&mut s, "remove", json!({"name": "mirror1"}));
+
+    let rejected = s.execute("mirror_cuts", &json!({"name": "mirror1", "body": "pattern1", "sources": ["flange1", "pattern1"], "auto": true}));
+    assert!(rejected.unwrap_err().contains("consecutive"));
+    let face = top_of(&mut s, "plate1");
+    let blank = |s: &Session, name: &str| {
+        let i = s.graph().find(name).unwrap() as usize;
+        let body = s.evaluation().results[i].as_ref().unwrap().body().unwrap();
+        datum_ops::unfold(body, &face, 0.44).unwrap()
+    };
+    let reply = run(&mut s, "mirror_cuts", json!({"name": "mirror1", "body": "pattern1", "sources": ["flange1"], "auto": true}));
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_eq!(blank(&s, "mirror1").counts()[2], 4);
+    run(&mut s, "remove", json!({"name": "mirror1"}));
+
+    let reply =
+        run(&mut s, "mirror_cuts", json!({"name": "mirror1", "body": "pattern1", "sources": ["pattern1", "flange1", "extrude1"], "auto": true}));
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    assert_eq!(parts(&mut s), ["plate1"]);
+    assert_eq!(feature(&mut s, "mirror1")["inputs"], json!(["pattern1", "plate1", "flange1", "extrude1", "pattern1"]));
+    let check_group = |s: &mut Session, radius: f64| {
+        let plate = volume(s, "plate1");
+        assert!((volume(s, "mirror1") - (2.0 * volume(s, "pattern1") - plate)).abs() < 1e-7);
+        let flat = blank(s, "mirror1");
+        let mut sides = [0; 2];
+        for piece in &flat.pieces {
+            if let datum_ops::FlatPiece::Circle { center, radius: actual } = piece {
+                assert!((actual - radius).abs() < 1e-7);
+                sides[usize::from(center.x > flat.size.x * 0.5)] += 1;
+            }
+        }
+        assert_eq!(sides, [4, 4]);
+    };
+    check_group(&mut s, 4.0);
+    for (command, patch) in [
+        ("edit", json!({"name": "flange1", "height": 24})),
+        ("edit_sketch", json!({"name": "sketch2", "circles": {"c1": {"center": "p1", "diameter": 6}}})),
+        ("edit", json!({"name": "pattern1", "step_y": -18})),
+    ] {
+        let hash = feature(&mut s, "mirror1")["status"]["hash"].clone();
+        let reply = run(&mut s, command, patch);
+        assert_eq!(reply["failed"], json!([]), "{reply}");
+        assert_ne!(feature(&mut s, "mirror1")["status"]["hash"], hash);
+    }
+    check_group(&mut s, 3.0);
+
+    run(&mut s, "remove", json!({"name": "mirror1"}));
+    let y = run(&mut s, "mass_properties", json!({"name": "plate1"}))["max"][1].as_f64().unwrap();
+    run(&mut s, "add", json!({"name": "midplane", "op": "plane", "base": "xz", "offset": -y / 2.0}));
+    let reply = run(
+        &mut s,
+        "mirror_cuts",
+        json!({"name": "mirror1", "body": "pattern1", "sources": ["extrude1", "pattern1", "flange1"], "support": "midplane"}),
+    );
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    check_group(&mut s, 3.0);
+
+    run(&mut s, "remove", json!({"name": "mirror1"}));
+    run(&mut s, "edit", json!({"name": "midplane", "offset": -y / 4.0}));
+    let reply = run(&mut s, "mirror_cuts", json!({"name": "mirror1", "body": "pattern1", "sources": ["flange1"], "support": "midplane"}));
+    assert_eq!(reply["failed"][0]["feature"], "mirror1");
+}
+
 fn near(a: [f64; 3], b: [f64; 3]) {
     assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9), "{a:?} is not {b:?}");
 }

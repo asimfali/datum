@@ -176,7 +176,8 @@ impl Graph {
                 _ => None,
             };
             // Cut transforms consume the current sheet and read their other inputs.
-            let inputs = if matches!(n.op, Op::MirrorCuts { .. } | Op::PatternCuts { .. }) { &n.inputs[..1] } else { &n.inputs };
+            let inputs =
+                if matches!(n.op, Op::MirrorCuts { .. } | Op::MirrorFlange { .. } | Op::PatternCuts { .. }) { &n.inputs[..1] } else { &n.inputs };
             for (j, &i) in inputs.iter().enumerate() {
                 if Some(j) != read {
                     users[i as usize].push(k as NodeIx);
@@ -291,7 +292,11 @@ impl Evaluation {
             let mut seen = std::collections::BTreeSet::new();
             while let Some(i) = todo.pop() {
                 let node = &graph.nodes[i as usize];
-                let inputs = if matches!(node.op, Op::MirrorCuts { .. } | Op::PatternCuts { .. }) { &node.inputs[..1] } else { &node.inputs };
+                let inputs = if matches!(node.op, Op::MirrorCuts { .. } | Op::MirrorFlange { .. } | Op::PatternCuts { .. }) {
+                    &node.inputs[..1]
+                } else {
+                    &node.inputs
+                };
                 for &j in inputs.iter().filter(|&&j| seen.insert(j)) {
                     match &self.results[j as usize] {
                         Err(_) => todo.push(j),
@@ -438,6 +443,42 @@ impl<'a> Run<'a> {
                 };
                 profiles.push((source.id, kind));
             }
+        }
+        if matches!(op.as_ref(), Op::MirrorFlange { .. })
+            && let Op::MirrorFlange { flange, external_plane, .. } = op.to_mut()
+        {
+            let source = &self.graph.nodes[node.inputs[2] as usize];
+            let enabled = source.enabled.resolve(&lookup).map_err(|err| EvalError::Parameter(format!("enabled: {err}")))?;
+            if enabled == 0.0
+                || !matches!(&source.op, Op::Flange { .. })
+                || !matches!(source.inputs.as_slice(), [before] if *before == node.inputs[1])
+            {
+                return Err(EvalError::Op(BrepError::LostReference(format!("`{}` is no longer an applicable flange", source.name))));
+            }
+            let end = node.inputs.len() - usize::from(*external_plane);
+            let effects = node
+                .inputs
+                .get(3..end)
+                .ok_or_else(|| EvalError::Op(BrepError::Invalid("a flange mirror needs its source flange and before body".into())))?;
+            let is_cut = |op: &Op| matches!(op, Op::Extrude { mode: Mode::Cut, through: true, wall: true, blank_only: false, .. });
+            let mut previous = node.inputs[2];
+            for &ix in effects {
+                let effect = &self.graph.nodes[ix as usize];
+                let on = effect.enabled.resolve(&lookup).map_err(|err| EvalError::Parameter(format!("enabled: {err}")))?;
+                let cut_pattern = matches!(&effect.op, Op::PatternCuts { .. }) && {
+                    let (sources, remainder) = effect.inputs[1..].as_chunks::<2>();
+                    remainder.is_empty()
+                        && sources.iter().all(|&[cut, _]| {
+                            let op = &self.graph.nodes[cut as usize].op;
+                            is_cut(op) || matches!(op, Op::MirrorCuts { .. })
+                        })
+                };
+                if on == 0.0 || !(is_cut(&effect.op) || cut_pattern) || effect.inputs.first() != Some(&previous) {
+                    return Err(EvalError::Op(BrepError::LostReference(format!("`{}` no longer makes holes on the mirrored flange", effect.name))));
+                }
+                previous = ix;
+            }
+            *flange = Some(Box::new(source.op.resolve(&lookup).map_err(EvalError::Parameter)?.into_owned()));
         }
         let mut h = blake3::Hasher::new();
         h.update(&node.id.0.to_le_bytes());

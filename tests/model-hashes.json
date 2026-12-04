@@ -426,6 +426,16 @@
     "plate1": "aaf197b9770f4ecaa0a577a8160129c2131c484f180e033d920ed5dc11fc0c1e",
     "sketch1": "a9ad361b75dd477ec78740903050cbdbc09b4a7bf9f799ca2dacd6ae9f4f3dbc"
   },
+  "sheet_mirror_flange_group.json": {
+    "blank": "b08eef2ce5dbc2e2bf5697588a6aaa31a4d479b89c0838e144c2735505ff3ec5",
+    "extrude1": "b90936325ed3a9c6c746a3f59c74269fd36718ff84da71fda1ae326a9edcb7e2",
+    "flange1": "8cb54339f876e0e2f02aa650cdcba58c6026ad9ecd44811722e65a6680de8e83",
+    "mirror1": "03e89835c9d1e9a4d082e1c97f6ba2f3db56b52ac65dc83c944bd542b8c08b2b",
+    "pattern1": "373701a3e535132ef95658cfc4b49b8dbf22d4339d09473e92dfe401d2f0d121",
+    "plate1": "def61526608f2dd06e279753ffb8fc8696d2f8dcab22755f915adaa44e80464a",
+    "sketch1": "8df597055aeaacc3422e3d579a69eaed8e5c21196128a7150de028d38cd34e5f",
+    "sketch2": "54bf7548b83ba47240ad02ef85694c29abd218ecc7829aaa8de2c54cd962d99c"
+  },
   "sheet_panel.json": {
     "blank": "481453e8320664b6c59cfba2bb273916c9802a07ca1b94d26d8fdef2c86d90a2",
     "fixing": "740f28f1fa5859b41ad5f1c69ed81de68ea0ccd59b1555275163db1e5b82b086",

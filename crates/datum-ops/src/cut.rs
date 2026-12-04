@@ -114,13 +114,6 @@ pub(crate) fn oriented_profiles(found: Vec<Found>) -> Vec<ProfileLoop> {
 }
 
 pub(crate) fn cut_profiles(target: &Body, sketch: &Placed, reach: Reach, profiles: &[ProfileLoop], ends: &[TopoId]) -> Result<Body, BrepError> {
-    let what = match reach {
-        Reach::Through | Reach::Sheet => "cut",
-        Reach::Depth(d) if d < 0.0 => "pocket",
-        Reach::Depth(d) if d > 0.0 => "boss",
-        Reach::Depth(_) => return Err(BrepError::Degenerate("an extrusion from a face of zero depth".into())),
-    };
-    let unsupported = |m: String| BrepError::Unsupported(format!("{what}: {m}"));
     let id = sketch.face.ok_or_else(|| BrepError::Sketch("a cut takes a sketch placed on a face of its body".into()))?;
     let f = target.faces().binary_search_by_key(&id, |f| f.id).map_err(|_| BrepError::LostReference(format!("face {id:?} is not in the body")))?;
     let frame = match (target.faces()[f].surface, sketch.developed.as_deref().copied()) {
@@ -131,9 +124,33 @@ pub(crate) fn cut_profiles(target: &Body, sketch: &Placed, reach: Reach, profile
         (Surface::Cylinder(c), Some(d)) if !matches!(reach, Reach::Depth(_)) => {
             Frame::Rolled { d, radius: c.radius, side: if c.convex { 1.0 } else { -1.0 } }
         }
-        (Surface::Cylinder(_), Some(_)) => return Err(unsupported("a sketch on a rolled sheet cuts through it".into())),
+        (Surface::Cylinder(_), Some(_)) => {
+            return Err(BrepError::Unsupported(format!("{}: a sketch on a rolled sheet cuts through it", cut_description(reach)?)));
+        }
         _ => return Err(BrepError::Invalid("the sketch does not lie on its face".into())),
     };
+    cut_profiles_in_frame(target, f, frame, reach, profiles, ends)
+}
+
+fn cut_description(reach: Reach) -> Result<&'static str, BrepError> {
+    Ok(match reach {
+        Reach::Through | Reach::Sheet => "cut",
+        Reach::Depth(d) if d < 0.0 => "pocket",
+        Reach::Depth(d) if d > 0.0 => "boss",
+        Reach::Depth(_) => return Err(BrepError::Degenerate("an extrusion from a face of zero depth".into())),
+    })
+}
+
+pub(crate) fn cut_profiles_in_frame(
+    target: &Body,
+    f: usize,
+    frame: Frame,
+    reach: Reach,
+    profiles: &[ProfileLoop],
+    ends: &[TopoId],
+) -> Result<Body, BrepError> {
+    let what = cut_description(reach)?;
+    let unsupported = |m: String| BrepError::Unsupported(format!("{what}: {m}"));
     if profiles.is_empty() {
         return Err(BrepError::Sketch("a cut takes at least one profile".into()));
     }

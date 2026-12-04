@@ -75,6 +75,10 @@ pub(crate) fn added_holes(target: &Body, before: &Body, after: &Body, sketch: &P
         .filter(|_| sketch.developed.is_none())
         .ok_or_else(|| BrepError::Unsupported("the source must lie on a planar sheet face".into()))?;
     let [o, x, y, z] = sketch.frame;
+    added_holes_on(target, before, after, face_id, Frame::Plane { o, x, y, z })
+}
+
+pub(crate) fn added_holes_on(target: &Body, before: &Body, after: &Body, face_id: TopoId, frame: Frame) -> Result<Vec<ProfileLoop>, BrepError> {
     let (old_index, _) = planar_face(before, face_id)?;
     let (new_index, source) = planar_face(after, face_id)?;
     let (_, entry) = planar_face(target, face_id)?;
@@ -88,7 +92,6 @@ pub(crate) fn added_holes(target: &Body, before: &Body, after: &Body, sketch: &P
         return Err(BrepError::Unsupported("mirror cuts: the source cut changes a boundary of the sheet face".into()));
     }
 
-    let frame = Frame::Plane { o, x, y, z };
     let mut profiles = Vec::new();
     for (l, mut ring) in after.face_loops(new_index).zip(outline(after, new_index, &frame)?).skip(1) {
         let edges: Vec<_> = ring_edges(after, l).collect();
