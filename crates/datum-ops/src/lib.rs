@@ -117,6 +117,8 @@ pub enum Op {
         step_y: Num,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         circular: Option<CircularPattern>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        instances: Vec<PatternInstance>,
         /// The evaluator reads the live selections from the source cuts.
         #[serde(skip)]
         profiles: Vec<(TopoId, PatternSource)>,
@@ -695,6 +697,35 @@ pub struct CircularPattern {
     pub face: Option<String>,
 }
 
+/// An adjustment to a rectangular sheet pattern cell, indexed from the source.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PatternInstance {
+    pub cell: [u32; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppressed: bool,
+    #[serde(default)]
+    pub offset: [f64; 2],
+}
+
+/// A selectable profile outline on the folded sheet.
+#[derive(Debug)]
+pub struct PatternContour {
+    pub cell: [u32; 2],
+    pub suppressed: bool,
+    pub segments: Vec<[Vec3; 2]>,
+}
+
+pub fn validate_pattern_instances(instances: &[PatternInstance]) -> Result<(), BrepError> {
+    let mut cells = std::collections::BTreeSet::new();
+    for instance in instances {
+        if instance.cell == [0, 0] || !cells.insert(instance.cell) || instance.offset.iter().any(|d| !d.is_finite()) {
+            return Err(BrepError::Invalid("sheet pattern adjustments need unique non-source cells and finite offsets".into()));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorkAxis {
     pub origin: Vec3,
@@ -914,7 +945,7 @@ impl Op {
         let r3 = |v: &[Num; 3], field: &str| -> Result<[Num; 3], String> { Ok([r(&v[0], field)?, r(&v[1], field)?, r(&v[2], field)?]) };
         Ok(Cow::Owned(match self {
             Self::Mirror { .. } | Self::MirrorCuts { .. } | Self::MirrorFlange { .. } => self.clone(),
-            Self::PatternCuts { count_x, count_y, step_x, step_y, circular, profiles } => Self::PatternCuts {
+            Self::PatternCuts { count_x, count_y, step_x, step_y, circular, instances, profiles } => Self::PatternCuts {
                 count_x: r(count_x, "count_x")?,
                 count_y: r(count_y, "count_y")?,
                 step_x: r(step_x, "step_x")?,
@@ -930,6 +961,7 @@ impl Op {
                         })
                     })
                     .transpose()?,
+                instances: instances.clone(),
                 profiles: profiles.clone(),
             },
             Self::Prism { polygon, z0, z1 } => Self::Prism { polygon: polygon.clone(), z0: r(z0, "z0")?, z1: r(z1, "z1")? },
@@ -1183,6 +1215,61 @@ impl Op {
         }
     }
 
+    fn sheet_pattern_sources<'a>(
+        feature: TopoId,
+        values: &[&'a Value],
+        profiles: &[(TopoId, PatternSource)],
+    ) -> Result<(&'a Body, Vec<bent::PatternProfile<'a>>), BrepError> {
+        let target = values.first().and_then(|value| value.body()).ok_or_else(|| BrepError::Sketch("a pattern of cuts takes a sheet".into()))?;
+        let sources = profiles
+            .iter()
+            .enumerate()
+            .map(|(i, (id, source))| {
+                let sketch = values
+                    .get(2 + 2 * i)
+                    .and_then(|v| v.sketch())
+                    .ok_or_else(|| BrepError::Invalid("a sheet pattern needs a sketch for every source".into()))?;
+                let id = TopoId::derive("cut_grid.source").id(feature).id(*id).finish();
+                let (rings, grow) = match source {
+                    PatternSource::Extrude { profiles, grow } => {
+                        if !self::sketch::open_chains(sketch)?.is_empty() {
+                            return Err(BrepError::Unsupported("a sheet pattern source must use closed profiles".into()));
+                        }
+                        let selected = chosen(id, sketch, profiles)?;
+                        let rings = self::sketch::profile_loops(id, &selected)?.into_iter().map(|found| found.ring).collect();
+                        (rings, *grow)
+                    }
+                    PatternSource::Mirror { before } => {
+                        let body_at = |ix| {
+                            values
+                                .get(ix)
+                                .and_then(|v: &&Value| v.body())
+                                .ok_or_else(|| BrepError::Invalid("a mirrored pattern source needs its before and after bodies".into()))
+                        };
+                        let mut rings = mirror_cuts::added_holes(target, body_at(*before)?, body_at(1 + 2 * i)?, sketch)?;
+                        let derive = |tag, topo| TopoId::derive(tag).id(id).id(topo).finish();
+                        for ring in &mut rings {
+                            ring.vertices.iter_mut().for_each(|v| *v = [derive("grid.entry", v[0]), derive("grid.exit", v[0])]);
+                            ring.sides.iter_mut().for_each(|v| *v = derive("grid.wall", *v));
+                        }
+                        (rings, false)
+                    }
+                };
+                Ok(bent::PatternProfile { sketch, rings, grow })
+            })
+            .collect::<Result<Vec<_>, BrepError>>()?;
+        Ok((target, sources))
+    }
+
+    /// Folded display contours for each copy of a resolved rectangular sheet pattern.
+    pub fn sheet_pattern_contours(&self, feature: TopoId, values: &[&Value]) -> Result<Vec<PatternContour>, BrepError> {
+        let Self::PatternCuts { count_x, count_y, step_x, step_y, circular: None, instances, profiles } = self else {
+            return Ok(Vec::new());
+        };
+        let (target, sources) = Self::sheet_pattern_sources(feature, values, profiles)?;
+        bent::pattern_contours(feature, target, &sources, ([count(count_x)?, count(count_y)?], Vec2::new(num(step_x)?, num(step_y)?), instances))
+    }
+
     /// Evaluates the operation for the feature with ID `feature`. In debug builds the result is
     /// validated here, once for every operation.
     pub fn eval(&self, feature: TopoId, values: &[&Value]) -> Result<Value, BrepError> {
@@ -1358,46 +1445,12 @@ impl Op {
                 };
                 mirror_flange::mirror_flange(feature, &values[..end], flange, plane)?
             }
-            Self::PatternCuts { count_x, count_y, step_x, step_y, circular, profiles } => {
-                let target = values[0].body().ok_or_else(|| BrepError::Sketch("a pattern of cuts takes a sheet".into()))?;
-                let sources = profiles
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (id, source))| {
-                        let sketch = values
-                            .get(2 + 2 * i)
-                            .and_then(|v| v.sketch())
-                            .ok_or_else(|| BrepError::Invalid("a sheet pattern needs a sketch for every source".into()))?;
-                        let id = TopoId::derive("cut_grid.source").id(feature).id(*id).finish();
-                        let (rings, grow) = match source {
-                            PatternSource::Extrude { profiles, grow } => {
-                                if !self::sketch::open_chains(sketch)?.is_empty() {
-                                    return Err(BrepError::Unsupported("a sheet pattern source must use closed profiles".into()));
-                                }
-                                let selected = chosen(id, sketch, profiles)?;
-                                let rings = self::sketch::profile_loops(id, &selected)?.into_iter().map(|found| found.ring).collect();
-                                (rings, *grow)
-                            }
-                            PatternSource::Mirror { before } => {
-                                let body_at = |ix| {
-                                    values
-                                        .get(ix)
-                                        .and_then(|v: &&Value| v.body())
-                                        .ok_or_else(|| BrepError::Invalid("a mirrored pattern source needs its before and after bodies".into()))
-                                };
-                                let mut rings = mirror_cuts::added_holes(target, body_at(*before)?, body_at(1 + 2 * i)?, sketch)?;
-                                let derive = |tag, topo| TopoId::derive(tag).id(id).id(topo).finish();
-                                for ring in &mut rings {
-                                    ring.vertices.iter_mut().for_each(|v| *v = [derive("grid.entry", v[0]), derive("grid.exit", v[0])]);
-                                    ring.sides.iter_mut().for_each(|v| *v = derive("grid.wall", *v));
-                                }
-                                (rings, false)
-                            }
-                        };
-                        Ok(bent::PatternProfile { sketch, rings, grow })
-                    })
-                    .collect::<Result<Vec<_>, BrepError>>()?;
+            Self::PatternCuts { count_x, count_y, step_x, step_y, circular, instances, profiles } => {
+                let (target, sources) = Self::sheet_pattern_sources(feature, values, profiles)?;
                 let layout = if let Some(spec) = circular {
+                    if !instances.is_empty() {
+                        return Err(BrepError::Invalid("instance adjustments require a rectangular sheet pattern".into()));
+                    }
                     let support =
                         values.get(1 + 2 * profiles.len()).ok_or_else(|| BrepError::Invalid("a circular pattern needs an axis input".into()))?;
                     let axis = match (&spec.edge, &spec.face, *support) {
@@ -1418,7 +1471,7 @@ impl Op {
                     })?;
                     bent::PatternLayout::Circular { axis, count: count(&spec.count)?, angle: num(&spec.angle)? }
                 } else {
-                    bent::PatternLayout::Grid([count(count_x)?, count(count_y)?], Vec2::new(num(step_x)?, num(step_y)?))
+                    bent::PatternLayout::Grid([count(count_x)?, count(count_y)?], Vec2::new(num(step_x)?, num(step_y)?), instances)
                 };
                 bent::pattern_cuts(feature, target, &sources, layout)?
             }

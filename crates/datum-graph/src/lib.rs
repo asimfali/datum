@@ -278,6 +278,26 @@ pub struct Evaluation {
 }
 
 impl Evaluation {
+    /// Build selectable folded contours on demand for an edited sheet grid.
+    pub fn sheet_pattern_contours(&self, graph: &Graph, name: &str) -> Option<Vec<datum_ops::PatternContour>> {
+        let index = graph.find(name)?;
+        let node = &graph.nodes[index as usize];
+        if !matches!(node.op, Op::PatternCuts { circular: None, .. }) || self.results[index as usize].is_err() {
+            return None;
+        }
+        let values = parameter_values(&graph.parameters);
+        let lookup = |name: &str| values.get(name).cloned().unwrap_or_else(|| Err(ExprError::Unknown(name.into())));
+        if node.enabled.resolve(&lookup).ok()? == 0.0 {
+            return None;
+        }
+        let mut op = node.op.resolve(&lookup).ok()?;
+        let result = |ix: NodeIx| self.results[ix as usize].as_ref().ok().cloned();
+        let mut inputs = node.inputs.iter().map(|&ix| result(ix)).collect::<Option<Vec<_>>>()?;
+        prepare_sheet_pattern(graph, node, &mut op, &mut inputs, &lookup, result).ok()?;
+        let refs: Vec<_> = inputs.iter().map(|value| value.as_ref()).collect();
+        op.sheet_pattern_contours(node.id, &refs).ok()
+    }
+
     /// Values of the features nothing else uses: what the model ends in. Failed ones are left out.
     /// An unfold uses nothing up: its blank is made for export, the sheet stays what the model
     /// ends in. Nor does a sketch or a work plane on a body's face (D150): they only refer to it,
@@ -375,6 +395,52 @@ impl Evaluator {
     }
 }
 
+fn prepare_sheet_pattern(
+    graph: &Graph,
+    node: &Node,
+    op: &mut std::borrow::Cow<'_, Op>,
+    inputs: &mut Vec<ValueRef>,
+    lookup: &impl Fn(&str) -> Result<f64, ExprError>,
+    result: impl Fn(NodeIx) -> Option<ValueRef>,
+) -> Result<(), EvalError> {
+    if matches!(op.as_ref(), Op::PatternCuts { .. })
+        && let Op::PatternCuts { profiles, circular, .. } = op.to_mut()
+    {
+        let end = node.inputs.len() - usize::from(circular.is_some());
+        let (sources, rest) = node.inputs[1..end].as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(EvalError::Op(BrepError::Invalid("a cut grid needs pairs of source cuts and sketches".into())));
+        }
+        profiles.reserve(sources.len());
+        for &[cut, sketch] in sources {
+            let source = &graph.nodes[cut as usize];
+            let enabled = source.enabled.resolve(lookup).map_err(|e| EvalError::Parameter(format!("enabled: {e}")))?;
+            let lost = || EvalError::Op(BrepError::LostReference(format!("`{}` is disabled or has changed its pattern source", source.name)));
+            if enabled == 0.0 {
+                return Err(lost());
+            }
+            let kind = match (&source.op, source.inputs.as_slice()) {
+                (Op::Extrude { mode: mode @ (Mode::Cut | Mode::Join), through: true, wall: true, blank_only: false, profiles, .. }, [_, s])
+                    if *s == sketch =>
+                {
+                    PatternSource::Extrude { profiles: profiles.clone(), grow: *mode == Mode::Join }
+                }
+                (Op::MirrorCuts { external_plane, .. }, [before, rest @ ..])
+                    if rest[..rest.len() - usize::from(*external_plane)].as_chunks::<3>().0.iter().any(|pair| pair[2] == sketch) =>
+                {
+                    let before_body = result(*before).ok_or_else(lost)?;
+                    let index = inputs.len();
+                    inputs.push(before_body);
+                    PatternSource::Mirror { before: index }
+                }
+                _ => return Err(lost()),
+            };
+            profiles.push((source.id, kind));
+        }
+    }
+    Ok(())
+}
+
 struct Run<'a> {
     graph: &'a Graph,
     /// Parameter values, computed once per evaluation.
@@ -425,41 +491,7 @@ impl<'a> Run<'a> {
             return inputs.into_iter().next().ok_or(EvalError::Disabled);
         }
         let mut op = node.op.resolve(&lookup).map_err(EvalError::Parameter)?;
-        if matches!(op.as_ref(), Op::PatternCuts { .. })
-            && let Op::PatternCuts { profiles, circular, .. } = op.to_mut()
-        {
-            let end = node.inputs.len() - usize::from(circular.is_some());
-            let (sources, rest) = node.inputs[1..end].as_chunks::<2>();
-            if !rest.is_empty() {
-                return Err(EvalError::Op(BrepError::Invalid("a cut grid needs pairs of source cuts and sketches".into())));
-            }
-            profiles.reserve(sources.len());
-            for &[cut, sketch] in sources {
-                let source = &self.graph.nodes[cut as usize];
-                let enabled = source.enabled.resolve(&lookup).map_err(|e| EvalError::Parameter(format!("enabled: {e}")))?;
-                let lost = || EvalError::Op(BrepError::LostReference(format!("`{}` is disabled or has changed its pattern source", source.name)));
-                if enabled == 0.0 {
-                    return Err(lost());
-                }
-                let kind = match (&source.op, source.inputs.as_slice()) {
-                    (Op::Extrude { mode: mode @ (Mode::Cut | Mode::Join), through: true, wall: true, blank_only: false, profiles, .. }, [_, s])
-                        if *s == sketch =>
-                    {
-                        PatternSource::Extrude { profiles: profiles.clone(), grow: *mode == Mode::Join }
-                    }
-                    (Op::MirrorCuts { external_plane, .. }, [before, rest @ ..])
-                        if rest[..rest.len() - usize::from(*external_plane)].as_chunks::<3>().0.iter().any(|pair| pair[2] == sketch) =>
-                    {
-                        let before_body = self.results[*before as usize].get().and_then(|v| v.as_ref().ok()).ok_or_else(lost)?;
-                        let index = inputs.len();
-                        inputs.push(before_body.clone());
-                        PatternSource::Mirror { before: index }
-                    }
-                    _ => return Err(lost()),
-                };
-                profiles.push((source.id, kind));
-            }
-        }
+        prepare_sheet_pattern(self.graph, node, &mut op, &mut inputs, &lookup, |ix| self.results[ix as usize].get()?.as_ref().ok().cloned())?;
         if matches!(op.as_ref(), Op::MirrorFlange { .. })
             && let Op::MirrorFlange { flange, external_plane, .. } = op.to_mut()
         {

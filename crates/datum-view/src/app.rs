@@ -162,6 +162,8 @@ pub(crate) enum Request {
     Using(Option<String>),
     /// Show the body that a feature takes in while its inputs are being picked.
     ShowInput(Option<String>),
+    /// Return folded copy outlines while selecting grid instances.
+    PatternInstances(Option<String>),
     /// A command shown as if made, not made (D185 item 4: the body is seen at once), with every
     /// model until `None`.
     Preview(Option<(&'static str, Json)>),
@@ -429,6 +431,7 @@ struct Model {
     /// What the feature whose form is open stands on.
     uses: Option<crate::uses::Uses>,
     /// The contours of the bodies shown a click on a face takes for a flange, by the body's place.
+    pattern_contours: Vec<datum_ops::PatternContour>,
     contours: Vec<(usize, datum_ops::FlangeLoop)>,
 }
 
@@ -720,6 +723,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
     let mut forming_edit: Option<(String, String)> = None;
     let mut using: Option<String> = None;
     let mut show_input: Option<String> = None;
+    let mut picking_instances: Option<String> = None;
     let mut previewing: Option<(&'static str, Json)> = None;
     let mut edge_base = None;
     let mut mark = None;
@@ -825,6 +829,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 }
                 Request::Using(name) => using = name,
                 Request::ShowInput(name) => show_input = name,
+                Request::PatternInstances(name) => picking_instances = name,
                 Request::Preview(p) => previewing = p,
                 Request::ApplyStamp(params) => {
                     previewing = None;
@@ -891,17 +896,23 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                         .flatten()
                         .any(|feature| feature["name"] == params["name"] && feature["op"] == "pattern_cuts"))
         });
-        let (mut picture, preview) = match &previewing {
-            None => (committed(&session, &mut meshes), None),
-            Some((command, params)) => match session.trial(command, params, |s, reply| (picture(s, &mut meshes), reply.clone())) {
-                Ok((p, reply)) => {
-                    let reply = previewed(reply, &params["name"]);
-                    let keep_body = edge_preview || stamp_preview || cut_pattern_preview || *command == "mirror_cuts";
-                    let p = if keep_body && reply.is_err() { committed(&session, &mut meshes) } else { p };
-                    (p, Some((params.clone(), reply)))
+        let instance_contours = |session: &Session| {
+            picking_instances.as_deref().and_then(|name| session.evaluation().sheet_pattern_contours(session.graph(), name)).unwrap_or_default()
+        };
+        let (mut picture, preview, pattern_contours) = match &previewing {
+            None => (committed(&session, &mut meshes), None, instance_contours(&session)),
+            Some((command, params)) => {
+                match session.trial(command, params, |s, reply| (picture(s, &mut meshes), reply.clone(), instance_contours(s))) {
+                    Ok((p, reply, contours)) => {
+                        let reply = previewed(reply, &params["name"]);
+                        let keep_body = edge_preview || stamp_preview || cut_pattern_preview || *command == "mirror_cuts";
+                        let (p, contours) =
+                            if keep_body && reply.is_err() { (committed(&session, &mut meshes), instance_contours(&session)) } else { (p, contours) };
+                        (p, Some((params.clone(), reply)), contours)
+                    }
+                    Err(e) => (committed(&session, &mut meshes), Some((params.clone(), Err(e))), instance_contours(&session)),
                 }
-                Err(e) => (committed(&session, &mut meshes), Some((params.clone(), Err(e)))),
-            },
+            }
         };
         // What a preview takes in is shown as its result, not itself: a flange form looks a face
         // of one of them up by its body (D305), so they come too.
@@ -962,6 +973,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 ends,
                 uses,
                 contours,
+                pattern_contours,
             })
             .is_err()
         {
@@ -2035,12 +2047,65 @@ struct CutPatternForm {
     angle: String,
     axis: Option<PatternAxis>,
     picking_axis: bool,
+    instances: PatternInstances,
     target: Option<PartTarget>,
     picking: bool,
     prior_selection: Option<Vec<ModelSelection>>,
     editing: bool,
     input_body: Option<String>,
     sent: Option<Json>,
+}
+
+#[derive(Default)]
+struct PatternInstances {
+    picking: bool,
+    had_overrides: bool,
+    overrides: Option<BTreeMap<[u32; 2], datum_ops::PatternInstance>>,
+    selected: std::collections::BTreeSet<[u32; 2]>,
+    offset: [String; 2],
+}
+
+impl PatternInstances {
+    fn from_feature(feature: &Json) -> Self {
+        let overrides = serde_json::from_value::<Vec<datum_ops::PatternInstance>>(feature["instances"].clone())
+            .ok()
+            .map(|instances| instances.into_iter().map(|instance| (instance.cell, instance)).collect::<BTreeMap<_, _>>());
+        let had_overrides = overrides.as_ref().is_some_and(|instances| !instances.is_empty());
+        Self { had_overrides, overrides, ..Self::default() }
+    }
+
+    fn select(&mut self, cell: [u32; 2], adding: bool) {
+        if !adding {
+            self.selected.clear();
+        }
+        if !self.selected.insert(cell) {
+            self.selected.remove(&cell);
+        }
+        let mut offsets = self
+            .selected
+            .iter()
+            .map(|cell| self.overrides.as_ref().and_then(|instances| instances.get(cell)).map_or([0.0; 2], |instance| instance.offset));
+        self.offset = offsets
+            .next()
+            .filter(|first| offsets.all(|offset| offset == *first))
+            .map_or_else(Default::default, |offset| offset.map(|d| d.to_string()));
+    }
+
+    fn change(&mut self, change: impl Fn(&mut datum_ops::PatternInstance)) {
+        let overrides = self.overrides.get_or_insert_with(BTreeMap::new);
+        for &cell in &self.selected {
+            let instance = overrides.entry(cell).or_insert(datum_ops::PatternInstance { cell, suppressed: false, offset: [0.0; 2] });
+            change(instance);
+            if !instance.suppressed && instance.offset == [0.0; 2] {
+                overrides.remove(&cell);
+            }
+        }
+    }
+
+    fn parsed_offset(&self) -> Option<[f64; 2]> {
+        let [x, y] = self.offset.each_ref().map(|s| s.trim().parse::<f64>().ok().filter(|d| d.is_finite()));
+        Some([x?, y?])
+    }
 }
 
 impl CutPatternForm {
@@ -2072,6 +2137,11 @@ impl CutPatternForm {
         let target = self.target.as_ref()?;
         if self.editing {
             p["editing"] = json!(true);
+        }
+        if !self.circular
+            && let Some(instances) = &self.instances.overrides
+        {
+            p["instances"] = json!(instances.values().collect::<Vec<_>>());
         }
         p["body"] = json!(target.body);
         p["sources"] = json!(target.sources);
@@ -6190,6 +6260,7 @@ impl Viewer {
             && self.docs[self.active].cut_pattern.as_ref().is_none_or(|f| f.picking)
             && self.docs[self.active].mirror.as_ref().is_none_or(|f| !f.editing || f.picking_sources)
             && !ui.input(|i| i.modifiers.alt || i.modifiers.shift || i.key_down(egui::Key::Space));
+        let mut instance_hover = None;
         let (loft_hover, edge_hover) = if placing_stamp {
             (None, None)
         } else if self.loft_is_picking() {
@@ -6200,6 +6271,9 @@ impl Viewer {
                 self.pick_loft_profile(&name);
             }
             (hover, None)
+        } else if self.docs[self.active].cut_pattern.as_ref().is_some_and(|f| f.instances.picking) {
+            instance_hover = self.pattern_instance_picker(ui, rect, &r);
+            (None, None)
         } else if self.docs[self.active].cut_pattern.as_ref().is_some_and(|f| f.picking_axis) {
             (None, self.pattern_axis_picker(rect, &r))
         } else if self.edge_finish_is_picking() {
@@ -6356,6 +6430,24 @@ impl Viewer {
             }
             for at in outline.points.iter().filter_map(|&p| project(p)) {
                 painter.circle_filled(at, 4.0, colour);
+            }
+        }
+        if let Some(f) = self.docs[self.active].cut_pattern.as_ref().filter(|f| f.instances.picking) {
+            for contour in &m.pattern_contours {
+                let colour = if f.instances.selected.contains(&contour.cell) {
+                    egui::Color32::from_rgb(235, 110, 20)
+                } else if instance_hover == Some(contour.cell) {
+                    crate::draw::DRAFT
+                } else if contour.suppressed {
+                    ui.visuals().weak_text_color().gamma_multiply(0.55)
+                } else {
+                    continue;
+                };
+                for segment in &contour.segments {
+                    if let [Some(a), Some(b)] = segment.map(|point| on_screen(&view_projection, point - anchor, rect)) {
+                        painter.line_segment([a, b], egui::Stroke::new(1.5, colour));
+                    }
+                }
             }
         }
         let selected = &self.docs[self.active].model_selection;
@@ -7476,6 +7568,7 @@ impl Viewer {
                         face: f["circular"]["face"].as_str().map(String::from),
                     }),
                     picking_axis: false,
+                    instances: PatternInstances::from_feature(&f),
                     steps: ["step_x", "step_y"].map(|key| definition(&f[key])),
                     input_body: Some(target.body.clone()),
                     target: Some(target),
@@ -8049,6 +8142,7 @@ impl Viewer {
             angle: "360".into(),
             axis,
             picking_axis: false,
+            instances: PatternInstances::default(),
             steps: ["10".into(), "10".into()],
             target,
             picking: false,
@@ -8064,6 +8158,9 @@ impl Viewer {
         let Some(f) = d.cut_pattern.take() else { return };
         if let Some(selection) = f.prior_selection {
             d.model_selection = selection;
+        }
+        if f.instances.picking {
+            self.send(Request::PatternInstances(None));
         }
         if f.sent.is_some() {
             self.send(Request::Preview(None));
@@ -8143,6 +8240,39 @@ impl Viewer {
         Some((PatternAxis { feature: m.bodies.get(body)?.clone(), edge: Some(format!("{id:?}")), face: None }, ends))
     }
 
+    fn pattern_instance_picker(&mut self, ui: &egui::Ui, rect: egui::Rect, response: &egui::Response) -> Option<[u32; 2]> {
+        let cursor = response.hover_pos().or(response.interact_pointer_pos())?;
+        let d = &mut self.docs[self.active];
+        let model = d.model.as_ref()?;
+        let form = d.cut_pattern.as_mut()?;
+        let counts = form.parsed_counts()?;
+        let (anchor, radius) = sphere(&model.scene);
+        let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height().max(1.0)), radius);
+        let cell = model
+            .pattern_contours
+            .iter()
+            .filter(|c| c.cell[0] < counts[0] && c.cell[1] < counts[1])
+            .filter_map(|c| {
+                let distance = c
+                    .segments
+                    .iter()
+                    .filter_map(|segment| {
+                        let [Some(a), Some(b)] = segment.map(|p| on_screen(&vp, p - anchor, rect)) else { return None };
+                        let dir = b - a;
+                        let t = ((cursor - a).dot(dir) / dir.length_sq().max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
+                        Some((a + dir * t).distance(cursor))
+                    })
+                    .min_by(f32::total_cmp)?;
+                (distance <= 7.0).then_some((c.cell, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(cell, _)| cell)?;
+        if response.clicked() {
+            form.instances.select(cell, crate::select::adding(&ui.input(|i| i.modifiers)));
+        }
+        Some(cell)
+    }
+
     fn cut_pattern_window(&mut self, ctx: &egui::Context) {
         let Some(form) = self.docs[self.active].cut_pattern.as_ref() else { return };
         let picked = form.picking.then(|| self.target_on(is_pattern_source, form.input_body.as_deref()));
@@ -8153,13 +8283,20 @@ impl Viewer {
         }
         let (enter, esc) = ctx.input_mut(|i| (i.key_pressed(egui::Key::Enter), i.consume_key(i.modifiers, egui::Key::Escape)));
         let (mut add, mut cancel) = (false, esc);
+        let was_picking_instances = f.instances.picking;
         let at = if f.at.is_finite() { f.at } else { ctx.content_rect().center() };
         egui::Area::new(egui::Id::new("datum_cut_pattern")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut f.circular, false, self.i18n.t("pattern-grid", "Pattern on a grid"));
-                    if ui.selectable_value(&mut f.circular, true, self.i18n.t("pattern-circular", "Circular pattern")).clicked() {
+                    let allow_circular = !f.instances.had_overrides && f.instances.overrides.as_ref().is_none_or(BTreeMap::is_empty);
+                    if ui
+                        .add_enabled(allow_circular, egui::Button::selectable(f.circular, self.i18n.t("pattern-circular", "Circular pattern")))
+                        .clicked()
+                    {
+                        f.circular = true;
                         f.picking = false;
+                        f.instances.picking = false;
                     }
                 });
                 if f.circular {
@@ -8206,6 +8343,7 @@ impl Viewer {
                     ui.horizontal(|ui| {
                         if ui.selectable_label(f.picking, self.i18n.t("pattern-select", "Select elements")).clicked() {
                             f.picking_axis = false;
+                            f.instances.picking = false;
                             if !f.picking && f.prior_selection.is_none() {
                                 f.prior_selection = Some(d.model_selection.clone());
                                 if f.target.is_none() {
@@ -8228,6 +8366,44 @@ impl Viewer {
                         if !why.is_empty() {
                             ui.colored_label(ui.visuals().error_fg_color, why);
                         }
+                    }
+                }
+                if f.editing && !f.circular {
+                    ui.separator();
+                    if ui.selectable_label(f.instances.picking, self.i18n.t("pattern-select-instances", "Select instances")).clicked() {
+                        f.instances.picking = !f.instances.picking;
+                        f.picking = false;
+                        f.picking_axis = false;
+                    }
+                    if f.instances.picking {
+                        ui.weak(self.i18n.t("pattern-instance-hint", "Click a copy. Ctrl-click to change the selection."));
+                        if let Some([nx, ny]) = f.parsed_counts() {
+                            f.instances.selected.retain(|&[x, y]| x < nx && y < ny);
+                        }
+                        ui.label(self.i18n.f("pattern-instance-count", "{ $n } selected", &[("n", &f.instances.selected.len().to_string())]));
+                        ui.add_enabled_ui(!f.instances.selected.is_empty(), |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button(self.i18n.t("pattern-instance-suppress", "Suppress")).clicked() {
+                                    f.instances.change(|instance| instance.suppressed = true);
+                                }
+                                if ui.button(self.i18n.t("pattern-instance-restore", "Restore")).clicked() {
+                                    f.instances.change(|instance| instance.suppressed = false);
+                                }
+                            });
+                            ui.label(self.i18n.t("pattern-instance-offset", "Offset on flat pattern"));
+                            ui.horizontal(|ui| {
+                                for (axis, offset) in ["X", "Y"].into_iter().zip(&mut f.instances.offset) {
+                                    ui.label(axis);
+                                    ui.add_sized([65.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(offset));
+                                }
+                                let offset = f.instances.parsed_offset();
+                                if ui.add_enabled(offset.is_some(), egui::Button::new(self.i18n.t("pattern-instance-move", "Apply offset"))).clicked()
+                                    && let Some(offset) = offset
+                                {
+                                    f.instances.change(|instance| instance.offset = offset);
+                                }
+                            });
+                        });
                     }
                 }
                 let params = f.params();
@@ -8268,13 +8444,20 @@ impl Viewer {
         } else if add && let Some((command, p)) = params {
             self.close_cut_pattern();
             self.send(Request::Command(command, p));
-        } else if let Some((command, p)) = params {
-            if f.sent.as_ref() != Some(&p) {
-                f.sent = Some(p.clone());
-                self.send(Request::Preview(Some((command, p))));
+        } else {
+            let toggle =
+                (was_picking_instances != f.instances.picking).then(|| Request::PatternInstances(f.instances.picking.then(|| f.name.clone())));
+            let preview = if let Some((command, p)) = params {
+                (f.sent.as_ref() != Some(&p)).then(|| {
+                    f.sent = Some(p.clone());
+                    Request::Preview(Some((command, p)))
+                })
+            } else {
+                f.sent.take().map(|_| Request::Preview(None))
+            };
+            for request in toggle.into_iter().chain(preview) {
+                self.send(request);
             }
-        } else if f.sent.take().is_some() {
-            self.send(Request::Preview(None));
         }
     }
 
@@ -11263,6 +11446,7 @@ mod tests {
                 ends: Vec::new(),
                 uses: None,
                 contours: Vec::new(),
+                pattern_contours: Vec::new(),
             }),
             busy: false,
             camera: Camera::default(),
@@ -15520,6 +15704,35 @@ mod tests {
         let mut expected = expected;
         expected["sources"] = json!(["mirror1", "extrude1"]);
         assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("pattern_cuts", p))) if p == expected)));
+    }
+
+    #[test]
+    fn a_sheet_pattern_editor_applies_changes_to_multiple_instances() {
+        let (mut v, inbox) = viewer("sheet_pattern_cuts.json");
+        v.reedit("grid");
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 650.0]).build_ui_state(|ui, v: &mut Viewer| v.cut_pattern_window(ui.ctx()), v);
+        h.get_by_label("Select instances").click();
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::PatternInstances(Some(name)) if name == "grid")));
+
+        let instances = &mut h.state_mut().docs[0].cut_pattern.as_mut().unwrap().instances;
+        instances.select([1, 0], false);
+        instances.select([2, 0], true);
+        instances.offset = ["5".into(), "-2".into()];
+        h.run();
+        h.get_by_label("Apply offset").click();
+        h.run();
+        let moved = json!([{"cell": [1, 0], "offset": [5.0, -2.0]}, {"cell": [2, 0], "offset": [5.0, -2.0]}]);
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("pattern_cuts", p))) if p["instances"] == moved)));
+
+        h.get_by_label("Suppress").click();
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("pattern_cuts", p)))
+            if p["instances"][0]["suppressed"] == true && p["instances"][1]["suppressed"] == true)));
+
+        h.get_by_label("Restore").click();
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("pattern_cuts", p))) if p["instances"] == moved)));
     }
 
     #[test]

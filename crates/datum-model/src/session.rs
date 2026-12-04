@@ -9,7 +9,7 @@ use datum_brep::{Body, Curve, Ix, Surface, TopoId};
 use datum_graph::{Evaluation, Evaluator, Graph, NodeIx, Op, Value as Feature, ValueRef};
 use datum_math::Vec3;
 use datum_math::expr::{ExprError, Num, parameter_values};
-use datum_ops::{Flat, PartDef, Placed, Placement};
+use datum_ops::{Flat, PartDef, PatternInstance, Placed, Placement};
 use serde_json::{Map, Value, json};
 
 use crate::levels::Doc;
@@ -228,7 +228,9 @@ const COMMANDS: &[Command] = &[
         name: "pattern_cuts",
         description: "Repeat through cuts, cut mirrors and additions on a sheet along its blank axes or around an axis normal to a flat sheet. Give the selected features as sources. \
                       The counts include the original cell. The body defaults to the current body containing the sources. \
-                      With editing: true, update the named pattern in place using its original body.",
+                      Grid cells other than the original [0,0] can be suppressed or moved along the blank axes. \
+                      With editing: true, update the named pattern in place using its original body. \
+                      Omit instances to keep existing grid overrides, or give an empty array to clear them.",
         params: || {
             json!({
                 "type": "object",
@@ -240,6 +242,21 @@ const COMMANDS: &[Command] = &[
                     "count_y": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
                     "step_x": {"type": ["number", "string"]},
                     "step_y": {"type": ["number", "string"]},
+                    "instances": {
+                        "type": "array",
+                        "description": "At most one override per zero-based [x,y] grid cell. Out-of-range cells are kept for future edits.",
+                        "items": {
+                            "type": "object", "required": ["cell"], "additionalProperties": false,
+                            "properties": {
+                                "cell": {"type": "array", "minItems": 2, "maxItems": 2,
+                                         "items": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                                         "not": {"const": [0, 0]}},
+                                "suppressed": {"type": "boolean", "default": false},
+                                "offset": {"type": "array", "minItems": 2, "maxItems": 2,
+                                           "items": {"type": "number"}, "default": [0, 0]}
+                            }
+                        }
+                    },
                     "axis": {"type": "string", "description": "Work axis, or the body containing the selected straight edge or cylindrical face"},
                     "edge": {"type": "string", "description": "Stable ID of a straight edge on the axis input body"},
                     "face": {"type": "string", "description": "Stable ID of a cylindrical face on the axis input body"},
@@ -249,7 +266,7 @@ const COMMANDS: &[Command] = &[
                 },
                 "required": ["name", "sources"], "additionalProperties": false,
                 "if": {"required": ["axis"]},
-                "then": {"required": ["count", "angle"]},
+                "then": {"required": ["count", "angle"], "not": {"required": ["instances"]}},
                 "else": {"required": ["count_x", "count_y", "step_x", "step_y"]},
                 "dependentRequired": {"edge": ["axis"], "face": ["axis"], "count": ["axis"], "angle": ["axis"]},
                 "not": {"required": ["edge", "face"]}
@@ -2334,6 +2351,18 @@ impl Session {
     fn pattern_cuts(&mut self, p: &Map<String, Value>) -> Result<Value, String> {
         let name = text(p, "name")?;
         let editing = self.sheet_transform_edit(p, name, &["pattern_cuts"])?;
+        let supplied = p
+            .get("instances")
+            .map(|value| serde_json::from_value::<Vec<PatternInstance>>(value.clone()).map_err(|e| format!("`instances`: {e}")))
+            .transpose()?;
+        let instances = supplied.as_deref().unwrap_or_else(|| match editing.map(|(ix, _)| &self.graph.nodes()[ix as usize].op) {
+            Some(Op::PatternCuts { instances, .. }) => instances,
+            _ => &[],
+        });
+        if p.contains_key("axis") && (supplied.is_some() || !instances.is_empty()) {
+            return Err("instance overrides require a grid pattern".into());
+        }
+        datum_ops::validate_pattern_instances(instances).map_err(|e| format!("`instances`: {e}"))?;
         let sources = p.get("sources").and_then(Value::as_array).filter(|sources| !sources.is_empty()).ok_or("choose at least one sheet feature")?;
         let chosen = sources
             .iter()
@@ -2438,6 +2467,9 @@ impl Session {
             }
             for key in ["step_x", "step_y"] {
                 fields.insert(key.into(), number(key)?.clone());
+            }
+            if !instances.is_empty() {
+                fields.insert("instances".into(), json!(instances));
             }
         }
         self.store_sheet_transform(name, editing, &inputs, fields)
