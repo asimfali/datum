@@ -30,6 +30,11 @@
     "main_profile": "afabaa8cb316e5ab20e5280080dbd1b1ce2254c328cae4b58e4f23f367d6131f",
     "main_with_hole": "d99a9f90ffb2d54370d8657b1245b0c8f58feef3c2e2e269f1ece50720b9054e"
   },
+  "circle_through_projection.json": {
+    "boss": "aa3f62b669d068e137e7d9e94dfde76cdbf3b3c6bb67175d2dc2b80fe049aa39",
+    "profile": "c6185fabf9ede070916e2675b504dbd49fbb1c611c9e20d32d6089167b02ec9a",
+    "source": "7a5d09cfc1465c5d85f26bc714db548c8a328088c97c3dff3c48f93ff197f297"
+  },
   "cluster_panel.json": {
     "panel": "fca3648444f0be3a9f9fc77134e177ebb0ce401e22128104ad2084462215f36e",
     "sheet": "a45b8d92d01107e25e4cc8a0f79791906e7814b31d5b259f61ecd77492e761c7"

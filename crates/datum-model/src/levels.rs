@@ -807,6 +807,7 @@ fn owns_metadata_element(sketch: &Map<String, Value>, name: &str) -> bool {
     entry("points").is_some_and(Value::is_array)
         || full("lines", &["from", "to"])
         || full("arcs", &["from", "to", "center"])
+        || full("circles", &["center", "through"])
         || (full("circles", &["center"]) && entry("circles").and_then(|v| v.get("diameter")).is_some_and(|v| !v.is_null()))
 }
 

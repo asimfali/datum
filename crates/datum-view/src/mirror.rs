@@ -46,7 +46,7 @@ pub fn plan(edit: &SketchEdit, picks: &[Pick], axis: &str, keep: bool) -> Option
     let mut points: BTreeSet<String> =
         picks.iter().filter_map(|k| if let Pick::Point(n) = k { Some(n.clone()) } else { None }).filter(|n| own("points", n)).collect();
     for (key, n) in &curves {
-        for f in ["from", "to", "center"] {
+        for f in ["from", "to", "center", "through"] {
             if let Some(e) = json[*key][n][f].as_str() {
                 points.insert(e.to_string());
             }
@@ -88,7 +88,7 @@ pub fn plan(edit: &SketchEdit, picks: &[Pick], axis: &str, keep: bool) -> Option
     }
     // The ends of what the patterns brought in are mirrored points like the rest.
     for (key, n) in &curves {
-        for f in ["from", "to", "center"] {
+        for f in ["from", "to", "center", "through"] {
             if let Some(e) = json[*key][n][f].as_str() {
                 points.insert(e.to_string());
             }
@@ -180,6 +180,9 @@ pub fn plan(edit: &SketchEdit, picks: &[Pick], axis: &str, keep: bool) -> Option
             _ => {
                 let c = name(&v["center"])?;
                 copy["center"] = json!(c);
+                if v["through"].is_string() {
+                    copy["through"] = json!(name(&v["through"])?);
+                }
                 let r = 0.5 * p.circles.get(n.as_str())?.diameter.value()?;
                 Shape::Round { c: at[&c], r, start: 0.0, sweep: std::f64::consts::TAU, closed: true }
             }

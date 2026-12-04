@@ -213,13 +213,24 @@ impl Equations {
         let followed = sketch.followed_circles().map_err(SketchError::Invalid)?;
         let mut circles = Vec::with_capacity(sketch.circles.len());
         for (n, c) in &sketch.circles {
+            let center = point(&c.center)?;
+            if let Some(through) = &c.through {
+                let rim = point(through)?;
+                if center == rim {
+                    return invalid(format!("circle `{n}` needs different center and rim points"));
+                }
+                circles.push((center, Rad::Point(rim)));
+                continue;
+            }
             let diameter = followed.get(n).map_or(&c.diameter, |l| &sketch.circles[l].diameter);
             circles.push((
-                point(&c.center)?,
-                diameter
-                    .value()
-                    .filter(|d| d.is_finite() && *d > 0.0)
-                    .ok_or_else(|| SketchError::Invalid(format!("circle `{n}` needs a positive diameter")))?,
+                center,
+                Rad::Value(
+                    0.5 * diameter
+                        .value()
+                        .filter(|d| d.is_finite() && *d > 0.0)
+                        .ok_or_else(|| SketchError::Invalid(format!("circle `{n}` needs a positive diameter")))?,
+                ),
             ));
         }
         let arc_names: Vec<&String> = sketch.arcs.keys().collect();
@@ -241,7 +252,10 @@ impl Equations {
             | Constraint::ArcLength { value, .. } => m.max(value.value().unwrap_or(0.0).abs()),
             _ => m,
         });
-        let largest = circles.iter().fold(largest, |m, c| m.max(c.1));
+        let largest = circles.iter().fold(largest, |m, (_, r)| match r {
+            Rad::Value(r) => m.max(2.0 * r),
+            Rad::Point(_) => m,
+        });
         let size = if diagonal > 0.0 {
             diagonal
         } else if largest > 0.0 {
@@ -263,7 +277,13 @@ impl Equations {
             let found = [
                 line_names.binary_search_by(|x| x.as_str().cmp(n)).ok().map(Curve::Line),
                 find(&arc_names, n).map(|a| Curve::Circle(arcs[a].0, Rad::Point(arcs[a].1), vec![arcs[a].1, arcs[a].2])),
-                find(&circle_names, n).map(|c| Curve::Circle(circles[c].0, Rad::Value(0.5 * circles[c].1 / size), Vec::new())),
+                find(&circle_names, n).map(|c| {
+                    let (center, radius) = circles[c];
+                    match radius {
+                        Rad::Point(rim) => Curve::Circle(center, radius, vec![rim]),
+                        Rad::Value(r) => Curve::Circle(center, Rad::Value(r / size), Vec::new()),
+                    }
+                }),
             ];
             let mut found = found.into_iter().flatten();
             match (found.next(), found.next()) {

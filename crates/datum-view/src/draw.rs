@@ -968,11 +968,21 @@ impl Draft {
                 let c = patch.point(&centre);
                 let name = patch.fresh("c");
                 let typed = self.typed.take();
-                let diameter = typed.clone().map_or(json!(short(2.0 * r)), |t| t.0);
-                patch.add("circles", &name, json!({"center": c, "diameter": diameter}), self.construction);
+                let through = if typed.is_none()
+                    && let Snap::Point(point) = &spot.snap
+                {
+                    Some(point)
+                } else {
+                    None
+                };
+                let circle = match through {
+                    Some(point) => json!({"center": c, "through": point}),
+                    None => json!({"center": c, "diameter": typed.clone().map_or(json!(short(2.0 * r)), |t| t.0)}),
+                };
+                patch.add("circles", &name, circle, self.construction);
                 self.clicks.clear();
                 // No size typed: the click's value waits to be retyped in its field (D286).
-                if typed.is_none() {
+                if typed.is_none() && through.is_none() {
                     self.sized = Some((name, spot.at));
                 }
             }
@@ -2021,6 +2031,16 @@ pub(crate) mod tests {
         assert!(click_at(&mut e, [2.0, 2.0], true).is_none());
         let p = click_at(&mut e, [5.0, 6.0], true).unwrap();
         assert_eq!(p["circles"]["c1"], json!({"center": "p1", "diameter": 10.0, "construction": true}));
+    }
+
+    #[test]
+    fn circle_snapped_to_a_point_has_a_reference_diameter() {
+        let mut e = editor(json!({"points": {"rim": [5.0, 6.0]}}), false);
+        e.draft.tool = Tool::Circle;
+        assert!(click_at(&mut e, [2.0, 2.0], true).is_none());
+        let patch = click_at(&mut e, [5.0, 6.0], false).unwrap();
+        assert_eq!(patch["circles"]["c1"], json!({"center": "p1", "through": "rim"}));
+        assert!(e.draft.sized.is_none());
     }
 
     /// A circle placed untyped opens its diameter's field, the drawn value in it to retype

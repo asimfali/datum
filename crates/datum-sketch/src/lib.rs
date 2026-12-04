@@ -249,14 +249,25 @@ pub struct Arc {
     pub construction: bool,
 }
 
-/// A circle around the point `center`.
+/// A circle around the point `center`, with a diameter given explicitly or derived from `through`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Circle {
     pub center: String,
+    #[serde(default = "zero_diameter", skip_serializing_if = "is_zero_diameter")]
     pub diameter: Num,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub construction: bool,
+}
+
+fn zero_diameter() -> Num {
+    Num::Value(0.0)
+}
+
+fn is_zero_diameter(diameter: &Num) -> bool {
+    diameter.value() == Some(0.0)
 }
 
 /// A constraint, by the names of the points and lines it ties. Lines are directed `from → to`;
@@ -426,7 +437,9 @@ impl Sketch {
     pub fn resolve(&self, lookup: &impl Fn(&str) -> Result<f64, ExprError>) -> Result<Sketch, String> {
         let mut s = self.clone();
         for (name, c) in &mut s.circles {
-            c.diameter = Num::Value(c.diameter.resolve(lookup).map_err(|e| format!("circle `{name}`: {e}"))?);
+            if c.through.is_none() {
+                c.diameter = Num::Value(c.diameter.resolve(lookup).map_err(|e| format!("circle `{name}`: {e}"))?);
+            }
         }
         for (name, p) in &mut s.patterns {
             let num = |n: &mut Num, what: &str| -> Result<(), String> {
@@ -499,8 +512,8 @@ impl Sketch {
         let mut followed = BTreeMap::new();
         for (k, c) in self.constraints.iter().enumerate() {
             if let Constraint::EqualRadius { curves: [a, b] } = c
-                && self.circles.contains_key(a)
-                && self.circles.contains_key(b)
+                && self.circles.get(a).is_some_and(|c| c.through.is_none())
+                && self.circles.get(b).is_some_and(|c| c.through.is_none())
             {
                 let (a, b) = (first(&followed, a), first(&followed, b));
                 if a == b {

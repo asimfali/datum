@@ -387,7 +387,7 @@ impl<'a> Sketch<'a> {
         let mut patch = Patch::new(self.edit);
         patch.set(key, t, Json::Null);
         let v = &self.json()[key][t];
-        for f in ["from", "to", "center"] {
+        for f in ["from", "to", "center", "through"] {
             if let Some(e) = v[f].as_str() {
                 self.leave(&mut patch, e, t);
             }
@@ -479,7 +479,11 @@ impl<'a> Sketch<'a> {
             patch.constrain(r);
         }
         // A circle another's diameter sizes stays that size by `equal_radius`.
-        if !self.edit.followed_circles().contains_key(t) {
+        if let Some(through) = circle["through"].as_str() {
+            if ![from.as_str(), to.as_str()].contains(&through) {
+                patch.constrain(json!({"type": "on", "curve": arc, "point": through}));
+            }
+        } else if !self.edit.followed_circles().contains_key(t) {
             let half = match &circle["diameter"] {
                 Json::String(e) => json!(format!("({e}) / 2")),
                 d => json!(d.as_f64()? / 2.0),
