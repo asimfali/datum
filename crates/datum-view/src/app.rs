@@ -4708,6 +4708,7 @@ impl Viewer {
                 (Act::Loft, Icon::Loft),
                 (Act::EdgeFinish, Icon::Fillet),
                 (Act::MirrorPart, Icon::Mirror),
+                (Act::Pattern, Icon::Pattern),
                 (Act::FlatPane, Icon::Flat),
                 (Act::WorkPlane, Icon::WorkPlane),
                 (Act::LookAt, Icon::LookAt),
@@ -5395,7 +5396,7 @@ impl Viewer {
                 let hint = self.keys.hint(ui.ctx(), &self.i18n, Act::Pattern);
                 let open = d.menu.is_some();
                 if crate::icons::tile(ui, self.i18n.label(Act::Pattern), &hint, open, true, |p, c, colour| {
-                    crate::sketch::paint_glyph(p, c, crate::sketch::Glyph::Pattern, colour)
+                    crate::icons::paint(p, c, crate::icons::Icon::Pattern, colour)
                 })
                 .clicked()
                 {

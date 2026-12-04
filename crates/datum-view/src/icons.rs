@@ -31,6 +31,7 @@ pub enum Icon {
     Fillet,
     /// A shape and its mirror across a dashed axis.
     Mirror,
+    Pattern,
     /// A corner and the same corner a step inside it: offset.
     Offset,
     /// A hexagon: a regular polygon on a circle or arc.
@@ -201,6 +202,7 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
                 .collect();
             painter.add(egui::Shape::line(pts, stroke));
         }
+        Icon::Pattern => crate::sketch::paint_glyph(painter, c, crate::sketch::Glyph::Pattern, colour),
         Icon::Mirror => {
             for k in 0..4 {
                 let y = -7.0 + 4.0 * k as f32;
