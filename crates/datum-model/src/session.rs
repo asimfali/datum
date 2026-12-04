@@ -201,7 +201,9 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "mirror_cuts",
-        description: "Mirror one or more through cuts or previous cut mirrors of a sheet into its current body. Select an origin plane (base), a work plane (support), or a planar face (face, with support when the face is on another body).",
+        description: "Mirror selected sheet features into the current body. Select through cuts or cut mirrors, or one flange and a contiguous run of cuts or cut patterns after it. \
+                      Select an origin plane (base), a work plane (support), a planar face (face, with support when on another body), or use auto with a flange. \
+                      With editing: true, update the named mirror in place using its original body.",
         params: || {
             json!({
                 "type": "object",
@@ -211,12 +213,39 @@ const COMMANDS: &[Command] = &[
                     "sources": {"type": "array", "minItems": 1, "items": {"type": "string"}},
                     "base": {"type": "string", "enum": ["xy", "xz", "yz"]},
                     "support": {"type": "string"},
-                    "face": {"type": "string"}
+                    "face": {"type": "string"},
+                    "auto": {"type": "boolean"},
+                    "editing": {"type": "boolean"}
                 },
-                "required": ["name", "body", "sources"], "additionalProperties": false
+                "required": ["name", "sources"], "additionalProperties": false,
+                "if": {"properties": {"editing": {"const": true}}, "required": ["editing"]},
+                "else": {"required": ["body"]}
             })
         },
         run: |s, p| s.mirror_cuts(p),
+    },
+    Command {
+        name: "pattern_cuts",
+        description: "Repeat through cuts, cut mirrors and additions on a sheet blank along its standard axes. Give the selected features as sources. \
+                      The counts include the original cell. The body defaults to the current body containing the sources. \
+                      With editing: true, update the named pattern in place using its original body.",
+        params: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "body": {"type": "string"},
+                    "sources": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                    "count_x": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+                    "count_y": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+                    "step_x": {"type": ["number", "string"]},
+                    "step_y": {"type": ["number", "string"]},
+                    "editing": {"type": "boolean"}
+                },
+                "required": ["name", "sources", "count_x", "count_y", "step_x", "step_y"], "additionalProperties": false
+            })
+        },
+        run: |s, p| s.pattern_cuts(p),
     },
     Command {
         name: "extrude",
@@ -379,7 +408,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "edit",
         description: "Change a feature's parameters: give `name` and only the fields to change (e.g. {name: \"moved\", angle_deg: 45}); \
-                      `op` changes its kind. A flange follows its planes in `to`, a loft accepts new sketch names in `inputs`. `enabled` (true, false, a number, 0: off, or a formula) turns it off or on: \
+                      `op` changes its kind. A flange follows its planes in `to`, a loft accepts new sketch names in `inputs`, and a body mirror accepts its body and optional plane support in `inputs`. `enabled` (true, false, a number, 0: off, or a formula) turns it off or on: \
                       off, it passes its first input on unchanged — in a variant, the way to do without a parent's feature.",
         params: || json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": true}),
         run: |s, p| {
@@ -390,14 +419,14 @@ const COMMANDS: &[Command] = &[
             };
             let name = text(p, "name")?;
             let enabled = p.get("enabled").cloned().map(|e| crate::enabled_of(name, e)).transpose()?;
-            let profiles = p.get("inputs");
+            let inputs = p.get("inputs");
             fields.extend(p.iter().filter(|(k, _)| !matches!(k.as_str(), "name" | "enabled" | "inputs")).map(|(k, v)| (k.clone(), v.clone())));
             let mut op: Op = serde_json::from_value(Value::Object(fields)).map_err(|e| e.to_string())?;
             op.normalize_metadata().map_err(|e| format!("`{name}`: {e}"))?;
             // A flange's inputs follow the planes its wall goes to (D229): the sheet, then those,
             // then the body whose face it reaches (D305).
-            let inputs = match &op {
-                Op::Flange { to, to_face, .. } => {
+            let inputs = match (&op, inputs) {
+                (Op::Flange { to, to_face, .. }, _) => {
                     let planes = to.iter().map(|p| match s.graph.find(&p.plane) {
                         Some(i) if i < ix => Ok(i),
                         _ => Err(format!("a flange goes to `{}`, not a feature before it", p.plane)),
@@ -421,19 +450,28 @@ const COMMANDS: &[Command] = &[
                     }
                     Some(all)
                 }
-                Op::Loft { .. } if profiles.is_some() => {
-                    let profiles = profiles.and_then(Value::as_array).ok_or("loft inputs must be two sketch names")?;
+                (Op::Loft { .. }, Some(inputs)) => {
+                    let profiles = inputs.as_array().ok_or("loft inputs must be two sketch names")?;
                     let [first, second] = profiles.as_slice() else { return Err("loft inputs must be two sketch names".into()) };
                     let (Some(first), Some(second)) = (first.as_str(), second.as_str()) else {
                         return Err("loft inputs must be two sketch names".into());
                     };
                     Some(s.loft_inputs(first, second, ix)?.to_vec())
                 }
+                (Op::Mirror { .. }, Some(inputs)) => {
+                    let names: Vec<String> = serde_json::from_value(inputs.clone()).map_err(|_| "mirror inputs must be feature names")?;
+                    let all = names.iter().map(|name| s.find(name)).collect::<Result<Vec<_>, _>>()?;
+                    if all.is_empty() || all.first() != s.graph.nodes()[ix as usize].inputs.first() {
+                        return Err("the body of an existing mirror cannot be changed".into());
+                    }
+                    Some(all)
+                }
                 _ => None,
             };
-            s.graph.set_op(ix, op).map_err(|e| e.to_string())?;
             if let Some(inputs) = inputs {
-                s.graph.set_inputs(ix, &inputs).map_err(|e| e.to_string())?;
+                s.graph.set_operation(ix, op, &inputs).map_err(|e| e.to_string())?;
+            } else {
+                s.graph.set_op(ix, op).map_err(|e| e.to_string())?;
             }
             if let Some(enabled) = enabled {
                 s.graph.set_enabled(ix, enabled);
@@ -2241,20 +2279,150 @@ impl Session {
                   "computed": summary["computed"]}))
     }
 
+    fn sheet_transform_edit(&self, p: &Map<String, Value>, name: &str, kinds: &[&str]) -> Result<Option<(NodeIx, NodeIx)>, String> {
+        let editing = p.get("editing").map(|v| v.as_bool().ok_or("`editing` must be a boolean")).transpose()?.unwrap_or(false);
+        if !editing {
+            return Ok(None);
+        }
+        let ix = self.find(name)?;
+        let nodes = self.graph.nodes();
+        let feature = &nodes[ix as usize];
+        if !kinds.contains(&feature.op.kind()) {
+            return Err(format!("`{name}` is not a {}", kinds.join(" or ")));
+        }
+        let body = feature.inputs.first().copied().ok_or_else(|| format!("`{name}` has no input body"))?;
+        if p.contains_key("body") && text(p, "body")? != nodes[body as usize].name {
+            return Err(format!("the body of `{name}` cannot be changed"));
+        }
+        Ok(Some((ix, body)))
+    }
+
+    fn store_sheet_transform(
+        &mut self,
+        name: &str,
+        editing: Option<(NodeIx, NodeIx)>,
+        inputs: &[NodeIx],
+        mut fields: Map<String, Value>,
+    ) -> Result<Value, String> {
+        let ix = if let Some((ix, _)) = editing {
+            let op = serde_json::from_value(Value::Object(fields)).map_err(|e| format!("`{name}`: {e}"))?;
+            self.graph.set_operation(ix, op, inputs).map_err(|e| e.to_string())?;
+            ix
+        } else {
+            fields.insert("name".into(), json!(name));
+            fields.insert("inputs".into(), json!(inputs.iter().map(|&i| self.graph.nodes()[i as usize].name.as_str()).collect::<Vec<_>>()));
+            add_feature(&mut self.graph, fields)?
+        };
+        let summary = self.rebuild_recording(ix);
+        if editing.is_some() {
+            self.value(name)?;
+        }
+        Ok(summary)
+    }
+
+    fn pattern_cuts(&mut self, p: &Map<String, Value>) -> Result<Value, String> {
+        let name = text(p, "name")?;
+        let editing = self.sheet_transform_edit(p, name, &["pattern_cuts"])?;
+        let sources = p.get("sources").and_then(Value::as_array).filter(|sources| !sources.is_empty()).ok_or("choose at least one sheet feature")?;
+        let chosen = sources
+            .iter()
+            .map(|source| self.find(source.as_str().ok_or("pattern sources must be feature names")?))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let finals = self.last.finals(&self.graph);
+        let contains_sources = |target| {
+            let history: BTreeSet<_> = crate::levels::body_chain(&self.graph, target).collect();
+            chosen.is_subset(&history)
+        };
+        let target = if let Some((_, body)) = editing {
+            if !contains_sources(body) {
+                return Err("the source features must be in the history before the pattern".into());
+            }
+            body
+        } else if p.contains_key("body") {
+            let body = text(p, "body")?;
+            let target = self.find(body)?;
+            if !finals.contains(&target) || !contains_sources(target) {
+                return Err(format!("`{body}` must be the current body containing all the source features"));
+            }
+            target
+        } else {
+            let mut targets = finals.into_iter().filter(|&target| contains_sources(target));
+            let target = targets.next().ok_or("the source features must belong to one current body")?;
+            if targets.next().is_some() {
+                return Err("the source features belong to several bodies: give `body`".into());
+            }
+            target
+        };
+        let nodes = self.graph.nodes();
+        let body = nodes[target as usize].name.as_str();
+        self.body(body)?;
+        let mut inputs = vec![target];
+        for ix in chosen {
+            let node = &nodes[ix as usize];
+            let before = match (&node.op, node.inputs.as_slice()) {
+                (
+                    Op::Extrude { mode: datum_ops::Mode::Cut | datum_ops::Mode::Join, through: true, wall: true, blank_only: false, .. },
+                    [before, sketch],
+                ) => {
+                    inputs.extend([ix, *sketch]);
+                    *before
+                }
+                (Op::MirrorCuts { .. }, [before, ..]) => {
+                    for [_, _, sketch] in self.mirror_cut_sources(ix)? {
+                        inputs.extend([ix, sketch]);
+                    }
+                    *before
+                }
+                _ => return Err(format!("`{}` must be a through cut, cut mirror or addition of sheet metal", node.name)),
+            };
+            self.value(&node.name)?;
+            if self.last.results[ix as usize]
+                .as_ref()
+                .ok()
+                .zip(self.last.results[before as usize].as_ref().ok())
+                .is_some_and(|(source, input)| Arc::ptr_eq(source, input))
+            {
+                return Err(format!("`{}` is disabled", node.name));
+            }
+        }
+        let mut fields = Map::from_iter([("op".into(), json!("pattern_cuts"))]);
+        for key in ["count_x", "count_y"] {
+            let value = p
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|&value| value > 0)
+                .ok_or_else(|| format!("`{key}` must be an integer between 1 and {}", u32::MAX))?;
+            fields.insert(key.into(), json!(value));
+        }
+        for key in ["step_x", "step_y"] {
+            let value =
+                p.get(key).filter(|value| value.is_number() || value.is_string()).ok_or_else(|| format!("`{key}` must be a number or expression"))?;
+            fields.insert(key.into(), value.clone());
+        }
+        self.store_sheet_transform(name, editing, &inputs, fields)
+    }
+
     fn mirror_cuts(&mut self, p: &Map<String, Value>) -> Result<Value, String> {
         let name = text(p, "name")?;
-        let body = text(p, "body")?;
-        let find = |name: &str| self.graph.find(name).ok_or_else(|| format!("no feature named `{name}`"));
-        let target = find(body)?;
+        let editing = self.sheet_transform_edit(p, name, &["mirror_cuts", "mirror_flange"])?;
+        let target = match editing {
+            Some((_, body)) => body,
+            None => self.find(text(p, "body")?)?,
+        };
+        let body = self.graph.nodes()[target as usize].name.as_str();
         let history: Vec<_> = crate::levels::body_chain(&self.graph, target).collect();
-        if !self.last.finals(&self.graph).contains(&target) || self.last.results[target as usize].as_ref().ok().and_then(|v| v.body()).is_none() {
+        if editing.is_none()
+            && (!self.last.finals(&self.graph).contains(&target) || self.last.results[target as usize].as_ref().ok().and_then(|v| v.body()).is_none())
+        {
             return Err(format!("`{body}` must be the current body of the sheet"));
         }
-        let sources = p.get("sources").and_then(Value::as_array).filter(|sources| !sources.is_empty()).ok_or("choose at least one through cut")?;
+        self.body(body)?;
+        let sources = p.get("sources").and_then(Value::as_array).filter(|sources| !sources.is_empty()).ok_or("choose at least one sheet feature")?;
         let mut chosen = BTreeSet::new();
         for source in sources {
             let source = source.as_str().ok_or("mirror sources must be feature names")?;
-            let ix = find(source)?;
+            let ix = self.find(source)?;
             if !history.contains(&ix) {
                 return Err(format!("`{source}` is outside the history of `{body}`"));
             }
@@ -2263,31 +2431,60 @@ impl Session {
         let base = p.get("base");
         let face = p.get("face");
         let support = p.get("support").map(|_| text(p, "support")).transpose()?;
-        if (base.is_some() && (support.is_some() || face.is_some())) || (base.is_none() && support.is_none() && face.is_none()) {
+        let auto = p.get("auto").map(|v| v.as_bool().ok_or("`auto` must be a boolean")).transpose()?.unwrap_or(false);
+        let has_plane = base.is_some() || support.is_some() || face.is_some();
+        if (base.is_some() && (support.is_some() || face.is_some())) || auto == has_plane {
             return Err("choose one mirror plane: an origin plane, a work plane or a planar face".into());
         }
-        let mut inputs = vec![body.to_string()];
-        for ix in chosen {
-            for [after, before, sketch] in self.mirror_cut_sources(ix)? {
-                inputs.extend([after, before, sketch].map(|ix| self.graph.nodes()[ix as usize].name.clone()));
+        let flange_at = history.iter().position(|ix| chosen.contains(ix) && matches!(self.graph.nodes()[*ix as usize].op, Op::Flange { .. }));
+        if auto && flange_at.is_none() {
+            return Err("automatic mirroring requires a flange".into());
+        }
+        let mut inputs = vec![target];
+        let op = if let Some(at) = flange_at {
+            let nodes = self.graph.nodes();
+            let flange = &nodes[history[at] as usize];
+            let before = flange.inputs[0];
+            let newer = &history[..at];
+            let after = newer.iter().position(|ix| chosen.contains(ix)).map_or(&[][..], |i| &newer[i..]);
+            if after.len() + 1 != chosen.len() || after.iter().any(|ix| !chosen.contains(ix)) {
+                return Err("select the flange and consecutive operations after it in the same body history".into());
             }
-        }
+            inputs.extend([before, history[at]]);
+            let is_cut = |ix: NodeIx| {
+                matches!(nodes[ix as usize].op, Op::Extrude { mode: datum_ops::Mode::Cut, through: true, wall: true, blank_only: false, .. })
+            };
+            for &ix in after.iter().rev() {
+                let node = &nodes[ix as usize];
+                let cut_pattern = matches!(node.op, Op::PatternCuts { .. }) && {
+                    let (sources, remainder) = node.inputs[1..].as_chunks::<2>();
+                    remainder.is_empty()
+                        && sources.iter().all(|&[source, _]| is_cut(source) || matches!(nodes[source as usize].op, Op::MirrorCuts { .. }))
+                };
+                if !is_cut(ix) && !cut_pattern {
+                    return Err(format!("`{}` must be a through cut or a pattern of through cuts", node.name));
+                }
+                inputs.push(ix);
+            }
+            "mirror_flange"
+        } else {
+            for ix in chosen {
+                for source in self.mirror_cut_sources(ix)? {
+                    inputs.extend(source);
+                }
+            }
+            "mirror_cuts"
+        };
         if let Some(support) = support {
-            inputs.push(support.to_string());
+            inputs.push(self.find(support)?);
         }
-        let mut fields = Map::from_iter([
-            ("name".into(), json!(name)),
-            ("op".into(), json!("mirror_cuts")),
-            ("inputs".into(), json!(inputs)),
-            ("external_plane".into(), json!(support.is_some())),
-        ]);
+        let mut fields = Map::from_iter([("op".into(), json!(op)), ("external_plane".into(), json!(support.is_some()))]);
         for (key, value) in [("base", base), ("face", face)] {
             if let Some(value) = value {
                 fields.insert(key.into(), value.clone());
             }
         }
-        let ix = add_feature(&mut self.graph, fields)?;
-        Ok(self.rebuild_recording(ix))
+        self.store_sheet_transform(name, editing, &inputs, fields)
     }
 
     fn mirror_cut_sources(&self, ix: NodeIx) -> Result<Vec<[NodeIx; 3]>, String> {
@@ -2437,6 +2634,32 @@ impl Session {
         self.value(name)?.body().ok_or_else(|| format!("`{name}` is not a body"))
     }
 
+    fn inspect_transform_selection(&self, ix: NodeIx, fields: &mut Map<String, Value>) {
+        let nodes = self.graph.nodes();
+        let node = &nodes[ix as usize];
+        let (start, stride, external_plane) = match &node.op {
+            Op::PatternCuts { .. } => (1, 2, false),
+            Op::MirrorCuts { external_plane, .. } => (1, 3, *external_plane),
+            Op::MirrorFlange { base, face, external_plane, .. } => {
+                if base.is_none() && face.is_none() && !external_plane {
+                    fields.insert("auto".into(), json!(true));
+                }
+                (2, 1, *external_plane)
+            }
+            Op::Mirror { .. } => (0, 1, node.inputs.len() > 1),
+            _ => return,
+        };
+        let name = |i: NodeIx| nodes[i as usize].name.as_str();
+        let end = node.inputs.len() - usize::from(external_plane);
+        fields.insert("body".into(), json!(name(node.inputs[0])));
+        if external_plane {
+            fields.insert("support".into(), json!(name(node.inputs[end])));
+        }
+        let mut seen = BTreeSet::new();
+        let sources: Vec<_> = node.inputs[start..end].iter().step_by(stride).copied().filter(|&i| seen.insert(i)).map(name).collect();
+        fields.insert("sources".into(), json!(sources));
+    }
+
     /// What the `inspect` command replies.
     pub fn inspect(&self) -> Value {
         let levels = self.levels();
@@ -2444,6 +2667,7 @@ impl Session {
             .zip(&self.last.results)
             .map(|(i, r)| {
                 let mut f = feature_json(&self.graph, i);
+                self.inspect_transform_selection(i, &mut f);
                 match r {
                     Ok(v) => {
                         let hash: String = v.hash()[..8].iter().map(|x| format!("{x:02x}")).collect();

@@ -331,7 +331,7 @@ pub const ACTIONS: [Action; 67] = [
         Act::MirrorPart,
         "part.mirror",
         "Mirror",
-        "Select a part or through cuts in one sheet, press M, then click a plane or a flat face. Mirror a part or turn it half a turn in Bodies mode. Mirror cuts into the same sheet in Elements mode.",
+        "Select a part or sheet operations, press M, then click a plane or a flat face. A selected flange proposes a midplane. Mirror a part or turn it half a turn in Bodies mode. Mirror operations into the same sheet in Elements mode.",
         plain(Key::M),
         Model,
     ),
@@ -377,9 +377,9 @@ pub const ACTIONS: [Action; 67] = [
         "Copies, by what is selected: a point or a circle — around it; one or two lines — a grid along them; \
          lines and arcs closed into a contour, or a group — filling it or along its outline; an open chain — along it, or parallel copies up to what stops them; \
          nothing — a grid along the axes. Copies selected: shifted, left out, their pattern edited. \
-         Then pick what to copy. The right button held on the sketch does the same",
+         Then pick what to copy. The right button held on the sketch does the same. On a sheet, pick operations to copy along the axes of the blank",
         plain(Key::A),
-        Sketch,
+        Anywhere,
     ),
     action(
         Act::Infer,

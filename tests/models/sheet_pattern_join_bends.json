@@ -1,0 +1,208 @@
+{
+  "format": "datum/1",
+  "features": [
+    {
+      "name": "sketch1",
+      "op": "sketch",
+      "sketch": {
+        "arcs": {
+          "a1": {
+            "center": "p4",
+            "from": "p3",
+            "to": "p2"
+          }
+        },
+        "constraints": [
+          {
+            "curves": [
+              "l1",
+              "a1"
+            ],
+            "type": "tangent"
+          },
+          {
+            "lines": [
+              "l1",
+              "l2"
+            ],
+            "type": "perpendicular"
+          }
+        ],
+        "lines": {
+          "l1": {
+            "from": "p1",
+            "to": "p2"
+          },
+          "l2": {
+            "from": "p3",
+            "to": "p5"
+          },
+          "l3": {
+            "from": "p5",
+            "to": "p6"
+          }
+        },
+        "points": {
+          "p1": [
+            -27.074058755500648,
+            -26.042085838056046
+          ],
+          "p2": [
+            -6.263044766536927,
+            12.827242407229479
+          ],
+          "p3": [
+            14.738026837124846,
+            22.27069384802608
+          ],
+          "p4": [
+            10.36364799660424,
+            3.9251504158171664
+          ],
+          "p5": [
+            44.265830137537904,
+            6.461222594228467
+          ],
+          "p6": [
+            60.81780110567489,
+            25.70944222685835
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "sketch1"
+      ],
+      "name": "sheet1",
+      "op": "sheet",
+      "path": "l1",
+      "side": "left",
+      "start": "p6",
+      "z0": 0.0,
+      "z1": 20.0,
+      "thickness": 2,
+      "radius": 2
+    },
+    {
+      "face": "66596c1ae19aa884995c4809f3350195",
+      "inputs": [
+        "sheet1"
+      ],
+      "name": "sketch2",
+      "op": "sketch",
+      "project": {
+        "e1": {
+          "at": [
+            [
+              20.0,
+              -50.93817679574984
+            ],
+            [
+              20.0,
+              -27.72253310275685
+            ]
+          ],
+          "from": "sheet1",
+          "id": "730f38da0e338d040293ab3d183d6b11"
+        }
+      },
+      "sketch": {
+        "constraints": [
+          {
+            "line": "l1",
+            "type": "horizontal"
+          },
+          {
+            "line": "l3",
+            "type": "vertical"
+          },
+          {
+            "line": "l4",
+            "type": "horizontal"
+          },
+          {
+            "line": "l2",
+            "type": "vertical"
+          },
+          {
+            "curve": "e1",
+            "point": "p1",
+            "type": "on"
+          }
+        ],
+        "lines": {
+          "l1": {
+            "from": "p1",
+            "to": "p2"
+          },
+          "l2": {
+            "from": "p4",
+            "to": "p1"
+          },
+          "l3": {
+            "from": "p2",
+            "to": "p3"
+          },
+          "l4": {
+            "from": "p3",
+            "to": "p4"
+          }
+        },
+        "points": {
+          "p1": [
+            20.0,
+            -48.56031943041533
+          ],
+          "p2": [
+            29.129994452498735,
+            -48.56031943041533
+          ],
+          "p3": [
+            29.129994452498735,
+            -41.93839827378116
+          ],
+          "p4": [
+            20.0,
+            -41.93839827378116
+          ]
+        }
+      },
+      "k_factor": 0.44
+    },
+    {
+      "inputs": [
+        "sheet1",
+        "sketch2"
+      ],
+      "mode": "join",
+      "name": "extrude1",
+      "op": "extrude",
+      "through": true,
+      "wall": true,
+      "z0": 0.0
+    },
+    {
+      "name": "grid",
+      "op": "pattern_cuts",
+      "inputs": [
+        "extrude1",
+        "extrude1",
+        "sketch2"
+      ],
+      "count_x": 4,
+      "count_y": 1,
+      "step_x": 12,
+      "step_y": 0
+    },
+    {
+      "name": "blank",
+      "op": "unfold",
+      "inputs": [
+        "grid"
+      ],
+      "face": "66596c1ae19aa884995c4809f3350195",
+      "k_factor": 0.44
+    }
+  ]
+}

@@ -128,6 +128,26 @@ fn bad_graphs_are_refused() {
     assert!(matches!(g.add("t", turn(1.0, Vec3::ZERO), &[p + 1]), Err(GraphError::UnknownInput { .. })));
 }
 
+#[test]
+fn changing_an_operation_and_its_inputs_is_atomic() {
+    let mut g = Graph::default();
+    let p = g.add("p", prism(ngon(4, 10.0)), &[]).unwrap();
+    let reflector = g.add("reflector", prism(ngon(3, 10.0)), &[]).unwrap();
+    let original = Op::Mirror { base: Some(datum_ops::OriginPlane::Yz), face: None, turn: None };
+    let mirror = g.add("mirror", original, &[p]).unwrap();
+    let after = g.add("after", turn(5.0, Vec3::ZERO), &[mirror]).unwrap();
+    let plane = Op::Mirror { base: None, face: Some("face".into()), turn: None };
+    let before = g.nodes()[mirror as usize].clone();
+    assert!(matches!(g.set_operation(mirror, plane.clone(), &[p, after]), Err(GraphError::UnknownInput { .. })));
+    assert_eq!(g.nodes()[mirror as usize], before);
+    g.set_operation(mirror, plane.clone(), &[p, reflector]).unwrap();
+    let changed = &g.nodes()[mirror as usize];
+    assert_eq!(changed.id, before.id);
+    assert_eq!(changed.op, plane);
+    assert_eq!(changed.inputs, [p, reflector]);
+    assert_eq!(g.nodes()[after as usize].inputs, [mirror]);
+}
+
 /// C4: bit-identical results for any thread count.
 #[test]
 fn results_do_not_depend_on_thread_count() {

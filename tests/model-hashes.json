@@ -426,6 +426,16 @@
     "plate1": "aaf197b9770f4ecaa0a577a8160129c2131c484f180e033d920ed5dc11fc0c1e",
     "sketch1": "a9ad361b75dd477ec78740903050cbdbc09b4a7bf9f799ca2dacd6ae9f4f3dbc"
   },
+  "sheet_mirror_flange_group.json": {
+    "blank": "b08eef2ce5dbc2e2bf5697588a6aaa31a4d479b89c0838e144c2735505ff3ec5",
+    "extrude1": "b90936325ed3a9c6c746a3f59c74269fd36718ff84da71fda1ae326a9edcb7e2",
+    "flange1": "8cb54339f876e0e2f02aa650cdcba58c6026ad9ecd44811722e65a6680de8e83",
+    "mirror1": "03e89835c9d1e9a4d082e1c97f6ba2f3db56b52ac65dc83c944bd542b8c08b2b",
+    "pattern1": "373701a3e535132ef95658cfc4b49b8dbf22d4339d09473e92dfe401d2f0d121",
+    "plate1": "def61526608f2dd06e279753ffb8fc8696d2f8dcab22755f915adaa44e80464a",
+    "sketch1": "8df597055aeaacc3422e3d579a69eaed8e5c21196128a7150de028d38cd34e5f",
+    "sketch2": "54bf7548b83ba47240ad02ef85694c29abd218ecc7829aaa8de2c54cd962d99c"
+  },
   "sheet_panel.json": {
     "blank": "481453e8320664b6c59cfba2bb273916c9802a07ca1b94d26d8fdef2c86d90a2",
     "fixing": "740f28f1fa5859b41ad5f1c69ed81de68ea0ccd59b1555275163db1e5b82b086",
@@ -442,6 +452,22 @@
     "path": "1f05ec93c9538d693d5fe376cd28acf761a52a7e633e3825d8004aae788b3c99",
     "tabs_far_end": "a3d3323eff0041936150694aefdc4d86b75167e6558d005875f2057badaf313c",
     "tabs_free_end": "41dd3a4488b6e0deff61361a7678a4e98d79acd6301b3d0661764461cbf13315"
+  },
+  "sheet_pattern_cuts.json": {
+    "blank": "c10f36b587e7bfa1959aa9495ddba198f9a6068e5eebd83aec8650ffb0befdf0",
+    "grid": "336591a6b0d80a9b1740faa3f6f131a190a4dc8fcab3bf13e93386d4a013f509",
+    "hole_sketch": "6152b90a33ee36cd751aeaf34fe9ecbf1bd85f3c171451885d71739229fdb226",
+    "l": "221893f35071e6b6944b904d641f3c39cc0e64fd16dc1904baad530defc22c9b",
+    "path": "e70db42597975c87e3bb6c69b335b16eda72abd7dcd88719f14340afa318c211",
+    "punched": "ad063e020cc6a18e9089062a09567f8e5f53b5f770126c4df09ce12b4cb2680b"
+  },
+  "sheet_pattern_join_bends.json": {
+    "blank": "cf088b3e2b9ac70357e2734624f080a25eda380db0ffccd30f8fce2ef10e9b50",
+    "extrude1": "e9f48b55450bc3f90981365204e97c7555c15d56ef6407337746b1eed29a5bba",
+    "grid": "2df8fa40f7f844962b03a04c223095fc62543d06da9f94c506567c12d2739c4f",
+    "sheet1": "4690475702289b4f659de8b79fe132ee1a984a53a56e5c9b4480e435714e7797",
+    "sketch1": "2dc71787d26ab924ec1c429f7256dc6eef13e745eb56e171a9cbe39c1b014dc3",
+    "sketch2": "452deb55dae6ffd31104dc52b3cc9c959cbf78ee136cc7c0524545f5859312ae"
   },
   "sheet_profile_tabs.json": {
     "blank": "403e3d31d6662ca9051adaca8dd34c5a77f46d9b94e112e349d98b94255cedfc",

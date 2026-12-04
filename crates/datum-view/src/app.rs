@@ -160,6 +160,8 @@ pub(crate) enum Request {
     },
     /// The feature whose form is open on it, if any: what it stands on comes with every model.
     Using(Option<String>),
+    /// Show the body that a feature takes in while its inputs are being picked.
+    ShowInput(Option<String>),
     /// A command shown as if made, not made (D185 item 4: the body is seen at once), with every
     /// model until `None`.
     Preview(Option<(&'static str, Json)>),
@@ -488,12 +490,13 @@ impl Model {
                 .enumerate()
                 .filter_map(|(index, feature)| {
                     let body = self.feature_values.get(feature["name"].as_str()?)?.body()?;
-                    let sources = if feature["op"] == "bend"
+                    let partitions = matches!(feature["op"].as_str(), Some("bend" | "pattern_cuts")) || is_sheet_wall_extrusion(feature);
+                    let sources = if partitions
                         && !feature["inputs"][0]
                             .as_str()
                             .and_then(|input| self.feature_values.get(input))
                             .and_then(|value| value.body())
-                            .is_some_and(|input| std::ptr::eq(input, body))
+                            .is_some_and(|input| input.hash() == body.hash())
                     {
                         body.face_sources()
                     } else {
@@ -522,25 +525,33 @@ impl Model {
         features[*owners.get(&id)?]["name"].as_str()
     }
 
-    /// Edges between a flat face's holes and the walls created by through cuts.
+    /// Edge picking on a flat face can reach the walls of its holes and added tabs.
     fn cut_rims(&self, hit: crate::scene::Hit) -> &[CutRim] {
         let rims = self.cut_rims.get_or_init(|| {
             let mut rims = BTreeMap::new();
-            let cuts: std::collections::BTreeSet<_> =
-                self.inspect["features"].as_array().into_iter().flatten().filter(|f| is_mirror_cut(f)).filter_map(|f| f["name"].as_str()).collect();
-            if cuts.is_empty() {
+            let sheet_ops: BTreeMap<_, _> = self.inspect["features"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|f| is_pattern_source(f) || f["op"] == "pattern_cuts")
+                .filter_map(|f| Some((f["name"].as_str()?, f["mode"] == "join")))
+                .collect();
+            if sheet_ops.is_empty() {
                 return rims;
             }
+            let has_growth = sheet_ops.values().any(|&grows| grows);
             for (index, name) in self.bodies.iter().enumerate() {
                 let Some(body) = self.feature_values.get(name).and_then(|v| v.body()) else { continue };
                 let chord = body.chord();
-                for face in body.faces().iter().filter(|f| f.loop_count > 1 && f.surface.plane().is_some()) {
+                for face in body.faces().iter().filter(|f| (has_growth || f.loop_count > 1) && f.surface.plane().is_some()) {
                     let mut rim = Vec::new();
-                    for h in (face.first_loop + 1..face.first_loop + face.loop_count).flat_map(|l| body.loop_half_edges(l)) {
+                    let first = if has_growth { face.first_loop } else { face.first_loop + 1 };
+                    let edges = (first..face.first_loop + face.loop_count).flat_map(|l| body.loop_half_edges(l).map(move |h| (l, h)));
+                    for (l, h) in edges {
                         let half = body.half_edges()[h as usize];
                         let opposite = body.half_edges()[half.twin as usize];
                         let wall = body.faces()[body.loops()[opposite.loop_ix as usize].face as usize].id;
-                        if self.face_element(wall).is_some_and(|name| cuts.contains(name)) {
+                        if self.face_element(wall).and_then(|name| sheet_ops.get(name)).is_some_and(|&grows| grows || l != face.first_loop) {
                             let points = datum_brep::edge_points(body, half.edge, chord);
                             rim.extend(points.windows(2).map(|pair| ([pair[0], pair[1]], wall)));
                         }
@@ -702,6 +713,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
     let mut editing: Option<String> = None;
     let mut forming_edit: Option<(String, String)> = None;
     let mut using: Option<String> = None;
+    let mut show_input: Option<String> = None;
     let mut previewing: Option<(&'static str, Json)> = None;
     let mut edge_base = None;
     let mut mark = None;
@@ -806,6 +818,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                     forming_edit = Some((component, sketch));
                 }
                 Request::Using(name) => using = name,
+                Request::ShowInput(name) => show_input = name,
                 Request::Preview(p) => previewing = p,
                 Request::ApplyStamp(params) => {
                     previewing = None;
@@ -847,7 +860,9 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
         let rebuild_ms = start.elapsed().as_secs_f64() * 1e3;
         let start = std::time::Instant::now();
         let flats = session.flats();
-        let picture = |session: &Session, meshes: &mut MeshCache| picture(session, editing.as_deref(), using.as_deref(), meshes);
+        let picture = |session: &Session, meshes: &mut MeshCache| {
+            picture_at_input(session, editing.as_deref(), using.as_deref(), show_input.as_deref(), meshes)
+        };
         let mut committed = None;
         let base = edge_base.get_or_insert_with(|| {
             let p = picture(&session, &mut meshes);
@@ -861,12 +876,22 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 || (*command == "edit" && base.edit.as_ref().is_some_and(|(name, _)| params["name"] == *name))
         });
         let stamp_preview = previewing.as_ref().is_some_and(|(command, _)| *command == "insert_stamp");
+        let cut_pattern_preview = previewing.as_ref().is_some_and(|(command, params)| {
+            *command == "pattern_cuts"
+                || (*command == "edit"
+                    && base.inspect["features"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|feature| feature["name"] == params["name"] && feature["op"] == "pattern_cuts"))
+        });
         let (mut picture, preview) = match &previewing {
             None => (committed(&session, &mut meshes), None),
             Some((command, params)) => match session.trial(command, params, |s, reply| (picture(s, &mut meshes), reply.clone())) {
                 Ok((p, reply)) => {
                     let reply = previewed(reply, &params["name"]);
-                    let p = if (edge_preview || stamp_preview) && reply.is_err() { committed(&session, &mut meshes) } else { p };
+                    let keep_body = edge_preview || stamp_preview || cut_pattern_preview || *command == "mirror_cuts";
+                    let p = if keep_body && reply.is_err() { committed(&session, &mut meshes) } else { p };
                     (p, Some((params.clone(), reply)))
                 }
                 Err(e) => (committed(&session, &mut meshes), Some((params.clone(), Err(e)))),
@@ -1021,7 +1046,12 @@ fn free_feature_name(inspect: &Json, prefix: &str) -> String {
 }
 
 /// The picture of the model `session` holds, sketch `editing` drawn by the window.
+#[cfg(test)]
 fn picture(session: &Session, editing: Option<&str>, using: Option<&str>, meshes: &mut MeshCache) -> Picture {
+    picture_at_input(session, editing, using, None, meshes)
+}
+
+fn picture_at_input(session: &Session, editing: Option<&str>, using: Option<&str>, show_input: Option<&str>, meshes: &mut MeshCache) -> Picture {
     let (graph, evaluation) = (session.graph(), session.evaluation());
     // In a variant, its part alone, the other parts as the product has them faded around it;
     // in the base, the product whole: every part in its chosen variant (D160, D169). The
@@ -1044,7 +1074,11 @@ fn picture(session: &Session, editing: Option<&str>, using: Option<&str>, meshes
         .map(|(_, last)| last)
         .collect();
     let name = |i: datum_graph::NodeIx| graph.nodes()[i as usize].name.as_str();
-    let shown: Vec<(&str, &datum_graph::Value)> = shown(graph, evaluation, editing)
+    let mut displayed = shown(graph, evaluation, editing);
+    if let Some(edited) = show_input.and_then(|name| graph.find(name)) {
+        displayed = showing_input(displayed, graph, edited);
+    }
+    let shown: Vec<(&str, &datum_graph::Value)> = displayed
         .into_iter()
         .filter(|&(_, f)| !skip.iter().any(|s| s == name(f)))
         .filter_map(|(i, _)| Some((name(i), evaluation.results[i as usize].as_deref().ok()?)))
@@ -1196,6 +1230,33 @@ fn shown(graph: &datum_graph::Graph, evaluation: &datum_graph::Evaluation, editi
         v.dedup_by_key(|p| p.0);
     }
     v
+}
+
+fn showing_input(
+    mut displayed: Vec<(datum_graph::NodeIx, datum_graph::NodeIx)>,
+    graph: &datum_graph::Graph,
+    edited: datum_graph::NodeIx,
+) -> Vec<(datum_graph::NodeIx, datum_graph::NodeIx)> {
+    let nodes = graph.nodes();
+    let Some(&body) = nodes[edited as usize].inputs.first() else { return displayed };
+    // Replace the edited branch by its incoming body. A whole-part mirror starts its own branch,
+    // so its source body may already be visible.
+    let depends_on_edit = |last| {
+        std::iter::successors(Some(last), |&at| {
+            let node = &nodes[at as usize];
+            if matches!(node.op, datum_graph::Op::Mirror { .. }) {
+                return None;
+            }
+            node.inputs.first().copied()
+        })
+        .any(|at| at == edited)
+    };
+    displayed.retain(|&(_, last)| !depends_on_edit(last));
+    if !displayed.iter().any(|&(shown, _)| shown == body) {
+        displayed.push((body, body));
+        displayed.sort_unstable();
+    }
+    displayed
 }
 
 /// What a form says of the feature it changes, and how a click changes that (see `uses_note`).
@@ -1418,6 +1479,7 @@ struct Document {
     flange_edges: Vec<(String, datum_brep::TopoId)>,
     /// The feature the model was last told a form is open on.
     using: Option<String>,
+    shown_input: Option<String>,
     /// The contour of the face under the cursor while edges are picked for a flange.
     contour: Vec<datum_brep::TopoId>,
     /// What a click with Shift or Ctrl would change, under the cursor.
@@ -1437,9 +1499,10 @@ struct Document {
     metadata: Option<MetadataForm>,
     loft: Option<LoftForm>,
     /// Inputs fixed when the mirror starts picking a plane.
-    mirror_target: Option<MirrorTarget>,
+    mirror_target: Option<PartTarget>,
     /// A mirror of a part or its cuts being previewed.
     mirror: Option<MirrorForm>,
+    cut_pattern: Option<CutPatternForm>,
     /// The main pipe of a branch being asked for: its body's feature, once clicked.
     branch_main: Option<String>,
     /// An extrusion being asked for: its form by the cursor (D185 item 4).
@@ -1822,22 +1885,36 @@ impl TrimForm {
     }
 }
 
-struct MirrorTarget {
+#[derive(Clone)]
+struct PartTarget {
     body: String,
     sources: Vec<String>,
+}
+
+fn feature_targets(feature: &Json) -> PartTarget {
+    let body = feature["inputs"][0].as_str().unwrap_or_default().to_string();
+    let sources = feature["sources"].as_array().into_iter().flatten().filter_map(Json::as_str).map(str::to_string).collect();
+    PartTarget { body, sources }
+}
+
+fn restore_edit_sources(document: &mut Document, sources: &[String]) -> Vec<ModelSelection> {
+    std::mem::replace(&mut document.model_selection, sources.iter().cloned().map(ModelSelection::Element).collect())
 }
 
 /// The mirror's target, plane, and preview; a whole part can also be turned (D247).
 struct MirrorForm {
     name: String,
-    target: MirrorTarget,
-    /// The fields naming the plane: `base`, or `inputs` after the part, or `face`.
+    target: PartTarget,
+    elements: bool,
+    /// The fields selecting the plane: `auto`, `base`, `face` or `inputs` for its support.
     plane: Json,
     plane_label: String,
     turn: bool,
     axis: datum_ops::TurnAxis,
     /// Changing feature `name`, opened from the tree, not adding it.
     editing: bool,
+    picking_sources: bool,
+    prior_selection: Option<Vec<ModelSelection>>,
     sent: Option<Json>,
 }
 
@@ -1849,12 +1926,12 @@ impl MirrorForm {
 
     /// The command and its fields as the model takes them: the feature added, or changed.
     fn params(&self) -> (&'static str, Json) {
-        if self.editing {
-            return ("edit", json!({"name": self.name, "turn": self.turn()}));
-        }
-        if !self.target.sources.is_empty() {
+        if self.elements {
             let mut p = json!({"name": self.name, "body": self.target.body, "sources": self.target.sources});
-            for key in ["base", "face"] {
+            if self.editing {
+                p["editing"] = json!(true);
+            }
+            for key in ["auto", "base", "face"] {
                 if let Some(value) = self.plane.get(key) {
                     p[key] = value.clone();
                 }
@@ -1864,7 +1941,11 @@ impl MirrorForm {
             }
             return ("mirror_cuts", p);
         }
-        let mut p = json!({"name": self.name, "op": "mirror", "inputs": [self.target.body]});
+        let (command, mut p) = if self.editing {
+            ("edit", json!({"name": self.name, "inputs": [self.target.body], "base": null, "face": null, "turn": null}))
+        } else {
+            ("add", json!({"name": self.name, "op": "mirror", "inputs": [self.target.body]}))
+        };
         for (k, v) in self.plane.as_object().into_iter().flatten() {
             match (k.as_str(), v.as_array()) {
                 ("inputs", Some(more)) => p["inputs"].as_array_mut().into_iter().for_each(|a| a.extend(more.iter().cloned())),
@@ -1874,12 +1955,79 @@ impl MirrorForm {
         if let Some(axis) = self.turn() {
             p["turn"] = json!(axis);
         }
-        ("add", p)
+        (command, p)
     }
 }
 
+fn is_sheet_wall_extrusion(f: &Json) -> bool {
+    f["op"] == "extrude" && f["through"] == true && f["wall"] == true && f["blank_only"] != true
+}
+
 fn is_mirror_cut(f: &Json) -> bool {
-    f["op"] == "mirror_cuts" || (f["op"] == "extrude" && f["mode"] == "cut" && f["through"] == true && f["wall"] == true && f["blank_only"] != true)
+    f["op"] == "mirror_cuts" || (f["mode"] == "cut" && is_sheet_wall_extrusion(f))
+}
+
+fn is_mirror_source(f: &Json) -> bool {
+    matches!(f["op"].as_str(), Some("flange" | "pattern_cuts")) || is_mirror_cut(f)
+}
+
+fn is_pattern_source(f: &Json) -> bool {
+    is_mirror_cut(f) || (f["mode"] == "join" && is_sheet_wall_extrusion(f))
+}
+
+fn mirror_auto(target: &PartTarget, model: &Model) -> Option<bool> {
+    let features = model.inspect["features"].as_array()?;
+    let mut selected = features.iter().filter(|f| f["name"].as_str().is_some_and(|name| target.sources.iter().any(|source| source == name)));
+    let flanges = selected.clone().filter(|f| f["op"] == "flange").count();
+    match flanges {
+        0 if selected.all(is_mirror_cut) => Some(false),
+        1 if selected.all(|f| f["op"] != "mirror_cuts") => Some(true),
+        _ => None,
+    }
+}
+
+fn edit_sources_hint<'a>(i18n: &'a crate::i18n::I18n, selection: &[ModelSelection]) -> &'a str {
+    if selection.is_empty() {
+        i18n.t("feature-edit-sources-empty", "Select at least one source element")
+    } else {
+        i18n.t("feature-edit-sources-history", "Select earlier operations on this body")
+    }
+}
+
+struct CutPatternForm {
+    at: egui::Pos2,
+    name: String,
+    counts: [String; 2],
+    steps: [String; 2],
+    target: Option<PartTarget>,
+    picking: bool,
+    prior_selection: Option<Vec<ModelSelection>>,
+    editing: bool,
+    input_body: Option<String>,
+    sent: Option<Json>,
+}
+
+impl CutPatternForm {
+    fn parsed_counts(&self) -> Option<[u32; 2]> {
+        let [x, y] = self.counts.each_ref().map(|s| s.trim().parse::<u32>().ok().filter(|&n| n > 0));
+        Some([x?, y?])
+    }
+
+    fn params(&self) -> Option<(&'static str, Json)> {
+        let [count_x, count_y] = self.parsed_counts()?;
+        if self.steps.iter().any(|s| s.trim().is_empty()) || (!self.editing && count_x == 1 && count_y == 1) {
+            return None;
+        }
+        let [step_x, step_y] = self.steps.each_ref().map(|s| value_of(s));
+        let mut p = json!({"name": self.name, "count_x": count_x, "count_y": count_y, "step_x": step_x, "step_y": step_y});
+        let target = self.target.as_ref()?;
+        if self.editing {
+            p["editing"] = json!(true);
+        }
+        p["body"] = json!(target.body);
+        p["sources"] = json!(target.sources);
+        Some(("pattern_cuts", p))
+    }
 }
 
 /// Whether `inspect`'s feature `name` is a turned copy of a part (D247).
@@ -2190,8 +2338,8 @@ fn rules_of<'a>(rules: &'a [Json], material: Option<&str>, kind: Option<&str>) -
 }
 
 /// Whether the sketch feature `sketch` lies on a face of a sheet metal part: the body its first
-/// input belongs to began with a sheet-metal feature. Cuts, flanges and components lead down to
-/// the body they modify.
+/// input belongs to began with a sheet-metal feature. Operations modifying it lead down to the
+/// body they modify.
 fn on_sheet(features: &[Json], sketch: &str) -> bool {
     let first_input = |f: &Json| f["inputs"][0].as_str().map(String::from);
     let by_name = |name: &str| features.iter().find(|f| f["name"].as_str() == Some(name));
@@ -2199,9 +2347,9 @@ fn on_sheet(features: &[Json], sketch: &str) -> bool {
     // A chain is no longer than the features; the bound only stops a malformed model.
     for _ in features {
         let Some(f) = at.as_deref().and_then(by_name) else { return false };
-        // An extrusion into the body or a flange on it (D205): the same sheet beneath.
+        // Operations in the sheet history take their current body as the first input.
         if (f["op"] == "extrude" && f["mode"].as_str().is_some_and(|m| m != "new"))
-            || matches!(f["op"].as_str(), Some("flange" | "bend" | "rib" | "component"))
+            || matches!(f["op"].as_str(), Some("flange" | "bend" | "rib" | "component" | "mirror_cuts" | "mirror_flange" | "pattern_cuts"))
         {
             at = first_input(f);
         } else {
@@ -2307,6 +2455,7 @@ impl Document {
             plane_points: Vec::new(),
             flange_edges: Vec::new(),
             using: None,
+            shown_input: None,
             contour: Vec::new(),
             toggling: None,
             flange: None,
@@ -2320,6 +2469,7 @@ impl Document {
             loft: None,
             mirror_target: None,
             mirror: None,
+            cut_pattern: None,
             branch_main: None,
             extrusion: None,
             contour_hint: None,
@@ -3242,6 +3392,7 @@ impl Viewer {
             self.close_edge_finish();
             self.close_loft();
             self.close_mirror();
+            self.close_cut_pattern();
         } else {
             self.leave();
         }
@@ -4397,6 +4548,7 @@ impl Viewer {
         self.close_edge_finish();
         self.close_loft();
         self.close_mirror();
+        self.close_cut_pattern();
         self.docs[self.active].metadata = None;
         self.docs[self.active].menu = None;
         if let Some(sk) = &self.docs[self.active].sketch {
@@ -5567,12 +5719,27 @@ impl Viewer {
                     // Changed in the form it was made in, its values in it.
                     None if matches!(
                         op,
-                        "revolve" | "rolled" | "trim" | "mirror" | "extrude" | "sheet" | "plate" | "flange" | "bend" | "loft" | "edge_finish"
+                        "revolve"
+                            | "rolled"
+                            | "trim"
+                            | "mirror"
+                            | "mirror_cuts"
+                            | "mirror_flange"
+                            | "extrude"
+                            | "sheet"
+                            | "plate"
+                            | "flange"
+                            | "bend"
+                            | "loft"
+                            | "edge_finish"
+                            | "pattern_cuts"
                     ) =>
                     {
                         ui.horizontal(|ui| {
                             let tail = match op {
                                 "edge_finish" => self.i18n.label(Act::EdgeFinish),
+                                "pattern_cuts" => self.i18n.label(Act::Pattern),
+                                "mirror_cuts" | "mirror_flange" => self.i18n.label(Act::MirrorPart),
                                 "bend" => self.i18n.t("bend-title", "Bend"),
                                 _ => op,
                             };
@@ -5605,7 +5772,8 @@ impl Viewer {
                         });
                     }
                     None => {
-                        ui.horizontal(|ui| tree.label(ui, &self.i18n, f, Icon::Done, op));
+                        let tail = if matches!(op, "mirror_cuts" | "mirror_flange") { self.i18n.label(Act::MirrorPart) } else { op };
+                        ui.horizontal(|ui| tree.label(ui, &self.i18n, f, Icon::Done, tail));
                     }
                     Some(e) => {
                         ui.horizontal(|ui| tree.label(ui, &self.i18n, f, Icon::Failed, op));
@@ -5837,7 +6005,10 @@ impl Viewer {
         let y = f64::from(-2.0 * offset.y / rect.height().max(1.0));
         let (origin, dir) = d.camera.ray(x, y, aspect, anchor, radius);
         let hit = m.scene.pick(origin, dir);
-        match d.selection_mode {
+        let pattern_picking = d.cut_pattern.as_ref().is_some_and(|f| f.picking);
+        let mirror_picking = d.mirror.as_ref().is_some_and(|f| f.picking_sources);
+        let mode = if pattern_picking || mirror_picking { SelectionMode::Elements } else { d.selection_mode };
+        match mode {
             SelectionMode::Bodies => return Some(ModelSelection::Body(m.bodies.get(hit?.body)?.clone())),
             SelectionMode::Auxiliary => {
                 let work = self.work_planes();
@@ -5872,7 +6043,7 @@ impl Viewer {
             Some((spot["of"].as_str()?, project(*p)?.distance(cursor)))
         });
         let sketch = curves.chain(points).filter(|(_, dist)| *dist < 6.0).min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((name, _)) = sketch {
+        if let Some((name, _)) = sketch.filter(|_| !pattern_picking && !mirror_picking) {
             return Some(ModelSelection::Element(name.into()));
         }
         let hit = hit?;
@@ -5883,7 +6054,14 @@ impl Viewer {
             .filter(|(_, distance)| *distance < 6.0)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map_or(hit.face, |(face, _)| face);
-        m.face_element(face).map(|name| ModelSelection::Element(name.into()))
+        let name = m.face_element(face)?;
+        if pattern_picking && !m.inspect["features"].as_array()?.iter().any(|f| f["name"] == name && is_pattern_source(f)) {
+            return None;
+        }
+        if mirror_picking && !m.inspect["features"].as_array()?.iter().any(|f| f["name"] == name && is_mirror_source(f)) {
+            return None;
+        }
+        Some(ModelSelection::Element(name.into()))
     }
 
     fn select_model_object(&mut self, hit: Option<ModelSelection>, toggle: bool) {
@@ -5933,6 +6111,8 @@ impl Viewer {
             && !self.waits_for_sketch()
             && !self.loft_is_picking()
             && !self.edge_finish_is_picking()
+            && self.docs[self.active].cut_pattern.as_ref().is_none_or(|f| f.picking)
+            && self.docs[self.active].mirror.as_ref().is_none_or(|f| !f.editing || f.picking_sources)
             && !ui.input(|i| i.modifiers.alt || i.modifiers.shift || i.key_down(egui::Key::Space));
         let (loft_hover, edge_hover) = if placing_stamp {
             (None, None)
@@ -6504,6 +6684,7 @@ impl Viewer {
                         && !m
                             .bodies
                             .get(f.body)
+                            .filter(|name| d.mirror.as_ref().is_none_or(|form| form.name != name.as_str()))
                             .and_then(|name| m.feature_values.get(name))
                             .and_then(|value| value.body())
                             .and_then(|b| b.faces().binary_search_by_key(&f.face, |face| face.id).ok().map(|i| b.faces()[i].surface))
@@ -7100,20 +7281,55 @@ impl Viewer {
                     sent: None,
                 });
             }
-            Some("mirror") => {
-                let plane_label = match (f["base"].as_str(), f["face"].is_null()) {
-                    (Some(base), _) => base.to_uppercase(),
-                    (None, false) => self.i18n.t("mirror-face", "face").to_string(),
-                    (None, true) => input(1),
+            Some("mirror" | "mirror_cuts" | "mirror_flange") => {
+                let elements = f["op"] != "mirror";
+                let support = if elements { f["support"].as_str() } else { f["inputs"].get(1).and_then(Json::as_str) };
+                let (plane, plane_label) = if f["auto"] == true {
+                    (json!({"auto": true}), self.i18n.t("mirror-auto-plane", "Midplane between the edges").to_string())
+                } else if let Some(base) = f["base"].as_str() {
+                    (json!({"base": base}), base.to_uppercase())
+                } else {
+                    let mut plane = json!({});
+                    if let Some(face) = f["face"].as_str() {
+                        plane["face"] = json!(face);
+                    }
+                    if let Some(support) = support {
+                        plane["inputs"] = json!([support]);
+                    }
+                    let label = if plane["face"].is_string() { self.i18n.t("mirror-face", "face") } else { support.unwrap_or_default() };
+                    (plane, label.to_string())
                 };
                 let turn: Option<datum_ops::TurnAxis> = serde_json::from_value(f["turn"].clone()).ok().flatten();
-                self.docs[self.active].mirror = Some(MirrorForm {
+                let d = &mut self.docs[self.active];
+                let target = feature_targets(&f);
+                let prior_selection = elements.then(|| restore_edit_sources(d, &target.sources));
+                d.mirror = Some(MirrorForm {
                     name: name.to_string(),
-                    target: MirrorTarget { body: input(0), sources: Vec::new() },
-                    plane: Json::Null,
+                    target,
+                    elements,
+                    plane,
                     plane_label,
                     turn: turn.is_some(),
                     axis: turn.unwrap_or(datum_ops::TurnAxis::Y),
+                    editing: true,
+                    picking_sources: false,
+                    prior_selection,
+                    sent: None,
+                });
+            }
+            Some("pattern_cuts") => {
+                let d = &mut self.docs[self.active];
+                let target = feature_targets(&f);
+                let prior_selection = Some(restore_edit_sources(d, &target.sources));
+                d.cut_pattern = Some(CutPatternForm {
+                    at: d.viewport.center(),
+                    name: name.to_string(),
+                    counts: ["count_x", "count_y"].map(|key| definition(&f[key])),
+                    steps: ["step_x", "step_y"].map(|key| definition(&f[key])),
+                    input_body: Some(target.body.clone()),
+                    target: Some(target),
+                    picking: false,
+                    prior_selection,
                     editing: true,
                     sent: None,
                 });
@@ -7251,6 +7467,7 @@ impl Viewer {
             .or(revolve)
             .or(trim)
             .or(mirror)
+            .or(self.docs[self.active].cut_pattern.as_ref().filter(|f| f.editing).map(|f| &f.name))
             .or(extrusion)
             .or(self.docs[self.active].loft.as_ref().and_then(LoftForm::edited))
             .or(self.docs[self.active].edge_finish.as_ref().and_then(EdgeFinishForm::edited))
@@ -7526,13 +7743,27 @@ impl Viewer {
         }
     }
 
-    /// All selected cuts must belong to the history of one current body.
-    fn mirror_target(&self) -> Option<MirrorTarget> {
+    /// Selected operations must come from one body and may include a single flange for the default plane.
+    fn mirror_target(&self) -> Option<(PartTarget, bool)> {
         let d = &self.docs[self.active];
         if d.selection_mode == SelectionMode::Bodies {
-            return Some(MirrorTarget { body: self.mirror_body()?, sources: Vec::new() });
+            return Some((PartTarget { body: self.mirror_body()?, sources: Vec::new() }, false));
         }
-        if d.selection_mode != SelectionMode::Elements || d.model_selection.is_empty() {
+        if d.selection_mode != SelectionMode::Elements {
+            return None;
+        }
+        let target = self.cut_target(is_mirror_source)?;
+        let automatic = mirror_auto(&target, d.model.as_ref()?)?;
+        Some((target, automatic))
+    }
+
+    fn cut_target(&self, eligible: fn(&Json) -> bool) -> Option<PartTarget> {
+        self.target_on(eligible, None)
+    }
+
+    fn target_on(&self, eligible: fn(&Json) -> bool, input: Option<&str>) -> Option<PartTarget> {
+        let d = &self.docs[self.active];
+        if d.model_selection.is_empty() {
             return None;
         }
         let m = d.model.as_ref()?;
@@ -7544,12 +7775,21 @@ impl Viewer {
             .map(|selected| {
                 let ModelSelection::Element(name) = selected else { return None };
                 let f = by_name(name)?;
-                is_mirror_cut(f).then(|| name.clone())
+                eligible(f).then(|| name.clone())
             })
             .collect::<Option<_>>()?;
-        let mut bodies = m.bodies.iter().filter(|body| {
+        let current = m.bodies.iter().filter(|_| input.is_none()).map(|body| {
+            // While choosing more cuts, the trial body is on screen. Use its committed input
+            // so refreshing the selection does not make the pattern its own target.
+            d.cut_pattern
+                .as_ref()
+                .filter(|f| !f.editing && f.name == body.as_str())
+                .and_then(|_| m.preview.as_ref()?.0["body"].as_str())
+                .unwrap_or(body)
+        });
+        let mut bodies = input.into_iter().chain(current).filter(|body| {
             let mut history = std::collections::BTreeSet::new();
-            let mut current = Some(body.as_str());
+            let mut current = Some(*body);
             while let Some(name) = current {
                 if !history.insert(name) {
                     return false;
@@ -7565,24 +7805,34 @@ impl Viewer {
         if bodies.next().is_some() {
             return None;
         }
-        Some(MirrorTarget { body: body.clone(), sources })
+        Some(PartTarget { body: body.into(), sources })
     }
 
     /// Opens the preview across the chosen plane and stops picking.
-    fn open_mirror(&mut self, target: MirrorTarget, plane: Json, plane_label: String) {
+    fn open_mirror(&mut self, target: PartTarget, plane: Json, plane_label: String) {
         self.close_revolve();
         self.docs[self.active].flange = None;
         self.docs[self.active].flange_edges.clear();
         self.docs[self.active].picking = None;
         self.docs[self.active].under = None;
+        if let Some(form) = &mut self.docs[self.active].mirror {
+            form.plane = plane;
+            form.plane_label = plane_label;
+            form.sent = None;
+            return;
+        }
+        let elements = !target.sources.is_empty();
         self.docs[self.active].mirror = Some(MirrorForm {
             name: self.feature_name("mirror"),
             target,
+            elements,
             plane,
             plane_label,
             turn: false,
             axis: datum_ops::TurnAxis::Y,
             editing: false,
+            picking_sources: false,
+            prior_selection: None,
             sent: None,
         });
     }
@@ -7595,9 +7845,149 @@ impl Viewer {
             d.picking = None;
             d.under = None;
         }
-        if let Some(m) = d.mirror.take()
-            && m.sent.is_some()
-        {
+        if let Some(m) = d.mirror.take() {
+            if let Some(selection) = m.prior_selection {
+                d.model_selection = selection;
+            }
+            if m.sent.is_some() {
+                self.send(Request::Preview(None));
+            }
+        }
+    }
+
+    fn open_cut_pattern(&mut self, at: egui::Pos2) {
+        let target = if self.docs[self.active].selection_mode == SelectionMode::Elements { self.cut_target(is_pattern_source) } else { None };
+        self.leave();
+        let name = self.feature_name("pattern");
+        let d = &mut self.docs[self.active];
+        d.picking = None;
+        d.under = None;
+        d.cut_pattern = Some(CutPatternForm {
+            at,
+            name,
+            counts: ["2".into(), "1".into()],
+            steps: ["10".into(), "10".into()],
+            target,
+            picking: false,
+            prior_selection: None,
+            editing: false,
+            input_body: None,
+            sent: None,
+        });
+    }
+
+    fn close_cut_pattern(&mut self) {
+        let d = &mut self.docs[self.active];
+        let Some(f) = d.cut_pattern.take() else { return };
+        if let Some(selection) = f.prior_selection {
+            d.model_selection = selection;
+        }
+        if f.sent.is_some() {
+            self.send(Request::Preview(None));
+        }
+    }
+
+    fn show_input_for_selection(&mut self) {
+        let d = &mut self.docs[self.active];
+        let pattern = d.cut_pattern.as_ref().filter(|f| f.editing && f.picking).map(|f| &f.name);
+        let mirror = d.mirror.as_ref().filter(|f| f.editing && (f.picking_sources || d.picking == Some(Purpose::Mirror))).map(|f| &f.name);
+        let wanted = pattern.or(mirror).cloned();
+        if wanted != d.shown_input {
+            d.shown_input.clone_from(&wanted);
+            self.send(Request::ShowInput(wanted));
+        }
+    }
+
+    fn cut_pattern_window(&mut self, ctx: &egui::Context) {
+        let Some(form) = self.docs[self.active].cut_pattern.as_ref() else { return };
+        let picked = form.picking.then(|| self.target_on(is_pattern_source, form.input_body.as_deref()));
+        let d = &mut self.docs[self.active];
+        let Some(f) = d.cut_pattern.as_mut() else { return };
+        if let Some(target) = picked {
+            f.target = target;
+        }
+        let (enter, esc) = ctx.input_mut(|i| (i.key_pressed(egui::Key::Enter), i.consume_key(i.modifiers, egui::Key::Escape)));
+        let (mut add, mut cancel) = (false, esc);
+        let at = if f.at.is_finite() { f.at } else { ctx.content_rect().center() };
+        egui::Area::new(egui::Id::new("datum_cut_pattern")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.strong(self.i18n.t("pattern-grid", "Pattern on a grid"));
+                egui::Grid::new("datum_cut_pattern_grid").num_columns(3).show(ui, |ui| {
+                    ui.label("");
+                    ui.label(self.i18n.t("pattern-count", "Count"));
+                    ui.label(self.i18n.t("pattern-step", "Step"));
+                    ui.end_row();
+                    for (axis, (count, step)) in ["X", "Y"].into_iter().zip(f.counts.iter_mut().zip(&mut f.steps)) {
+                        ui.label(axis);
+                        ui.add_sized([75.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(count));
+                        ui.add_sized([75.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(step));
+                        ui.end_row();
+                    }
+                });
+                {
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(f.picking, self.i18n.t("pattern-select", "Select elements")).clicked() {
+                            if !f.picking && f.prior_selection.is_none() {
+                                f.prior_selection = Some(d.model_selection.clone());
+                                if f.target.is_none() {
+                                    d.model_selection.clear();
+                                }
+                            }
+                            f.picking = !f.picking;
+                        }
+                        let count = f.target.as_ref().map_or(0, |t| t.sources.len()).to_string();
+                        ui.weak(self.i18n.f("pattern-picked", "{ $n } picked", &[("n", &count)]));
+                    });
+                    if f.target.is_none() {
+                        let why = if f.editing {
+                            edit_sources_hint(&self.i18n, &d.model_selection)
+                        } else if !d.model_selection.is_empty() {
+                            self.i18n.t("pattern-sheet-source", "Select operations from the same sheet")
+                        } else {
+                            ""
+                        };
+                        if !why.is_empty() {
+                            ui.colored_label(ui.visuals().error_fg_color, why);
+                        }
+                    }
+                }
+                let params = f.params();
+                let preview = d.model.as_ref().and_then(|m| m.preview.as_ref()).filter(|(p, _)| params.as_ref().is_some_and(|(_, q)| p == q));
+                if let Some((_, Err(why))) = preview {
+                    ui.colored_label(ui.visuals().error_fg_color, why);
+                } else if !ui.ctx().text_edit_focused() {
+                    let error = if f.parsed_counts().is_none() {
+                        Some(self.i18n.t("pattern-sheet-positive", "Use positive whole numbers for the counts"))
+                    } else if !f.editing && f.parsed_counts() == Some([1, 1]) {
+                        Some(self.i18n.t("pattern-sheet-copy", "Set at least one count above 1"))
+                    } else if f.steps.iter().any(|s| s.trim().is_empty()) {
+                        Some(self.i18n.t("pattern-sheet-steps", "Enter the steps for both axes"))
+                    } else {
+                        None
+                    };
+                    if let Some(error) = error {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                }
+                let ready = preview.is_some_and(|(_, result)| result.is_ok());
+                ui.horizontal(|ui| {
+                    add = ui.add_enabled(ready, egui::Button::new(self.i18n.t("done", "Done"))).clicked() || (enter && ready);
+                    cancel |= ui.button(self.i18n.t("cancel", "Cancel")).clicked();
+                });
+            });
+        });
+        let params = f.params();
+        if cancel {
+            self.close_cut_pattern();
+        } else if add && let Some((command, p)) = params {
+            self.close_cut_pattern();
+            self.send(Request::Command(command, p));
+        } else if let Some((command, p)) = params {
+            if f.sent.as_ref() != Some(&p) {
+                f.sent = Some(p.clone());
+                self.send(Request::Preview(Some((command, p))));
+            }
+        } else if f.sent.take().is_some() {
             self.send(Request::Preview(None));
         }
     }
@@ -7607,12 +7997,33 @@ impl Viewer {
     /// refused, Esc or Cancel drops it.
     fn mirror_window(&mut self, ctx: &egui::Context) {
         let note = self.uses_note();
+        let doc = &self.docs[self.active];
+        if doc.picking == Some(Purpose::Mirror) {
+            return;
+        }
+        let Some(form) = &doc.mirror else { return };
+        let picked = form.picking_sources.then(|| self.target_on(is_mirror_source, Some(&form.target.body)));
         let d = &mut self.docs[self.active];
         let Some(f) = &mut d.mirror else { return };
+        if let Some(picked) = picked {
+            f.target.sources = picked.map_or_else(Vec::new, |target| target.sources);
+        }
+        let automatic = d.model.as_ref().and_then(|m| mirror_auto(&f.target, m));
+        let error = if !f.elements {
+            None
+        } else if f.target.sources.is_empty() {
+            Some(edit_sources_hint(&self.i18n, &d.model_selection))
+        } else if automatic.is_none() {
+            Some(self.i18n.t("mirror-pick-elements", "Select through cuts from one sheet, or a flange with its cuts and patterns"))
+        } else if f.plane["auto"] == true && automatic != Some(true) {
+            Some(self.i18n.t("mirror-auto-needs-flange", "Select a flange for the midplane or choose a plane"))
+        } else {
+            None
+        };
         let (command, params) = f.params();
         let preview = d.model.as_ref().and_then(|m| m.preview.as_ref()).filter(|(p, _)| *p == params).map(|(_, r)| r);
-        let ok = preview.is_some_and(Result::is_ok);
-        let (mut add, mut cancel) = (false, false);
+        let ok = error.is_none() && preview.is_some_and(Result::is_ok);
+        let (mut add, mut cancel, mut pick_plane, mut restore_auto) = (false, false, false, false);
         egui::Window::new(self.i18n.label(Act::MirrorPart))
             .collapsible(false)
             .resizable(false)
@@ -7621,7 +8032,7 @@ impl Viewer {
                 uses_note(ui, note.as_ref());
                 ui.label(format!("{}: {}", self.i18n.t("mirror-part", "Part"), f.target.body));
                 ui.label(format!("{}: {}", self.i18n.t("trim-plane", "Plane"), f.plane_label));
-                if f.target.sources.is_empty() {
+                if !f.elements {
                     ui.checkbox(&mut f.turn, self.i18n.t("mirror-turn", "Turn"))
                         .on_hover_text(self.i18n.t("mirror-turn-about", "The same part half a turn round, not a new one reflected"));
                     ui.add_enabled_ui(f.turn, |ui| {
@@ -7633,9 +8044,18 @@ impl Viewer {
                         });
                     });
                 } else {
-                    ui.label(format!("{}: {}", self.i18n.t("mirror-cuts", "Cuts"), f.target.sources.join(", ")));
+                    ui.label(format!("{}: {}", self.i18n.t("mirror-elements", "Elements"), f.target.sources.join(", ")));
+                    if f.editing && ui.selectable_label(f.picking_sources, self.i18n.t("pattern-select", "Select elements")).clicked() {
+                        f.picking_sources = !f.picking_sources;
+                    }
                 }
-                if let Some(Err(why)) = preview {
+                if f.editing || f.elements && f.plane["auto"] == true {
+                    pick_plane = ui.button(self.i18n.t("mirror-choose-plane", "Choose plane")).clicked();
+                }
+                if f.editing && f.elements && f.plane["auto"] != true && automatic == Some(true) {
+                    restore_auto = ui.button(self.i18n.t("mirror-auto-use", "Use automatic midplane")).clicked();
+                }
+                if let Some(why) = error.or_else(|| preview.and_then(|r| r.as_ref().err().map(String::as_str))) {
                     ui.colored_label(ui.visuals().error_fg_color, why);
                 }
                 ui.horizontal(|ui| {
@@ -7643,20 +8063,30 @@ impl Viewer {
                     cancel = ui.button(self.i18n.t("cancel", "Cancel")).clicked();
                 });
             });
-        let (enter, esc) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        let (enter, esc) = ctx.input_mut(|i| (i.key_pressed(egui::Key::Enter), i.consume_key(i.modifiers, egui::Key::Escape)));
         if cancel || esc {
-            self.docs[self.active].mirror = None;
+            self.close_mirror();
+        } else if pick_plane {
+            d.mirror_target = Some(f.target.clone());
+            f.picking_sources = false;
+            f.sent = None;
+            self.pick(Purpose::Mirror);
             self.send(Request::Preview(None));
+        } else if restore_auto {
+            f.plane = json!({"auto": true});
+            f.plane_label = self.i18n.t("mirror-auto-plane", "Midplane between the edges").to_string();
+            ctx.request_repaint();
         } else if (add || enter) && ok {
-            self.docs[self.active].mirror = None;
-            self.send(Request::Preview(None));
+            self.close_mirror();
             self.send(Request::Command(command, params));
-        } else {
+        } else if error.is_none() {
             let (command, params) = f.params();
             if f.sent.as_ref() != Some(&params) {
                 f.sent = Some(params.clone());
                 self.send(Request::Preview(Some((command, params))));
             }
+        } else if f.sent.take().is_some() {
+            self.send(Request::Preview(None));
         }
     }
 
@@ -8108,7 +8538,7 @@ impl Viewer {
                             Act::Rib => self.i18n.t("rib-pick", "Draw the rib's path in a sketch on a flat wall of the sheet first"),
                             Act::Loft => self.i18n.t("loft-require-rule", "Choose a sheet-metal rule"),
                             Act::MirrorPart if self.docs[self.active].selection_mode == SelectionMode::Elements => {
-                                self.i18n.t("mirror-pick-cuts", "Select one or more through cuts in the same sheet")
+                                self.i18n.t("mirror-pick-elements", "Select through cuts from one sheet, or a flange with its cuts and patterns")
                             }
                             Act::MirrorPart => self.i18n.t("mirror-pick", "Click the part first"),
                             _ => self.i18n.t("extrude-contour-hint", "Select a contour or a chain, then E"),
@@ -9666,7 +10096,7 @@ impl Viewer {
                 let d = &self.docs[self.active];
                 d.model.as_ref().is_some_and(|m| match d.selection_mode {
                     SelectionMode::Bodies => m.begun.iter().any(|b| !is_turned_copy(&m.inspect, b)),
-                    SelectionMode::Elements => m.inspect["features"].as_array().into_iter().flatten().any(is_mirror_cut),
+                    SelectionMode::Elements => m.inspect["features"].as_array().into_iter().flatten().any(is_mirror_source),
                     SelectionMode::Auxiliary => false,
                 })
             }
@@ -9689,6 +10119,12 @@ impl Viewer {
             // A command of the whole window; for now it measures in a sketch only (D177).
             Act::Measure => self.docs[self.active].sketch.is_some(),
             Act::Rectangle => !self.library.is_empty(),
+            Act::Pattern => {
+                let document = &self.docs[self.active];
+                document.sketch.is_some()
+                    || document.cut_pattern.is_some()
+                    || document.model.as_ref().is_some_and(|m| m.inspect["features"].as_array().into_iter().flatten().any(is_pattern_source))
+            }
             Act::Group => self.docs[self.active].sketch.as_ref().is_some_and(|sk| !sk.selected.is_empty() && sk.selected_group().is_none()),
             Act::Mirror => self.docs[self.active].sketch.as_ref().is_some_and(|sk| !sk.selected.is_empty()),
             Act::Polygon => self.docs[self.active].sketch.as_ref().is_some_and(|sk| crate::polygon::curve(sk).is_some()),
@@ -9712,6 +10148,7 @@ impl Viewer {
             Act::Flange => self.docs[self.active].picking == Some(Purpose::Flange),
             Act::Trim => self.docs[self.active].picking == Some(Purpose::Trim) || self.docs[self.active].trim.is_some(),
             Act::MirrorPart => self.docs[self.active].picking == Some(Purpose::Mirror) || self.docs[self.active].mirror.is_some(),
+            Act::Pattern => self.docs[self.active].cut_pattern.is_some(),
             Act::Branch => self.docs[self.active].picking == Some(Purpose::Branch),
             Act::Tangent => draft.is_some_and(|d| d.tangent),
             Act::Construction => draft.is_some_and(|d| d.construction),
@@ -9829,12 +10266,19 @@ impl Viewer {
                 if cancel {
                     return;
                 }
-                if let Some(target) = self.mirror_target() {
-                    self.pick(Purpose::Mirror);
-                    self.docs[self.active].mirror_target = Some(target);
-                } else {
-                    let at = ui.input(|i| i.pointer.latest_pos()).unwrap_or_else(|| ui.max_rect().center());
-                    self.docs[self.active].contour_hint = Some((at, std::time::Instant::now(), Act::MirrorPart));
+                match self.mirror_target() {
+                    Some((target, true)) => {
+                        let label = self.i18n.t("mirror-auto-plane", "Midplane between the edges").to_string();
+                        self.open_mirror(target, json!({"auto": true}), label);
+                    }
+                    Some((target, false)) => {
+                        self.pick(Purpose::Mirror);
+                        self.docs[self.active].mirror_target = Some(target);
+                    }
+                    None => {
+                        let at = ui.input(|i| i.pointer.latest_pos()).unwrap_or_else(|| ui.max_rect().center());
+                        self.docs[self.active].contour_hint = Some((at, std::time::Instant::now(), Act::MirrorPart));
+                    }
                 }
             }
             Act::Branch => {
@@ -9916,13 +10360,17 @@ impl Viewer {
             Act::Metadata => self.open_metadata(ui.ctx().pointer_latest_pos().unwrap_or_else(|| ui.ctx().content_rect().center())),
             // The menu a held right click opens, at once, by the cursor.
             Act::Pattern => {
+                let at = ui.input(|i| i.pointer.latest_pos()).unwrap_or_else(|| ui.ctx().content_rect().center());
                 let d = &mut self.docs[self.active];
                 if let Some(sk) = &mut d.sketch {
                     if let Some(m) = d.menu.take() {
                         m.cancel(sk);
                     }
-                    let at = ui.input(|i| i.pointer.latest_pos()).unwrap_or_else(|| ui.max_rect().center());
                     d.menu = Some(Menu::open(sk, at));
+                } else if d.cut_pattern.is_some() {
+                    self.close_cut_pattern();
+                } else {
+                    self.open_cut_pattern(at);
                 }
             }
             Act::SideBar => self.side_bar.visible = !self.side_bar.visible,
@@ -10449,6 +10897,8 @@ impl Viewer {
         self.loft_pick_hint(ui.ctx());
         self.loft_window(ui.ctx());
         self.mirror_window(ui.ctx());
+        self.cut_pattern_window(ui.ctx());
+        self.show_input_for_selection();
         self.extrusion_form(ui.ctx());
         self.table_window(ui.ctx(), frame);
         self.presets_window(ui.ctx(), frame);
@@ -10559,6 +11009,7 @@ mod tests {
             plane_points: Vec::new(),
             flange_edges: Vec::new(),
             using: None,
+            shown_input: None,
             contour: Vec::new(),
             toggling: None,
             flange: None,
@@ -10572,6 +11023,7 @@ mod tests {
             loft: None,
             mirror_target: None,
             mirror: None,
+            cut_pattern: None,
             branch_main: None,
             extrusion: None,
             contour_hint: None,
@@ -14231,7 +14683,7 @@ mod tests {
     #[test]
     fn the_mirror_form_turns_about_the_axis_chosen() {
         let (mut v, inbox) = viewer("symmetric_plate.json");
-        v.open_mirror(MirrorTarget { body: "plate".into(), sources: Vec::new() }, json!({"base": "xz"}), "XZ".into());
+        v.open_mirror(PartTarget { body: "plate".into(), sources: Vec::new() }, json!({"base": "xz"}), "XZ".into());
         let mut h = egui_kittest::Harness::builder().with_size([600.0, 900.0]).build_ui_state(|ui, v: &mut Viewer| v.mirror_window(ui.ctx()), v);
         h.run();
         let previews = |inbox: &std::sync::mpsc::Receiver<Request>| -> Vec<Json> {
@@ -14323,17 +14775,391 @@ mod tests {
         assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("mirror_cuts", p) if p == expected)));
     }
 
+    #[test]
+    fn mirror_flange_group_previews_the_ctrl_selection_and_opens_the_manual_picker() {
+        let fixture = "sheet_mirror_flange_group.json";
+        let (mut v, inbox) = viewer(fixture);
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models").join(fixture);
+        session.execute("open", &json!({"path": path})).unwrap();
+        for name in ["blank", "mirror1"] {
+            session.execute("remove", &json!({"name": name})).unwrap();
+        }
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        d.selection_mode = SelectionMode::Elements;
+        let [_, right, up, _] = pic.feature_values["sketch2"].sketch().unwrap().frame;
+        d.camera.set(right, up);
+        d.fitted = false;
+        let m = d.model.as_mut().unwrap();
+        m.inspect = pic.inspect;
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        assert_eq!(m.bodies, ["pattern1"]);
+        v.select_model_object(Some(ModelSelection::Element("pattern1".into())), false);
+        assert!(v.mirror_target().is_none());
+        v.select_model_object(None, false);
+        let mut h = egui_kittest::Harness::builder().with_size([850.0, 650.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.mirror_window(ui.ctx());
+                v.viewport(ui, None);
+            },
+            v,
+        );
+        h.run();
+        let names = ["flange1", "extrude1", "pattern1"];
+        for (i, name) in names.iter().enumerate() {
+            let d = &h.state().docs[0];
+            let m = d.model.as_ref().unwrap();
+            let rect = d.viewport;
+            let (anchor, radius) = sphere(&m.scene);
+            let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+            let mesh = &m.scene.bodies[0];
+            let at = mesh
+                .triangles
+                .iter()
+                .zip(&mesh.faces)
+                .filter(|(_, id)| m.face_element(**id) == Some(*name))
+                .filter_map(|(&[a, b, c], _)| on_screen(&vp, (a + b + c) * (1.0 / 3.0) - anchor, rect))
+                .flat_map(|at| [0.0, -2.0, 2.0].into_iter().flat_map(move |x| [0.0, -2.0, 2.0].map(|y| at + egui::vec2(x, y))))
+                .find(|&at| h.state().model_selection_at(rect, at) == Some(ModelSelection::Element((*name).into())))
+                .unwrap_or_else(|| panic!("{name} has a pickable face or rim"));
+            click_with(&mut h, at, if i == 0 { egui::Modifiers::NONE } else { egui::Modifiers::CTRL });
+        }
+        h.key_press(egui::Key::M);
+        h.run();
+        let expected = json!({"name": "mirror1", "body": "pattern1", "sources": names, "auto": true});
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("mirror_cuts", p))) if p == expected)));
+        let trial = session.trial("mirror_cuts", &expected, |_, reply| previewed(reply.clone(), &expected["name"])).unwrap().unwrap();
+        h.state_mut().docs[0].model.as_mut().unwrap().preview = Some((expected.clone(), Err("No unique partner edge".into())));
+        h.run();
+        h.get_by_label("No unique partner edge");
+        h.get_by_label("Choose plane").click();
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(None))));
+        assert!(h.state().docs[0].picking == Some(Purpose::Mirror));
+        assert_eq!(h.state().docs[0].mirror_target.as_ref().unwrap().sources, names);
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().docs[0].picking.is_none());
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("mirror_cuts", p))) if p == expected)));
+        h.state_mut().docs[0].model.as_mut().unwrap().preview = Some((expected.clone(), Ok(trial)));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("mirror_cuts", p) if p == expected)));
+    }
+
+    #[test]
+    fn a_opens_a_sheet_pattern_and_ctrl_adds_the_mirror_to_its_source_cut() {
+        use datum_math::Vec3;
+
+        let (mut v, inbox) = viewer("mirror_sheet_cuts.json");
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/mirror_sheet_cuts.json");
+        session.execute("open", &json!({"path": path})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        d.selection_mode = SelectionMode::Bodies;
+        let m = d.model.as_mut().unwrap();
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        d.fitted = false;
+        let sketch = m.feature_values["sketch3"].sketch().unwrap();
+        let p = sketch.solved.points["p1"];
+        let [origin, x, y, _] = sketch.frame;
+        let rim = origin + x * (p.x + 3.1) + y * p.y;
+        let reflected_rim = Vec3::new(-rim.x, rim.y, rim.z);
+        let mut h = egui_kittest::Harness::builder().with_size([650.0, 450.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.cut_pattern_window(ui.ctx());
+                v.viewport(ui, None);
+            },
+            v,
+        );
+        h.hover_at(egui::pos2(8.0, 8.0));
+        h.run();
+        h.key_press(egui::Key::A);
+        h.run();
+        assert!(h.state().docs[0].model_selection.is_empty());
+        assert!(h.state().docs[0].cut_pattern.as_ref().unwrap().target.is_none());
+        assert!(!inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("pattern_cuts", _))))));
+
+        h.get_by_label("Select elements").click();
+        h.run();
+        assert!(h.state().docs[0].cut_pattern.as_ref().unwrap().picking);
+        let d = &h.state().docs[0];
+        let rect = d.viewport;
+        let (anchor, radius) = sphere(&d.model.as_ref().unwrap().scene);
+        let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+        for (i, (point, name)) in [(rim, "extrude1"), (reflected_rim, "mirror1")].into_iter().enumerate() {
+            let at = on_screen(&vp, point - anchor, rect).unwrap();
+            assert!(h.state().model_selection_at(rect, at) == Some(ModelSelection::Element(name.into())), "at {at:?}, wanted {name}");
+            click_with(&mut h, at, if i == 0 { egui::Modifiers::NONE } else { egui::Modifiers::CTRL });
+        }
+        let expected = json!({"name": "pattern1", "body": "mirror1", "sources": ["extrude1", "mirror1"], "count_x": 2, "count_y": 1, "step_x": 10.0, "step_y": 10.0});
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("pattern_cuts", p))) if p == expected)));
+        let m = h.state_mut().docs[0].model.as_mut().unwrap();
+        m.preview = Some((expected.clone(), Ok(json!({}))));
+        m.bodies = vec!["pattern1".into()];
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("pattern_cuts", p) if p == expected)));
+        assert!(h.state().docs[0].cut_pattern.is_none());
+        assert!(h.state().docs[0].selection_mode == SelectionMode::Bodies);
+        assert!(h.state().docs[0].model_selection.is_empty());
+    }
+
+    #[test]
+    fn a_sheet_pattern_picks_a_growth_operation_on_the_tabs_outer_rim() {
+        use datum_math::Vec3;
+
+        let (mut v, _) = viewer("mirror_sheet_cuts.json");
+        let mut session = Session::default();
+        let rectangle = |[a, b, c, d]: [[f64; 2]; 4]| {
+            json!({"points": {"a": a, "b": b, "c": c, "d": d},
+                "lines": {"ab": {"from": "a", "to": "b"}, "bc": {"from": "b", "to": "c"}, "cd": {"from": "c", "to": "d"}, "da": {"from": "d", "to": "a"}}})
+        };
+        for fields in [
+            json!({"name": "outline", "op": "sketch", "sketch": rectangle([[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [0.0, 50.0]])}),
+            json!({"name": "plate", "op": "plate", "inputs": ["outline"], "thickness": 2.0}),
+            json!({"name": "tab", "op": "sketch", "inputs": ["plate"], "flat": "front", "k_factor": 0.5,
+                "sketch": rectangle([[30.0, 50.0], [50.0, 50.0], [50.0, 70.0], [30.0, 70.0]])}),
+            json!({"name": "grow", "op": "extrude", "inputs": ["plate", "tab"], "mode": "join", "wall": true, "through": true}),
+        ] {
+            let result = session.execute("add", &fields).unwrap();
+            assert!(result["failed"].as_array().is_none_or(Vec::is_empty), "{result}");
+        }
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        d.selection_mode = SelectionMode::Bodies;
+        let m = d.model.as_mut().unwrap();
+        m.inspect = pic.inspect;
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0));
+        d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        d.camera.fit(m.scene.bounds, 2.0);
+        let (anchor, radius) = sphere(&m.scene);
+        let (vp, _) = d.camera.matrices(anchor, 2.0, radius);
+        let at = on_screen(&vp, Vec3::new(40.0, 69.8, 0.0) - anchor, rect).unwrap();
+        assert!(v.available(Act::Pattern.action()));
+        v.open_cut_pattern(egui::Pos2::ZERO);
+        v.docs[0].cut_pattern.as_mut().unwrap().picking = true;
+        let hit = v.model_selection_at(rect, at);
+        assert!(hit == Some(ModelSelection::Element("grow".into())));
+        v.select_model_object(hit, false);
+        let target = v.cut_target(is_pattern_source).unwrap();
+        assert_eq!((target.body, target.sources), ("grow".into(), vec!["grow".into()]));
+    }
+
+    #[test]
+    fn sheet_pattern_on_the_bent_test16_tab_preserves_the_old_rim_owner() {
+        use datum_math::Vec3;
+
+        let fixture = "sheet_pattern_join_bends.json";
+        let (mut v, inbox) = viewer(fixture);
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models").join(fixture);
+        session.execute("open", &json!({"path": path})).unwrap();
+        for name in ["blank", "grid"] {
+            session.execute("remove", &json!({"name": name})).unwrap();
+        }
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        d.selection_mode = SelectionMode::Elements;
+        d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        d.fitted = false;
+        let m = d.model.as_mut().unwrap();
+        m.inspect = pic.inspect;
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        assert_eq!(m.bodies, ["extrude1"]);
+        let mesh = &m.scene.bodies[0];
+        let tab = mesh
+            .triangles
+            .iter()
+            .zip(&mesh.faces)
+            .find_map(|(&[a, b, c], &id)| {
+                (a.z.min(b.z).min(c.z) > 20.0 && m.face_element(id) == Some("extrude1")).then_some((a + b + c) * (1.0 / 3.0))
+            })
+            .expect("the added tab has a pickable face");
+        let old_rim: Vec<_> = mesh.triangles.iter().zip(&mesh.faces).filter(|(triangle, _)| triangle.iter().all(|p| p.z == 20.0)).collect();
+        assert!(!old_rim.is_empty());
+        assert!(old_rim.iter().all(|(_, id)| m.face_element(**id) == Some("sheet1")), "the old rim belongs to the sheet");
+        let old_rim: Vec<_> = old_rim.into_iter().map(|(&[a, b, c], _)| (a + b + c) * (1.0 / 3.0)).collect();
+        let mut h = egui_kittest::Harness::builder().with_size([760.0, 620.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.cut_pattern_window(ui.ctx());
+                v.viewport(ui, None);
+            },
+            v,
+        );
+        h.hover_at(egui::pos2(8.0, 8.0));
+        h.run();
+        let d = &h.state().docs[0];
+        let rect = d.viewport;
+        let (anchor, radius) = sphere(&d.model.as_ref().unwrap().scene);
+        let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+        let old = old_rim
+            .iter()
+            .find_map(|&p| {
+                let at = on_screen(&vp, p - anchor, rect)?;
+                (h.state().model_selection_at(rect, at) == Some(ModelSelection::Element("sheet1".into()))).then_some(at)
+            })
+            .expect("the old rim has a pickable face");
+        click_with(&mut h, old, egui::Modifiers::NONE);
+        h.hover_at(egui::pos2(8.0, 8.0));
+        h.run();
+        h.key_press(egui::Key::A);
+        h.run();
+        assert!(h.state().docs[0].cut_pattern.as_ref().unwrap().target.is_none());
+        h.get_by_label("Select elements").click();
+        h.run();
+        let d = &h.state().docs[0];
+        let rect = d.viewport;
+        let (anchor, radius) = sphere(&d.model.as_ref().unwrap().scene);
+        let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+        let at = on_screen(&vp, tab - anchor, rect).unwrap();
+        assert!(h.state().model_selection_at(rect, at) == Some(ModelSelection::Element("extrude1".into())));
+        click_with(&mut h, at, egui::Modifiers::NONE);
+        let f = h.state_mut().docs[0].cut_pattern.as_mut().unwrap();
+        f.counts[0] = "4".into();
+        f.steps[0] = "12".into();
+        h.run();
+        let params = inbox
+            .try_iter()
+            .filter_map(|r| match r {
+                Request::Preview(Some(("pattern_cuts", p))) => Some(p),
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        assert_eq!(params["sources"], json!(["extrude1"]));
+        assert_eq!(params["count_x"], 4);
+        assert_eq!(params["step_x"], 12.0);
+        let result = session.trial("pattern_cuts", &params, |_, reply| previewed(reply.clone(), &params["name"])).unwrap();
+        let modeled = result.expect("a copy of the test16 tab builds");
+        h.state_mut().docs[0].model.as_mut().unwrap().preview = Some((params.clone(), Ok(modeled)));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("pattern_cuts", p) if p == params)));
+    }
+
+    #[test]
+    fn editing_a_sheet_pattern_can_leave_just_the_source_and_needs_both_steps() {
+        let (mut v, inbox) = viewer("mirror_sheet_cuts.json");
+        let m = v.docs[0].model.as_mut().unwrap();
+        m.inspect["features"].as_array_mut().unwrap().push(json!({
+            "name": "pattern1", "op": "pattern_cuts", "inputs": ["mirror1", "extrude1", "sketch3"], "sources": ["extrude1"],
+            "count_x": 2, "count_y": 1, "step_x": 10.0, "step_y": 10.0
+        }));
+        v.reedit("pattern1");
+        assert!(v.docs[0].model_selection == [ModelSelection::Element("extrude1".into())]);
+        let f = v.docs[0].cut_pattern.as_mut().unwrap();
+        f.counts[0] = "1".into();
+        f.steps[0].clear();
+        let mut h = egui_kittest::Harness::builder().with_size([650.0, 450.0]).build_ui_state(|ui, v: &mut Viewer| v.cut_pattern_window(ui.ctx()), v);
+        h.get_by_label("Enter the steps for both axes");
+        assert!(!inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("pattern_cuts", _))))));
+        h.state_mut().docs[0].cut_pattern.as_mut().unwrap().steps[0] = "pitch / 2".into();
+        h.run();
+        let expected = json!({"name": "pattern1", "editing": true, "body": "mirror1", "sources": ["extrude1"],
+            "count_x": 1, "count_y": 1, "step_x": "pitch / 2", "step_y": 10.0});
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("pattern_cuts", p))) if p == expected)));
+        h.get_by_label("Select elements").click();
+        h.run();
+        h.state_mut().select_model_object(Some(ModelSelection::Element("pattern1".into())), false);
+        h.run();
+        h.get_by_label("Select earlier operations on this body");
+        assert!(!inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("pattern_cuts", _))))));
+        h.state_mut().select_model_object(Some(ModelSelection::Element("mirror1".into())), false);
+        h.state_mut().select_model_object(Some(ModelSelection::Element("extrude1".into())), true);
+        h.run();
+        let mut expected = expected;
+        expected["sources"] = json!(["mirror1", "extrude1"]);
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("pattern_cuts", p))) if p == expected)));
+    }
+
+    #[test]
+    fn a_sheet_mirror_restores_sources_and_can_change_its_plane_and_group() {
+        let (mut v, inbox) = viewer("sheet_mirror_flange_group.json");
+        v.reedit("mirror1");
+        let original = json!({"name": "mirror1", "editing": true, "body": "pattern1",
+            "sources": ["flange1", "extrude1", "pattern1"], "auto": true});
+        let saved = &v.docs[0].mirror.as_ref().unwrap();
+        assert_eq!(saved.params(), ("mirror_cuts", original.clone()));
+        assert_eq!(v.docs[0].model_selection.len(), 3);
+        let mut h = egui_kittest::Harness::builder().with_size([700.0, 500.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.mirror_window(ui.ctx());
+                v.show_input_for_selection();
+            },
+            v,
+        );
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("mirror_cuts", p))) if p == original)));
+        h.get_by_label("Select elements").click();
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::ShowInput(Some(name)) if name == "mirror1")));
+        h.state_mut().select_model_object(Some(ModelSelection::Element("pattern1".into())), true);
+        h.run();
+        let mut edited = original.clone();
+        edited["sources"] = json!(["flange1", "extrude1"]);
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("mirror_cuts", p))) if p == edited)));
+        h.state_mut().select_model_object(None, false);
+        h.run();
+        h.get_by_label("Select at least one source element");
+        assert!(h.state().docs[0].mirror.as_ref().unwrap().elements);
+        assert!(!inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(_)))));
+        for (i, name) in ["flange1", "extrude1"].into_iter().enumerate() {
+            h.state_mut().select_model_object(Some(ModelSelection::Element(name.into())), i > 0);
+        }
+        h.run();
+        h.get_by_label("Choose plane").click();
+        h.run();
+        let target = h.state_mut().docs[0].mirror_target.take().unwrap();
+        h.state_mut().open_mirror(target, json!({"inputs": ["plane1"]}), "plane1".into());
+        h.run();
+        let manual = json!({"name": "mirror1", "editing": true, "body": "pattern1", "sources": ["flange1", "extrude1"], "support": "plane1"});
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("mirror_cuts", p))) if p == manual)));
+        h.get_by_label("Use automatic midplane").click();
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("mirror_cuts", p))) if p == edited)));
+    }
+
+    #[test]
+    fn editing_a_mirror_shows_its_original_body_in_the_picker() {
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_mirror_flange_group.json");
+        session.execute("open", &json!({"path": path})).unwrap();
+        let pic = picture_at_input(&session, None, None, Some("mirror1"), &mut MeshCache::default());
+        assert_eq!(pic.bodies, ["pattern1"]);
+    }
+
     /// A plane given by a work plane or by a face of another part goes into the inputs.
     #[test]
     fn a_mirrors_plane_is_given_as_the_model_takes_it() {
         let form = |plane: Json| MirrorForm {
             name: "m".into(),
-            target: MirrorTarget { body: "a".into(), sources: Vec::new() },
+            target: PartTarget { body: "a".into(), sources: Vec::new() },
+            elements: false,
             plane,
             plane_label: String::new(),
             turn: true,
             axis: datum_ops::TurnAxis::X,
             editing: false,
+            picking_sources: false,
+            prior_selection: None,
             sent: None,
         };
         assert_eq!(form(json!({"inputs": ["wall"]})).params().1, json!({"name": "m", "op": "mirror", "inputs": ["a", "wall"], "turn": "x"}));
@@ -14343,7 +15169,7 @@ mod tests {
         );
         let mut edit = form(Json::Null);
         (edit.editing, edit.turn) = (true, false);
-        assert_eq!(edit.params(), ("edit", json!({"name": "m", "turn": null})));
+        assert_eq!(edit.params(), ("edit", json!({"name": "m", "inputs": ["a"], "base": null, "face": null, "turn": null})));
     }
 
     /// The flange feature's fields as the model takes them.
@@ -15186,6 +16012,31 @@ mod tests {
         assert!(v.sketch_in_3d().is_none());
         v.docs[v.active].sketch.as_mut().unwrap().json["flat"] = Json::Null;
         assert!(v.sketch_in_3d().is_some());
+    }
+
+    #[test]
+    fn e_on_the_blank_after_a_pattern_stays_a_sheet_operation() {
+        let (mut v, _) = viewer("symmetric_plate.json");
+        let m = v.docs[v.active].model.as_mut().unwrap();
+        m.inspect["features"] = json!([
+            {"name": "plate1", "op": "plate", "inputs": ["outline"]},
+            {"name": "mirror1", "op": "mirror_cuts", "inputs": ["plate1"]},
+            {"name": "pattern1", "op": "pattern_cuts", "inputs": ["mirror1"]},
+            {"name": "mirror2", "op": "mirror_flange", "inputs": ["pattern1"]},
+            {"name": "sketch1", "op": "sketch", "inputs": ["mirror2"], "flat": "front"},
+        ]);
+        let sketch = m.inspect["features"][4].clone();
+        let context = Context { id: datum_brep::TopoId(0), inputs: Vec::new(), sources: Vec::new() };
+        v.docs[v.active].sketch = Some(SketchEdit::new("sketch1".into(), context, sketch, BTreeMap::new(), None));
+        v.extrude(egui::Pos2::ZERO);
+        let form = v.docs[v.active].extrusion.as_mut().unwrap();
+        assert!(matches!(form.kind, Kind::SheetCut));
+        for mode in ["cut", "join"] {
+            form.mode = Some(mode);
+            let (_, p) = form.params("sketch1", true, None);
+            assert_eq!(p["mode"], mode);
+            assert!(p.get("z1").is_none(), "{p}");
+        }
     }
 
     /// A profile off the blank adds metal by default, one within it cuts; a tab meets the edge.

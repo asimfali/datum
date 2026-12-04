@@ -35,10 +35,6 @@ fn mirrored_profiles(
     sketch: &Placed,
     plane: &SketchPlane,
 ) -> Result<Vec<ProfileLoop>, BrepError> {
-    let face_id = sketch
-        .face
-        .filter(|_| sketch.developed.is_none())
-        .ok_or_else(|| BrepError::Unsupported("mirror cuts: the source cut must start on a planar face".into()))?;
     let [o, x, y, z] = sketch.frame;
     let normal = plane.normal;
     let normal_squared = normal.dot(normal);
@@ -49,6 +45,40 @@ fn mirrored_profiles(
         return Err(BrepError::Unsupported("mirror cuts: the reflection plane must be perpendicular to the sheet face".into()));
     }
 
+    let project = |p: Vec2| {
+        let at = o + x * p.x + y * p.y;
+        let reflected = at - normal * (2.0 * normal.dot(at - plane.origin) / normal_squared);
+        let relative = reflected - o;
+        Vec2::new(relative.dot(x), relative.dot(y))
+    };
+    let derive = |role, id| TopoId::derive(role).id(feature).id(id).finish();
+    let mut profiles = added_holes(target, before, after, sketch)?;
+    for ring in &mut profiles {
+        ring.vertices.iter_mut().for_each(|v| *v = [derive("mirror.cut.entry", v[0]), derive("mirror.cut.exit", v[0])]);
+        ring.sides.iter_mut().for_each(|id| *id = derive("mirror.cut.wall", *id));
+        ring.points.iter_mut().for_each(|p| *p = project(*p));
+        for arc in ring.arcs.iter_mut().flatten() {
+            arc.center = project(arc.center);
+            arc.ccw = !arc.ccw;
+        }
+        if !ring.counterclockwise() {
+            *ring = ring.reversed();
+        }
+    }
+    Ok(profiles)
+}
+
+/// Closed holes a feature added on the sketch's plane, with their existing topology IDs.
+pub(crate) fn added_holes(target: &Body, before: &Body, after: &Body, sketch: &Placed) -> Result<Vec<ProfileLoop>, BrepError> {
+    let face_id = sketch
+        .face
+        .filter(|_| sketch.developed.is_none())
+        .ok_or_else(|| BrepError::Unsupported("the source must lie on a planar sheet face".into()))?;
+    let [o, x, y, z] = sketch.frame;
+    added_holes_on(target, before, after, face_id, Frame::Plane { o, x, y, z })
+}
+
+pub(crate) fn added_holes_on(target: &Body, before: &Body, after: &Body, face_id: TopoId, frame: Frame) -> Result<Vec<ProfileLoop>, BrepError> {
     let (old_index, _) = planar_face(before, face_id)?;
     let (new_index, source) = planar_face(after, face_id)?;
     let (_, entry) = planar_face(target, face_id)?;
@@ -62,14 +92,6 @@ fn mirrored_profiles(
         return Err(BrepError::Unsupported("mirror cuts: the source cut changes a boundary of the sheet face".into()));
     }
 
-    let frame = Frame::Plane { o, x, y, z };
-    let project = |p: Vec2| {
-        let at = o + x * p.x + y * p.y;
-        let reflected = at - normal * (2.0 * normal.dot(at - plane.origin) / normal_squared);
-        let relative = reflected - o;
-        Vec2::new(relative.dot(x), relative.dot(y))
-    };
-    let derive = |role, id| TopoId::derive(role).id(feature).id(id).finish();
     let mut profiles = Vec::new();
     for (l, mut ring) in after.face_loops(new_index).zip(outline(after, new_index, &frame)?).skip(1) {
         let edges: Vec<_> = ring_edges(after, l).collect();
@@ -87,16 +109,11 @@ fn mirrored_profiles(
             .loop_half_edges(l)
             .map(|h| {
                 let id = after.vertices()[after.half_edges()[h as usize].origin as usize].id;
-                [derive("mirror.cut.entry", id), derive("mirror.cut.exit", id)]
+                [id, id]
             })
             .collect();
-        ring.sides = edges.into_iter().map(|id| derive("mirror.cut.wall", id)).collect();
-        ring.points.iter_mut().for_each(|p| *p = project(*p));
-        for arc in ring.arcs.iter_mut().flatten() {
-            arc.center = project(arc.center);
-            arc.ccw = !arc.ccw;
-        }
-        profiles.push(if ring.counterclockwise() { ring } else { ring.reversed() });
+        ring.sides = edges;
+        profiles.push(ring);
     }
     if profiles.is_empty() {
         return Err(BrepError::Unsupported("mirror cuts: the source cut adds no closed holes on its planar face".into()));

@@ -46,6 +46,166 @@ pub(crate) fn punch(feature: TopoId, target: &Body, sketch: &Placed, grow: bool)
     cut(feature, target, &blank, profiles, grow, Some(&within))
 }
 
+pub(crate) struct PatternProfile<'a> {
+    pub sketch: &'a Placed,
+    pub rings: Vec<ProfileLoop>,
+    pub grow: bool,
+}
+
+/// Lay each source profile in the sheet's common blank, batching consecutive effects of the same kind.
+pub(crate) fn pattern_cuts(
+    feature: TopoId,
+    target: &Body,
+    sources: &[PatternProfile<'_>],
+    [nx, ny]: [u32; 2],
+    step: Vec2,
+) -> Result<Body, BrepError> {
+    let valid_step = |n, d: f64| d.is_finite() && (n == 1 || d != 0.0);
+    if nx == 0 || ny == 0 || !valid_step(nx, step.x) || !valid_step(ny, step.y) {
+        return Err(BrepError::Degenerate("a cut grid needs positive counts and a finite nonzero step on each repeated axis".into()));
+    }
+    let first = sources.first().ok_or_else(|| BrepError::Sketch("choose at least one sheet feature".into()))?.sketch;
+    let home = source_face_on(target, first)?;
+    let [o, _, _, z] = first.frame;
+    let chain = chain_through(target, home, &crate::unfold::branches(target)).ok();
+    let (y, _) = crate::unfold::axes(target, home, chain)?;
+    let frame = [o, unit(y.cross(z)), y, z];
+    let blank = Blank::new(target, home, frame, first.k_factor)?
+        .ok_or_else(|| BrepError::Unsupported("a cut grid starts on a flat wall of a sheet".into()))?;
+    let mut groups: Vec<(bool, Vec<ProfileLoop>)> = Vec::new();
+    for PatternProfile { sketch: source, rings, grow } in sources {
+        let face = source_face_on(target, source)?;
+        let strip = blank
+            .strips
+            .iter()
+            .position(|s| s.faces[0].contains(&face) && matches!(s.lay, Lay::Plane { .. }))
+            .ok_or_else(|| BrepError::Unsupported("cut grid sources must lie on flat walls of one side of the sheet".into()))?;
+        if source.k_factor != first.k_factor {
+            return Err(BrepError::Sketch("cut grid sources must use the same K-factor".into()));
+        }
+        let [o, x, y, _] = source.frame;
+        let flat = blank.flat(strip, o);
+        let Lay::Plane { ex, ey, .. } = blank.strips[strip].lay else { unreachable!() };
+        let at = |p: Vec2| Vec2::new(flat.x + p.x * x.dot(ex) + p.y * y.dot(ex), flat.y + p.x * x.dot(ey) + p.y * y.dot(ey));
+        let cell = match groups.last_mut() {
+            Some((prev, cell)) if prev == grow => cell,
+            _ => &mut groups.push_mut((*grow, Vec::new())).1,
+        };
+        for ring in rings {
+            let mut ring = ring.clone();
+            ring.points.iter_mut().for_each(|p| *p = at(*p));
+            ring.arcs.iter_mut().flatten().for_each(|arc| arc.center = at(arc.center));
+            cell.push(if ring.counterclockwise() { ring } else { ring.reversed() });
+        }
+    }
+    if nx == 1 && ny == 1 {
+        return Ok(target.clone());
+    }
+    let mut result = None;
+    let mut sources = BTreeMap::new();
+    let mut first_blank = Some(blank);
+    for (grow, cell) in groups {
+        let body = result.as_ref().unwrap_or(target);
+        let blank = match first_blank.take() {
+            Some(blank) => blank,
+            None => Blank::new(body, source_face_on(body, first)?, frame, first.k_factor)?
+                .ok_or_else(|| BrepError::Unsupported("the sheet pattern has lost its flat wall".into()))?,
+        };
+        if grow && blank.seams.iter().any(Seam::oblique) {
+            return Err(BrepError::Unsupported("adding sheet metal on a blank with oblique bend lines".into()));
+        }
+        let next = apply_grid(feature, body, &blank, &cell, [nx, ny], step, grow)?;
+        let inherited: Vec<_> = next
+            .face_sources()
+            .iter()
+            .map(|&(face, parent)| {
+                let source = parent.and_then(|id| sources.get(&id).copied().unwrap_or(Some(id)));
+                (face, source.filter(|id| target.faces().binary_search_by_key(id, |f| f.id).is_ok()))
+            })
+            .collect();
+        sources.extend(inherited);
+        result = Some(next);
+    }
+    Ok(result.map_or_else(
+        || target.clone(),
+        |body| {
+            sources.retain(|id, _| body.faces().binary_search_by_key(id, |face| face.id).is_ok());
+            body.with_face_sources(sources.into_iter().collect())
+        },
+    ))
+}
+
+fn source_face_on(body: &Body, sketch: &Placed) -> Result<Ix, BrepError> {
+    let id = sketch.face.ok_or_else(|| BrepError::Sketch("a sheet pattern source needs a sketch on the sheet".into()))?;
+    body.faces()
+        .binary_search_by_key(&id, |f| f.id)
+        .map(|i| i as Ix)
+        .map_err(|_| BrepError::LostReference(format!("face {id:?} is not in the sheet")))
+}
+
+fn apply_grid(
+    feature: TopoId,
+    target: &Body,
+    blank: &Blank,
+    cell: &[ProfileLoop],
+    [nx, ny]: [u32; 2],
+    step: Vec2,
+    grow: bool,
+) -> Result<Body, BrepError> {
+    let end = Vec2::new(f64::from(nx - 1) * step.x, f64::from(ny - 1) * step.y);
+    if !end.x.is_finite() || !end.y.is_finite() {
+        return Err(BrepError::Degenerate("cut grid extent is not finite".into()));
+    }
+    let loops = blank.outline(target)?;
+    let outer = outer_outline(&loops)?;
+    let (min, max) = loops[outer].ring.bounds();
+    for ring in cell {
+        let (lo, hi) = ring.bounds();
+        if hi.x + end.x.min(0.0) < min.x || lo.x + end.x.max(0.0) > max.x || hi.y + end.y.min(0.0) < min.y || lo.y + end.y.max(0.0) > max.y {
+            return Err(BrepError::Unsupported("cut grid: a copy lies off the sheet".into()));
+        }
+        for (n, delta) in [(nx, Vec2::new(step.x, 0.0)), (ny, Vec2::new(0.0, step.y))] {
+            if n > 1 {
+                let mut next = ring.clone();
+                translate_profile(&mut next, delta);
+                if ring.touches(&next) || ring.winding(next.points[0]) != 0 || next.winding(ring.points[0]) != 0 {
+                    return Err(BrepError::Degenerate("adjacent copies of a cut profile overlap".into()));
+                }
+            }
+        }
+    }
+    let mut profiles = Vec::new();
+    let copies = (u64::from(nx) * u64::from(ny) - 1)
+        .try_into()
+        .ok()
+        .and_then(|count: usize| count.checked_mul(cell.len()))
+        .ok_or_else(|| BrepError::Degenerate("too many profiles in the cut grid".into()))?;
+    profiles.try_reserve_exact(copies).map_err(|_| BrepError::Degenerate("too many profiles in the cut grid".into()))?;
+    for y in 0..ny {
+        for x in 0..nx {
+            if (x, y) == (0, 0) {
+                continue;
+            }
+            let delta = Vec2::new(step.x * f64::from(x), step.y * f64::from(y));
+            let id = |id| TopoId::derive("cut_grid.copy").id(id).index(u64::from(x)).index(u64::from(y)).finish();
+            for source in cell {
+                let mut ring = source.clone();
+                translate_profile(&mut ring, delta);
+                ring.sides.iter_mut().for_each(|side| *side = id(*side));
+                ring.vertices.iter_mut().flatten().for_each(|vertex| *vertex = id(*vertex));
+                profiles.push(ring);
+            }
+        }
+    }
+    cut_with_outline(feature, target, blank, profiles, (loops, outer), grow, None)
+}
+
+fn translate_profile(ring: &mut ProfileLoop, delta: Vec2) {
+    let translate = |p: Vec2| Vec2::new(p.x + delta.x, p.y + delta.y);
+    ring.points.iter_mut().for_each(|p| *p = translate(*p));
+    ring.arcs.iter_mut().flatten().for_each(|a| a.center = translate(a.center));
+}
+
 /// The closed profiles `closed` of sketch `sketch` on a face of sheet metal `target`, and its open
 /// lines `lines`, each a cut `kerf` wide along it, its ends square (D235).
 pub(crate) fn punch_lines(
@@ -300,12 +460,27 @@ fn cut(
     grow: bool,
     within: Option<&dyn Fn() -> Result<Body, BrepError>>,
 ) -> Result<Body, BrepError> {
-    let later = |m: &str| BrepError::Unsupported(format!("adding to sheet metal: {m} comes later"));
     let loops = blank.outline(target)?;
-    // The blank's outline: the loop round the others (the cuts in it).
-    let outer = (0..loops.len())
+    let outer = outer_outline(&loops)?;
+    cut_with_outline(feature, target, blank, profiles, (loops, outer), grow, within)
+}
+
+fn outer_outline(loops: &[Outline]) -> Result<usize, BrepError> {
+    (0..loops.len())
         .max_by(|&a, &b| loops[a].ring.area().abs().total_cmp(&loops[b].ring.area().abs()))
-        .ok_or_else(|| BrepError::Invalid("cut across a bend: the blank has no outline".into()))?;
+        .ok_or_else(|| BrepError::Invalid("cut across a bend: the blank has no outline".into()))
+}
+
+fn cut_with_outline(
+    feature: TopoId,
+    target: &Body,
+    blank: &Blank,
+    profiles: Vec<ProfileLoop>,
+    (loops, outer): (Vec<Outline>, usize),
+    grow: bool,
+    within: Option<&dyn Fn() -> Result<Body, BrepError>>,
+) -> Result<Body, BrepError> {
+    let later = |m: &str| BrepError::Unsupported(format!("adding to sheet metal: {m} comes later"));
     // Without a K-factor the bends lie flat at no length: the outline beyond the sketch's face is
     // no blank, and a cut off it is refused below.
     let laid = blank.strips.iter().all(|s| !matches!(s.lay, Lay::Bend { neutral: None, .. }));
@@ -360,19 +535,20 @@ fn cut(
         seams: vec![Vec::new(); blank.seams.len()],
         rims: loops.iter().map(|o| vec![Vec::new(); o.edges.len()]).collect(),
     };
+    // A chain partitions the blank even beyond its existing side edges. Other strips are
+    // located by their outlines, which say nothing about ownership outside the existing metal.
+    let extend_bends = grow && blank.strips.iter().all(|s| s.span.is_some());
     for l in &profiles {
-        blank.split(feature, l, &loops, &keep, &mut parts)?;
+        blank.split(feature, l, &loops, &keep, extend_bends, &mut parts)?;
     }
     let Parts { pieces, seams, rims: crossings } = parts;
-    // An addition goes on one wall in its plane, the wall one face.
-    if grow
-        && let Some(p) = pieces.iter().find(|p| {
-            let st = &blank.strips[p.strip];
-            p.strip != pieces[0].strip || !matches!(st.lay, Lay::Plane { .. }) || st.faces.iter().any(|f| f.len() > 1)
-        })
-    {
-        let st = &blank.strips[p.strip];
-        return Err(later(if st.faces.iter().any(|f| f.len() > 1) { "a wall a cut divided" } else { "across a bend line" }));
+    if grow {
+        if pieces.iter().any(|p| blank.strips[p.strip].faces.iter().any(|faces| faces.len() > 1)) {
+            return Err(later("a wall a cut divided"));
+        }
+        if !extend_bends && pieces.iter().any(|p| p.strip != pieces[0].strip || !matches!(blank.strips[p.strip].lay, Lay::Plane { .. })) {
+            return Err(later("across a bend on a branching blank"));
+        }
     }
     let he = |h: Ix| target.half_edges()[h as usize];
     let rims: Vec<Rim> = loops
@@ -445,7 +621,7 @@ fn cut(
                 }
                 // Out of the body (into the hole) is left of the profile on the blank: of the
                 // development too unless it is mirrored.
-                Surface::Wall(if map.mirrored() { piece.reversed() } else { piece })
+                Surface::Wall(if map.mirrored() != grow { piece.reversed() } else { piece })
             }
         };
         let around = if grow { vec![v[0], v[1], w[1], w[0]] } else { vec![v[0], w[0], w[1], v[1]] };
@@ -460,16 +636,20 @@ fn cut(
     let mut split: Vec<CurveSpec> = Vec::new();
     let crossed: BTreeSet<usize> = cuts.pieces.iter().map(|p| p.strip).chain(cuts.rims.iter().map(|r| r.strip)).chain(around).collect();
     let mut rebuilt: BTreeSet<Ix> = BTreeSet::new();
+    let mut sources = Vec::new();
     for &i in &crossed {
         for side in 0..2 {
-            faces.extend(blank.rebuilt(target, i, side, &cuts, &mut split)?);
+            faces.extend(blank.rebuilt(target, i, side, &cuts, &mut split, &mut sources)?);
             rebuilt.extend(blank.strips[i].faces[side].iter().copied());
         }
     }
     // The faces across the sheet's thickness the profiles cross: its edges and ends.
     let beyond: BTreeSet<Ix> = cuts.rims.iter().map(|r| r.beyond).collect();
     for &t in &beyond {
-        faces.extend(blank.rim_face(target, t, &cuts, &split)?);
+        let rim = blank.rim_face(target, t, &cuts, &split)?;
+        let parent = target.faces()[t as usize].id;
+        sources.extend(rim.iter().filter(|face| face.id != parent).map(|face| (face.id, Some(parent))));
+        faces.extend(rim);
         rebuilt.insert(t);
     }
     rebuilt.extend(gone);
@@ -503,7 +683,9 @@ fn cut(
         vertices.retain(|v| used.contains(&v.id));
         curves.retain(|c| edges.contains(&(c.from.min(c.to), c.from.max(c.to))));
     }
-    build_with_curves(vertices, faces, curves)
+    let body = build_with_curves(vertices, faces, curves)?;
+    sources.retain(|(id, _)| body.faces().binary_search_by_key(id, |f| f.id).is_ok());
+    Ok(body.with_face_sources(sources))
 }
 
 /// How close a profile of a cut of sheet metal comes to a bend: `distance` on the blank from it
@@ -993,6 +1175,17 @@ impl Seam {
     fn oblique(&self) -> bool {
         self.a.x != self.b.x && self.a.y != self.b.y
     }
+
+    /// Continue a bend through the part of the profile beyond the original rim.
+    fn extended_to(&self, (lo, hi): (Vec2, Vec2)) -> (Vec2, Vec2) {
+        if self.a.x == self.b.x {
+            (Vec2::new(self.a.x, self.a.y.min(lo.y)), Vec2::new(self.b.x, self.b.y.max(hi.y)))
+        } else if self.a.y == self.b.y {
+            (Vec2::new(self.a.x.min(lo.x), self.a.y), Vec2::new(self.b.x.max(hi.x), self.b.y))
+        } else {
+            (self.a, self.b)
+        }
+    }
 }
 
 /// A closed loop of the blank's edges (its outline or a cut in it), and for each edge the
@@ -1381,7 +1574,15 @@ impl Blank {
     /// Profile `l` cut into pieces at the bend lines and at the edges of the blank's outline
     /// `outer` (D202), each crossing kept with its line or edge; only the pieces `keep` takes by
     /// their middle (a cut's on the metal, an addition's off it).
-    fn split(&self, feature: TopoId, l: &ProfileLoop, loops: &[Outline], keep: &dyn Fn(Vec2) -> bool, out: &mut Parts) -> Result<(), BrepError> {
+    fn split(
+        &self,
+        feature: TopoId,
+        l: &ProfileLoop,
+        loops: &[Outline],
+        keep: &dyn Fn(Vec2) -> bool,
+        extend_bends: bool,
+        out: &mut Parts,
+    ) -> Result<(), BrepError> {
         let Parts { pieces, seams, rims } = out;
         let n = l.points.len();
         let mut last: Option<TopoId> = None;
@@ -1398,13 +1599,14 @@ impl Blank {
             })
             .collect();
         let mut ends: Vec<[bool; 2]> = Vec::with_capacity(n);
+        let bounds = extend_bends.then(|| l.bounds());
         for k in 0..n {
             let mut on_sheet = [false; 2];
             let (a, b, arc) = (l.points[k], l.points[(k + 1) % n], l.arc(k));
             let radius = arc.map_or(0.0, |c| libm::hypot(a.x - c.center.x, a.y - c.center.y));
             let mut cuts: Vec<(f64, Vec2, Line)> = Vec::new();
             for (j, seam) in self.seams.iter().enumerate() {
-                let (p, q) = (seam.a, seam.b);
+                let (p, q) = bounds.map_or((seam.a, seam.b), |b| seam.extended_to(b));
                 if orient2d(p, q, a) == Sign::Zero
                     && datum_brep::overlap((a, a), (Vec2::new(p.x.min(q.x), p.y.min(q.y)), Vec2::new(p.x.max(q.x), p.y.max(q.y))))
                 {
@@ -1515,7 +1717,15 @@ impl Blank {
     /// profile within it a hole. A face the profiles cross from one bend line to the other comes
     /// out in pieces (D201): the piece with the face's first vertex keeps its ID, the others take
     /// one from it and their lowest vertex; every hole goes to the piece around it.
-    fn rebuilt(&self, target: &Body, i: usize, side: usize, cuts: &Cuts, curves: &mut Vec<CurveSpec>) -> Result<Vec<FaceSpec>, BrepError> {
+    fn rebuilt(
+        &self,
+        target: &Body,
+        i: usize,
+        side: usize,
+        cuts: &Cuts,
+        curves: &mut Vec<CurveSpec>,
+        sources: &mut Vec<(TopoId, Option<TopoId>)>,
+    ) -> Result<Vec<FaceSpec>, BrepError> {
         let Cuts { open, grow, pieces, seams, rims, profiles } = cuts;
         let members = &self.strips[i].faces[side];
         let he = |h: Ix| target.half_edges()[h as usize];
@@ -1619,6 +1829,22 @@ impl Blank {
                 let (pu, pv) = (at(u), at(v));
                 let d = Vec2::new(pv.x - pu.x, pv.y - pu.y);
                 let along = |p: Vec2| ((p.x - pu.x) * d.x + (p.y - pu.y) * d.y) / (d.x * d.x + d.y * d.y);
+                if *grow {
+                    // The existing seam stays. Join new pieces of the same seam only where
+                    // the added profile covers its continuation past the old endpoints.
+                    let mut extension: Vec<_> =
+                        seams[j].iter().map(|(p, ids)| (along(*p), *p, ids[side])).filter(|(t, _, _)| *t < 0.0 || *t > 1.0).collect();
+                    extension.extend([(0.0, pu, id(u)), (1.0, pv, id(v))]);
+                    extension.sort_by(|p, q| p.0.total_cmp(&q.0));
+                    for w in extension.windows(2) {
+                        let [(t0, p, from), (t1, q, to)] = [w[0], w[1]];
+                        let middle = Vec2::new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y));
+                        if (t0 == 0.0 && t1 == 1.0) || profiles.iter().any(|p| p.winding(middle) != 0) {
+                            link(from, to, p, None)?;
+                        }
+                    }
+                    continue;
+                }
                 if seams[j].iter().any(|c| c.0 == pu || c.0 == pv) {
                     return Err(BrepError::Degenerate("a profile crosses a bend line at a corner of the sheet".into()));
                 }
@@ -1701,6 +1927,9 @@ impl Blank {
                     let lowest = cycle.iter().min().copied().unwrap_or(spec.id);
                     TopoId::derive("sheet.divided").id(spec.id).id(lowest).finish()
                 };
+                if face != spec.id {
+                    sources.push((face, Some(spec.id)));
+                }
                 out.push(FaceSpec { id: face, surface: spec.surface, loops });
             }
         }
@@ -1899,4 +2128,36 @@ fn connected(faces: &[FaceSpec]) -> Vec<Vec<usize>> {
 
 fn unit(v: Vec3) -> Vec3 {
     v * (1.0 / v.dot(v).sqrt())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::{Op, Value};
+    use serde_json::json;
+
+    #[test]
+    fn grid_rejects_overlapping_and_off_sheet_copies() {
+        let id = |name| TopoId::derive(name).finish();
+        let plate = datum_brep::cuboid(id("plate"), Vec3::new(-20.0, -20.0, -2.0), Vec3::new(20.0, 20.0, 0.0)).unwrap();
+        let top = plate.faces().iter().find(|f| f.surface.plane().is_some_and(|p| p.normal == Vec3::new(0.0, 0.0, 1.0))).unwrap().id;
+        let plate = Value::Body(plate);
+        let sketch: Op = serde_json::from_value(json!({
+            "op": "sketch", "face": format!("{top:?}"),
+            "sketch": {"points": {"p": [0, 0]}, "circles": {"hole": {"center": "p", "diameter": 4}}}
+        }))
+        .unwrap();
+        let sketch = sketch.eval(id("sketch"), &[&plate]).unwrap();
+        let cut_id = id("cut");
+        let target = punch(cut_id, plate.body().unwrap(), sketch.sketch().unwrap(), false).unwrap();
+        let sketch = sketch.sketch().unwrap();
+        let rings = profile_loops(cut_id, sketch).unwrap().into_iter().map(|f| f.ring).collect();
+        let sources = [PatternProfile { sketch, rings, grow: false }];
+        let grid = |nx, pitch| pattern_cuts(id("grid"), &target, &sources, [nx, 1], Vec2::new(pitch, 0.0));
+        assert!(matches!(grid(2, 1.0), Err(BrepError::Degenerate(_))));
+        assert!(matches!(grid(u32::MAX, 6.0), Err(BrepError::Unsupported(_))));
+        assert_eq!(grid(1, 0.0).unwrap(), target);
+    }
 }

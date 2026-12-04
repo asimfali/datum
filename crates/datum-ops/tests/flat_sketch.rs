@@ -288,15 +288,23 @@ fn a_cut_with_a_side_on_the_edge_is_a_notch() {
     assert_eq!(unfold_side(&notch, false, K).unwrap().counts(), [8, 0, 0]);
 }
 
-/// What an addition does not do yet, or cannot: a tab across a bend line, a profile off the edge.
+/// A single tab spans the two tangent lines of a bend and extends both walls.
 #[test]
-fn an_addition_refuses_what_it_does_not_do() {
+fn an_addition_crosses_a_whole_bend() {
     let b = sheet_of(40.0);
     let flat = unfold_side(&b, false, K).unwrap();
     let x = flat.bends[0][0].x;
     let h = flat.size.y;
-    let across = on_sheet(&b, profile(&[[x - 5.0, h], [x + 10.0, h], [x + 10.0, h + 10.0], [x - 5.0, h + 10.0]], None), "join").unwrap_err();
-    assert!(across.to_string().contains("across a bend line"), "{across}");
+    assert!(flat.bends.iter().all(|bend| x - 5.0 < bend[0].x && bend[0].x < x + 10.0));
+    let across = on_sheet(&b, profile(&[[x - 5.0, h], [x + 10.0, h], [x + 10.0, h + 10.0], [x - 5.0, h + 10.0]], None), "join").unwrap();
+    across.validate().unwrap();
+    let grown = unfold_side(&across, false, K).unwrap();
+    assert!((grown.size.y - h - 10.0).abs() < 1e-9);
+    assert!(grown.bends.iter().all(|bend| bend[0].y.max(bend[1].y) > h));
+}
+
+#[test]
+fn an_addition_refuses_a_profile_off_the_sheet() {
     let off = on_sheet(&plate(), profile(&[[30.0, 70.0], [50.0, 70.0], [50.0, 80.0], [30.0, 80.0]], None), "join").unwrap_err();
     assert!(off.to_string().contains("meets none"), "{off}");
 }

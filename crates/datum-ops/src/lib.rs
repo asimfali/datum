@@ -15,6 +15,7 @@ mod flange;
 mod loft;
 mod mirror;
 mod mirror_cuts;
+mod mirror_flange;
 mod pattern;
 mod revolve;
 mod rib;
@@ -58,6 +59,13 @@ pub use sketch::{
 };
 pub use unfold::{Flat, FlatPiece, LineCut, POLYLINE_DEVIATION, sheet_sides, unfold, unfold_side};
 
+/// Live source data resolved by the graph before evaluating a sheet pattern.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatternSource {
+    Extrude { profiles: Vec<String>, grow: bool },
+    Mirror { before: usize },
+}
+
 /// In JSON the kind is the `"op"` field: `{"op": "prism", "polygon": [[0, 0], …], "z0": 0, "z1": 3}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -84,6 +92,28 @@ pub enum Op {
         face: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         external_plane: bool,
+    },
+    /// Reflect one flange and its selected holes onto another edge of the same sheet.
+    MirrorFlange {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<OriginPlane>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        external_plane: bool,
+        #[serde(skip)]
+        flange: Option<Box<Op>>,
+    },
+    /// Repeat selected sheet-cut profiles along the blank axes. The first input is the
+    /// current sheet, followed by pairs of source cuts and their sketches.
+    PatternCuts {
+        count_x: Num,
+        count_y: Num,
+        step_x: Num,
+        step_y: Num,
+        /// The evaluator reads the live selections from the source cuts.
+        #[serde(skip)]
+        profiles: Vec<(TopoId, PatternSource)>,
     },
     /// A polygon in the XY plane extruded from `z0` to `z1`. No inputs.
     Prism { polygon: Vec<Vec2>, z0: Num, z1: Num },
@@ -736,6 +766,8 @@ impl Op {
         match self {
             Self::Mirror { .. } => "mirror",
             Self::MirrorCuts { .. } => "mirror_cuts",
+            Self::MirrorFlange { .. } => "mirror_flange",
+            Self::PatternCuts { .. } => "pattern_cuts",
             Self::Prism { .. } => "prism",
             Self::EdgeFinish { .. } => "edge_finish",
             Self::Transform { .. } => "transform",
@@ -780,6 +812,8 @@ impl Op {
             Self::Extrude { .. } => 1..=3,
             Self::Mirror { .. } => 1..=2,
             Self::MirrorCuts { .. } => 4..=usize::MAX,
+            Self::MirrorFlange { .. } => 3..=usize::MAX,
+            Self::PatternCuts { .. } => 3..=usize::MAX,
             Self::Transform { .. }
             | Self::EdgeFinish { .. }
             | Self::PatternGrid { .. }
@@ -816,7 +850,14 @@ impl Op {
         let r = |n: &Num, field: &str| n.resolve(lookup).map(Num::Value).map_err(|e| format!("`{field}`: {e}"));
         let r3 = |v: &[Num; 3], field: &str| -> Result<[Num; 3], String> { Ok([r(&v[0], field)?, r(&v[1], field)?, r(&v[2], field)?]) };
         Ok(Cow::Owned(match self {
-            Self::Mirror { .. } | Self::MirrorCuts { .. } => self.clone(),
+            Self::Mirror { .. } | Self::MirrorCuts { .. } | Self::MirrorFlange { .. } => self.clone(),
+            Self::PatternCuts { count_x, count_y, step_x, step_y, profiles } => Self::PatternCuts {
+                count_x: r(count_x, "count_x")?,
+                count_y: r(count_y, "count_y")?,
+                step_x: r(step_x, "step_x")?,
+                step_y: r(step_y, "step_y")?,
+                profiles: profiles.clone(),
+            },
             Self::Prism { polygon, z0, z1 } => Self::Prism { polygon: polygon.clone(), z0: r(z0, "z0")?, z1: r(z1, "z1")? },
             Self::Transform { translate, axis, angle_deg } => {
                 Self::Transform { translate: r3(translate, "translate")?, axis: *axis, angle_deg: r(angle_deg, "angle_deg")? }
@@ -1032,6 +1073,8 @@ impl Op {
             // `Debug` spells every field exactly, as for a sketch.
             Self::Mirror { .. }
             | Self::MirrorCuts { .. }
+            | Self::MirrorFlange { .. }
+            | Self::PatternCuts { .. }
             | Self::EdgeFinish { .. }
             | Self::Sheet { .. }
             | Self::Loft { .. }
@@ -1165,6 +1208,8 @@ impl Op {
             | Self::Rolled { .. }
             | Self::Mirror { .. }
             | Self::MirrorCuts { .. }
+            | Self::MirrorFlange { .. }
+            | Self::PatternCuts { .. }
             | Self::Rib { .. }
             | Self::Bend { .. }
             | Self::Trim { .. }
@@ -1207,6 +1252,61 @@ impl Op {
                 let sources = &values[1..end];
                 let plane = mirror_plane(body, *base, face.as_deref(), values.get(end).copied())?;
                 mirror_cuts::mirror_cuts(feature, body, sources, &plane)?
+            }
+            Self::MirrorFlange { base, face, external_plane, flange } => {
+                let flange = flange.as_deref().ok_or_else(|| BrepError::Invalid("a flange mirror needs its live source operation".into()))?;
+                let end = values.len() - usize::from(*external_plane);
+                if end < 3 {
+                    return Err(BrepError::Invalid("a flange mirror needs the sheet before and after the source flange".into()));
+                }
+                let plane = if base.is_some() || face.is_some() || *external_plane {
+                    let body = values[0].body().ok_or_else(|| BrepError::Sketch("a flange mirror takes a sheet".into()))?;
+                    Some(mirror_plane(body, *base, face.as_deref(), values.get(end).copied())?)
+                } else {
+                    None
+                };
+                mirror_flange::mirror_flange(feature, &values[..end], flange, plane)?
+            }
+            Self::PatternCuts { count_x, count_y, step_x, step_y, profiles } => {
+                let target = values[0].body().ok_or_else(|| BrepError::Sketch("a pattern of cuts takes a sheet".into()))?;
+                let sources = profiles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (id, source))| {
+                        let sketch = values
+                            .get(2 + 2 * i)
+                            .and_then(|v| v.sketch())
+                            .ok_or_else(|| BrepError::Invalid("a sheet pattern needs a sketch for every source".into()))?;
+                        let id = TopoId::derive("cut_grid.source").id(feature).id(*id).finish();
+                        let (rings, grow) = match source {
+                            PatternSource::Extrude { profiles, grow } => {
+                                if !self::sketch::open_chains(sketch)?.is_empty() {
+                                    return Err(BrepError::Unsupported("a sheet pattern source must use closed profiles".into()));
+                                }
+                                let selected = chosen(id, sketch, profiles)?;
+                                let rings = self::sketch::profile_loops(id, &selected)?.into_iter().map(|found| found.ring).collect();
+                                (rings, *grow)
+                            }
+                            PatternSource::Mirror { before } => {
+                                let body_at = |ix| {
+                                    values
+                                        .get(ix)
+                                        .and_then(|v: &&Value| v.body())
+                                        .ok_or_else(|| BrepError::Invalid("a mirrored pattern source needs its before and after bodies".into()))
+                                };
+                                let mut rings = mirror_cuts::added_holes(target, body_at(*before)?, body_at(1 + 2 * i)?, sketch)?;
+                                let derive = |tag, topo| TopoId::derive(tag).id(id).id(topo).finish();
+                                for ring in &mut rings {
+                                    ring.vertices.iter_mut().for_each(|v| *v = [derive("grid.entry", v[0]), derive("grid.exit", v[0])]);
+                                    ring.sides.iter_mut().for_each(|v| *v = derive("grid.wall", *v));
+                                }
+                                (rings, false)
+                            }
+                        };
+                        Ok(bent::PatternProfile { sketch, rings, grow })
+                    })
+                    .collect::<Result<Vec<_>, BrepError>>()?;
+                bent::pattern_cuts(feature, target, &sources, [count(count_x)?, count(count_y)?], Vec2::new(num(step_x)?, num(step_y)?))?
             }
             Self::Boolean { kind, through } => boolean(feature, *kind, *through, &inputs)?,
             Self::PatternGrid { count: n, step } => {

@@ -1,0 +1,174 @@
+{
+  "format": "datum/1",
+  "features": [
+    {
+      "name": "sketch1",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [
+          {
+            "points": [
+              "p1",
+              "origin"
+            ],
+            "type": "coincident"
+          },
+          {
+            "line": "l1",
+            "type": "horizontal"
+          },
+          {
+            "line": "l3",
+            "type": "vertical"
+          },
+          {
+            "line": "l4",
+            "type": "horizontal"
+          },
+          {
+            "line": "l2",
+            "type": "vertical"
+          },
+          {
+            "line": "l2",
+            "type": "length",
+            "value": 100.0
+          },
+          {
+            "line": "l1",
+            "type": "length",
+            "value": 100.0
+          }
+        ],
+        "lines": {
+          "l1": {
+            "from": "p1",
+            "to": "p2"
+          },
+          "l2": {
+            "from": "p4",
+            "to": "p1"
+          },
+          "l3": {
+            "from": "p2",
+            "to": "p3"
+          },
+          "l4": {
+            "from": "p3",
+            "to": "p4"
+          }
+        },
+        "points": {
+          "p1": [
+            0.0,
+            0.0
+          ],
+          "p2": [
+            3.544494720965309,
+            0.0
+          ],
+          "p3": [
+            3.544494720965309,
+            3.2126696832579187
+          ],
+          "p4": [
+            0.0,
+            3.2126696832579187
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "sketch1"
+      ],
+      "name": "plate1",
+      "op": "plate",
+      "thickness": 2
+    },
+    {
+      "angle": 90.0,
+      "edges": [
+        "ff9e217f2618fde5d524684e9d29ebeb"
+      ],
+      "height": 20.0,
+      "inputs": [
+        "plate1"
+      ],
+      "name": "flange1",
+      "op": "flange",
+      "radius": 2,
+      "k_factor": 0.44
+    },
+    {
+      "face": "212d1871baa89034707baaba9e5f583b",
+      "inputs": [
+        "flange1"
+      ],
+      "name": "sketch2",
+      "op": "sketch",
+      "sketch": {
+        "circles": {
+          "c1": {
+            "center": "p1",
+            "diameter": 8.0
+          }
+        },
+        "constraints": [],
+        "lines": {},
+        "points": {
+          "p1": [
+            16.636500754147818,
+            11.79487179487179
+          ]
+        }
+      },
+      "k_factor": 0.44
+    },
+    {
+      "inputs": [
+        "flange1",
+        "sketch2"
+      ],
+      "mode": "cut",
+      "name": "extrude1",
+      "op": "extrude",
+      "through": true,
+      "wall": true,
+      "z0": 0.0
+    },
+    {
+      "count_x": 1.0,
+      "count_y": 4.0,
+      "inputs": [
+        "extrude1",
+        "extrude1",
+        "sketch2"
+      ],
+      "name": "pattern1",
+      "op": "pattern_cuts",
+      "step_x": 10.0,
+      "step_y": -20.0
+    },
+    {
+      "name": "mirror1",
+      "op": "mirror_flange",
+      "inputs": [
+        "pattern1",
+        "plate1",
+        "flange1",
+        "extrude1",
+        "pattern1"
+      ]
+    },
+    {
+      "name": "blank",
+      "op": "unfold",
+      "inputs": [
+        "mirror1"
+      ],
+      "face": "38be82401c2aee62fb8866e88be8ce1e",
+      "k_factor": 0.44
+    }
+  ]
+}
