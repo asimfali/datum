@@ -198,28 +198,43 @@ impl Graph {
     /// Replaces a node's inputs: earlier nodes, as many as its operation takes (a sketch's
     /// projections taking geometry from other features, D214).
     pub fn set_inputs(&mut self, ix: NodeIx, inputs: &[NodeIx]) -> Result<(), GraphError> {
-        let node = &self.nodes[ix as usize];
-        if let Some(&input) = inputs.iter().find(|&&i| i >= ix) {
-            return Err(GraphError::UnknownInput { node: node.name.clone(), input });
-        }
-        check_arity(&node.name, &node.op, inputs.len())?;
-        self.check_copies(&node.name, &node.op, inputs)?;
+        self.check_inputs(ix, &self.nodes[ix as usize].op, inputs)?;
         self.nodes[ix as usize].inputs = inputs.to_vec();
         Ok(())
     }
 
     /// Replaces a node's operation (a parameter edit) keeping its inputs.
     pub fn set_op(&mut self, ix: NodeIx, op: Op) -> Result<(), GraphError> {
-        let node = &self.nodes[ix as usize];
-        check_arity(&node.name, &op, node.inputs.len())?;
-        self.check_copies(&node.name, &op, &node.inputs)?;
+        self.check_operation(ix, &op, &self.nodes[ix as usize].inputs)?;
+        self.nodes[ix as usize].op = op;
+        Ok(())
+    }
+
+    /// Replaces the operation and dependencies together, preserving the node's identity.
+    pub fn set_operation(&mut self, ix: NodeIx, op: Op, inputs: &[NodeIx]) -> Result<(), GraphError> {
+        self.check_operation(ix, &op, inputs)?;
+        let node = &mut self.nodes[ix as usize];
+        node.op = op;
+        node.inputs = inputs.to_vec();
+        Ok(())
+    }
+
+    fn check_inputs(&self, ix: NodeIx, op: &Op, inputs: &[NodeIx]) -> Result<(), GraphError> {
+        let name = &self.nodes[ix as usize].name;
+        if let Some(&input) = inputs.iter().find(|&&i| i >= ix) {
+            return Err(GraphError::UnknownInput { node: name.clone(), input });
+        }
+        check_arity(name, op, inputs.len())?;
+        self.check_copies(name, op, inputs)
+    }
+
+    fn check_operation(&self, ix: NodeIx, op: &Op, inputs: &[NodeIx]) -> Result<(), GraphError> {
+        self.check_inputs(ix, op, inputs)?;
         if op.is_turned_copy()
             && let Some(user) = self.nodes.iter().find(|n| n.inputs.contains(&ix) && !n.op.takes_turned_copy())
         {
-            return Err(GraphError::TurnedCopy { node: user.name.clone(), copy: node.name.clone() });
+            return Err(GraphError::TurnedCopy { node: user.name.clone(), copy: self.nodes[ix as usize].name.clone() });
         }
-        let node = &mut self.nodes[ix as usize];
-        node.op = op;
         Ok(())
     }
 }
