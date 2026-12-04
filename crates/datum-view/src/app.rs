@@ -8102,33 +8102,45 @@ impl Viewer {
     }
 
     fn pattern_axis_picker(&mut self, rect: egui::Rect, response: &egui::Response) -> Option<Vec<[datum_math::Vec3; 2]>> {
-        let m = self.docs[self.active].model.as_ref()?;
         let cursor = response.hover_pos().or(response.interact_pointer_pos())?;
-        let (axis, ends) = if let Some(forms::EdgeHover::Edge { body, id, ends }) = self.edge_target_at(rect, cursor, &m.scene.bodies, false) {
-            (PatternAxis { feature: m.bodies.get(body)?.clone(), edge: Some(format!("{id:?}")), face: None }, ends)
-        } else if let Some((name, ends)) = self.work_axis_at(rect, cursor) {
-            (PatternAxis { feature: name.into(), edge: None, face: None }, ends)
-        } else {
-            let (anchor, radius) = sphere(&m.scene);
-            let at = cursor - rect.center();
-            let (origin, direction) = self.docs[self.active].camera.ray(
-                f64::from(2.0 * at.x / rect.width().max(1.0)),
-                f64::from(-2.0 * at.y / rect.height().max(1.0)),
-                f64::from(rect.width() / rect.height().max(1.0)),
-                anchor,
-                radius,
-            );
-            let hit = m.scene.pick(origin, direction)?;
-            let body = m.bodies.get(hit.body)?;
-            let axis = m.cylinder_axis(body, hit.face)?;
-            (PatternAxis { feature: body.clone(), edge: None, face: Some(format!("{:?}", hit.face)) }, work_axis_segment(axis, anchor, radius))
-        };
+        let (axis, ends) = self.pattern_axis_at(rect, cursor)?;
         if response.clicked() {
             let f = self.docs[self.active].cut_pattern.as_mut()?;
             f.axis = Some(axis);
             f.picking_axis = false;
         }
         Some(vec![ends])
+    }
+
+    fn pattern_axis_at(&self, rect: egui::Rect, cursor: egui::Pos2) -> Option<(PatternAxis, [datum_math::Vec3; 2])> {
+        if let Some((name, ends)) = self.work_axis_at(rect, cursor) {
+            return Some((PatternAxis { feature: name.into(), edge: None, face: None }, ends));
+        }
+
+        let d = &self.docs[self.active];
+        let m = d.model.as_ref()?;
+        let (anchor, radius) = sphere(&m.scene);
+        let at = cursor - rect.center();
+        let (origin, direction) = d.camera.ray(
+            f64::from(2.0 * at.x / rect.width().max(1.0)),
+            f64::from(-2.0 * at.y / rect.height().max(1.0)),
+            f64::from(rect.width() / rect.height().max(1.0)),
+            anchor,
+            radius,
+        );
+        // A thin cut wall can lie within the screen-space tolerance of a nearby edge.
+        if let Some(hit) = m.scene.pick(origin, direction)
+            && let Some(body) = m.bodies.get(hit.body)
+            && let Some(axis) = m.cylinder_axis(body, hit.face)
+        {
+            return Some((
+                PatternAxis { feature: body.clone(), edge: None, face: Some(format!("{:?}", hit.face)) },
+                work_axis_segment(axis, anchor, radius),
+            ));
+        }
+
+        let forms::EdgeHover::Edge { body, id, ends } = self.edge_target_at(rect, cursor, &m.scene.bodies, false)? else { return None };
+        Some((PatternAxis { feature: m.bodies.get(body)?.clone(), edge: Some(format!("{id:?}")), face: None }, ends))
     }
 
     fn cut_pattern_window(&mut self, ctx: &egui::Context) {
@@ -10394,13 +10406,6 @@ impl Viewer {
             // A command of the whole window; for now it measures in a sketch only (D177).
             Act::Measure => self.docs[self.active].sketch.is_some(),
             Act::Rectangle => !self.library.is_empty(),
-            Act::Pattern => {
-                let document = &self.docs[self.active];
-                document.sketch.is_some()
-                    || document.cut_pattern.is_some()
-                    || self.selected_pattern_axis().is_some()
-                    || document.model.as_ref().is_some_and(|m| m.inspect["features"].as_array().into_iter().flatten().any(is_pattern_source))
-            }
             Act::Group => self.docs[self.active].sketch.as_ref().is_some_and(|sk| !sk.selected.is_empty() && sk.selected_group().is_none()),
             Act::Mirror => self.docs[self.active].sketch.as_ref().is_some_and(|sk| !sk.selected.is_empty()),
             Act::Polygon => self.docs[self.active].sketch.as_ref().is_some_and(|sk| crate::polygon::curve(sk).is_some()),
@@ -15408,6 +15413,63 @@ mod tests {
         let axis = form.axis.as_ref().unwrap();
         assert_eq!(axis.feature, "pattern1");
         assert_eq!(axis.face.as_deref(), Some(face.as_str()));
+    }
+
+    #[test]
+    fn a_opens_the_pattern_without_a_source() {
+        let (mut v, _) = viewer("sheet_circular_pattern.json");
+        let d = &mut v.docs[0];
+        d.model.as_mut().unwrap().inspect["features"] = json!([]);
+        d.tree.selected = None;
+        d.model_selection.clear();
+        let mut h = egui_kittest::Harness::builder().build_ui_state(|ui, v: &mut Viewer| v.shortcuts(ui), v);
+        h.key_press(egui::Key::A);
+        h.run();
+        let form = h.state().docs[0].cut_pattern.as_ref().unwrap();
+        assert!(form.target.is_none());
+        assert!(!form.circular);
+    }
+
+    #[test]
+    fn the_pattern_axis_picker_reaches_a_cut_wall_in_element_mode() {
+        use datum_math::Vec3;
+
+        let fixture = "sheet_circular_pattern.json";
+        let (mut v, _) = viewer(fixture);
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models").join(fixture);
+        session.execute("open", &json!({"path": path})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        d.selection_mode = SelectionMode::Elements;
+        d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 2.0, 1.0));
+        let m = d.model.as_mut().unwrap();
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 450.0));
+        let (anchor, radius) = sphere(&m.scene);
+        let aspect = f64::from(rect.width() / rect.height());
+        d.camera.fit(m.scene.bounds, aspect);
+        let (vp, _) = d.camera.matrices(anchor, aspect, radius);
+        let m = v.docs[0].model.as_ref().unwrap();
+        let body_index = m.bodies.iter().position(|name| name == "pattern1").unwrap();
+        let datum_ops::Value::Body(body) = m.feature_values["pattern1"].as_ref() else { panic!("a sheet body") };
+        let mesh = &m.scene.bodies[body_index];
+        assert!(
+            mesh.triangles
+                .iter()
+                .zip(&mesh.faces)
+                .filter(|(_, id)| { body.faces().iter().any(|f| f.id == **id && matches!(f.surface, datum_brep::Surface::Cylinder(c) if !c.convex)) })
+                .any(|(t, id)| {
+                    let cursor = on_screen(&vp, (t[0] + t[1] + t[2]) * (1.0 / 3.0) - anchor, rect);
+                    let id = format!("{id:?}");
+                    cursor
+                        .and_then(|cursor| v.pattern_axis_at(rect, cursor))
+                        .is_some_and(|(axis, _)| axis.feature == "pattern1" && axis.face.as_deref() == Some(id.as_str()))
+                }),
+            "the axis picker must reach a visible inner cylindrical wall"
+        );
     }
 
     #[test]
