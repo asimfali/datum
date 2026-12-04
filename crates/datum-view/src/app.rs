@@ -4717,7 +4717,18 @@ impl Viewer {
                 if act == Act::Measure {
                     ui.separator();
                 }
-                let hint = format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act));
+                let hint = if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
+                    format!(
+                        "{}\n{}",
+                        self.keys.labelled(ui.ctx(), &self.i18n, act),
+                        self.i18n.t(
+                            "part-pattern-about",
+                            "Select sheet-metal operations to repeat. Set the count and spacing along the flat pattern axes."
+                        ),
+                    )
+                } else {
+                    format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act))
+                };
                 let (on, enabled) = (self.checked(act), self.available(act.action()));
                 let r = crate::icons::tile(ui, self.i18n.label(act), &hint, on, enabled, |p, c, colour| crate::icons::paint(p, c, icon, colour));
                 self.spots.insert(act.action().name, r.rect);
