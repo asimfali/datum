@@ -242,6 +242,8 @@ pub enum Op {
         #[serde(default = "zero")]
         offset: Num,
     },
+    /// A work axis with one input, a body's cylinder face or a point in a planar sketch.
+    Axis { support: AxisSupport },
     /// Bend a flat sheet along the named line of a face sketch (D312). Inputs: sheet, sketch.
     Bend {
         line: String,
@@ -670,6 +672,19 @@ fn count(n: &Num) -> Result<u32, BrepError> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AxisSupport {
+    Face(String),
+    Point(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorkAxis {
+    pub origin: Vec3,
+    pub direction: Vec3,
+}
+
 /// What a feature produces.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -682,6 +697,7 @@ pub enum Value {
     Formed(Box<rib::Formed>),
     /// A work plane: its origin, X axis and normal, as a sketch plane.
     Plane(SketchPlane),
+    Axis(WorkAxis),
 }
 
 impl Value {
@@ -692,6 +708,14 @@ impl Value {
             Self::Formed(f) => f.body.hash(),
             Self::Sketch(s) => s.hash,
             Self::Flat(f) => f.hash,
+            Self::Axis(a) => {
+                let mut h = blake3::Hasher::new();
+                h.update(b"axis");
+                for x in [a.origin, a.direction].iter().flat_map(|v| v.to_array()) {
+                    h.update(&x.to_bits().to_le_bytes());
+                }
+                *h.finalize().as_bytes()
+            }
             Self::Plane(p) => {
                 let mut h = blake3::Hasher::new();
                 for x in [p.origin, p.x_axis, p.normal].iter().flat_map(|v| v.to_array()) {
@@ -790,6 +814,7 @@ impl Op {
             Self::Flange { .. } => "flange",
             Self::Bend { .. } => "bend",
             Self::Plane { .. } => "plane",
+            Self::Axis { .. } => "axis",
         }
     }
 
@@ -800,7 +825,7 @@ impl Op {
 
     /// Whether it may take a turned copy as an input.
     pub fn takes_turned_copy(&self) -> bool {
-        matches!(self, Self::Sketch { .. } | Self::Plane { .. })
+        matches!(self, Self::Sketch { .. } | Self::Plane { .. } | Self::Axis { .. })
     }
 
     /// Allowed numbers of inputs.
@@ -815,6 +840,7 @@ impl Op {
             Self::MirrorFlange { .. } => 3..=usize::MAX,
             Self::PatternCuts { .. } => 3..=usize::MAX,
             Self::Transform { .. }
+            | Self::Axis { .. }
             | Self::EdgeFinish { .. }
             | Self::PatternGrid { .. }
             | Self::Unfold { .. }
@@ -1010,7 +1036,7 @@ impl Op {
                 radius: radius.as_ref().map(|n| r(n, "radius")).transpose()?,
                 k_factor: k_factor.as_ref().map(|n| r(n, "k_factor")).transpose()?,
             },
-            Self::Boolean { .. } | Self::Terrain { .. } => return Ok(Cow::Borrowed(self)),
+            Self::Boolean { .. } | Self::Terrain { .. } | Self::Axis { .. } => return Ok(Cow::Borrowed(self)),
         }))
     }
 
@@ -1086,6 +1112,7 @@ impl Op {
             | Self::Trim { .. }
             | Self::Saddle { .. }
             | Self::BranchHole { .. }
+            | Self::Axis { .. }
             | Self::Rib { .. } => {
                 h.update(format!("{self:?}").as_bytes());
             }
@@ -1119,6 +1146,26 @@ impl Op {
     pub fn eval_named(&self, feature: TopoId, values: &[&Value], names: &[&str]) -> Result<Value, BrepError> {
         if !self.arity().contains(&values.len()) {
             return Err(BrepError::Invalid(format!("{} takes {} input(s), got {}", self.kind(), describe_arity(self.arity()), values.len())));
+        }
+        if let Self::Axis { support } = self {
+            let axis = match support {
+                AxisSupport::Face(face) => {
+                    let body = values[0].body().ok_or_else(|| BrepError::Invalid("an axis from a face requires a body".into()))?;
+                    let (index, _) = sketch::find_face(body, face)?;
+                    let datum_brep::Surface::Cylinder(cylinder) = body.faces()[index].surface else {
+                        return Err(BrepError::Unsupported("an axis requires a cylindrical face".into()));
+                    };
+                    WorkAxis { origin: cylinder.origin, direction: cylinder.axis }
+                }
+                AxisSupport::Point(point) => {
+                    let placed = input_sketch(values, 0, "an axis's point")?;
+                    if placed.developed.is_some() {
+                        return Err(BrepError::Unsupported("an axis from a point requires a planar sketch".into()));
+                    }
+                    WorkAxis { origin: sketch_point(placed, point, 0)?, direction: placed.frame[3] }
+                }
+            };
+            return Ok(Value::Axis(axis));
         }
         if values.iter().any(|v| v.has_stamp()) {
             match self {
@@ -1548,7 +1595,7 @@ impl Op {
                 flanges(feature, inputs[0], edges, dims)?
             }
             // Made above, before inputs are taken as bodies.
-            Self::Plane { .. } => return Err(BrepError::Invalid("a plane is no body".into())),
+            Self::Plane { .. } | Self::Axis { .. } => return Err(BrepError::Invalid("construction geometry is no body".into())),
         };
         validated(&body)?;
         Ok(Value::Body(body))

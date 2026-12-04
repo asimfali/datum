@@ -256,6 +256,7 @@ enum Purpose {
     Look,
     /// A work plane offset from it.
     Plane,
+    Axis,
     /// Ends of sheet metal a flange stands on (D205).
     Flange,
     /// The flat face of another body a flange reaches (D305).
@@ -1140,11 +1141,23 @@ fn picture_at_input(session: &Session, editing: Option<&str>, using: Option<&str
         }
         if let Some(b) = v.body() {
             spots.extend(b.vertices().iter().map(|w| (json!({"of": name, "vertex": format!("{:?}", w.id)}), w.point)));
-        } else if let Some(sk) = v.sketch().filter(|sk| sk.developed.is_none()) {
-            let [o, x, y, _] = sk.frame;
-            let points = sk.solved.points.iter().filter(|(n, _)| n.as_str() != datum_ops::ORIGIN);
-            spots.extend(points.map(|(n, p)| (json!({"of": name, "point": n}), o + x * p.x + y * p.y)));
         }
+    }
+    let visible_features: std::collections::BTreeSet<_> = shown.iter().map(|(name, _)| *name).collect();
+    for (node, result) in graph.nodes().iter().zip(&evaluation.results) {
+        if !session.visible(&node.name) || !matches!(node.op, datum_graph::Op::Sketch { flat: None, .. }) {
+            continue;
+        }
+        let Some(sketch) = result.as_ref().ok().and_then(|v| v.sketch()).filter(|sketch| sketch.developed.is_none()) else { continue };
+        let [o, x, y, _] = sketch.frame;
+        let axis_only = !visible_features.contains(node.name.as_str());
+        spots.extend(sketch.solved.points.iter().filter(|(name, _)| name.as_str() != datum_ops::ORIGIN).map(|(name, p)| {
+            let mut spot = json!({"of": node.name, "point": name});
+            if axis_only {
+                spot["axis_only"] = json!(true);
+            }
+            (spot, o + x * p.x + y * p.y)
+        }));
     }
     // The edges a flange may stand on, and of sheet metal their contours: the body's place among
     // the bodies shown.
@@ -1176,7 +1189,8 @@ fn picture_at_input(session: &Session, editing: Option<&str>, using: Option<&str
         .filter(|(node, _)| !matches!(node.op, datum_graph::Op::Sketch { flat: Some(_), .. }))
         .filter_map(|(node, result)| {
             let value = result.as_ref().ok()?;
-            (value.body().is_some() || value.sketch().is_some()).then(|| (node.name.clone(), value.clone()))
+            (value.body().is_some() || value.sketch().is_some() || matches!(value.as_ref(), datum_ops::Value::Axis(_)) && session.visible(&node.name))
+                .then(|| (node.name.clone(), value.clone()))
         })
         .collect();
     Picture {
@@ -4711,6 +4725,7 @@ impl Viewer {
                 (Act::Pattern, Icon::Pattern),
                 (Act::FlatPane, Icon::Flat),
                 (Act::WorkPlane, Icon::WorkPlane),
+                (Act::WorkAxis, Icon::WorkAxis),
                 (Act::LookAt, Icon::LookAt),
                 (Act::Measure, Icon::Measure),
             ] {
@@ -6051,6 +6066,9 @@ impl Viewer {
             .zip(&m.scene.sketch_ranges)
             .flat_map(|(name, range)| m.scene.sketch_lines[range.clone()].iter().filter_map(|&line| Some((name.as_str(), on_segment(line)?))));
         let points = m.spots.iter().filter_map(|(spot, p)| {
+            if spot["axis_only"] == true {
+                return None;
+            }
             spot.get("point")?;
             Some((spot["of"].as_str()?, project(*p)?.distance(cursor)))
         });
@@ -6351,10 +6369,22 @@ impl Viewer {
         }
         if !sketched {
             crate::origin::paint_origin(&painter, clip, screen, size);
+            for value in m.feature_values.values() {
+                let datum_ops::Value::Axis(axis) = value.as_ref() else { continue };
+                let center = axis.origin + axis.direction * (anchor - axis.origin).dot(axis.direction);
+                let ends = [center - axis.direction * radius, center + axis.direction * radius];
+                if let [Some(a), Some(b)] = ends.map(|p| on_screen(&view_projection, p - anchor, rect)) {
+                    let stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(65, 110, 190));
+                    painter.extend(egui::Shape::dashed_line(&[a, b], stroke, 7.0, 4.0));
+                }
+            }
             // The points of the sketches shown, as their lines are; while a work plane is picked
             // through points (D204), every corner of the bodies too.
             let corners = self.docs[self.active].picking == Some(Purpose::Plane);
             for (spot, p) in &m.spots {
+                if spot["axis_only"] == true && self.docs[self.active].picking != Some(Purpose::Axis) {
+                    continue;
+                }
                 let (sketch, vertex) = (spot.get("point").is_some(), spot.get("vertex").is_some());
                 if !(sketch || (corners && vertex)) {
                     continue;
@@ -6411,6 +6441,9 @@ impl Viewer {
             }
         }
         if let Some(Under::Face(f)) = self.docs[self.active].under.filter(|_| !sketched) {
+            if self.docs[self.active].picking == Some(Purpose::Axis) {
+                tint(f.face, f.body, 110);
+            }
             for &edge in &self.docs[self.active].contour {
                 tint(edge, f.body, 110);
             }
@@ -6483,7 +6516,7 @@ impl Viewer {
         }
         if let Some(purpose) = self.docs[self.active].picking {
             // A plane through points (D204): those picked, numbered, and the one under the cursor.
-            if purpose == Purpose::Plane {
+            if matches!(purpose, Purpose::Plane | Purpose::Axis) {
                 let orange = egui::Color32::from_rgb(235, 110, 20);
                 for (k, (_, p)) in self.docs[self.active].plane_points.iter().enumerate() {
                     if let Some(at) = on_screen(&view_projection, *p - anchor, rect) {
@@ -6533,6 +6566,7 @@ impl Viewer {
                     "plane-pick",
                     "Click an origin plane, a work plane or a plane face to offset the new plane from, three points for a plane through them, or a sketch line for a plane through it, square to its sketch · Esc: cancel",
                 ),
+                Purpose::Axis => self.i18n.t("axis-pick", "Click a cylindrical face or a point in a planar sketch · Esc: cancel"),
             };
             painter.text(
                 rect.center_bottom() - egui::vec2(0.0, 12.0),
@@ -6608,13 +6642,14 @@ impl Viewer {
             let squares: Vec<crate::origin::Square> = work.iter().map(|(_, s)| s.clone()).collect();
             // A work plane through points: the point nearest the cursor within a few pixels.
             let spot = match (purpose, offset) {
-                (Purpose::Plane, Some((x, y))) => {
+                (Purpose::Plane | Purpose::Axis, Some((x, y))) => {
                     let (anchor, radius) = sphere(&m.scene);
                     let (vp, _) = d.camera.matrices(anchor, aspect, radius);
                     let cursor = rect.center() + egui::vec2(x as f32, y as f32);
                     m.spots
                         .iter()
                         .enumerate()
+                        .filter(|(_, (spot, _))| if purpose == Purpose::Plane { spot["axis_only"] != true } else { spot["point"].is_string() })
                         .filter_map(|(k, (_, p))| Some((k, on_screen(&vp, *p - anchor, rect)?.distance(cursor))))
                         .filter(|&(_, d)| d < 8.0)
                         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -6691,6 +6726,20 @@ impl Viewer {
                 // A face of a body; off the bodies, the nearest origin or work plane along the ray.
                 // The planes are larger than the model: the nearest would be a plane in front of
                 // the face aimed at, and there is room to take a plane beside the bodies.
+                if purpose == Purpose::Axis {
+                    return m
+                        .scene
+                        .pick(origin, dir)
+                        .filter(|f| {
+                            m.bodies
+                                .get(f.body)
+                                .and_then(|name| m.feature_values.get(name))
+                                .and_then(|value| value.body())
+                                .and_then(|b| b.faces().binary_search_by_key(&f.face, |face| face.id).ok().map(|i| b.faces()[i].surface))
+                                .is_some_and(|surface| matches!(surface, datum_brep::Surface::Cylinder(_)))
+                        })
+                        .map(Under::Face);
+                }
                 if let Some(f) = m.scene.pick(origin, dir) {
                     if purpose == Purpose::Mirror
                         && !m
@@ -6770,6 +6819,20 @@ impl Viewer {
         // What a pick refers to in a feature: an origin plane, a work plane, a body's face.
         let body = |v: &Self, f: crate::scene::Hit| v.docs[v.active].model.as_ref().map(|m| m.bodies[f.body].clone());
         match chosen {
+            Some((Purpose::Axis, under)) => {
+                let (input, support) = match under {
+                    Under::Face(f) => (body(self, f), json!({"face": format!("{:?}", f.face)})),
+                    Under::Spot(k) => {
+                        let Some((spot, _)) = self.docs[self.active].model.as_ref().and_then(|m| m.spots.get(k)) else { return };
+                        (spot["of"].as_str().map(str::to_owned), json!({"point": spot["point"]}))
+                    }
+                    _ => return,
+                };
+                let Some(input) = input else { return };
+                self.docs[self.active].picking = None;
+                self.docs[self.active].under = None;
+                self.send(Request::Command("add", json!({"name": self.feature_name("axis"), "op": "axis", "inputs": [input], "support": support})));
+            }
             Some((Purpose::Sketch, Under::Origin(k))) => self.new_sketch(crate::origin::sketch_fields(k)),
             Some((Purpose::Sketch, Under::Work(k))) => self.new_sketch(json!({"inputs": [work[k].0]})),
             Some((Purpose::Sketch, Under::Face(f))) => {
@@ -10082,6 +10145,7 @@ impl Viewer {
             | Act::Home
             | Act::LookAt
             | Act::WorkPlane
+            | Act::WorkAxis
             | Act::ParameterTable
             | Act::MaterialTable
             | Act::RuleTable
@@ -10154,6 +10218,7 @@ impl Viewer {
             Act::Perspective => self.docs[self.active].camera.perspective,
             Act::NewSketch => self.docs[self.active].picking == Some(Purpose::Sketch),
             Act::WorkPlane => self.docs[self.active].picking == Some(Purpose::Plane),
+            Act::WorkAxis => self.docs[self.active].picking == Some(Purpose::Axis),
             Act::Extrude => self.docs[self.active].extrusion.is_some(),
             Act::Revolve => self.docs[self.active].revolve.is_some(),
             Act::LookAt => self.docs[self.active].picking == Some(Purpose::Look),
@@ -10248,6 +10313,7 @@ impl Viewer {
                     None => self.pick(Purpose::Plane),
                 }
             }
+            Act::WorkAxis => self.pick(Purpose::Axis),
             Act::Flange => {
                 self.leave();
                 self.pick(Purpose::Flange);
@@ -10527,6 +10593,7 @@ impl Viewer {
         let r = ui.menu_button(self.i18n.t("menu-sketch", "Sketch").to_string(), |ui| {
             self.item(ui, Act::NewSketch, true);
             self.item(ui, Act::WorkPlane, true);
+            self.item(ui, Act::WorkAxis, true);
             self.item(ui, Act::Extrude, true);
             self.item(ui, Act::Revolve, true);
             self.item(ui, Act::Flange, true);

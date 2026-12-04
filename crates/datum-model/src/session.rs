@@ -2203,6 +2203,7 @@ impl Session {
                     points.iter_mut().filter(|p| p.input == k).filter_map(|p| p.point.as_mut()).for_each(&mut follow);
                     line.iter_mut().filter(|l| Some(l.input) == k).for_each(|l| follow(&mut l.line));
                 }
+                Op::Axis { support: datum_ops::AxisSupport::Point(point) } if n.inputs.first() == Some(&ix) => follow(point),
                 // A component placed along a line or at a point of this sketch (D260).
                 Op::Component { placements, .. } => {
                     let k = n.inputs.iter().position(|&i| i == ix);
@@ -2708,6 +2709,7 @@ impl Session {
                                 json!({"flat": {"width": f.size.x, "height": f.size.y, "lines": lines, "arcs": arcs, "circles": circles}, "hash": hash})
                             }
                             Feature::Plane(p) => json!({"plane": {"origin": p.origin, "x_axis": p.x_axis, "normal": p.normal}, "hash": hash}),
+                            Feature::Axis(a) => json!({"axis": {"origin": a.origin, "direction": a.direction}, "hash": hash}),
                         };
                         f.insert("status".into(), status);
                         let warnings = self.warnings_of(i);

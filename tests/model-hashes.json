@@ -709,6 +709,12 @@
     "side_profile": "9bb0e68b35ca3b63511c1aab4ad4884fa30e18621e743f371a633402f656df03",
     "wall": "ed94a06b2210234b79f3f879e1fdb69e444c2c2a5e4bbc88a6f03f2e7f244783"
   },
+  "work_axis.json": {
+    "boss": "f39e3f47fb3b868e9700b18ee81cee60ecd53285d75a1c1b23f97c1cf5a7b936",
+    "datum_plane": "930cdc0c6d7d1e1f4e2c2d795e451522d9ddce7cdf15b15801117bad3d3a8163",
+    "point_axis": "979f406be4ede948ac0c95c8edf73d90a24bfe913e045a39de81f499222bb8f8",
+    "profile": "6663d678fa284309033d70a9fe3a2fb7109cca7b0682db02aaf30205e1e88339"
+  },
   "work_planes.json": {
     "back": "7b307885cb5e678c3bb20380956f1cc5c9a48e26f6eb33becdc0445ef72ec3af",
     "block": "2eaa1493b5d730e8d11cbfbb4b6d1fcdf5bdc0104ae26371542b3a8e28774d25",

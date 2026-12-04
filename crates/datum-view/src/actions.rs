@@ -45,6 +45,7 @@ pub enum Act {
     Home,
     LookAt,
     WorkPlane,
+    WorkAxis,
     Flange,
     Loft,
     EdgeFinish,
@@ -118,7 +119,7 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Model, Sketch};
 
-pub const ACTIONS: [Action; 67] = [
+pub const ACTIONS: [Action; 68] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -278,6 +279,7 @@ pub const ACTIONS: [Action; 67] = [
         plain(Key::CloseBracket),
         Model,
     ),
+    action(Act::WorkAxis, "model.axis", "Axis", "Create an axis from a cylindrical face or a point in a planar sketch", None, Model),
     action(
         Act::Flange,
         "sheet.flange",

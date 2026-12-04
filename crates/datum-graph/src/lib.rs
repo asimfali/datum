@@ -166,7 +166,7 @@ impl Graph {
             .nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| !matches!(n.op, Op::Unfold { .. } | Op::Sketch { .. } | Op::Plane { .. } | Op::Mirror { .. }))
+            .filter(|(_, n)| !matches!(n.op, Op::Unfold { .. } | Op::Sketch { .. } | Op::Plane { .. } | Op::Axis { .. } | Op::Mirror { .. }))
         {
             // The flange reads the face, it does not take the body apart (D305): that body, named in
             // `to_face`, stays what the model shows, as the body a work plane is on does. The first
