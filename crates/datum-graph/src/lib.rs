@@ -99,6 +99,76 @@ impl Graph {
         self.by_name.get(name).copied()
     }
 
+    /// Expand live feature groups to the input pairs or triples of a sheet transform.
+    pub fn sheet_transform_inputs(&self, node: &Node) -> Result<Vec<NodeIx>, BrepError> {
+        let (stride, support) = match node.op {
+            Op::PatternCuts { ref circular, .. } => (2, circular.is_some()),
+            Op::MirrorCuts { external_plane, .. } => (3, external_plane),
+            _ => return Ok(node.inputs.clone()),
+        };
+        let end = node.inputs.len() - usize::from(support);
+        let mut remaining = &node.inputs[1..end];
+        let mut history = None;
+        let mut sources = Vec::new();
+        while let Some((&index, tail)) = remaining.split_first() {
+            let source = &self.nodes[index as usize];
+            if matches!(source.op, Op::FeatureGroup {}) {
+                let history = history.get_or_insert_with(|| {
+                    std::iter::successors(Some(node.inputs[0]), |&ix| {
+                        let feature = &self.nodes[ix as usize];
+                        if matches!(feature.op, Op::Mirror { .. }) { None } else { feature.inputs.first().copied() }
+                    })
+                    .collect::<std::collections::BTreeSet<_>>()
+                });
+                for &member in &source.inputs {
+                    let feature = &self.nodes[member as usize];
+                    if !history.contains(&member) {
+                        return Err(BrepError::LostReference(format!(
+                            "group `{}`: `{}` is outside the input body's history",
+                            source.name, feature.name
+                        )));
+                    }
+                    let (mode, before, sketch) = match (&feature.op, feature.inputs.as_slice()) {
+                        (Op::Extrude { mode, through: true, wall: true, blank_only: false, .. }, &[before, sketch]) => (*mode, before, sketch),
+                        _ => {
+                            return Err(BrepError::Unsupported(format!(
+                                "group `{}`: `{}` is not a repeatable sheet profile",
+                                source.name, feature.name
+                            )));
+                        }
+                    };
+                    match (stride, mode) {
+                        (2, Mode::Join | Mode::Cut) => sources.push([member, sketch, 0]),
+                        (3, Mode::Cut) => sources.push([member, before, sketch]),
+                        _ => {
+                            return Err(BrepError::Unsupported(format!(
+                                "group `{}`: `{}` is not supported by {}",
+                                source.name,
+                                feature.name,
+                                node.op.kind()
+                            )));
+                        }
+                    }
+                }
+                remaining = tail;
+            } else {
+                let (source, rest) =
+                    remaining.split_at_checked(stride).ok_or_else(|| BrepError::Invalid(format!("incomplete {} source", node.op.kind())))?;
+                sources.push([source[0], source[1], source.get(2).copied().unwrap_or(0)]);
+                remaining = rest;
+            }
+        }
+        if history.is_none() {
+            return Ok(node.inputs.clone());
+        }
+        sources.sort_unstable();
+        sources.dedup();
+        let mut inputs = vec![node.inputs[0]];
+        inputs.extend(sources.into_iter().flat_map(|source| source.into_iter().take(stride)));
+        inputs.extend_from_slice(&node.inputs[end..]);
+        Ok(inputs)
+    }
+
     pub fn add(&mut self, name: &str, op: Op, inputs: &[NodeIx]) -> Result<NodeIx, GraphError> {
         if self.by_name.contains_key(name) {
             return Err(GraphError::DuplicateName(name.into()));
@@ -155,19 +225,18 @@ impl Graph {
     /// The features nothing else uses: what the model ends in (see [`Evaluation::final_values`]).
     pub fn finals(&self) -> Vec<NodeIx> {
         let users = self.users();
-        (0..self.nodes.len() as NodeIx).filter(|&i| users[i as usize].is_empty()).collect()
+        (0..self.nodes.len() as NodeIx)
+            .filter(|&i| users[i as usize].is_empty() && !matches!(self.nodes[i as usize].op, Op::FeatureGroup {}))
+            .collect()
     }
 
     /// The features that use each node up, in node order (see [`Evaluation::final_values`]: an
     /// unfold, a sketch, a work plane, a mirror or a body a flange reads a face of uses nothing up).
     pub fn users(&self) -> Vec<Vec<NodeIx>> {
         let mut users = vec![Vec::new(); self.nodes.len()];
-        for (k, n) in self
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| !matches!(n.op, Op::Unfold { .. } | Op::Sketch { .. } | Op::Plane { .. } | Op::Axis { .. } | Op::Mirror { .. }))
-        {
+        for (k, n) in self.nodes.iter().enumerate().filter(|(_, n)| {
+            !matches!(n.op, Op::FeatureGroup {} | Op::Unfold { .. } | Op::Sketch { .. } | Op::Plane { .. } | Op::Axis { .. } | Op::Mirror { .. })
+        }) {
             // The flange reads the face, it does not take the body apart (D305): that body, named in
             // `to_face`, stays what the model shows, as the body a work plane is on does. The first
             // input is always the sheet, and a flange to a face of its own sheet still uses it up.
@@ -292,8 +361,9 @@ impl Evaluation {
         }
         let mut op = node.op.resolve(&lookup).ok()?;
         let result = |ix: NodeIx| self.results[ix as usize].as_ref().ok().cloned();
-        let mut inputs = node.inputs.iter().map(|&ix| result(ix)).collect::<Option<Vec<_>>>()?;
-        prepare_sheet_pattern(graph, node, &mut op, &mut inputs, &lookup, result).ok()?;
+        let indices = graph.sheet_transform_inputs(node).ok()?;
+        let mut inputs = indices.iter().map(|&ix| result(ix)).collect::<Option<Vec<_>>>()?;
+        prepare_sheet_pattern(graph, &indices, &mut op, &mut inputs, &lookup, result).ok()?;
         let refs: Vec<_> = inputs.iter().map(|value| value.as_ref()).collect();
         op.sheet_pattern_contours(node.id, &refs).ok()
     }
@@ -397,7 +467,7 @@ impl Evaluator {
 
 fn prepare_sheet_pattern(
     graph: &Graph,
-    node: &Node,
+    indices: &[NodeIx],
     op: &mut std::borrow::Cow<'_, Op>,
     inputs: &mut Vec<ValueRef>,
     lookup: &impl Fn(&str) -> Result<f64, ExprError>,
@@ -406,8 +476,8 @@ fn prepare_sheet_pattern(
     if matches!(op.as_ref(), Op::PatternCuts { .. })
         && let Op::PatternCuts { profiles, circular, .. } = op.to_mut()
     {
-        let end = node.inputs.len() - usize::from(circular.is_some());
-        let (sources, rest) = node.inputs[1..end].as_chunks::<2>();
+        let end = indices.len() - usize::from(circular.is_some());
+        let (sources, rest) = indices[1..end].as_chunks::<2>();
         if !rest.is_empty() {
             return Err(EvalError::Op(BrepError::Invalid("a cut grid needs pairs of source cuts and sketches".into())));
         }
@@ -425,9 +495,12 @@ fn prepare_sheet_pattern(
                 {
                     PatternSource::Extrude { profiles: profiles.clone(), grow: *mode == Mode::Join }
                 }
-                (Op::MirrorCuts { external_plane, .. }, [before, rest @ ..])
-                    if rest[..rest.len() - usize::from(*external_plane)].as_chunks::<3>().0.iter().any(|pair| pair[2] == sketch) =>
-                {
+                (Op::MirrorCuts { external_plane, .. }, [before, ..]) => {
+                    let mirror_inputs = graph.sheet_transform_inputs(source).map_err(EvalError::Op)?;
+                    let end = mirror_inputs.len() - usize::from(*external_plane);
+                    if !mirror_inputs[1..end].as_chunks::<3>().0.iter().any(|pair| pair[2] == sketch) {
+                        return Err(lost());
+                    }
                     let before_body = result(*before).ok_or_else(lost)?;
                     let index = inputs.len();
                     inputs.push(before_body);
@@ -476,8 +549,13 @@ impl<'a> Run<'a> {
 
     fn eval_node(&self, i: usize) -> Result<ValueRef, EvalError> {
         let node = &self.graph.nodes[i];
-        let mut inputs = Vec::with_capacity(node.inputs.len());
-        for &j in &node.inputs {
+        let expanded = matches!(node.op, Op::PatternCuts { .. } | Op::MirrorCuts { .. })
+            .then(|| self.graph.sheet_transform_inputs(node))
+            .transpose()
+            .map_err(EvalError::Op)?;
+        let indices = expanded.as_deref().unwrap_or(&node.inputs);
+        let mut inputs = Vec::with_capacity(indices.len());
+        for &j in indices {
             match self.results[j as usize].get() {
                 Some(Ok(b)) => inputs.push(b.clone()),
                 _ => return Err(EvalError::Input(self.graph.nodes[j as usize].name.clone())),
@@ -491,7 +569,7 @@ impl<'a> Run<'a> {
             return inputs.into_iter().next().ok_or(EvalError::Disabled);
         }
         let mut op = node.op.resolve(&lookup).map_err(EvalError::Parameter)?;
-        prepare_sheet_pattern(self.graph, node, &mut op, &mut inputs, &lookup, |ix| self.results[ix as usize].get()?.as_ref().ok().cloned())?;
+        prepare_sheet_pattern(self.graph, indices, &mut op, &mut inputs, &lookup, |ix| self.results[ix as usize].get()?.as_ref().ok().cloned())?;
         if matches!(op.as_ref(), Op::MirrorFlange { .. })
             && let Op::MirrorFlange { flange, external_plane, .. } = op.to_mut()
         {
@@ -514,8 +592,9 @@ impl<'a> Run<'a> {
                 let effect = &self.graph.nodes[ix as usize];
                 let on = effect.enabled.resolve(&lookup).map_err(|err| EvalError::Parameter(format!("enabled: {err}")))?;
                 let cut_pattern = if let Op::PatternCuts { circular, .. } = &effect.op {
-                    let end = effect.inputs.len() - usize::from(circular.is_some());
-                    let (sources, remainder) = effect.inputs[1..end].as_chunks::<2>();
+                    let inputs = self.graph.sheet_transform_inputs(effect).map_err(EvalError::Op)?;
+                    let end = inputs.len() - usize::from(circular.is_some());
+                    let (sources, remainder) = inputs[1..end].as_chunks::<2>();
                     remainder.is_empty()
                         && sources.iter().all(|&[cut, _]| {
                             let op = &self.graph.nodes[cut as usize].op;
@@ -543,7 +622,7 @@ impl<'a> Run<'a> {
             return Ok(b);
         }
         let refs: Vec<&Value> = inputs.iter().map(|b| b.as_ref()).collect();
-        let names: Vec<&str> = node.inputs.iter().map(|&j| self.graph.nodes[j as usize].name.as_str()).collect();
+        let names: Vec<&str> = indices.iter().map(|&j| self.graph.nodes[j as usize].name.as_str()).collect();
         let body = Arc::new(op.eval_named(node.id, &refs, &names).map_err(EvalError::Op)?);
         self.computed.fetch_add(1, Ordering::Relaxed);
         self.evaluator.cache().insert(key, body.clone());

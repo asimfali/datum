@@ -364,14 +364,7 @@ pub const ACTIONS: [Action; 68] = [
         None,
         Anywhere,
     ),
-    action(
-        Act::Group,
-        "sketch.group",
-        "Group",
-        "The selected points and curves as a group: its badge marks them, a click on it selects them",
-        plain(Key::G),
-        Sketch,
-    ),
+    action(Act::Group, "sketch.group", "Group", "Group selected sketch geometry or selected model features", plain(Key::G), Anywhere),
     action(
         Act::Pattern,
         "sketch.pattern",

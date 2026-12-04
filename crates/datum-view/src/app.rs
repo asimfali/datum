@@ -1425,7 +1425,8 @@ impl TreeRows {
             self.clicked = Some(key.to_string());
         }
         r.context_menu(|ui| {
-            if ui.button(i18n.t("feature-remove", "Remove")).clicked() {
+            let remove = if f["op"] == "feature_group" { i18n.t("feature-group-remove", "Ungroup") } else { i18n.t("feature-remove", "Remove") };
+            if ui.button(remove).clicked() {
                 self.removed = Some(key.to_string());
                 ui.close();
             }
@@ -2008,9 +2009,19 @@ fn is_pattern_source(f: &Json) -> bool {
     is_mirror_cut(f) || (f["mode"] == "join" && is_sheet_wall_extrusion(f))
 }
 
+fn source_members(source: &Json) -> impl Iterator<Item = &str> {
+    let group = source["op"] == "feature_group";
+    source["name"].as_str().filter(|_| !group).into_iter().chain(source["members"].as_array().into_iter().flatten().filter_map(Json::as_str))
+}
+
 fn mirror_auto(target: &PartTarget, model: &Model) -> Option<bool> {
     let features = model.inspect["features"].as_array()?;
-    let mut selected = features.iter().filter(|f| f["name"].as_str().is_some_and(|name| target.sources.iter().any(|source| source == name)));
+    let names: std::collections::BTreeSet<_> = features
+        .iter()
+        .filter(|f| f["name"].as_str().is_some_and(|name| target.sources.iter().any(|source| source == name)))
+        .flat_map(source_members)
+        .collect();
+    let mut selected = features.iter().filter(|f| f["name"].as_str().is_some_and(|name| names.contains(name)));
     let flanges = selected.clone().filter(|f| f["op"] == "flange").count();
     match flanges {
         0 if selected.all(is_mirror_cut) => Some(false),
@@ -4826,6 +4837,7 @@ impl Viewer {
                 (Act::Revolve, Icon::Revolve),
                 (Act::Loft, Icon::Loft),
                 (Act::EdgeFinish, Icon::Fillet),
+                (Act::Group, Icon::Group),
                 (Act::MirrorPart, Icon::Mirror),
                 (Act::Pattern, Icon::Pattern),
                 (Act::FlatPane, Icon::Flat),
@@ -4837,7 +4849,16 @@ impl Viewer {
                 if act == Act::Measure {
                     ui.separator();
                 }
-                let hint = if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
+                if act == Act::Group && self.docs[self.active].sketch.is_some() {
+                    continue;
+                }
+                let hint = if act == Act::Group {
+                    format!(
+                        "{}\n{}",
+                        self.keys.labelled(ui.ctx(), &self.i18n, act),
+                        self.i18n.t("feature-group-about", "Ctrl-click features in Elements selection mode, then group them.")
+                    )
+                } else if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
                     format!(
                         "{}\n{}",
                         self.keys.labelled(ui.ctx(), &self.i18n, act),
@@ -5779,11 +5800,56 @@ impl Viewer {
         }
     }
 
+    fn feature_group_params(&self, from_tree: bool) -> Option<Json> {
+        let d = &self.docs[self.active];
+        let model = d.model.as_ref()?;
+        let features = model.inspect["features"].as_array()?;
+        let params = |names: Vec<&str>| {
+            let mut groups = Vec::new();
+            let mut members = Vec::new();
+            for name in names {
+                let feature = features.iter().find(|feature| feature["name"] == name)?;
+                if feature["op"] == "feature_group" {
+                    groups.push(name);
+                } else if feature["status"]["volume"].is_number() {
+                    members.push(name);
+                } else {
+                    return None;
+                }
+            }
+            let editing = match groups.as_slice() {
+                [] if members.len() >= 2 => None,
+                [group] if !members.is_empty() => Some(*group),
+                _ => return None,
+            };
+            Some(json!({
+                "name": editing.map(str::to_owned).unwrap_or_else(|| free_feature_name(&model.inspect, "group")),
+                "members": members,
+                "editing": editing.is_some()
+            }))
+        };
+        if !from_tree {
+            let selected = d
+                .model_selection
+                .iter()
+                .filter_map(|selection| match selection {
+                    ModelSelection::Element(name) => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(group) = params(selected) {
+                return Some(group);
+            }
+        }
+        params(d.tree.selected.iter().chain(&d.tree.additional).map(String::as_str).collect())
+    }
+
     /// The features of the level worked in: their state, on or off, what to do with each.
     fn features_section(&mut self, ui: &mut egui::Ui) {
         if self.docs[self.active].model.is_none() {
             return;
         }
+        let group_params = self.feature_group_params(true);
         // A sketch row clicked while an extrusion waits for one, and where.
         let waiting = self.docs[self.active].extrusion.as_ref().is_some_and(|x| x.sketch.is_none());
         // Out of `self` while the rows borrow it.
@@ -5798,6 +5864,34 @@ impl Viewer {
         let mut reedit: Option<String> = None;
         let mut toggle: Option<(String, Json)> = None;
         let mut show_flat: Option<String> = None;
+        let features: BTreeMap<_, _> =
+            m.inspect["features"].as_array().into_iter().flatten().filter_map(|feature| Some((feature["name"].as_str()?, feature))).collect();
+        let group_command = group_params.filter(|params| {
+            let label = if params["editing"] == true {
+                self.i18n.t("feature-group-edit", "Change group members")
+            } else {
+                self.i18n.t("feature-group-create", "Group features")
+            };
+            ui.button(label).clicked()
+        });
+        let owners: BTreeMap<_, _> = features
+            .values()
+            .filter(|feature| feature["op"] == "feature_group")
+            .flat_map(|group| group["inputs"].as_array().into_iter().flatten().filter_map(|member| Some((member.as_str()?, group["name"].as_str()?))))
+            .collect();
+        let mut ordered = Vec::new();
+        for feature in m.inspect["features"].as_array().into_iter().flatten() {
+            let Some(name) = feature["name"].as_str() else { continue };
+            if owners.contains_key(name) {
+                continue;
+            }
+            ordered.push((None, feature));
+            if feature["op"] == "feature_group" {
+                ordered.extend(
+                    feature["inputs"].as_array().into_iter().flatten().filter_map(|member| Some((Some(name), *features.get(member.as_str()?)?))),
+                );
+            }
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             // Under the rows, which win a click: what is left selects nothing, as Esc does.
             let empty = ui.interact(ui.available_rect_before_wrap(), ui.id().with("tree"), egui::Sense::click());
@@ -5805,12 +5899,30 @@ impl Viewer {
                 tree.selected = None;
                 tree.additional.clear();
             }
-            for f in m.inspect["features"].as_array().into_iter().flatten() {
+            for (group, f) in ordered {
+                let group_id = |name: &str| ui.make_persistent_id(("feature-group", self.docs[self.active].id, name));
+                if group.is_some_and(|name| !ui.data(|data| data.get_temp::<bool>(group_id(name)).unwrap_or(false))) {
+                    continue;
+                }
                 let bare = f["name"].as_str().unwrap_or_default();
+                let expansion_id = group_id(bare);
                 let op = f["op"].as_str().unwrap_or_default();
                 // In a level: what it changes of its parent's (a dot, the undo arrow back), what is its own (+).
                 let (is_changed, is_own) = (changed.iter().any(|c| c == bare), own.iter().any(|c| c == bare));
                 let mut row = |ui: &mut egui::Ui| match f["error"].as_str() {
+                    None if op == "feature_group" => {
+                        let open = ui.data(|data| data.get_temp::<bool>(expansion_id).unwrap_or(false));
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button(if open { "−" } else { "+" })
+                                .on_hover_text(self.i18n.t("feature-group-members", "Group members"))
+                                .clicked()
+                            {
+                                ui.data_mut(|data| data.insert_temp(expansion_id, !open));
+                            }
+                            tree.label(ui, &self.i18n, f, Icon::Done, self.i18n.t("feature-group-name", "Group"));
+                        });
+                    }
                     // A flat blank: its size, and its DXF for the turret press.
                     None if f["status"]["flat"].is_object() => {
                         let flat = &f["status"]["flat"];
@@ -5979,7 +6091,11 @@ impl Viewer {
                     arrow.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint));
                     arrow.on_hover_text(hint);
                 } else {
-                    header(ui);
+                    if group.is_some() {
+                        ui.indent(("feature-group-member", bare), header);
+                    } else {
+                        header(ui);
+                    }
                 }
             }
         });
@@ -5996,6 +6112,9 @@ impl Viewer {
             && ui.input(|i| i.key_pressed(egui::Key::Delete));
         let removed = tree.removed.take().or_else(|| delete.then(|| tree.selected.clone()).flatten());
         self.docs[self.active].tree = tree;
+        if let Some(command) = group_command {
+            self.send(Request::Command("feature_group", command));
+        }
         if let Some(name) = removed {
             if self.docs[self.active].tree.selected.as_ref() == Some(&name) {
                 self.docs[self.active].tree.selected = None;
@@ -6005,17 +6124,22 @@ impl Viewer {
         }
         // A sketch row clicked while an extrusion waits for one gives it its sketch, and where;
         // otherwise a click selects a row, a second click on the selected row renames it.
-        let is_sketch = |key: &str| {
-            self.docs[self.active]
-                .model
-                .as_ref()
-                .is_some_and(|m| m.inspect["features"].as_array().into_iter().flatten().any(|f| f["name"] == key && f["op"] == "sketch"))
-        };
         let mut picked: Option<(String, egui::Pos2)> = None;
         if let Some(key) = clicked {
-            if self.loft_is_picking() && is_sketch(&key) {
+            let op = self.docs[self.active]
+                .model
+                .as_ref()
+                .and_then(|model| model.inspect["features"].as_array()?.iter().find(|f| f["name"] == key)?["op"].as_str());
+            let is_sketch = op == Some("sketch");
+            let is_group = op == Some("feature_group");
+            if is_group {
+                self.docs[self.active].selection_mode = SelectionMode::Elements;
+                let adding = crate::select::adding(&ui.input(|i| i.modifiers));
+                self.select_model_object(Some(ModelSelection::Element(key.clone())), adding);
+            }
+            if self.loft_is_picking() && is_sketch {
                 self.pick_loft_profile(&key);
-            } else if waiting && is_sketch(&key) {
+            } else if waiting && is_sketch {
                 picked = Some((key, ui.input(|i| i.pointer.interact_pos()).unwrap_or_default()));
             } else {
                 let tree = &mut self.docs[self.active].tree;
@@ -8020,7 +8144,8 @@ impl Viewer {
             .map(|selected| {
                 let ModelSelection::Element(name) = selected else { return None };
                 let f = by_name(name)?;
-                eligible(f).then(|| name.clone())
+                let mut members = source_members(f).peekable();
+                (members.peek().is_some() && members.all(|member| by_name(member).is_some_and(eligible))).then(|| name.clone())
             })
             .collect::<Option<_>>()?;
         if sources.is_empty() {
@@ -8047,7 +8172,7 @@ impl Viewer {
                     .and_then(|feature| feature["inputs"][0].as_str())
                     .filter(|input| by_name(input).is_some_and(|f| !matches!(f["op"].as_str(), Some("sketch" | "plane" | "unfold"))));
             }
-            sources.iter().all(|name| history.contains(name.as_str()))
+            sources.iter().filter_map(|name| by_name(name)).flat_map(source_members).all(|name| history.contains(name))
         });
         let body = bodies.next()?;
         if bodies.next().is_some() {
@@ -10589,7 +10714,10 @@ impl Viewer {
             // A command of the whole window; for now it measures in a sketch only (D177).
             Act::Measure => self.docs[self.active].sketch.is_some(),
             Act::Rectangle => !self.library.is_empty(),
-            Act::Group => self.docs[self.active].sketch.as_ref().is_some_and(|sk| !sk.selected.is_empty() && sk.selected_group().is_none()),
+            Act::Group => self.docs[self.active]
+                .sketch
+                .as_ref()
+                .map_or_else(|| self.feature_group_params(false).is_some(), |sk| !sk.selected.is_empty() && sk.selected_group().is_none()),
             Act::Mirror => self.docs[self.active].sketch.as_ref().is_some_and(|sk| !sk.selected.is_empty()),
             Act::Polygon => self.docs[self.active].sketch.as_ref().is_some_and(|sk| crate::polygon::curve(sk).is_some()),
             Act::Tangent => self.docs[self.active].sketch.as_ref().is_some_and(|sk| sk.draft.chain.as_ref().is_some_and(|c| c.last.is_some())),
@@ -10800,8 +10928,12 @@ impl Viewer {
                 }
             }
             Act::Group => {
-                if let Some(p) = self.docs[self.active].sketch.as_mut().and_then(SketchEdit::group_selection) {
-                    self.send(Request::Command("edit_sketch", p));
+                if let Some(sketch) = &mut self.docs[self.active].sketch {
+                    if let Some(p) = sketch.group_selection() {
+                        self.send(Request::Command("edit_sketch", p));
+                    }
+                } else if let Some(p) = self.feature_group_params(false) {
+                    self.send(Request::Command("feature_group", p));
                 }
             }
             Act::ProjectSection => {
@@ -14046,6 +14178,24 @@ mod tests {
         assert_eq!(h.state().stamps[0].group.as_deref(), Some("Forms"));
     }
 
+    #[test]
+    fn a_feature_group_expands_in_the_tree_and_can_be_selected_as_one_source() {
+        let (mut v, _) = viewer("mirror_sheet_cuts.json");
+        let model = v.docs[0].model.as_mut().unwrap();
+        model.bodies = vec!["mirror1".into()];
+        model.inspect["features"].as_array_mut().unwrap().push(json!({
+            "name": "group1", "op": "feature_group", "inputs": ["extrude1"], "members": ["extrude1"]
+        }));
+        let mut h = egui_kittest::Harness::builder().with_size([700.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.features_section(ui), v);
+        h.get_by_label("group1  ·  Group").click();
+        h.run();
+        assert_eq!(h.state().cut_target(is_pattern_source).unwrap().sources, ["group1"]);
+        assert_eq!(h.state().mirror_target().unwrap().0.sources, ["group1"]);
+        h.get_by_label("+").click();
+        h.run();
+        assert!(h.query_all_by_label_contains("extrude1  ·").next().is_some());
+    }
+
     /// Delete on the selected row removes that feature, and the selection goes with it.
     #[test]
     fn delete_removes_the_selected_feature() {
@@ -15318,6 +15468,53 @@ mod tests {
         h.key_press(egui::Key::Enter);
         h.run();
         assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("mirror_cuts", p) if p == expected)));
+    }
+
+    #[test]
+    fn g_and_the_toolbar_group_ctrl_selected_model_features() {
+        use datum_math::Vec3;
+
+        let (mut v, inbox) = viewer("mirror_sheet_cuts.json");
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/mirror_sheet_cuts.json");
+        session.execute("open", &json!({"path": path})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        d.selection_mode = SelectionMode::Elements;
+        let m = d.model.as_mut().unwrap();
+        m.inspect = pic.inspect;
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        d.fitted = false;
+        let sketch = m.feature_values["sketch3"].sketch().unwrap();
+        let p = sketch.solved.points["p1"];
+        let [origin, x, y, _] = sketch.frame;
+        let rim = origin + x * (p.x + 3.1) + y * p.y;
+        let reflected_rim = Vec3::new(-rim.x, rim.y, rim.z);
+        let mut h = egui_kittest::Harness::builder().with_size([1000.0, 600.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.toolbar(ui);
+                v.viewport(ui, None);
+            },
+            v,
+        );
+        h.run();
+        let d = &h.state().docs[0];
+        let rect = d.viewport;
+        let (anchor, radius) = sphere(&d.model.as_ref().unwrap().scene);
+        let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+        click_with(&mut h, on_screen(&vp, rim - anchor, rect).unwrap(), egui::Modifiers::NONE);
+        click_with(&mut h, on_screen(&vp, reflected_rim - anchor, rect).unwrap(), egui::Modifiers::CTRL);
+        let expected = json!({"name": "group1", "members": ["extrude1", "mirror1"], "editing": false});
+        h.key_press(egui::Key::G);
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("feature_group", p) if p == expected)));
+        h.get_by_label("Group").click();
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("feature_group", p) if p == expected)));
     }
 
     #[test]

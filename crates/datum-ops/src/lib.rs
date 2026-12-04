@@ -70,6 +70,8 @@ pub enum PatternSource {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
+    /// A named selection of features. It does not consume its inputs.
+    FeatureGroup {},
     /// The first input, a body, across a plane (D247): the origin plane `base`, the work plane
     /// that is the second input, or plane face `face` of the second input (none: of the first).
     /// `turn`: not reflected but the same part half a turn about that axis of the plane, through
@@ -756,6 +758,7 @@ impl WorkAxis {
 /// What a feature produces.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
+    FeatureGroup,
     Body(Body),
     /// Boxed: a placed sketch is much larger than the rest.
     Sketch(Box<Placed>),
@@ -772,6 +775,7 @@ impl Value {
     /// Content hash: equal values hash equal (a body's Merkle hash, a sketch's placed geometry).
     pub fn hash(&self) -> [u8; 32] {
         match self {
+            Self::FeatureGroup => *blake3::hash(b"feature_group").as_bytes(),
             Self::Body(b) => b.hash(),
             Self::Formed(f) => f.body.hash(),
             Self::Sketch(s) => s.hash,
@@ -856,6 +860,7 @@ fn z_axis() -> Vec3 {
 impl Op {
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::FeatureGroup {} => "feature_group",
             Self::Mirror { .. } => "mirror",
             Self::MirrorCuts { .. } => "mirror_cuts",
             Self::MirrorFlange { .. } => "mirror_flange",
@@ -901,12 +906,13 @@ impl Op {
         match self {
             Self::Prism { .. } | Self::Terrain { .. } => 0..=0,
             Self::Sketch { .. } => 0..=usize::MAX,
+            Self::FeatureGroup {} => 1..=usize::MAX,
             Self::Plane { .. } => 0..=3,
             Self::Extrude { .. } => 1..=3,
             Self::Mirror { .. } => 1..=2,
-            Self::MirrorCuts { .. } => 4..=usize::MAX,
+            Self::MirrorCuts { external_plane, .. } => (2 + usize::from(*external_plane))..=usize::MAX,
             Self::MirrorFlange { .. } => 3..=usize::MAX,
-            Self::PatternCuts { circular, .. } => (3 + usize::from(circular.is_some()))..=usize::MAX,
+            Self::PatternCuts { circular, .. } => (2 + usize::from(circular.is_some()))..=usize::MAX,
             Self::Transform { .. }
             | Self::Axis { .. }
             | Self::EdgeFinish { .. }
@@ -1116,7 +1122,7 @@ impl Op {
                 radius: radius.as_ref().map(|n| r(n, "radius")).transpose()?,
                 k_factor: k_factor.as_ref().map(|n| r(n, "k_factor")).transpose()?,
             },
-            Self::Boolean { .. } | Self::Terrain { .. } | Self::Axis { .. } => return Ok(Cow::Borrowed(self)),
+            Self::Boolean { .. } | Self::Terrain { .. } | Self::Axis { .. } | Self::FeatureGroup {} => return Ok(Cow::Borrowed(self)),
         }))
     }
 
@@ -1129,6 +1135,7 @@ impl Op {
         };
         let value = |n: &Num| n.value().unwrap_or(f64::NAN);
         match self {
+            Self::FeatureGroup {} => {}
             Self::Prism { polygon, z0, z1 } => {
                 [polygon.len() as f64, value(z0), value(z1)].into_iter().for_each(&mut num);
                 polygon.iter().flat_map(|p| [p.x, p.y]).for_each(num);
@@ -1281,6 +1288,9 @@ impl Op {
     pub fn eval_named(&self, feature: TopoId, values: &[&Value], names: &[&str]) -> Result<Value, BrepError> {
         if !self.arity().contains(&values.len()) {
             return Err(BrepError::Invalid(format!("{} takes {} input(s), got {}", self.kind(), describe_arity(self.arity()), values.len())));
+        }
+        if matches!(self, Self::FeatureGroup {}) {
+            return Ok(Value::FeatureGroup);
         }
         if let Self::Axis { support } = self {
             let axis = match support {
@@ -1715,7 +1725,9 @@ impl Op {
                 flanges(feature, inputs[0], edges, dims)?
             }
             // Made above, before inputs are taken as bodies.
-            Self::Plane { .. } | Self::Axis { .. } => return Err(BrepError::Invalid("construction geometry is no body".into())),
+            Self::Plane { .. } | Self::Axis { .. } | Self::FeatureGroup {} => {
+                return Err(BrepError::Invalid("construction geometry is no body".into()));
+            }
         };
         validated(&body)?;
         Ok(Value::Body(body))
