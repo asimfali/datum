@@ -5635,9 +5635,6 @@ impl Viewer {
                             }
                         });
                     }
-                    None if matches!(op, "mirror_cuts" | "mirror_flange") => {
-                        tree.label(ui, &self.i18n, f, Icon::Done, self.i18n.label(Act::MirrorPart));
-                    }
                     // Changed in the form it was made in, its values in it.
                     None if matches!(
                         op,
@@ -5691,7 +5688,8 @@ impl Viewer {
                         });
                     }
                     None => {
-                        ui.horizontal(|ui| tree.label(ui, &self.i18n, f, Icon::Done, op));
+                        let tail = if matches!(op, "mirror_cuts" | "mirror_flange") { self.i18n.label(Act::MirrorPart) } else { op };
+                        ui.horizontal(|ui| tree.label(ui, &self.i18n, f, Icon::Done, tail));
                     }
                     Some(e) => {
                         ui.horizontal(|ui| tree.label(ui, &self.i18n, f, Icon::Failed, op));
