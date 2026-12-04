@@ -226,7 +226,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "pattern_cuts",
-        description: "Repeat through cuts, cut mirrors and additions on a sheet blank along its standard axes. Give the selected features as sources. \
+        description: "Repeat through cuts, cut mirrors and additions on a sheet along its blank axes or around an axis normal to a flat sheet. Give the selected features as sources. \
                       The counts include the original cell. The body defaults to the current body containing the sources. \
                       With editing: true, update the named pattern in place using its original body.",
         params: || {
@@ -240,9 +240,19 @@ const COMMANDS: &[Command] = &[
                     "count_y": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
                     "step_x": {"type": ["number", "string"]},
                     "step_y": {"type": ["number", "string"]},
+                    "axis": {"type": "string", "description": "Work axis, or the body containing the selected straight edge or cylindrical face"},
+                    "edge": {"type": "string", "description": "Stable ID of a straight edge on the axis input body"},
+                    "face": {"type": "string", "description": "Stable ID of a cylindrical face on the axis input body"},
+                    "count": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+                    "angle": {"type": ["number", "string"], "description": "Signed total sweep in degrees. Full turns omit the duplicate endpoint."},
                     "editing": {"type": "boolean"}
                 },
-                "required": ["name", "sources", "count_x", "count_y", "step_x", "step_y"], "additionalProperties": false
+                "required": ["name", "sources"], "additionalProperties": false,
+                "if": {"required": ["axis"]},
+                "then": {"required": ["count", "angle"]},
+                "else": {"required": ["count_x", "count_y", "step_x", "step_y"]},
+                "dependentRequired": {"edge": ["axis"], "face": ["axis"], "count": ["axis"], "angle": ["axis"]},
+                "not": {"required": ["edge", "face"]}
             })
         },
         run: |s, p| s.pattern_cuts(p),
@@ -2387,19 +2397,48 @@ impl Session {
             }
         }
         let mut fields = Map::from_iter([("op".into(), json!("pattern_cuts"))]);
-        for key in ["count_x", "count_y"] {
-            let value = p
-                .get(key)
+        let positive_count = |key| {
+            p.get(key)
                 .and_then(Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok())
                 .filter(|&value| value > 0)
-                .ok_or_else(|| format!("`{key}` must be an integer between 1 and {}", u32::MAX))?;
-            fields.insert(key.into(), json!(value));
-        }
-        for key in ["step_x", "step_y"] {
-            let value =
-                p.get(key).filter(|value| value.is_number() || value.is_string()).ok_or_else(|| format!("`{key}` must be a number or expression"))?;
-            fields.insert(key.into(), value.clone());
+                .ok_or_else(|| format!("`{key}` must be an integer between 1 and {}", u32::MAX))
+        };
+        let number =
+            |key| p.get(key).filter(|value| value.is_number() || value.is_string()).ok_or_else(|| format!("`{key}` must be a number or expression"));
+        if p.contains_key("axis") {
+            let axis = text(p, "axis")?;
+            let support = self.find(axis)?;
+            let value = self.value(axis)?;
+            let mut circular = json!({"count": positive_count("count")?, "angle": number("angle")?});
+            if p.contains_key("face") {
+                if p.contains_key("edge") {
+                    return Err("choose one axis support".into());
+                }
+                let face = text(p, "face")?;
+                let body = value.body().ok_or("a face axis needs a body")?;
+                datum_ops::WorkAxis::from_face(body, face).map_err(|e| e.to_string())?;
+                circular["face"] = json!(face);
+            } else if p.contains_key("edge") {
+                let edge = text(p, "edge")?;
+                let id = TopoId::parse(edge).ok_or("invalid edge ID")?;
+                let body = value.body().ok_or("an edge axis needs a body")?;
+                if body.edges().iter().find(|edge| edge.id == id).and_then(|edge| datum_ops::WorkAxis::from_edge(body, edge)).is_none() {
+                    return Err("choose a straight edge for the circular pattern".into());
+                }
+                circular["edge"] = json!(edge);
+            } else if !matches!(value, datum_ops::Value::Axis(_)) {
+                return Err("choose a work axis for the circular pattern".into());
+            }
+            inputs.push(support);
+            fields.insert("circular".into(), circular);
+        } else {
+            for key in ["count_x", "count_y"] {
+                fields.insert(key.into(), json!(positive_count(key)?));
+            }
+            for key in ["step_x", "step_y"] {
+                fields.insert(key.into(), number(key)?.clone());
+            }
         }
         self.store_sheet_transform(name, editing, &inputs, fields)
     }
@@ -2457,10 +2496,13 @@ impl Session {
             };
             for &ix in after.iter().rev() {
                 let node = &nodes[ix as usize];
-                let cut_pattern = matches!(node.op, Op::PatternCuts { .. }) && {
-                    let (sources, remainder) = node.inputs[1..].as_chunks::<2>();
+                let cut_pattern = if let Op::PatternCuts { circular, .. } = &node.op {
+                    let end = node.inputs.len() - usize::from(circular.is_some());
+                    let (sources, remainder) = node.inputs[1..end].as_chunks::<2>();
                     remainder.is_empty()
                         && sources.iter().all(|&[source, _]| is_cut(source) || matches!(nodes[source as usize].op, Op::MirrorCuts { .. }))
+                } else {
+                    false
                 };
                 if !is_cut(ix) && !cut_pattern {
                     return Err(format!("`{}` must be a through cut or a pattern of through cuts", node.name));
@@ -2639,7 +2681,7 @@ impl Session {
         let nodes = self.graph.nodes();
         let node = &nodes[ix as usize];
         let (start, stride, external_plane) = match &node.op {
-            Op::PatternCuts { .. } => (1, 2, false),
+            Op::PatternCuts { circular, .. } => (1, 2, circular.is_some()),
             Op::MirrorCuts { external_plane, .. } => (1, 3, *external_plane),
             Op::MirrorFlange { base, face, external_plane, .. } => {
                 if base.is_none() && face.is_none() && !external_plane {

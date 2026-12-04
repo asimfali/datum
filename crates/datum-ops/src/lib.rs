@@ -104,13 +104,19 @@ pub enum Op {
         #[serde(skip)]
         flange: Option<Box<Op>>,
     },
-    /// Repeat selected sheet-cut profiles along the blank axes. The first input is the
-    /// current sheet, followed by pairs of source cuts and their sketches.
+    /// Repeat selected sheet profiles on a grid or about an axis. The current sheet is
+    /// followed by source/sketch pairs, then the axis support when circular.
     PatternCuts {
+        #[serde(default = "zero")]
         count_x: Num,
+        #[serde(default = "zero")]
         count_y: Num,
+        #[serde(default = "zero")]
         step_x: Num,
+        #[serde(default = "zero")]
         step_y: Num,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        circular: Option<CircularPattern>,
         /// The evaluator reads the live selections from the source cuts.
         #[serde(skip)]
         profiles: Vec<(TopoId, PatternSource)>,
@@ -679,10 +685,41 @@ pub enum AxisSupport {
     Point(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CircularPattern {
+    pub count: Num,
+    pub angle: Num,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorkAxis {
     pub origin: Vec3,
     pub direction: Vec3,
+}
+
+impl WorkAxis {
+    pub fn from_face(body: &Body, face: &str) -> Result<Self, BrepError> {
+        let (index, _) = sketch::find_face(body, face)?;
+        let datum_brep::Surface::Cylinder(cylinder) = body.faces()[index].surface else {
+            return Err(BrepError::Unsupported("an axis requires a cylindrical face".into()));
+        };
+        Ok(Self { origin: cylinder.origin, direction: cylinder.axis })
+    }
+
+    pub fn from_edge(body: &Body, edge: &datum_brep::Edge) -> Option<Self> {
+        if edge.curve.is_some() {
+            return None;
+        }
+        let half = &body.half_edges()[edge.half as usize];
+        let origin = body.vertices()[half.origin as usize].point;
+        let end = body.vertices()[body.half_edges()[half.twin as usize].origin as usize].point;
+        let delta = end - origin;
+        (delta.dot(delta) > 0.0).then(|| Self { origin, direction: delta * (1.0 / delta.dot(delta).sqrt()) })
+    }
 }
 
 /// What a feature produces.
@@ -838,7 +875,7 @@ impl Op {
             Self::Mirror { .. } => 1..=2,
             Self::MirrorCuts { .. } => 4..=usize::MAX,
             Self::MirrorFlange { .. } => 3..=usize::MAX,
-            Self::PatternCuts { .. } => 3..=usize::MAX,
+            Self::PatternCuts { circular, .. } => (3 + usize::from(circular.is_some()))..=usize::MAX,
             Self::Transform { .. }
             | Self::Axis { .. }
             | Self::EdgeFinish { .. }
@@ -877,11 +914,22 @@ impl Op {
         let r3 = |v: &[Num; 3], field: &str| -> Result<[Num; 3], String> { Ok([r(&v[0], field)?, r(&v[1], field)?, r(&v[2], field)?]) };
         Ok(Cow::Owned(match self {
             Self::Mirror { .. } | Self::MirrorCuts { .. } | Self::MirrorFlange { .. } => self.clone(),
-            Self::PatternCuts { count_x, count_y, step_x, step_y, profiles } => Self::PatternCuts {
+            Self::PatternCuts { count_x, count_y, step_x, step_y, circular, profiles } => Self::PatternCuts {
                 count_x: r(count_x, "count_x")?,
                 count_y: r(count_y, "count_y")?,
                 step_x: r(step_x, "step_x")?,
                 step_y: r(step_y, "step_y")?,
+                circular: circular
+                    .as_ref()
+                    .map(|spec| {
+                        Ok::<_, String>(CircularPattern {
+                            count: r(&spec.count, "count")?,
+                            angle: r(&spec.angle, "angle")?,
+                            edge: spec.edge.clone(),
+                            face: spec.face.clone(),
+                        })
+                    })
+                    .transpose()?,
                 profiles: profiles.clone(),
             },
             Self::Prism { polygon, z0, z1 } => Self::Prism { polygon: polygon.clone(), z0: r(z0, "z0")?, z1: r(z1, "z1")? },
@@ -1151,11 +1199,7 @@ impl Op {
             let axis = match support {
                 AxisSupport::Face(face) => {
                     let body = values[0].body().ok_or_else(|| BrepError::Invalid("an axis from a face requires a body".into()))?;
-                    let (index, _) = sketch::find_face(body, face)?;
-                    let datum_brep::Surface::Cylinder(cylinder) = body.faces()[index].surface else {
-                        return Err(BrepError::Unsupported("an axis requires a cylindrical face".into()));
-                    };
-                    WorkAxis { origin: cylinder.origin, direction: cylinder.axis }
+                    WorkAxis::from_face(body, face)?
                 }
                 AxisSupport::Point(point) => {
                     let placed = input_sketch(values, 0, "an axis's point")?;
@@ -1314,7 +1358,7 @@ impl Op {
                 };
                 mirror_flange::mirror_flange(feature, &values[..end], flange, plane)?
             }
-            Self::PatternCuts { count_x, count_y, step_x, step_y, profiles } => {
+            Self::PatternCuts { count_x, count_y, step_x, step_y, circular, profiles } => {
                 let target = values[0].body().ok_or_else(|| BrepError::Sketch("a pattern of cuts takes a sheet".into()))?;
                 let sources = profiles
                     .iter()
@@ -1353,7 +1397,30 @@ impl Op {
                         Ok(bent::PatternProfile { sketch, rings, grow })
                     })
                     .collect::<Result<Vec<_>, BrepError>>()?;
-                bent::pattern_cuts(feature, target, &sources, [count(count_x)?, count(count_y)?], Vec2::new(num(step_x)?, num(step_y)?))?
+                let layout = if let Some(spec) = circular {
+                    let support =
+                        values.get(1 + 2 * profiles.len()).ok_or_else(|| BrepError::Invalid("a circular pattern needs an axis input".into()))?;
+                    let axis = match (&spec.edge, &spec.face, *support) {
+                        (None, None, Value::Axis(axis)) => Some(*axis),
+                        (None, Some(face), support) => {
+                            let body = support.body().ok_or_else(|| BrepError::Invalid("a face axis needs a body".into()))?;
+                            Some(WorkAxis::from_face(body, face)?)
+                        }
+                        (Some(edge), None, support) => support.body().and_then(|body| {
+                            let id = TopoId::parse(edge)?;
+                            let index = body.edges().binary_search_by_key(&id, |edge| edge.id).ok()?;
+                            WorkAxis::from_edge(body, &body.edges()[index])
+                        }),
+                        _ => None,
+                    }
+                    .ok_or_else(|| {
+                        BrepError::LostReference("choose a work axis, straight edge or cylindrical face for the circular pattern".into())
+                    })?;
+                    bent::PatternLayout::Circular { axis, count: count(&spec.count)?, angle: num(&spec.angle)? }
+                } else {
+                    bent::PatternLayout::Grid([count(count_x)?, count(count_y)?], Vec2::new(num(step_x)?, num(step_y)?))
+                };
+                bent::pattern_cuts(feature, target, &sources, layout)?
             }
             Self::Boolean { kind, through } => boolean(feature, *kind, *through, &inputs)?,
             Self::PatternGrid { count: n, step } => {

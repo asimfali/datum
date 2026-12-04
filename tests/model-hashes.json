@@ -385,6 +385,15 @@
     "plate": "335d3181c62cb1adf87360bba62c1582ba180b77fdd8206e2f18b39165a4f496",
     "wire_tab": "e5d079153768b45e0a2e4208cb00e62e2b9627e254a67906a960021b3447cdfc"
   },
+  "sheet_circular_pattern.json": {
+    "axis1": "76d06bb52a8c56874e41ff904c149daf7a16efff68f4904adfa2f21fa324bac1",
+    "cut1": "801cdc9087f5a2ccff51798f823965c6265596405c01f5e7c6434774f62ea986",
+    "hole_sketch": "9df4d9e356d50c1cf2c9e67eb1b38e5886115cb95298a15a7ed7c0f72dbb6ffd",
+    "pattern1": "37998906a7fc9b2dd08f4f00771a17b605f3cdb7435f33fb32c9db2c557dcb5e",
+    "pilot": "308ce11c9f64d1feb402c36717fe35be27c2a60f2ae9d921c831540dca35108a",
+    "plate1": "3113d4ae62907c2dfe150a56e7ce3f40448f7c48cf130281fbcf1d97a32c689c",
+    "sketch1": "e4205f3251c9bf537b6078d9ee9a6e4e860245361164c83708b48ed4cab6b53a"
+  },
   "sheet_cut_inclined.json": {
     "hole_sketch": "469a4ce1c9d0d56f608fdb2e4f3aeadf6b81dbaab4aa1038c6051ad15f87e98e",
     "path": "aa5b0104f2d58edb5fdde36df035daf9675c50399325de7060b2eafe90e0048a",

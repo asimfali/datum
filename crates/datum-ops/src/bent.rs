@@ -52,16 +52,17 @@ pub(crate) struct PatternProfile<'a> {
     pub grow: bool,
 }
 
+pub(crate) enum PatternLayout {
+    Grid([u32; 2], Vec2),
+    Circular { axis: crate::WorkAxis, count: u32, angle: f64 },
+}
+
 /// Lay each source profile in the sheet's common blank, batching consecutive effects of the same kind.
-pub(crate) fn pattern_cuts(
-    feature: TopoId,
-    target: &Body,
-    sources: &[PatternProfile<'_>],
-    [nx, ny]: [u32; 2],
-    step: Vec2,
-) -> Result<Body, BrepError> {
+pub(crate) fn pattern_cuts(feature: TopoId, target: &Body, sources: &[PatternProfile<'_>], layout: PatternLayout) -> Result<Body, BrepError> {
     let valid_step = |n, d: f64| d.is_finite() && (n == 1 || d != 0.0);
-    if nx == 0 || ny == 0 || !valid_step(nx, step.x) || !valid_step(ny, step.y) {
+    if let PatternLayout::Grid([nx, ny], step) = layout
+        && (nx == 0 || ny == 0 || !valid_step(nx, step.x) || !valid_step(ny, step.y))
+    {
         return Err(BrepError::Degenerate("a cut grid needs positive counts and a finite nonzero step on each repeated axis".into()));
     }
     let first = sources.first().ok_or_else(|| BrepError::Sketch("choose at least one sheet feature".into()))?.sketch;
@@ -72,6 +73,15 @@ pub(crate) fn pattern_cuts(
     let frame = [o, unit(y.cross(z)), y, z];
     let blank = Blank::new(target, home, frame, first.k_factor)?
         .ok_or_else(|| BrepError::Unsupported("a cut grid starts on a flat wall of a sheet".into()))?;
+    if let PatternLayout::Circular { axis, count, angle } = layout {
+        if count == 0 || !angle.is_finite() || angle == 0.0 || angle.abs() > 360.0 {
+            return Err(BrepError::Degenerate("a circular pattern needs a positive count and a nonzero sweep of at most 360 degrees".into()));
+        }
+        let perpendicular = axis.direction.cross(z);
+        if blank.strips.len() != 1 || !within_rounding(perpendicular.dot(perpendicular).sqrt(), 1.0) {
+            return Err(BrepError::Unsupported("a circular sheet pattern needs a flat sheet and an axis normal to it".into()));
+        }
+    }
     let mut groups: Vec<(bool, Vec<ProfileLoop>)> = Vec::new();
     for PatternProfile { sketch: source, rings, grow } in sources {
         let face = source_face_on(target, source)?;
@@ -98,7 +108,7 @@ pub(crate) fn pattern_cuts(
             cell.push(if ring.counterclockwise() { ring } else { ring.reversed() });
         }
     }
-    if nx == 1 && ny == 1 {
+    if matches!(layout, PatternLayout::Grid([1, 1], _) | PatternLayout::Circular { count: 1, .. }) {
         return Ok(target.clone());
     }
     let mut result = None;
@@ -114,7 +124,15 @@ pub(crate) fn pattern_cuts(
         if grow && blank.seams.iter().any(Seam::oblique) {
             return Err(BrepError::Unsupported("adding sheet metal on a blank with oblique bend lines".into()));
         }
-        let next = apply_grid(feature, body, &blank, &cell, [nx, ny], step, grow)?;
+        let next = match layout {
+            PatternLayout::Grid(count, step) => apply_grid(feature, body, &blank, &cell, count, step, grow)?,
+            PatternLayout::Circular { axis, count, angle } => {
+                let center = blank.flat(blank.home, axis.origin);
+                let intervals = if angle.abs() == 360.0 { count } else { count - 1 };
+                let pitch = angle.to_radians() * axis.direction.dot(z).signum() / f64::from(intervals);
+                apply_circular(feature, body, &blank, &cell, center, count, pitch, grow)?
+            }
+        };
         let inherited: Vec<_> = next
             .face_sources()
             .iter()
@@ -197,6 +215,42 @@ fn apply_grid(
             }
         }
     }
+    cut_with_outline(feature, target, blank, profiles, (loops, outer), grow, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_circular(
+    feature: TopoId,
+    target: &Body,
+    blank: &Blank,
+    cell: &[ProfileLoop],
+    center: Vec2,
+    count: u32,
+    pitch: f64,
+    grow: bool,
+) -> Result<Body, BrepError> {
+    let too_many = || BrepError::Degenerate("too many profiles in the circular pattern".into());
+    let copies = (count as usize - 1).checked_mul(cell.len()).ok_or_else(too_many)?;
+    let mut profiles = Vec::new();
+    profiles.try_reserve_exact(copies).map_err(|_| too_many())?;
+    for copy in 1..count {
+        let (sin, cos) = libm::sincos(f64::from(copy) * pitch);
+        let turn = |p: Vec2| {
+            let (x, y) = (p.x - center.x, p.y - center.y);
+            Vec2::new(center.x + cos * x - sin * y, center.y + sin * x + cos * y)
+        };
+        let id = |id| TopoId::derive("cut_circle.copy").id(id).index(u64::from(copy)).finish();
+        for source in cell {
+            let mut ring = source.clone();
+            ring.points.iter_mut().for_each(|p| *p = turn(*p));
+            ring.arcs.iter_mut().flatten().for_each(|arc| arc.center = turn(arc.center));
+            ring.sides.iter_mut().for_each(|side| *side = id(*side));
+            ring.vertices.iter_mut().flatten().for_each(|vertex| *vertex = id(*vertex));
+            profiles.push(ring);
+        }
+    }
+    let loops = blank.outline(target)?;
+    let outer = outer_outline(&loops)?;
     cut_with_outline(feature, target, blank, profiles, (loops, outer), grow, None)
 }
 
@@ -2155,7 +2209,7 @@ mod tests {
         let sketch = sketch.sketch().unwrap();
         let rings = profile_loops(cut_id, sketch).unwrap().into_iter().map(|f| f.ring).collect();
         let sources = [PatternProfile { sketch, rings, grow: false }];
-        let grid = |nx, pitch| pattern_cuts(id("grid"), &target, &sources, [nx, 1], Vec2::new(pitch, 0.0));
+        let grid = |nx, pitch| pattern_cuts(id("grid"), &target, &sources, PatternLayout::Grid([nx, 1], Vec2::new(pitch, 0.0)));
         assert!(matches!(grid(2, 1.0), Err(BrepError::Degenerate(_))));
         assert!(matches!(grid(u32::MAX, 6.0), Err(BrepError::Unsupported(_))));
         assert_eq!(grid(1, 0.0).unwrap(), target);

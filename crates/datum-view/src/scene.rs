@@ -32,6 +32,8 @@ pub struct BodyMesh {
     pub edges: Vec<[Vec3; 2]>,
     /// Straight visible corners between planar faces, with their B-rep IDs for the Edge tool.
     pub(crate) finish_edges: Vec<FinishEdge>,
+    /// Other visible straight edges, available as references.
+    pub(crate) reference_edges: Vec<FinishEdge>,
     /// The corners of each flat face, as indices into `finish_edges`: a flat end picked by its
     /// outline.
     pub(crate) finish_edges_of: BTreeMap<TopoId, Vec<usize>>,
@@ -108,9 +110,13 @@ impl BodyMesh {
             mesh.faces.extend(f.faces);
         }
         mesh.contours = contours(&mesh.triangles, &mesh.normals, &round);
-        for (points, finish) in drawn_body_edges(body, formed, chord) {
+        for (points, edge) in drawn_body_edges(body, formed, chord) {
             mesh.edges.extend(points.windows(2).map(|w| [w[0], w[1]]));
-            mesh.finish_edges.extend(finish);
+            match edge {
+                Some((edge, true)) => mesh.finish_edges.push(edge),
+                Some((edge, false)) => mesh.reference_edges.push(edge),
+                None => {}
+            }
         }
         // The kernel supplies the corners the tool lights for each cap (D296), including
         // the free corners of a flange and the remaining corners of a partly rounded cap.
@@ -146,7 +152,7 @@ pub(crate) fn body_outline(body: &Body, formed: bool) -> Vec<[Vec3; 2]> {
 
 /// Edges along sharp turns and the boundaries between flat and curved faces.
 /// Seams between nearly coplanar faces and the tangent seams of formed surfaces stay hidden.
-fn drawn_body_edges(body: &Body, formed: bool, chord: f64) -> impl Iterator<Item = (Vec<Vec3>, Option<FinishEdge>)> + '_ {
+fn drawn_body_edges(body: &Body, formed: bool, chord: f64) -> impl Iterator<Item = (Vec<Vec3>, Option<(FinishEdge, bool)>)> + '_ {
     let surface = |h: Ix| {
         let face = body.loops()[body.half_edges()[h as usize].loop_ix as usize].face;
         &body.faces()[face as usize].surface
@@ -162,9 +168,9 @@ fn drawn_body_edges(body: &Body, formed: bool, chord: f64) -> impl Iterator<Item
         if !visible {
             return None;
         }
-        let finish =
-            (flat(a) && flat(b) && body.edge_curve(edge).is_none()).then(|| FinishEdge { id: edge.id, ends: [points[0], points[1]], normals });
-        Some((points, finish))
+        let straight =
+            body.edge_curve(edge).is_none().then(|| (FinishEdge { id: edge.id, ends: [points[0], points[1]], normals }, flat(a) && flat(b)));
+        Some((points, straight))
     })
 }
 

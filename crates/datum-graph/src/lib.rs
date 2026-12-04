@@ -426,9 +426,10 @@ impl<'a> Run<'a> {
         }
         let mut op = node.op.resolve(&lookup).map_err(EvalError::Parameter)?;
         if matches!(op.as_ref(), Op::PatternCuts { .. })
-            && let Op::PatternCuts { profiles, .. } = op.to_mut()
+            && let Op::PatternCuts { profiles, circular, .. } = op.to_mut()
         {
-            let (sources, rest) = node.inputs[1..].as_chunks::<2>();
+            let end = node.inputs.len() - usize::from(circular.is_some());
+            let (sources, rest) = node.inputs[1..end].as_chunks::<2>();
             if !rest.is_empty() {
                 return Err(EvalError::Op(BrepError::Invalid("a cut grid needs pairs of source cuts and sketches".into())));
             }
@@ -480,13 +481,16 @@ impl<'a> Run<'a> {
             for &ix in effects {
                 let effect = &self.graph.nodes[ix as usize];
                 let on = effect.enabled.resolve(&lookup).map_err(|err| EvalError::Parameter(format!("enabled: {err}")))?;
-                let cut_pattern = matches!(&effect.op, Op::PatternCuts { .. }) && {
-                    let (sources, remainder) = effect.inputs[1..].as_chunks::<2>();
+                let cut_pattern = if let Op::PatternCuts { circular, .. } = &effect.op {
+                    let end = effect.inputs.len() - usize::from(circular.is_some());
+                    let (sources, remainder) = effect.inputs[1..end].as_chunks::<2>();
                     remainder.is_empty()
                         && sources.iter().all(|&[cut, _]| {
                             let op = &self.graph.nodes[cut as usize].op;
                             is_cut(op) || matches!(op, Op::MirrorCuts { .. })
                         })
+                } else {
+                    false
                 };
                 if on == 0.0 || !(is_cut(&effect.op) || cut_pattern) || effect.inputs.first() != Some(&previous) {
                     return Err(EvalError::Op(BrepError::LostReference(format!("`{}` no longer makes holes on the mirrored flange", effect.name))));

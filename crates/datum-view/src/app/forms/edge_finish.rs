@@ -315,6 +315,17 @@ impl Viewer {
     /// nearest point on the edge so a back edge crossing a visible face cannot take the click.
     /// Else the flat cap under the cursor, by its corners.
     fn edge_finish_at(&self, rect: egui::Rect, cursor: egui::Pos2) -> Option<EdgeHover> {
+        // Pick on the bodies before the rounding preview.
+        self.edge_target_at(rect, cursor, self.edge_finish_meshes()?, true)
+    }
+
+    pub(in crate::app) fn edge_target_at(
+        &self,
+        rect: egui::Rect,
+        cursor: egui::Pos2,
+        base: &[Arc<BodyMesh>],
+        include_faces: bool,
+    ) -> Option<EdgeHover> {
         let m = self.docs[self.active].model.as_ref()?;
         let half = rect.size() * 0.5;
         if half.x <= 0.0 || half.y <= 0.0 {
@@ -323,9 +334,6 @@ impl Viewer {
         let (anchor, radius) = sphere(&m.scene);
         let aspect = f64::from(half.x / half.y);
         let (vp, _) = self.docs[self.active].camera.matrices(anchor, aspect, radius);
-        // The bodies without a standing preview: the previewed one has the hovered corner
-        // rounded, and picking it would drop the hover and flicker.
-        let base = self.edge_finish_meshes()?;
         let near = |edge: &crate::scene::FinishEdge| {
             let clips = edge.ends.map(|p| crate::camera::clip(&vp, p - anchor));
             if clips.iter().any(|p| p[3] <= 0.0) {
@@ -363,10 +371,16 @@ impl Viewer {
         let edge = base
             .iter()
             .enumerate()
-            .flat_map(|(body, mesh)| mesh.finish_edges.iter().filter_map(move |&edge| Some((body, edge, near(&edge)?))))
+            .flat_map(|(body, mesh)| {
+                let extra = if include_faces { &[][..] } else { &mesh.reference_edges };
+                mesh.finish_edges.iter().chain(extra).filter_map(move |&edge| Some((body, edge, near(&edge)?)))
+            })
             .min_by(|a, b| a.2.0.total_cmp(&b.2.0).then_with(|| a.2.1.total_cmp(&b.2.1)));
         if let Some((body, edge, _)) = edge {
             return Some(EdgeHover::Edge { body, id: edge.id, ends: edge.ends });
+        }
+        if !include_faces {
+            return None;
         }
         let at = cursor - rect.center();
         let (origin, direction) = self.docs[self.active].camera.ray(f64::from(at.x / half.x), f64::from(-at.y / half.y), aspect, anchor, radius);

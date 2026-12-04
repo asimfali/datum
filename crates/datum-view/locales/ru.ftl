@@ -805,3 +805,10 @@ stamp-placement-hint = Влево / вправо — поворот · M Зер�
 act-view-library-pane = Библиотека
 act-view-library-pane-about = Показать или скрыть панель библиотеки
 stamp-placement-mirrored = Зеркало включено
+
+pattern-circular = Круговой массив
+pattern-select-axis = Выбрать ось
+pattern-axis-edge = Ребро детали «{ $body }»
+pattern-axis-hint = Щёлкните вспомогательную ось, прямое ребро или цилиндрическую грань
+pattern-axis-face = Цилиндрическая грань детали «{ $body }»
+pattern-circle-count = Для создания массива укажите целое количество от двух
