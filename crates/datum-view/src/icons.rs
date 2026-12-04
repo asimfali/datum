@@ -32,6 +32,7 @@ pub enum Icon {
     /// A shape and its mirror across a dashed axis.
     Mirror,
     Pattern,
+    Group,
     /// A corner and the same corner a step inside it: offset.
     Offset,
     /// A hexagon: a regular polygon on a circle or arc.
@@ -203,6 +204,7 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
                 .collect();
             painter.add(egui::Shape::line(pts, stroke));
         }
+        Icon::Group => crate::sketch::paint_glyph(painter, c, crate::sketch::Glyph::Group, colour),
         Icon::Pattern => crate::sketch::paint_glyph(painter, c, crate::sketch::Glyph::Pattern, colour),
         Icon::Mirror => {
             for k in 0..4 {

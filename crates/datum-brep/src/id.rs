@@ -16,6 +16,11 @@ impl TopoId {
         Origin(SmallVec::new()).tag(tag)
     }
 
+    /// Identifies an undirected edge by its endpoint vertices.
+    pub fn edge(a: Self, b: Self) -> Self {
+        Self::derive("edge").id(a.min(b)).id(a.max(b)).finish()
+    }
+
     /// The ID its `Debug` hex names: the inverse of the format, for references stored as text.
     pub fn parse(hex: &str) -> Option<Self> {
         u128::from_str_radix(hex, 16).ok().map(Self)

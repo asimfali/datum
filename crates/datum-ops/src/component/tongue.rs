@@ -452,7 +452,7 @@ fn form_on_sheet(
     let mut strip = extrude(&[Region { outer, holes: Vec::new(), caps: [id("stamp.cap", "", right), id("stamp.cap", "", left)] }], -hi, -lo)?;
     if let Some(rounds) = rounds {
         for ((name, radius), [a, b]) in rounds.into_iter().zip([[b, d], [a, c]]) {
-            let edge = TopoId::derive("edge").id(a.min(b)).id(a.max(b)).finish();
+            let edge = TopoId::edge(a, b);
             strip = finish(id("stamp.nose", "", name), &strip, edge, radius, EdgeMode::Fillet)?;
         }
     }

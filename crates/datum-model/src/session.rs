@@ -9,7 +9,7 @@ use datum_brep::{Body, Curve, Ix, Surface, TopoId};
 use datum_graph::{Evaluation, Evaluator, Graph, NodeIx, Op, Value as Feature, ValueRef};
 use datum_math::Vec3;
 use datum_math::expr::{ExprError, Num, parameter_values};
-use datum_ops::{Flat, PartDef, Placed, Placement};
+use datum_ops::{Flat, PartDef, PatternInstance, Placed, Placement};
 use serde_json::{Map, Value, json};
 
 use crate::levels::Doc;
@@ -200,8 +200,25 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "feature_group",
+        description: "Group body features from one history for display. Members are stored in history order and can belong to one group. \
+                      With editing: true, replace the named group's members with features preceding it. Use remove to ungroup.",
+        params: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "members": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
+                    "editing": {"type": "boolean"}
+                },
+                "required": ["name", "members"], "additionalProperties": false
+            })
+        },
+        run: |s, p| s.feature_group(p),
+    },
+    Command {
         name: "mirror_cuts",
-        description: "Mirror selected sheet features into the current body. Select through cuts or cut mirrors, or one flange and a contiguous run of cuts or cut patterns after it. \
+        description: "Mirror selected sheet features into the current body. Select through cuts, cut mirrors or groups of through cuts, sheet additions or edge finishes, or one flange and a contiguous run of cuts or cut patterns after it. \
                       Select an origin plane (base), a work plane (support), a planar face (face, with support when on another body), or use auto with a flange. \
                       With editing: true, update the named mirror in place using its original body.",
         params: || {
@@ -226,9 +243,11 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "pattern_cuts",
-        description: "Repeat through cuts, cut mirrors and additions on a sheet along its blank axes or around an axis normal to a flat sheet. Give the selected features as sources. \
+        description: "Repeat through cuts, cut mirrors and additions on a sheet along its blank axes or around an axis normal to a flat sheet. Give selected features or feature groups as sources. A group can also contain edge finishes. \
                       The counts include the original cell. The body defaults to the current body containing the sources. \
-                      With editing: true, update the named pattern in place using its original body.",
+                      Grid cells other than the original [0,0] can be suppressed or moved along the blank axes. \
+                      With editing: true, update the named pattern in place using its original body. \
+                      Omit instances to keep existing grid overrides, or give an empty array to clear them.",
         params: || {
             json!({
                 "type": "object",
@@ -240,6 +259,21 @@ const COMMANDS: &[Command] = &[
                     "count_y": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
                     "step_x": {"type": ["number", "string"]},
                     "step_y": {"type": ["number", "string"]},
+                    "instances": {
+                        "type": "array",
+                        "description": "At most one override per zero-based [x,y] grid cell. Out-of-range cells are kept for future edits.",
+                        "items": {
+                            "type": "object", "required": ["cell"], "additionalProperties": false,
+                            "properties": {
+                                "cell": {"type": "array", "minItems": 2, "maxItems": 2,
+                                         "items": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                                         "not": {"const": [0, 0]}},
+                                "suppressed": {"type": "boolean", "default": false},
+                                "offset": {"type": "array", "minItems": 2, "maxItems": 2,
+                                           "items": {"type": "number"}, "default": [0, 0]}
+                            }
+                        }
+                    },
                     "axis": {"type": "string", "description": "Work axis, or the body containing the selected straight edge or cylindrical face"},
                     "edge": {"type": "string", "description": "Stable ID of a straight edge on the axis input body"},
                     "face": {"type": "string", "description": "Stable ID of a cylindrical face on the axis input body"},
@@ -249,7 +283,7 @@ const COMMANDS: &[Command] = &[
                 },
                 "required": ["name", "sources"], "additionalProperties": false,
                 "if": {"required": ["axis"]},
-                "then": {"required": ["count", "angle"]},
+                "then": {"required": ["count", "angle"], "not": {"required": ["instances"]}},
                 "else": {"required": ["count_x", "count_y", "step_x", "step_y"]},
                 "dependentRequired": {"edge": ["axis"], "face": ["axis"], "count": ["axis"], "angle": ["axis"]},
                 "not": {"required": ["edge", "face"]}
@@ -2290,6 +2324,60 @@ impl Session {
                   "computed": summary["computed"]}))
     }
 
+    fn feature_group(&mut self, p: &Map<String, Value>) -> Result<Value, String> {
+        let name = text(p, "name")?;
+        let editing = p.get("editing").map(|v| v.as_bool().ok_or("`editing` must be a boolean")).transpose()?.unwrap_or(false);
+        let nodes = self.graph.nodes();
+        let group = if editing {
+            let ix = self.find(name)?;
+            if !matches!(nodes[ix as usize].op, Op::FeatureGroup {}) {
+                return Err(format!("`{name}` is not a feature group"));
+            }
+            Some(ix)
+        } else {
+            None
+        };
+        let members = p.get("members").and_then(Value::as_array).filter(|members| !members.is_empty()).ok_or("choose at least one body feature")?;
+        let mut chosen = BTreeSet::new();
+        for member in members {
+            let member = member.as_str().ok_or("group members must be feature names")?;
+            let ix = self.find(member)?;
+            let op = &nodes[ix as usize].op;
+            if matches!(op, Op::FeatureGroup {}) || !crate::levels::makes_body(op) {
+                return Err(format!("`{member}` must be a body feature"));
+            }
+            if group.is_some_and(|group| ix >= group) {
+                return Err(format!("`{member}` must precede group `{name}`"));
+            }
+            if !chosen.insert(ix) {
+                return Err(format!("`{member}` is listed more than once"));
+            }
+        }
+        let &last = chosen.last().ok_or("select at least one feature")?;
+        let history: BTreeSet<_> = crate::levels::body_chain(&self.graph, last).collect();
+        if !chosen.is_subset(&history) {
+            return Err("group members must belong to one body history".into());
+        }
+        for (ix, node) in nodes.iter().enumerate() {
+            if Some(ix as NodeIx) != group
+                && matches!(node.op, Op::FeatureGroup {})
+                && let Some(member) = node.inputs.iter().find(|&&member| chosen.contains(&member))
+            {
+                return Err(format!("`{}` already belongs to group `{}`", nodes[*member as usize].name, node.name));
+            }
+        }
+        let ix = if let Some(ix) = group {
+            let inputs: Vec<_> = chosen.into_iter().collect();
+            self.graph.set_inputs(ix, &inputs).map_err(|e| e.to_string())?;
+            ix
+        } else {
+            let inputs: Vec<_> = chosen.into_iter().map(|ix| nodes[ix as usize].name.as_str()).collect();
+            let fields = Map::from_iter([("name".into(), json!(name)), ("op".into(), json!("feature_group")), ("inputs".into(), json!(inputs))]);
+            add_feature(&mut self.graph, fields)?
+        };
+        Ok(self.rebuild_recording(ix))
+    }
+
     fn sheet_transform_edit(&self, p: &Map<String, Value>, name: &str, kinds: &[&str]) -> Result<Option<(NodeIx, NodeIx)>, String> {
         let editing = p.get("editing").map(|v| v.as_bool().ok_or("`editing` must be a boolean")).transpose()?.unwrap_or(false);
         if !editing {
@@ -2331,18 +2419,46 @@ impl Session {
         Ok(summary)
     }
 
+    /// Maps each effective source to its selected group, if any, in history order.
+    fn sheet_transform_selection(&self, p: &Map<String, Value>) -> Result<BTreeMap<NodeIx, Option<NodeIx>>, String> {
+        let sources = p.get("sources").and_then(Value::as_array).filter(|sources| !sources.is_empty()).ok_or("choose at least one sheet feature")?;
+        let selected =
+            sources.iter().map(|source| self.find(source.as_str().ok_or("sources must be feature names")?)).collect::<Result<BTreeSet<_>, _>>()?;
+        let nodes = self.graph.nodes();
+        let mut chosen = BTreeMap::new();
+        for ix in selected {
+            let node = &nodes[ix as usize];
+            let group = matches!(node.op, Op::FeatureGroup {}).then_some(ix);
+            let members = if group.is_some() { node.inputs.as_slice() } else { std::slice::from_ref(&ix) };
+            for &member in members {
+                if chosen.insert(member, group).is_some() {
+                    return Err(format!("`{}` is selected more than once", nodes[member as usize].name));
+                }
+            }
+        }
+        Ok(chosen)
+    }
+
     fn pattern_cuts(&mut self, p: &Map<String, Value>) -> Result<Value, String> {
         let name = text(p, "name")?;
         let editing = self.sheet_transform_edit(p, name, &["pattern_cuts"])?;
-        let sources = p.get("sources").and_then(Value::as_array).filter(|sources| !sources.is_empty()).ok_or("choose at least one sheet feature")?;
-        let chosen = sources
-            .iter()
-            .map(|source| self.find(source.as_str().ok_or("pattern sources must be feature names")?))
-            .collect::<Result<BTreeSet<_>, _>>()?;
+        let supplied = p
+            .get("instances")
+            .map(|value| serde_json::from_value::<Vec<PatternInstance>>(value.clone()).map_err(|e| format!("`instances`: {e}")))
+            .transpose()?;
+        let instances = supplied.as_deref().unwrap_or_else(|| match editing.map(|(ix, _)| &self.graph.nodes()[ix as usize].op) {
+            Some(Op::PatternCuts { instances, .. }) => instances,
+            _ => &[],
+        });
+        if p.contains_key("axis") && (supplied.is_some() || !instances.is_empty()) {
+            return Err("instance overrides require a grid pattern".into());
+        }
+        datum_ops::validate_pattern_instances(instances).map_err(|e| format!("`instances`: {e}"))?;
+        let chosen = self.sheet_transform_selection(p)?;
         let finals = self.last.finals(&self.graph);
         let contains_sources = |target| {
             let history: BTreeSet<_> = crate::levels::body_chain(&self.graph, target).collect();
-            chosen.is_subset(&history)
+            chosen.keys().all(|ix| history.contains(ix))
         };
         let target = if let Some((_, body)) = editing {
             if !contains_sources(body) {
@@ -2368,21 +2484,28 @@ impl Session {
         let body = nodes[target as usize].name.as_str();
         self.body(body)?;
         let mut inputs = vec![target];
-        for ix in chosen {
+        let mut groups = BTreeSet::new();
+        for (ix, group) in chosen {
             let node = &nodes[ix as usize];
             let before = match (&node.op, node.inputs.as_slice()) {
                 (
                     Op::Extrude { mode: datum_ops::Mode::Cut | datum_ops::Mode::Join, through: true, wall: true, blank_only: false, .. },
                     [before, sketch],
                 ) => {
-                    inputs.extend([ix, *sketch]);
+                    if group.is_none() {
+                        inputs.extend([ix, *sketch]);
+                    }
                     *before
                 }
-                (Op::MirrorCuts { .. }, [before, ..]) => {
+                (Op::EdgeFinish { .. }, [before]) if group.is_some() => *before,
+                (Op::MirrorCuts { .. }, [before, ..]) if group.is_none() => {
                     for [_, _, sketch] in self.mirror_cut_sources(ix)? {
                         inputs.extend([ix, sketch]);
                     }
                     *before
+                }
+                _ if group.is_some() => {
+                    return Err(format!("group member `{}` must be a through cut, addition of sheet metal or edge finish", node.name));
                 }
                 _ => return Err(format!("`{}` must be a through cut, cut mirror or addition of sheet metal", node.name)),
             };
@@ -2394,6 +2517,11 @@ impl Session {
                 .is_some_and(|(source, input)| Arc::ptr_eq(source, input))
             {
                 return Err(format!("`{}` is disabled", node.name));
+            }
+            if let Some(group) = group
+                && groups.insert(group)
+            {
+                inputs.push(group);
             }
         }
         let mut fields = Map::from_iter([("op".into(), json!("pattern_cuts"))]);
@@ -2439,6 +2567,9 @@ impl Session {
             for key in ["step_x", "step_y"] {
                 fields.insert(key.into(), number(key)?.clone());
             }
+            if !instances.is_empty() {
+                fields.insert("instances".into(), json!(instances));
+            }
         }
         self.store_sheet_transform(name, editing, &inputs, fields)
     }
@@ -2458,15 +2589,12 @@ impl Session {
             return Err(format!("`{body}` must be the current body of the sheet"));
         }
         self.body(body)?;
-        let sources = p.get("sources").and_then(Value::as_array).filter(|sources| !sources.is_empty()).ok_or("choose at least one sheet feature")?;
-        let mut chosen = BTreeSet::new();
-        for source in sources {
-            let source = source.as_str().ok_or("mirror sources must be feature names")?;
-            let ix = self.find(source)?;
+        let nodes = self.graph.nodes();
+        let chosen = self.sheet_transform_selection(p)?;
+        for &ix in chosen.keys() {
             if !history.contains(&ix) {
-                return Err(format!("`{source}` is outside the history of `{body}`"));
+                return Err(format!("`{}` is outside the history of `{body}`", nodes[ix as usize].name));
             }
-            chosen.insert(ix);
         }
         let base = p.get("base");
         let face = p.get("face");
@@ -2476,9 +2604,12 @@ impl Session {
         if (base.is_some() && (support.is_some() || face.is_some())) || auto == has_plane {
             return Err("choose one mirror plane: an origin plane, a work plane or a planar face".into());
         }
-        let flange_at = history.iter().position(|ix| chosen.contains(ix) && matches!(self.graph.nodes()[*ix as usize].op, Op::Flange { .. }));
+        let flange_at = history.iter().position(|ix| chosen.contains_key(ix) && matches!(self.graph.nodes()[*ix as usize].op, Op::Flange { .. }));
         if auto && flange_at.is_none() {
             return Err("automatic mirroring requires a flange".into());
+        }
+        if flange_at.is_some() && chosen.values().any(Option::is_some) {
+            return Err("a flange mirror cannot take feature groups".into());
         }
         let mut inputs = vec![target];
         let op = if let Some(at) = flange_at {
@@ -2486,8 +2617,8 @@ impl Session {
             let flange = &nodes[history[at] as usize];
             let before = flange.inputs[0];
             let newer = &history[..at];
-            let after = newer.iter().position(|ix| chosen.contains(ix)).map_or(&[][..], |i| &newer[i..]);
-            if after.len() + 1 != chosen.len() || after.iter().any(|ix| !chosen.contains(ix)) {
+            let after = newer.iter().position(|ix| chosen.contains_key(ix)).map_or(&[][..], |i| &newer[i..]);
+            if after.len() + 1 != chosen.len() || after.iter().any(|ix| !chosen.contains_key(ix)) {
                 return Err("select the flange and consecutive operations after it in the same body history".into());
             }
             inputs.extend([before, history[at]]);
@@ -2497,8 +2628,9 @@ impl Session {
             for &ix in after.iter().rev() {
                 let node = &nodes[ix as usize];
                 let cut_pattern = if let Op::PatternCuts { circular, .. } = &node.op {
-                    let end = node.inputs.len() - usize::from(circular.is_some());
-                    let (sources, remainder) = node.inputs[1..end].as_chunks::<2>();
+                    let expanded = self.graph.sheet_transform_inputs(node).map_err(|e| e.to_string())?;
+                    let end = expanded.len() - usize::from(circular.is_some());
+                    let (sources, remainder) = expanded[1..end].as_chunks::<2>();
                     remainder.is_empty()
                         && sources.iter().all(|&[source, _]| is_cut(source) || matches!(nodes[source as usize].op, Op::MirrorCuts { .. }))
                 } else {
@@ -2511,9 +2643,24 @@ impl Session {
             }
             "mirror_flange"
         } else {
-            for ix in chosen {
-                for source in self.mirror_cut_sources(ix)? {
-                    inputs.extend(source);
+            let mut groups = BTreeSet::new();
+            for (ix, group) in chosen {
+                if let Some(group) = group {
+                    let node = &nodes[ix as usize];
+                    if !matches!(
+                        node.op,
+                        Op::Extrude { mode: datum_ops::Mode::Cut | datum_ops::Mode::Join, through: true, wall: true, blank_only: false, .. }
+                            | Op::EdgeFinish { .. }
+                    ) {
+                        return Err(format!("group member `{}` must be a through cut, addition of sheet metal or edge finish", node.name));
+                    }
+                    if groups.insert(group) {
+                        inputs.push(group);
+                    }
+                } else {
+                    for source in self.mirror_cut_sources(ix)? {
+                        inputs.extend(source);
+                    }
                 }
             }
             "mirror_cuts"
@@ -2536,9 +2683,10 @@ impl Session {
             (Op::Extrude { mode: datum_ops::Mode::Cut, through: true, wall: true, blank_only: false, .. }, &[before, sketch]) => {
                 Ok(vec![[ix, before, sketch]])
             }
-            (Op::MirrorCuts { external_plane, .. }, [before, rest @ ..]) => {
-                let end = rest.len() - usize::from(*external_plane);
-                let (sources, remainder) = rest[..end].as_chunks::<3>();
+            (Op::MirrorCuts { external_plane, .. }, [before, ..]) => {
+                let expanded = self.graph.sheet_transform_inputs(node).map_err(|e| e.to_string())?;
+                let end = expanded.len() - usize::from(*external_plane);
+                let (sources, remainder) = expanded[1..end].as_chunks::<3>();
                 if !remainder.is_empty() || sources.is_empty() {
                     return Err(format!("`{}` has invalid mirror inputs", node.name));
                 }
@@ -2699,7 +2847,15 @@ impl Session {
             fields.insert("support".into(), json!(name(node.inputs[end])));
         }
         let mut seen = BTreeSet::new();
-        let sources: Vec<_> = node.inputs[start..end].iter().step_by(stride).copied().filter(|&i| seen.insert(i)).map(name).collect();
+        let mut sources = Vec::new();
+        let mut at = start;
+        while at < end {
+            let source = node.inputs[at];
+            if seen.insert(source) {
+                sources.push(name(source));
+            }
+            at += if matches!(nodes[source as usize].op, Op::FeatureGroup {}) { 1 } else { stride };
+        }
         fields.insert("sources".into(), json!(sources));
     }
 
@@ -2711,6 +2867,9 @@ impl Session {
             .map(|(i, r)| {
                 let mut f = feature_json(&self.graph, i);
                 self.inspect_transform_selection(i, &mut f);
+                if matches!(self.graph.nodes()[i as usize].op, Op::FeatureGroup {}) {
+                    f.insert("members".into(), f["inputs"].clone());
+                }
                 match r {
                     Ok(v) => {
                         let hash: String = v.hash()[..8].iter().map(|x| format!("{x:02x}")).collect();
@@ -2752,6 +2911,7 @@ impl Session {
                             }
                             Feature::Plane(p) => json!({"plane": {"origin": p.origin, "x_axis": p.x_axis, "normal": p.normal}, "hash": hash}),
                             Feature::Axis(a) => json!({"axis": {"origin": a.origin, "direction": a.direction}, "hash": hash}),
+                            Feature::FeatureGroup => json!({"hash": hash}),
                         };
                         f.insert("status".into(), status);
                         let warnings = self.warnings_of(i);
