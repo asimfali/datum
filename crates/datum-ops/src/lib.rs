@@ -710,6 +710,79 @@ pub struct PatternInstance {
     pub offset: [f64; 2],
 }
 
+/// A resolved element of an advanced group. The dependencies are the source operation's own inputs.
+pub struct SheetGroupSource<'a> {
+    pub id: TopoId,
+    pub op: &'a Op,
+    pub before: &'a Value,
+    pub sketch: Option<&'a Value>,
+}
+
+struct GroupFinish {
+    source: TopoId,
+    edges: Vec<[TopoId; 2]>,
+    size: f64,
+    mode: EdgeMode,
+}
+
+/// Repeat a group's profile effects, then resolve its edge finishes on each copy.
+pub fn repeat_sheet_group(
+    feature: TopoId,
+    op: &Op,
+    target: &Value,
+    support: Option<&Value>,
+    sources: &[SheetGroupSource<'_>],
+) -> Result<Value, BrepError> {
+    let body = target.body().ok_or_else(|| BrepError::Sketch("a sheet group needs a body".into()))?;
+    let layout = match op {
+        Op::PatternCuts { count_x, count_y, step_x, step_y, instances, circular: None, .. } => {
+            bent::PatternLayout::Grid([count(count_x)?, count(count_y)?], Vec2::new(num(step_x)?, num(step_y)?), instances)
+        }
+        Op::MirrorCuts { base, face, .. } => bent::PatternLayout::Reflected(mirror_plane(body, *base, face.as_deref(), support)?),
+        _ => return Err(BrepError::Unsupported("these sheet groups need a rectangular array or an explicit mirror plane".into())),
+    };
+    let mut profiles = Vec::new();
+    let mut vertices = std::collections::BTreeMap::new();
+    let mut finishes = Vec::new();
+    for source in sources {
+        match source.op {
+            Op::Extrude { mode: mode @ (Mode::Cut | Mode::Join), through: true, wall: true, blank_only: false, profiles: selection, .. }
+                if finishes.is_empty() =>
+            {
+                let sketch = source.sketch.and_then(Value::sketch).ok_or_else(|| BrepError::Sketch("a sheet group profile needs a sketch".into()))?;
+                let selected = chosen(source.id, sketch, selection)?;
+                let copy = TopoId::derive("cut_grid.source").id(feature).id(source.id).finish();
+                let rings: Vec<_> = self::sketch::profile_loops(copy, &selected)?.into_iter().map(|found| found.ring).collect();
+                for (original, ring) in self::sketch::profile_loops(source.id, &selected)?.into_iter().zip(&rings) {
+                    vertices.extend(original.ring.vertices.into_iter().flatten().zip(ring.vertices.iter().flatten().copied()));
+                }
+                profiles.push(bent::PatternProfile { sketch, rings, grow: *mode == Mode::Join });
+            }
+            Op::EdgeFinish { edge, edges, face, faces, exclude_edges, size, mode } => {
+                let before = source.before.body().ok_or_else(|| BrepError::Sketch("a sheet group finish needs a body".into()))?;
+                let edges = edge_finish::edge_finish_targets(before, edge, edges, face, faces, exclude_edges)?
+                    .into_iter()
+                    .map(|id| {
+                        let lost = || BrepError::LostReference(format!("sheet group: edge {id:?} must come from a selected profile"));
+                        let edge = before.edges().binary_search_by_key(&id, |edge| edge.id).ok().map(|ix| &before.edges()[ix]).ok_or_else(lost)?;
+                        let half = before.half_edges()[edge.half as usize];
+                        let twin = before.half_edges()[half.twin as usize];
+                        let vertex = |ix| vertices.get(&before.vertices()[ix as usize].id).copied().ok_or_else(lost);
+                        Ok([vertex(half.origin)?, vertex(twin.origin)?])
+                    })
+                    .collect::<Result<_, BrepError>>()?;
+                finishes.push(GroupFinish { source: source.id, edges, size: num(size)?, mode: *mode });
+            }
+            _ => return Err(BrepError::Unsupported("a sheet group repeats through profiles followed by edge finishes".into())),
+        }
+    }
+    let result = bent::pattern_cuts(feature, body, &profiles, layout)?;
+    let result = bent::finish_copies(feature, result, &layout, &finishes)?;
+    #[cfg(debug_assertions)]
+    result.validate()?;
+    Ok(Value::Body(result))
+}
+
 /// A selectable profile outline on the folded sheet.
 #[derive(Debug)]
 pub struct PatternContour {

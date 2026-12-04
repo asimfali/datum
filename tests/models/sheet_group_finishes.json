@@ -1,0 +1,271 @@
+{
+  "format": "datum/1",
+  "features": [
+    {
+      "name": "sketch1",
+      "op": "sketch",
+      "sketch": {
+        "arcs": {
+          "a1": {
+            "center": "p3",
+            "from": "p2",
+            "to": "p1"
+          }
+        },
+        "constraints": [
+          {
+            "line": "l1",
+            "type": "length",
+            "value": 50.0
+          },
+          {
+            "curves": [
+              "l1",
+              "a1"
+            ],
+            "type": "tangent"
+          },
+          {
+            "lines": [
+              "l1",
+              "l3"
+            ],
+            "type": "perpendicular"
+          }
+        ],
+        "lines": {
+          "l1": {
+            "from": "origin",
+            "to": "p1"
+          },
+          "l2": {
+            "from": "p2",
+            "to": "p4"
+          },
+          "l3": {
+            "from": "p4",
+            "to": "p5"
+          }
+        },
+        "points": {
+          "p1": [
+            24.119153619265703,
+            43.79801854753549
+          ],
+          "p2": [
+            56.957861608877465,
+            40.79213686239049
+          ],
+          "p3": [
+            39.881539580705166,
+            35.1178220222635
+          ],
+          "p4": [
+            52.020199960745956,
+            22.452250740759172
+          ],
+          "p5": [
+            63.07140380199239,
+            16.3664575481847
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "sketch1"
+      ],
+      "name": "sheet1",
+      "op": "sheet",
+      "path": "l1",
+      "side": "left",
+      "start": "origin",
+      "z0": 0.0,
+      "z1": 50.0,
+      "thickness": 2,
+      "radius": 2
+    },
+    {
+      "face": "221cb04492bc43285fa46a76f3d3f05a",
+      "inputs": [
+        "sheet1",
+        "sketch1"
+      ],
+      "name": "sketch2",
+      "op": "sketch",
+      "project": {
+        "e1": {
+          "at": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              -50.00000000000001
+            ]
+          ],
+          "element": "l1",
+          "from": "sketch1"
+        }
+      },
+      "sketch": {
+        "constraints": [
+          {
+            "line": "l1",
+            "type": "horizontal"
+          },
+          {
+            "line": "l3",
+            "type": "vertical"
+          },
+          {
+            "line": "l4",
+            "type": "horizontal"
+          },
+          {
+            "line": "l2",
+            "type": "vertical"
+          },
+          {
+            "curve": "e1",
+            "point": "p1",
+            "type": "on"
+          }
+        ],
+        "lines": {
+          "l1": {
+            "from": "p1",
+            "to": "p2"
+          },
+          "l2": {
+            "from": "p4",
+            "to": "p1"
+          },
+          "l3": {
+            "from": "p2",
+            "to": "p3"
+          },
+          "l4": {
+            "from": "p3",
+            "to": "p4"
+          }
+        },
+        "points": {
+          "p1": [
+            0.0,
+            -5.477424732276695
+          ],
+          "p2": [
+            -5.125836027521803,
+            -5.477424732276695
+          ],
+          "p3": [
+            -5.125836027521803,
+            -9.727150817663784
+          ],
+          "p4": [
+            0.0,
+            -9.727150817663784
+          ]
+        }
+      },
+      "k_factor": 0.44
+    },
+    {
+      "inputs": [
+        "sheet1",
+        "sketch2"
+      ],
+      "mode": "join",
+      "name": "extrude1",
+      "op": "extrude",
+      "through": true,
+      "wall": true,
+      "z0": 0.0
+    },
+    {
+      "face": "221cb04492bc43285fa46a76f3d3f05a",
+      "inputs": [
+        "extrude1"
+      ],
+      "name": "sketch4",
+      "op": "sketch",
+      "sketch": {
+        "circles": {
+          "c1": {
+            "center": "p1",
+            "diameter": 2.615586
+          }
+        },
+        "constraints": [],
+        "lines": {},
+        "points": {
+          "p1": [
+            -2.9551052485030276,
+            -7.796109751944374
+          ]
+        }
+      },
+      "k_factor": 0.44
+    },
+    {
+      "inputs": [
+        "extrude1",
+        "sketch4"
+      ],
+      "mode": "cut",
+      "name": "extrude2",
+      "op": "extrude",
+      "through": true,
+      "wall": true,
+      "z0": 0.0
+    },
+    {
+      "edges": [
+        "6ffe0c3d545c15dad803099b7c976312"
+      ],
+      "inputs": [
+        "extrude2"
+      ],
+      "mode": "fillet",
+      "name": "edge_finish1",
+      "op": "edge_finish",
+      "size": 1.2
+    },
+    {
+      "edges": [
+        "bde3e964638e1447e658bd403815d91b"
+      ],
+      "inputs": [
+        "edge_finish1"
+      ],
+      "mode": "fillet",
+      "name": "edge_finish2",
+      "op": "edge_finish",
+      "size": 1.2
+    },
+    {
+      "name": "group1",
+      "op": "feature_group",
+      "inputs": [
+        "extrude1",
+        "extrude2",
+        "edge_finish1",
+        "edge_finish2"
+      ]
+    },
+    {
+      "name": "pattern1",
+      "op": "pattern_cuts",
+      "inputs": [
+        "edge_finish2",
+        "group1"
+      ],
+      "count_x": 2,
+      "count_y": 1,
+      "step_x": 15,
+      "step_y": 0
+    }
+  ]
+}

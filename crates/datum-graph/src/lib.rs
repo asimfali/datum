@@ -99,6 +99,32 @@ impl Graph {
         self.by_name.get(name).copied()
     }
 
+    fn advanced_group_sources(&self, node: &Node) -> Option<Vec<NodeIx>> {
+        let (stride, support) = match &node.op {
+            Op::MirrorCuts { external_plane, .. } => (3, *external_plane),
+            Op::PatternCuts { circular, .. } => (2, circular.is_some()),
+            _ => return None,
+        };
+        let mut inputs = &node.inputs[1..node.inputs.len() - usize::from(support)];
+        let mut advanced = false;
+        let mut sources = std::collections::BTreeSet::new();
+        while let Some((&index, rest)) = inputs.split_first() {
+            let source = &self.nodes[index as usize];
+            if matches!(source.op, Op::FeatureGroup {}) {
+                for &member in &source.inputs {
+                    let op = &self.nodes[member as usize].op;
+                    advanced |= matches!(op, Op::EdgeFinish { .. }) || stride == 3 && matches!(op, Op::Extrude { mode: Mode::Join, .. });
+                    sources.insert(member);
+                }
+                inputs = rest;
+            } else {
+                sources.insert(index);
+                inputs = inputs.get(stride..)?;
+            }
+        }
+        advanced.then(|| sources.into_iter().collect())
+    }
+
     /// Expand live feature groups to the input pairs or triples of a sheet transform.
     pub fn sheet_transform_inputs(&self, node: &Node) -> Result<Vec<NodeIx>, BrepError> {
         let (stride, support) = match node.op {
@@ -361,7 +387,20 @@ impl Evaluation {
         }
         let mut op = node.op.resolve(&lookup).ok()?;
         let result = |ix: NodeIx| self.results[ix as usize].as_ref().ok().cloned();
-        let indices = graph.sheet_transform_inputs(node).ok()?;
+        let indices = if let Some(members) = graph.advanced_group_sources(node) {
+            let mut indices = vec![node.inputs[0]];
+            for index in members {
+                let member = &graph.nodes[index as usize];
+                match (&member.op, member.inputs.as_slice()) {
+                    (Op::Extrude { .. }, [_, sketch]) => indices.extend([index, *sketch]),
+                    (Op::EdgeFinish { .. }, _) => {}
+                    _ => return None,
+                }
+            }
+            indices
+        } else {
+            graph.sheet_transform_inputs(node).ok()?
+        };
         let mut inputs = indices.iter().map(|&ix| result(ix)).collect::<Option<Vec<_>>>()?;
         prepare_sheet_pattern(graph, &indices, &mut op, &mut inputs, &lookup, result).ok()?;
         let refs: Vec<_> = inputs.iter().map(|value| value.as_ref()).collect();
@@ -547,8 +586,97 @@ impl<'a> Run<'a> {
         }
     }
 
+    fn eval_sheet_group(&self, node: &Node, members: &[NodeIx]) -> Result<ValueRef, EvalError> {
+        let lookup = |n: &str| self.values.get(n).cloned().unwrap_or_else(|| Err(ExprError::Unknown(n.into())));
+        let result = |i: NodeIx| {
+            self.results[i as usize]
+                .get()
+                .and_then(|value| value.as_ref().ok())
+                .map(|value| value.as_ref())
+                .ok_or_else(|| EvalError::Input(self.graph.nodes[i as usize].name.clone()))
+        };
+        let op = node.op.resolve(&lookup).map_err(EvalError::Parameter)?;
+        let target_ix = node.inputs[0];
+        let target = result(target_ix)?;
+        let has_support = match node.op {
+            Op::MirrorCuts { external_plane, .. } => external_plane,
+            Op::PatternCuts { ref circular, .. } => circular.is_some(),
+            _ => false,
+        };
+        let support = has_support.then(|| result(node.inputs[node.inputs.len() - 1])).transpose()?;
+        let mut history = std::collections::BTreeSet::new();
+        let mut current = Some(target_ix);
+        while let Some(ix) = current {
+            history.insert(ix);
+            let source = &self.graph.nodes[ix as usize];
+            current = if matches!(source.op, Op::Mirror { .. }) { None } else { source.inputs.first().copied() };
+        }
+        let mut definitions = Vec::with_capacity(members.len());
+        for &ix in members {
+            let member = &self.graph.nodes[ix as usize];
+            if !history.contains(&ix) || member.enabled.resolve(&lookup).map_err(|e| EvalError::Parameter(format!("enabled: {e}")))? == 0.0 {
+                return Err(EvalError::Op(BrepError::LostReference(format!(
+                    "sheet group: `{}` is disabled or outside the input history",
+                    member.name
+                ))));
+            }
+            result(ix)?;
+            let (before, sketch) = match (&member.op, member.inputs.as_slice()) {
+                (Op::Extrude { .. }, &[before, sketch]) => (result(before)?, Some(result(sketch)?)),
+                (Op::EdgeFinish { .. }, &[before]) => (result(before)?, None),
+                _ => {
+                    return Err(EvalError::Op(BrepError::Unsupported(format!(
+                        "sheet group cannot repeat `{}` with an edge finish or mirrored addition",
+                        member.name
+                    ))));
+                }
+            };
+            let op = member.op.resolve(&lookup).map_err(EvalError::Parameter)?;
+            definitions.push((member.id, op, before, sketch));
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"sheet_group");
+        hash.update(&node.id.0.to_le_bytes());
+        hash.update(&target.hash());
+        op.hash_params(&mut hash);
+        if let Some(value) = support {
+            hash.update(&value.hash());
+        }
+        let effects: Vec<_> = definitions
+            .iter()
+            .map(|(id, op, before, sketch)| {
+                hash.update(&id.0.to_le_bytes());
+                op.hash_params(&mut hash);
+                hash.update(&before.hash());
+                if let Some(sketch) = sketch {
+                    hash.update(&sketch.hash());
+                }
+                datum_ops::SheetGroupSource { id: *id, op: op.as_ref(), before, sketch: *sketch }
+            })
+            .collect();
+        self.cached_value(*hash.finalize().as_bytes(), || datum_ops::repeat_sheet_group(node.id, &op, target, support, &effects))
+    }
+
+    fn cached_value(&self, key: [u8; 32], compute: impl FnOnce() -> Result<Value, BrepError>) -> Result<ValueRef, EvalError> {
+        if let Some(value) = self.evaluator.cache().get(&key).cloned() {
+            self.reused.fetch_add(1, Ordering::Relaxed);
+            return Ok(value);
+        }
+        let value = Arc::new(compute().map_err(EvalError::Op)?);
+        self.computed.fetch_add(1, Ordering::Relaxed);
+        self.evaluator.cache().insert(key, value.clone());
+        Ok(value)
+    }
+
     fn eval_node(&self, i: usize) -> Result<ValueRef, EvalError> {
         let node = &self.graph.nodes[i];
+        if let Some(members) = self.graph.advanced_group_sources(node) {
+            let lookup = |n: &str| self.values.get(n).cloned().unwrap_or_else(|| Err(ExprError::Unknown(n.into())));
+            if node.enabled.resolve(&lookup).map_err(|e| EvalError::Parameter(format!("enabled: {e}")))? == 0.0 {
+                return self.results[node.inputs[0] as usize].get().and_then(|v| v.as_ref().ok()).cloned().ok_or(EvalError::Disabled);
+            }
+            return self.eval_sheet_group(node, &members);
+        }
         let expanded = matches!(node.op, Op::PatternCuts { .. } | Op::MirrorCuts { .. })
             .then(|| self.graph.sheet_transform_inputs(node))
             .transpose()
@@ -617,15 +745,10 @@ impl<'a> Run<'a> {
             h.update(&b.hash());
         }
         let key = *h.finalize().as_bytes();
-        if let Some(b) = self.evaluator.cache().get(&key).cloned() {
-            self.reused.fetch_add(1, Ordering::Relaxed);
-            return Ok(b);
-        }
-        let refs: Vec<&Value> = inputs.iter().map(|b| b.as_ref()).collect();
-        let names: Vec<&str> = indices.iter().map(|&j| self.graph.nodes[j as usize].name.as_str()).collect();
-        let body = Arc::new(op.eval_named(node.id, &refs, &names).map_err(EvalError::Op)?);
-        self.computed.fetch_add(1, Ordering::Relaxed);
-        self.evaluator.cache().insert(key, body.clone());
-        Ok(body)
+        self.cached_value(key, || {
+            let refs: Vec<&Value> = inputs.iter().map(|b| b.as_ref()).collect();
+            let names: Vec<&str> = indices.iter().map(|&j| self.graph.nodes[j as usize].name.as_str()).collect();
+            op.eval_named(node.id, &refs, &names)
+        })
     }
 }

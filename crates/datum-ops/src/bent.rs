@@ -52,9 +52,11 @@ pub(crate) struct PatternProfile<'a> {
     pub grow: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum PatternLayout<'a> {
     Grid([u32; 2], Vec2, &'a [crate::PatternInstance]),
     Circular { axis: crate::WorkAxis, count: u32, angle: f64 },
+    Reflected(crate::SketchPlane),
 }
 
 /// Lay each source profile in the sheet's common blank, batching consecutive effects of the same kind.
@@ -97,6 +99,7 @@ pub(crate) fn pattern_cuts(feature: TopoId, target: &Body, sources: &[PatternPro
         }
         let next = match layout {
             PatternLayout::Grid(count, step, instances) => apply_grid(feature, body, &blank, &cell, (count, step, instances), grow)?,
+            PatternLayout::Reflected(plane) => reflect_profiles(feature, body, &blank, &cell, frame, &plane, grow)?,
             PatternLayout::Circular { axis, count, angle } => {
                 let center = blank.flat(blank.home, axis.origin);
                 let intervals = if angle.abs() == 360.0 { count } else { count - 1 };
@@ -237,6 +240,93 @@ fn source_face_on(body: &Body, sketch: &Placed) -> Result<Ix, BrepError> {
         .map_err(|_| BrepError::LostReference(format!("face {id:?} is not in the sheet")))
 }
 
+fn grid_copy_id(id: TopoId, [x, y]: [u32; 2]) -> TopoId {
+    TopoId::derive("cut_grid.copy").id(id).index(u64::from(x)).index(u64::from(y)).finish()
+}
+
+fn reflected_id(id: TopoId) -> TopoId {
+    TopoId::derive("sheet_group.reflected").id(id).finish()
+}
+
+/// The vertices of the repeated edge already exist after laying out the profiles.
+pub(crate) fn finish_copies(feature: TopoId, mut body: Body, layout: &PatternLayout<'_>, finishes: &[crate::GroupFinish]) -> Result<Body, BrepError> {
+    if finishes.is_empty() {
+        return Ok(body);
+    }
+    let copy = |finish: &crate::GroupFinish, body: &Body, map: &dyn Fn(TopoId) -> TopoId, index: [u32; 2]| {
+        let mut edges = Vec::with_capacity(finish.edges.len());
+        for edge in &finish.edges {
+            let [a, b] = edge.map(map);
+            let id = TopoId::edge(a, b);
+            if body.edges().binary_search_by_key(&id, |edge| edge.id).is_err() {
+                return Err(BrepError::LostReference(format!("sheet group: edge of finish {:?} is missing in copy {index:?}", finish.source)));
+            }
+            edges.push(id);
+        }
+        let id = TopoId::derive("sheet_group.finish").id(feature).id(finish.source).index(u64::from(index[0])).index(u64::from(index[1])).finish();
+        crate::edge_finish::finish_many(id, body, &edges, finish.size, finish.mode)
+    };
+    for finish in finishes {
+        match *layout {
+            PatternLayout::Grid([nx, ny], _, instances) => {
+                let suppressed: std::collections::BTreeSet<_> = instances.iter().filter(|i| i.suppressed).map(|i| i.cell).collect();
+                for y in 0..ny {
+                    for x in 0..nx {
+                        let index = [x, y];
+                        if index != [0, 0] && !suppressed.contains(&index) {
+                            body = copy(finish, &body, &|id| grid_copy_id(id, index), index)?;
+                        }
+                    }
+                }
+            }
+            PatternLayout::Reflected(_) => body = copy(finish, &body, &reflected_id, [0, 1])?,
+            PatternLayout::Circular { .. } => return Err(BrepError::Unsupported("edge finishes in a circular sheet group come later".into())),
+        }
+    }
+    Ok(body)
+}
+
+fn reflect_profiles(
+    feature: TopoId,
+    target: &Body,
+    blank: &Blank,
+    cell: &[ProfileLoop],
+    [origin, ex, ey, _]: [Vec3; 4],
+    plane: &crate::SketchPlane,
+    grow: bool,
+) -> Result<Body, BrepError> {
+    let normal = plane.normal;
+    let bad = || BrepError::Unsupported("a sheet group mirror needs a plane perpendicular to its walls and to the bend axes".into());
+    let length = normal.dot(normal).sqrt();
+    if length == 0.0
+        || blank.strips.iter().any(|strip| match strip.lay {
+            Lay::Plane { n, .. } => !within_rounding(n.dot(normal), length),
+            Lay::Bend { dev, .. } => !crate::sketch::nearly_parallel(dev.axis, normal),
+        })
+    {
+        return Err(bad());
+    }
+    let [x, y] = [ex.dot(normal) / length, ey.dot(normal) / length];
+    let offset = (plane.origin - origin).dot(normal) / length;
+    let reflect = |point: Vec2| {
+        let distance = 2.0 * (x * point.x + y * point.y - offset);
+        Vec2::new(point.x - distance * x, point.y - distance * y)
+    };
+    let mut profiles = Vec::with_capacity(cell.len());
+    for ring in cell {
+        let mut ring = ring.clone();
+        ring.points.iter_mut().for_each(|point| *point = reflect(*point));
+        for arc in ring.arcs.iter_mut().flatten() {
+            arc.center = reflect(arc.center);
+            arc.ccw = !arc.ccw;
+        }
+        ring.sides.iter_mut().for_each(|id| *id = reflected_id(*id));
+        ring.vertices.iter_mut().flatten().for_each(|id| *id = reflected_id(*id));
+        profiles.push(ring.reversed());
+    }
+    cut(feature, target, blank, profiles, grow, None)
+}
+
 fn apply_grid(
     feature: TopoId,
     target: &Body,
@@ -289,7 +379,7 @@ fn apply_grid(
             if !delta.x.is_finite() || !delta.y.is_finite() {
                 return Err(BrepError::Degenerate("cut grid offset is not finite".into()));
             }
-            let id = |id| TopoId::derive("cut_grid.copy").id(id).index(u64::from(x)).index(u64::from(y)).finish();
+            let id = |id| grid_copy_id(id, [x, y]);
             for source in cell {
                 let mut ring = source.clone();
                 translate_profile(&mut ring, delta);

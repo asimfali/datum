@@ -2009,6 +2009,18 @@ fn is_pattern_source(f: &Json) -> bool {
     is_mirror_cut(f) || (f["mode"] == "join" && is_sheet_wall_extrusion(f))
 }
 
+fn is_grouped_sheet_source(f: &Json) -> bool {
+    f["op"] == "edge_finish" || (matches!(f["mode"].as_str(), Some("cut" | "join")) && is_sheet_wall_extrusion(f))
+}
+
+fn is_sheet_source(f: &Json, features: &[Json], standalone: fn(&Json) -> bool) -> bool {
+    if f["op"] != "feature_group" {
+        return standalone(f);
+    }
+    let mut members = source_members(f).peekable();
+    members.peek().is_some() && members.all(|name| features.iter().find(|f| f["name"] == name).is_some_and(is_grouped_sheet_source))
+}
+
 fn source_members(source: &Json) -> impl Iterator<Item = &str> {
     let group = source["op"] == "feature_group";
     source["name"].as_str().filter(|_| !group).into_iter().chain(source["members"].as_array().into_iter().flatten().filter_map(Json::as_str))
@@ -2016,12 +2028,10 @@ fn source_members(source: &Json) -> impl Iterator<Item = &str> {
 
 fn mirror_auto(target: &PartTarget, model: &Model) -> Option<bool> {
     let features = model.inspect["features"].as_array()?;
-    let names: std::collections::BTreeSet<_> = features
-        .iter()
-        .filter(|f| f["name"].as_str().is_some_and(|name| target.sources.iter().any(|source| source == name)))
-        .flat_map(source_members)
-        .collect();
-    let mut selected = features.iter().filter(|f| f["name"].as_str().is_some_and(|name| names.contains(name)));
+    let mut selected = features.iter().filter(|f| f["name"].as_str().is_some_and(|name| target.sources.iter().any(|source| source == name)));
+    if selected.clone().any(|f| f["op"] == "feature_group") {
+        return selected.all(|f| is_sheet_source(f, features, is_mirror_cut)).then_some(false);
+    }
     let flanges = selected.clone().filter(|f| f["op"] == "flange").count();
     match flanges {
         0 if selected.all(is_mirror_cut) => Some(false),
@@ -8144,8 +8154,7 @@ impl Viewer {
             .map(|selected| {
                 let ModelSelection::Element(name) = selected else { return None };
                 let f = by_name(name)?;
-                let mut members = source_members(f).peekable();
-                (members.peek().is_some() && members.all(|member| by_name(member).is_some_and(eligible))).then(|| name.clone())
+                is_sheet_source(f, features, eligible).then(|| name.clone())
             })
             .collect::<Option<_>>()?;
         if sources.is_empty() {

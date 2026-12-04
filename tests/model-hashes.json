@@ -420,6 +420,18 @@
     "outline": "0e986b46551fcef99375e88081ef00a597bf89b847fbef54e18815d047d2e166",
     "plate": "3130c303223acfd8fbd140d8affdfb9238ff3f9cfe3b6e43a45f5d77929345bd"
   },
+  "sheet_group_finishes.json": {
+    "edge_finish1": "c3c44687607ae9c0b697419e2afad113eefea2606827b2b92318de302e6b83f2",
+    "edge_finish2": "5215536bc53b52a4f321cef0a7a1fdc4477080347a943352647ab1b309b2ee59",
+    "extrude1": "a631b74df8deb08ca0e29306826b725ef81f48a79b8fc9ddf49cdf44a940f8f3",
+    "extrude2": "ae36d328b8c8a47446b440b9451de9d77df7263699dfe33dd171e10e33be2b0b",
+    "group1": "dc147a20daa9fde0cb813c3b811072f4530f9586eed32953fdb6168f763c93c0",
+    "pattern1": "2150bd616b45a1bc0b0b74a4dd77ec003af17df54edc255481d43e5f52b10380",
+    "sheet1": "48a4c18653675ef62cd0f55d4c8a1dc564b2b70c1ec9061b5c6e04ec033a95df",
+    "sketch1": "ca72f38276e7337f3324346e7a7510c80cc7eee23322b3928624ffde95d79ddf",
+    "sketch2": "769d7460e91eadf9ff8cdf60a5b442dab2cd96846cb79d31de59be9a72f5a96b",
+    "sketch4": "05f5050cdc2f2c7f26a3d3c780107dfc693f047709c5d47f32a93d0bd0df7bea"
+  },
   "sheet_line_cut.json": {
     "blank": "fd5c0145f8e2cb1f375e18e5bad98c79be5cd2f39b64dc44ed7d2e2b38ddc114",
     "cut": "a526f7a883a304c359a15778f239946f37550c2293e9e5cc195b824d49fdd7de",

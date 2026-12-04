@@ -218,7 +218,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "mirror_cuts",
-        description: "Mirror selected sheet features into the current body. Select through cuts, groups of through cuts or cut mirrors, or one flange and a contiguous run of cuts or cut patterns after it. \
+        description: "Mirror selected sheet features into the current body. Select through cuts, cut mirrors or groups of through cuts, sheet additions or edge finishes, or one flange and a contiguous run of cuts or cut patterns after it. \
                       Select an origin plane (base), a work plane (support), a planar face (face, with support when on another body), or use auto with a flange. \
                       With editing: true, update the named mirror in place using its original body.",
         params: || {
@@ -243,7 +243,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "pattern_cuts",
-        description: "Repeat through cuts, cut mirrors and additions on a sheet along its blank axes or around an axis normal to a flat sheet. Give the selected features or feature groups as sources. \
+        description: "Repeat through cuts, cut mirrors and additions on a sheet along its blank axes or around an axis normal to a flat sheet. Give selected features or feature groups as sources. A group can also contain edge finishes. \
                       The counts include the original cell. The body defaults to the current body containing the sources. \
                       Grid cells other than the original [0,0] can be suppressed or moved along the blank axes. \
                       With editing: true, update the named pattern in place using its original body. \
@@ -2492,22 +2492,21 @@ impl Session {
                     Op::Extrude { mode: datum_ops::Mode::Cut | datum_ops::Mode::Join, through: true, wall: true, blank_only: false, .. },
                     [before, sketch],
                 ) => {
-                    if let Some(group) = group {
-                        if groups.insert(group) {
-                            inputs.push(group);
-                        }
-                    } else {
+                    if group.is_none() {
                         inputs.extend([ix, *sketch]);
                     }
                     *before
                 }
+                (Op::EdgeFinish { .. }, [before]) if group.is_some() => *before,
                 (Op::MirrorCuts { .. }, [before, ..]) if group.is_none() => {
                     for [_, _, sketch] in self.mirror_cut_sources(ix)? {
                         inputs.extend([ix, sketch]);
                     }
                     *before
                 }
-                _ if group.is_some() => return Err(format!("group member `{}` must be a through cut or addition of sheet metal", node.name)),
+                _ if group.is_some() => {
+                    return Err(format!("group member `{}` must be a through cut, addition of sheet metal or edge finish", node.name));
+                }
                 _ => return Err(format!("`{}` must be a through cut, cut mirror or addition of sheet metal", node.name)),
             };
             self.value(&node.name)?;
@@ -2518,6 +2517,11 @@ impl Session {
                 .is_some_and(|(source, input)| Arc::ptr_eq(source, input))
             {
                 return Err(format!("`{}` is disabled", node.name));
+            }
+            if let Some(group) = group
+                && groups.insert(group)
+            {
+                inputs.push(group);
             }
         }
         let mut fields = Map::from_iter([("op".into(), json!("pattern_cuts"))]);
@@ -2643,8 +2647,12 @@ impl Session {
             for (ix, group) in chosen {
                 if let Some(group) = group {
                     let node = &nodes[ix as usize];
-                    if !matches!(node.op, Op::Extrude { mode: datum_ops::Mode::Cut, through: true, wall: true, blank_only: false, .. }) {
-                        return Err(format!("group member `{}` must be a through cut of sheet metal", node.name));
+                    if !matches!(
+                        node.op,
+                        Op::Extrude { mode: datum_ops::Mode::Cut | datum_ops::Mode::Join, through: true, wall: true, blank_only: false, .. }
+                            | Op::EdgeFinish { .. }
+                    ) {
+                        return Err(format!("group member `{}` must be a through cut, addition of sheet metal or edge finish", node.name));
                     }
                     if groups.insert(group) {
                         inputs.push(group);

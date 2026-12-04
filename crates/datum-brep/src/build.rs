@@ -137,10 +137,8 @@ fn link_edges(body: &mut Body) -> Result<(), BrepError> {
         }
     }
     // Vertex indices follow vertex IDs, so the first use runs from the lower ID.
-    let mut edges: Vec<Edge> = uses
-        .par_chunks(2)
-        .map(|c| Edge { id: TopoId::derive("edge").id(vid(body, c[0].0)).id(vid(body, c[0].1)).finish(), half: c[0].3, curve: None })
-        .collect();
+    let mut edges: Vec<Edge> =
+        uses.par_chunks(2).map(|c| Edge { id: TopoId::edge(vid(body, c[0].0), vid(body, c[0].1)), half: c[0].3, curve: None }).collect();
     for c in uses.chunks(2) {
         body.half_edges[c[0].3 as usize].twin = c[1].3;
         body.half_edges[c[1].3 as usize].twin = c[0].3;

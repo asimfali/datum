@@ -120,3 +120,55 @@ fn sheet_patterns_and_mirrors_follow_changes_to_their_source_group() {
         assert_eq!(holes(&reopened), 3, "{command}");
     }
 }
+
+#[test]
+fn grouped_array_and_mirror_repeat_the_join_cut_and_both_fillets() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_group_finishes.json");
+    let volume = |session: &Session, name| session.value(name).unwrap().body().unwrap().volume();
+    let fillets = |session: &Session, name| {
+        session
+            .value(name)
+            .unwrap()
+            .body()
+            .unwrap()
+            .faces()
+            .iter()
+            .filter(|face| matches!(face.surface, datum_brep::Surface::Cylinder(cylinder) if (cylinder.radius - 1.2).abs() < 1e-9))
+            .count()
+    };
+    for result in ["pattern1", "mirror1"] {
+        let mut session = Session::default();
+        run(&mut session, "open", json!({"path": fixture}));
+        if result == "mirror1" {
+            run(&mut session, "remove", json!({"name": "pattern1"}));
+            run(&mut session, "add", json!({"name": "symmetry", "op": "plane", "base": "xy", "offset": 25}));
+            run(&mut session, "mirror_cuts", json!({"name": result, "body": "edge_finish2", "sources": ["group1"], "support": "symmetry"}));
+        }
+        let source = json!(["group1"]);
+        let original = volume(&session, "edge_finish2");
+        let group_delta = original - volume(&session, "sheet1");
+        let second_fillet_delta = original - volume(&session, "edge_finish1");
+        assert_eq!(feature(&session, result)["sources"], source);
+        assert_eq!(fillets(&session, "edge_finish2"), 2);
+        assert_eq!(fillets(&session, result), 4, "{result}");
+        let expected = original + group_delta;
+        let actual = volume(&session, result);
+        assert!((actual - expected).abs() < 1e-7, "{result}: got {actual}, expected {expected}");
+
+        let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(tmp).unwrap();
+        let saved = tmp.join(format!("sheet_group_finishes_{result}.json"));
+        run(&mut session, "save", json!({"path": saved}));
+        let mut reopened = Session::default();
+        run(&mut reopened, "open", json!({"path": saved}));
+        assert_eq!(feature(&reopened, result)["sources"], source);
+        assert_eq!(fillets(&reopened, result), 4, "{result} after reopening");
+
+        run(&mut reopened, "feature_group", json!({"name": "group1", "members": ["extrude1", "extrude2", "edge_finish1"], "editing": true}));
+        assert_eq!(feature(&reopened, result)["sources"], source);
+        assert_eq!(fillets(&reopened, result), 3, "{result} after editing its reopened source group");
+        let edited = volume(&reopened, result);
+        let expected = expected - second_fillet_delta;
+        assert!((edited - expected).abs() < 1e-7, "{result} after editing: got {edited}, expected {expected}");
+    }
+}
