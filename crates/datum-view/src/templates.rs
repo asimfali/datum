@@ -74,8 +74,14 @@ pub fn outline(t: &Json, preset: Option<&str>, given: &Map<String, Json>, at: &[
         }
     }
     for k in s.circles.values() {
-        if let (Some(c), Some(d)) = (pt(&k.center), k.diameter.value()) {
-            out.push(ring(c, 0.5 * d, 0.0, std::f64::consts::TAU).collect());
+        if let Some(c) = pt(&k.center) {
+            let radius = match &k.through {
+                Some(name) => pt(name).map(|p| libm::hypot(p[0] - c[0], p[1] - c[1])),
+                None => k.diameter.value().map(|d| 0.5 * d),
+            };
+            if let Some(r) = radius {
+                out.push(ring(c, r, 0.0, std::f64::consts::TAU).collect());
+            }
         }
     }
     out

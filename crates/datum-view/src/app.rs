@@ -256,6 +256,7 @@ enum Purpose {
     Look,
     /// A work plane offset from it.
     Plane,
+    Axis,
     /// Ends of sheet metal a flange stands on (D205).
     Flange,
     /// The flat face of another body a flange reaches (D305).
@@ -481,6 +482,11 @@ impl EdgeBase {
 }
 
 impl Model {
+    fn cylinder_axis(&self, body: &str, face: datum_brep::TopoId) -> Option<datum_ops::WorkAxis> {
+        let body = self.feature_values.get(body)?.body()?;
+        datum_ops::WorkAxis::from_face(body, &format!("{face:?}")).ok()
+    }
+
     /// The operation that owns a visible face, including partitions that retain an input ID.
     fn face_element(&self, id: datum_brep::TopoId) -> Option<&str> {
         let features = self.inspect["features"].as_array()?;
@@ -1140,11 +1146,23 @@ fn picture_at_input(session: &Session, editing: Option<&str>, using: Option<&str
         }
         if let Some(b) = v.body() {
             spots.extend(b.vertices().iter().map(|w| (json!({"of": name, "vertex": format!("{:?}", w.id)}), w.point)));
-        } else if let Some(sk) = v.sketch().filter(|sk| sk.developed.is_none()) {
-            let [o, x, y, _] = sk.frame;
-            let points = sk.solved.points.iter().filter(|(n, _)| n.as_str() != datum_ops::ORIGIN);
-            spots.extend(points.map(|(n, p)| (json!({"of": name, "point": n}), o + x * p.x + y * p.y)));
         }
+    }
+    let visible_features: std::collections::BTreeSet<_> = shown.iter().map(|(name, _)| *name).collect();
+    for (node, result) in graph.nodes().iter().zip(&evaluation.results) {
+        if !session.visible(&node.name) || !matches!(node.op, datum_graph::Op::Sketch { flat: None, .. }) {
+            continue;
+        }
+        let Some(sketch) = result.as_ref().ok().and_then(|v| v.sketch()).filter(|sketch| sketch.developed.is_none()) else { continue };
+        let [o, x, y, _] = sketch.frame;
+        let axis_only = !visible_features.contains(node.name.as_str());
+        spots.extend(sketch.solved.points.iter().filter(|(name, _)| name.as_str() != datum_ops::ORIGIN).map(|(name, p)| {
+            let mut spot = json!({"of": node.name, "point": name});
+            if axis_only {
+                spot["axis_only"] = json!(true);
+            }
+            (spot, o + x * p.x + y * p.y)
+        }));
     }
     // The edges a flange may stand on, and of sheet metal their contours: the body's place among
     // the bodies shown.
@@ -1176,7 +1194,8 @@ fn picture_at_input(session: &Session, editing: Option<&str>, using: Option<&str
         .filter(|(node, _)| !matches!(node.op, datum_graph::Op::Sketch { flat: Some(_), .. }))
         .filter_map(|(node, result)| {
             let value = result.as_ref().ok()?;
-            (value.body().is_some() || value.sketch().is_some()).then(|| (node.name.clone(), value.clone()))
+            (value.body().is_some() || value.sketch().is_some() || matches!(value.as_ref(), datum_ops::Value::Axis(_)) && session.visible(&node.name))
+                .then(|| (node.name.clone(), value.clone()))
         })
         .collect();
     Picture {
@@ -1416,6 +1435,8 @@ enum ModelSelection {
     Body(String),
     Origin(usize),
     Plane(String),
+    Axis(String),
+    CylinderFace(String, datum_brep::TopoId),
 }
 
 /// One open model: its session's channels, its picture, and everything the engineer does
@@ -1994,11 +2015,26 @@ fn edit_sources_hint<'a>(i18n: &'a crate::i18n::I18n, selection: &[ModelSelectio
     }
 }
 
+fn work_axis_segment(axis: datum_ops::WorkAxis, anchor: datum_math::Vec3, radius: f64) -> [datum_math::Vec3; 2] {
+    let center = axis.origin + axis.direction * (anchor - axis.origin).dot(axis.direction);
+    [center - axis.direction * radius, center + axis.direction * radius]
+}
+
+struct PatternAxis {
+    feature: String,
+    edge: Option<String>,
+    face: Option<String>,
+}
+
 struct CutPatternForm {
     at: egui::Pos2,
     name: String,
     counts: [String; 2],
     steps: [String; 2],
+    circular: bool,
+    angle: String,
+    axis: Option<PatternAxis>,
+    picking_axis: bool,
     target: Option<PartTarget>,
     picking: bool,
     prior_selection: Option<Vec<ModelSelection>>,
@@ -2014,12 +2050,25 @@ impl CutPatternForm {
     }
 
     fn params(&self) -> Option<(&'static str, Json)> {
-        let [count_x, count_y] = self.parsed_counts()?;
-        if self.steps.iter().any(|s| s.trim().is_empty()) || (!self.editing && count_x == 1 && count_y == 1) {
-            return None;
-        }
-        let [step_x, step_y] = self.steps.each_ref().map(|s| value_of(s));
-        let mut p = json!({"name": self.name, "count_x": count_x, "count_y": count_y, "step_x": step_x, "step_y": step_y});
+        let mut p = if self.circular {
+            let count = self.counts[0].trim().parse::<u32>().ok().filter(|&n| n > 0 && (self.editing || n > 1))?;
+            let axis = self.axis.as_ref().filter(|_| !self.picking_axis && !self.angle.trim().is_empty())?;
+            let mut p = json!({"name": self.name, "axis": axis.feature, "count": count, "angle": value_of(&self.angle)});
+            if let Some(edge) = &axis.edge {
+                p["edge"] = json!(edge);
+            }
+            if let Some(face) = &axis.face {
+                p["face"] = json!(face);
+            }
+            p
+        } else {
+            let [count_x, count_y] = self.parsed_counts()?;
+            if self.steps.iter().any(|s| s.trim().is_empty()) || (!self.editing && count_x == 1 && count_y == 1) {
+                return None;
+            }
+            let [step_x, step_y] = self.steps.each_ref().map(|s| value_of(s));
+            json!({"name": self.name, "count_x": count_x, "count_y": count_y, "step_x": step_x, "step_y": step_y})
+        };
         let target = self.target.as_ref()?;
         if self.editing {
             p["editing"] = json!(true);
@@ -4708,15 +4757,28 @@ impl Viewer {
                 (Act::Loft, Icon::Loft),
                 (Act::EdgeFinish, Icon::Fillet),
                 (Act::MirrorPart, Icon::Mirror),
+                (Act::Pattern, Icon::Pattern),
                 (Act::FlatPane, Icon::Flat),
                 (Act::WorkPlane, Icon::WorkPlane),
+                (Act::WorkAxis, Icon::WorkAxis),
                 (Act::LookAt, Icon::LookAt),
                 (Act::Measure, Icon::Measure),
             ] {
                 if act == Act::Measure {
                     ui.separator();
                 }
-                let hint = format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act));
+                let hint = if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
+                    format!(
+                        "{}\n{}",
+                        self.keys.labelled(ui.ctx(), &self.i18n, act),
+                        self.i18n.t(
+                            "part-pattern-about",
+                            "Select sheet-metal operations to repeat. Set the count and spacing along the flat pattern axes."
+                        ),
+                    )
+                } else {
+                    format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act))
+                };
                 let (on, enabled) = (self.checked(act), self.available(act.action()));
                 let r = crate::icons::tile(ui, self.i18n.label(act), &hint, on, enabled, |p, c, colour| crate::icons::paint(p, c, icon, colour));
                 self.spots.insert(act.action().name, r.rect);
@@ -4916,6 +4978,8 @@ impl Viewer {
                     ModelSelection::Element(name) => m.feature_values.contains_key(name),
                     ModelSelection::Body(name) => m.bodies.contains(name),
                     ModelSelection::Origin(_) => true,
+                    ModelSelection::CylinderFace(body, face) => m.cylinder_axis(body, *face).is_some(),
+                    ModelSelection::Axis(name) => matches!(m.feature_values.get(name).map(AsRef::as_ref), Some(datum_ops::Value::Axis(_))),
                     ModelSelection::Plane(name) => {
                         m.inspect["features"].as_array().into_iter().flatten().any(|f| f["name"] == *name && f["status"]["plane"].is_object())
                     }
@@ -5395,7 +5459,7 @@ impl Viewer {
                 let hint = self.keys.hint(ui.ctx(), &self.i18n, Act::Pattern);
                 let open = d.menu.is_some();
                 if crate::icons::tile(ui, self.i18n.label(Act::Pattern), &hint, open, true, |p, c, colour| {
-                    crate::sketch::paint_glyph(p, c, crate::sketch::Glyph::Pattern, colour)
+                    crate::icons::paint(p, c, crate::icons::Icon::Pattern, colour)
                 })
                 .clicked()
                 {
@@ -6011,6 +6075,9 @@ impl Viewer {
         match mode {
             SelectionMode::Bodies => return Some(ModelSelection::Body(m.bodies.get(hit?.body)?.clone())),
             SelectionMode::Auxiliary => {
+                if let Some((name, _)) = self.work_axis_at(rect, cursor) {
+                    return Some(ModelSelection::Axis(name.into()));
+                }
                 let work = self.work_planes();
                 let squares: Vec<_> = work.iter().map(|(_, s)| s.clone()).collect();
                 let size = crate::origin::half(m.scene.bounds);
@@ -6021,7 +6088,13 @@ impl Viewer {
                     .flatten()
                     .filter(|(t, _)| hit.is_none_or(|face| *t <= face.distance))
                     .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .map(|(_, selection)| selection);
+                    .map(|(_, selection)| selection)
+                    .or_else(|| {
+                        let hit = hit?;
+                        let body = m.bodies.get(hit.body)?;
+                        m.cylinder_axis(body, hit.face)?;
+                        Some(ModelSelection::CylinderFace(body.clone(), hit.face))
+                    });
             }
             SelectionMode::Elements => {}
         }
@@ -6039,6 +6112,9 @@ impl Viewer {
             .zip(&m.scene.sketch_ranges)
             .flat_map(|(name, range)| m.scene.sketch_lines[range.clone()].iter().filter_map(|&line| Some((name.as_str(), on_segment(line)?))));
         let points = m.spots.iter().filter_map(|(spot, p)| {
+            if spot["axis_only"] == true {
+                return None;
+            }
             spot.get("point")?;
             Some((spot["of"].as_str()?, project(*p)?.distance(cursor)))
         });
@@ -6124,6 +6200,8 @@ impl Viewer {
                 self.pick_loft_profile(&name);
             }
             (hover, None)
+        } else if self.docs[self.active].cut_pattern.as_ref().is_some_and(|f| f.picking_axis) {
+            (None, self.pattern_axis_picker(rect, &r))
         } else if self.edge_finish_is_picking() {
             (None, self.edge_finish_picker(rect, &r))
         } else {
@@ -6339,10 +6417,31 @@ impl Viewer {
         }
         if !sketched {
             crate::origin::paint_origin(&painter, clip, screen, size);
+            for (name, value) in &m.feature_values {
+                let datum_ops::Value::Axis(axis) = value.as_ref() else { continue };
+                let ends = work_axis_segment(*axis, anchor, radius);
+                if let [Some(a), Some(b)] = ends.map(|p| on_screen(&view_projection, p - anchor, rect)) {
+                    let selected = |s: &ModelSelection| matches!(s, ModelSelection::Axis(axis) if axis == name);
+                    let d = &self.docs[self.active];
+                    let stroke = if d.model_selection.iter().any(selected)
+                        || selection_hover.as_ref().is_some_and(selected)
+                        || d.tree.selected.as_ref() == Some(name)
+                        || d.tree.additional.contains(name)
+                    {
+                        egui::Stroke::new(2.5, crate::draw::DRAFT)
+                    } else {
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(65, 110, 190))
+                    };
+                    painter.extend(egui::Shape::dashed_line(&[a, b], stroke, 7.0, 4.0));
+                }
+            }
             // The points of the sketches shown, as their lines are; while a work plane is picked
             // through points (D204), every corner of the bodies too.
             let corners = self.docs[self.active].picking == Some(Purpose::Plane);
             for (spot, p) in &m.spots {
+                if spot["axis_only"] == true && self.docs[self.active].picking != Some(Purpose::Axis) {
+                    continue;
+                }
                 let (sketch, vertex) = (spot.get("point").is_some(), spot.get("vertex").is_some());
                 if !(sketch || (corners && vertex)) {
                     continue;
@@ -6386,6 +6485,13 @@ impl Viewer {
             painter.text(at + egui::vec2(12.0, 14.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(13.0), ui.visuals().text_color());
         }
         if !sketched {
+            for selected in self.docs[self.active].model_selection.iter().chain(&selection_hover) {
+                if let ModelSelection::CylinderFace(feature, face) = selected
+                    && let Some(body) = m.bodies.iter().position(|b| b == feature)
+                {
+                    tint(*face, body, 110);
+                }
+            }
             for (feature, face) in &self.docs[self.active].flange_edges {
                 if let Some(body) = m.bodies.iter().position(|b| b == feature) {
                     tint(*face, body, 150);
@@ -6399,6 +6505,9 @@ impl Viewer {
             }
         }
         if let Some(Under::Face(f)) = self.docs[self.active].under.filter(|_| !sketched) {
+            if self.docs[self.active].picking == Some(Purpose::Axis) {
+                tint(f.face, f.body, 110);
+            }
             for &edge in &self.docs[self.active].contour {
                 tint(edge, f.body, 110);
             }
@@ -6471,7 +6580,7 @@ impl Viewer {
         }
         if let Some(purpose) = self.docs[self.active].picking {
             // A plane through points (D204): those picked, numbered, and the one under the cursor.
-            if purpose == Purpose::Plane {
+            if matches!(purpose, Purpose::Plane | Purpose::Axis) {
                 let orange = egui::Color32::from_rgb(235, 110, 20);
                 for (k, (_, p)) in self.docs[self.active].plane_points.iter().enumerate() {
                     if let Some(at) = on_screen(&view_projection, *p - anchor, rect) {
@@ -6521,6 +6630,7 @@ impl Viewer {
                     "plane-pick",
                     "Click an origin plane, a work plane or a plane face to offset the new plane from, three points for a plane through them, or a sketch line for a plane through it, square to its sketch · Esc: cancel",
                 ),
+                Purpose::Axis => self.i18n.t("axis-pick", "Click a cylindrical face or a point in a planar sketch · Esc: cancel"),
             };
             painter.text(
                 rect.center_bottom() - egui::vec2(0.0, 12.0),
@@ -6596,13 +6706,14 @@ impl Viewer {
             let squares: Vec<crate::origin::Square> = work.iter().map(|(_, s)| s.clone()).collect();
             // A work plane through points: the point nearest the cursor within a few pixels.
             let spot = match (purpose, offset) {
-                (Purpose::Plane, Some((x, y))) => {
+                (Purpose::Plane | Purpose::Axis, Some((x, y))) => {
                     let (anchor, radius) = sphere(&m.scene);
                     let (vp, _) = d.camera.matrices(anchor, aspect, radius);
                     let cursor = rect.center() + egui::vec2(x as f32, y as f32);
                     m.spots
                         .iter()
                         .enumerate()
+                        .filter(|(_, (spot, _))| if purpose == Purpose::Plane { spot["axis_only"] != true } else { spot["point"].is_string() })
                         .filter_map(|(k, (_, p))| Some((k, on_screen(&vp, *p - anchor, rect)?.distance(cursor))))
                         .filter(|&(_, d)| d < 8.0)
                         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -6679,6 +6790,20 @@ impl Viewer {
                 // A face of a body; off the bodies, the nearest origin or work plane along the ray.
                 // The planes are larger than the model: the nearest would be a plane in front of
                 // the face aimed at, and there is room to take a plane beside the bodies.
+                if purpose == Purpose::Axis {
+                    return m
+                        .scene
+                        .pick(origin, dir)
+                        .filter(|f| {
+                            m.bodies
+                                .get(f.body)
+                                .and_then(|name| m.feature_values.get(name))
+                                .and_then(|value| value.body())
+                                .and_then(|b| b.faces().binary_search_by_key(&f.face, |face| face.id).ok().map(|i| b.faces()[i].surface))
+                                .is_some_and(|surface| matches!(surface, datum_brep::Surface::Cylinder(_)))
+                        })
+                        .map(Under::Face);
+                }
                 if let Some(f) = m.scene.pick(origin, dir) {
                     if purpose == Purpose::Mirror
                         && !m
@@ -6758,6 +6883,20 @@ impl Viewer {
         // What a pick refers to in a feature: an origin plane, a work plane, a body's face.
         let body = |v: &Self, f: crate::scene::Hit| v.docs[v.active].model.as_ref().map(|m| m.bodies[f.body].clone());
         match chosen {
+            Some((Purpose::Axis, under)) => {
+                let (input, support) = match under {
+                    Under::Face(f) => (body(self, f), json!({"face": format!("{:?}", f.face)})),
+                    Under::Spot(k) => {
+                        let Some((spot, _)) = self.docs[self.active].model.as_ref().and_then(|m| m.spots.get(k)) else { return };
+                        (spot["of"].as_str().map(str::to_owned), json!({"point": spot["point"]}))
+                    }
+                    _ => return,
+                };
+                let Some(input) = input else { return };
+                self.docs[self.active].picking = None;
+                self.docs[self.active].under = None;
+                self.send(Request::Command("add", json!({"name": self.feature_name("axis"), "op": "axis", "inputs": [input], "support": support})));
+            }
             Some((Purpose::Sketch, Under::Origin(k))) => self.new_sketch(crate::origin::sketch_fields(k)),
             Some((Purpose::Sketch, Under::Work(k))) => self.new_sketch(json!({"inputs": [work[k].0]})),
             Some((Purpose::Sketch, Under::Face(f))) => {
@@ -7324,7 +7463,19 @@ impl Viewer {
                 d.cut_pattern = Some(CutPatternForm {
                     at: d.viewport.center(),
                     name: name.to_string(),
-                    counts: ["count_x", "count_y"].map(|key| definition(&f[key])),
+                    counts: if f["circular"].is_object() {
+                        [definition(&f["circular"]["count"]), "1".into()]
+                    } else {
+                        ["count_x", "count_y"].map(|key| definition(&f[key]))
+                    },
+                    circular: f["circular"].is_object(),
+                    angle: if f["circular"].is_object() { definition(&f["circular"]["angle"]) } else { "360".into() },
+                    axis: f["support"].as_str().map(|feature| PatternAxis {
+                        feature: feature.into(),
+                        edge: f["circular"]["edge"].as_str().map(String::from),
+                        face: f["circular"]["face"].as_str().map(String::from),
+                    }),
+                    picking_axis: false,
                     steps: ["step_x", "step_y"].map(|key| definition(&f[key])),
                     input_body: Some(target.body.clone()),
                     target: Some(target),
@@ -7772,12 +7923,16 @@ impl Viewer {
         let sources: Vec<_> = d
             .model_selection
             .iter()
+            .filter(|selected| !matches!(selected, ModelSelection::Axis(_) | ModelSelection::CylinderFace(..)))
             .map(|selected| {
                 let ModelSelection::Element(name) = selected else { return None };
                 let f = by_name(name)?;
                 eligible(f).then(|| name.clone())
             })
             .collect::<Option<_>>()?;
+        if sources.is_empty() {
+            return None;
+        }
         let current = m.bodies.iter().filter(|_| input.is_none()).map(|body| {
             // While choosing more cuts, the trial body is on screen. Use its committed input
             // so refreshing the selection does not make the pattern its own target.
@@ -7855,7 +8010,31 @@ impl Viewer {
         }
     }
 
+    fn selected_pattern_axis(&self) -> Option<PatternAxis> {
+        let d = &self.docs[self.active];
+        let model = d.model.as_ref()?;
+        let mut axes = d.model_selection.iter().filter_map(|selected| match selected {
+            ModelSelection::Axis(name) => Some((name, None)),
+            ModelSelection::CylinderFace(body, face) => Some((body, Some(*face))),
+            _ => None,
+        });
+        let (feature, face) = if let Some(axis) = axes.next() {
+            axes.next().is_none().then_some(axis)?
+        } else {
+            let mut axes = d
+                .tree
+                .selected
+                .iter()
+                .chain(&d.tree.additional)
+                .filter(|name| matches!(model.feature_values.get(*name).map(AsRef::as_ref), Some(datum_ops::Value::Axis(_))));
+            let first = axes.next()?;
+            (axes.next().is_none().then_some(first)?, None)
+        };
+        Some(PatternAxis { feature: feature.clone(), edge: None, face: face.map(|id| format!("{id:?}")) })
+    }
+
     fn open_cut_pattern(&mut self, at: egui::Pos2) {
+        let axis = self.selected_pattern_axis();
         let target = if self.docs[self.active].selection_mode == SelectionMode::Elements { self.cut_target(is_pattern_source) } else { None };
         self.leave();
         let name = self.feature_name("pattern");
@@ -7866,6 +8045,10 @@ impl Viewer {
             at,
             name,
             counts: ["2".into(), "1".into()],
+            circular: axis.is_some(),
+            angle: "360".into(),
+            axis,
+            picking_axis: false,
             steps: ["10".into(), "10".into()],
             target,
             picking: false,
@@ -7889,13 +8072,75 @@ impl Viewer {
 
     fn show_input_for_selection(&mut self) {
         let d = &mut self.docs[self.active];
-        let pattern = d.cut_pattern.as_ref().filter(|f| f.editing && f.picking).map(|f| &f.name);
+        let pattern = d.cut_pattern.as_ref().filter(|f| f.editing && (f.picking || f.picking_axis)).map(|f| &f.name);
         let mirror = d.mirror.as_ref().filter(|f| f.editing && (f.picking_sources || d.picking == Some(Purpose::Mirror))).map(|f| &f.name);
         let wanted = pattern.or(mirror).cloned();
         if wanted != d.shown_input {
             d.shown_input.clone_from(&wanted);
             self.send(Request::ShowInput(wanted));
         }
+    }
+
+    fn work_axis_at(&self, rect: egui::Rect, cursor: egui::Pos2) -> Option<(&str, [datum_math::Vec3; 2])> {
+        let d = &self.docs[self.active];
+        let m = d.model.as_ref()?;
+        let (anchor, radius) = sphere(&m.scene);
+        let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height().max(1.0)), radius);
+        m.feature_values
+            .iter()
+            .filter_map(|(name, value)| {
+                let datum_ops::Value::Axis(axis) = value.as_ref() else { return None };
+                let ends = work_axis_segment(*axis, anchor, radius);
+                let [Some(a), Some(b)] = ends.map(|p| on_screen(&vp, p - anchor, rect)) else { return None };
+                let line = b - a;
+                let t = ((cursor - a).dot(line) / line.length_sq().max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
+                let distance = (a + line * t).distance(cursor);
+                (distance < 6.0).then_some((name, ends, distance))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(name, ends, _)| (name.as_str(), ends))
+    }
+
+    fn pattern_axis_picker(&mut self, rect: egui::Rect, response: &egui::Response) -> Option<Vec<[datum_math::Vec3; 2]>> {
+        let cursor = response.hover_pos().or(response.interact_pointer_pos())?;
+        let (axis, ends) = self.pattern_axis_at(rect, cursor)?;
+        if response.clicked() {
+            let f = self.docs[self.active].cut_pattern.as_mut()?;
+            f.axis = Some(axis);
+            f.picking_axis = false;
+        }
+        Some(vec![ends])
+    }
+
+    fn pattern_axis_at(&self, rect: egui::Rect, cursor: egui::Pos2) -> Option<(PatternAxis, [datum_math::Vec3; 2])> {
+        if let Some((name, ends)) = self.work_axis_at(rect, cursor) {
+            return Some((PatternAxis { feature: name.into(), edge: None, face: None }, ends));
+        }
+
+        let d = &self.docs[self.active];
+        let m = d.model.as_ref()?;
+        let (anchor, radius) = sphere(&m.scene);
+        let at = cursor - rect.center();
+        let (origin, direction) = d.camera.ray(
+            f64::from(2.0 * at.x / rect.width().max(1.0)),
+            f64::from(-2.0 * at.y / rect.height().max(1.0)),
+            f64::from(rect.width() / rect.height().max(1.0)),
+            anchor,
+            radius,
+        );
+        // A thin cut wall can lie within the screen-space tolerance of a nearby edge.
+        if let Some(hit) = m.scene.pick(origin, direction)
+            && let Some(body) = m.bodies.get(hit.body)
+            && let Some(axis) = m.cylinder_axis(body, hit.face)
+        {
+            return Some((
+                PatternAxis { feature: body.clone(), edge: None, face: Some(format!("{:?}", hit.face)) },
+                work_axis_segment(axis, anchor, radius),
+            ));
+        }
+
+        let forms::EdgeHover::Edge { body, id, ends } = self.edge_target_at(rect, cursor, &m.scene.bodies, false)? else { return None };
+        Some((PatternAxis { feature: m.bodies.get(body)?.clone(), edge: Some(format!("{id:?}")), face: None }, ends))
     }
 
     fn cut_pattern_window(&mut self, ctx: &egui::Context) {
@@ -7911,22 +8156,56 @@ impl Viewer {
         let at = if f.at.is_finite() { f.at } else { ctx.content_rect().center() };
         egui::Area::new(egui::Id::new("datum_cut_pattern")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.strong(self.i18n.t("pattern-grid", "Pattern on a grid"));
-                egui::Grid::new("datum_cut_pattern_grid").num_columns(3).show(ui, |ui| {
-                    ui.label("");
-                    ui.label(self.i18n.t("pattern-count", "Count"));
-                    ui.label(self.i18n.t("pattern-step", "Step"));
-                    ui.end_row();
-                    for (axis, (count, step)) in ["X", "Y"].into_iter().zip(f.counts.iter_mut().zip(&mut f.steps)) {
-                        ui.label(axis);
-                        ui.add_sized([75.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(count));
-                        ui.add_sized([75.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(step));
-                        ui.end_row();
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut f.circular, false, self.i18n.t("pattern-grid", "Pattern on a grid"));
+                    if ui.selectable_value(&mut f.circular, true, self.i18n.t("pattern-circular", "Circular pattern")).clicked() {
+                        f.picking = false;
                     }
                 });
+                if f.circular {
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("pattern-count", "Count"));
+                        ui.add_sized([75.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut f.counts[0]));
+                        ui.label(self.i18n.t("pattern-angle", "Angle, °"));
+                        ui.add_sized([75.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut f.angle));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(f.picking_axis, self.i18n.t("pattern-select-axis", "Select axis")).clicked() {
+                            f.picking_axis = !f.picking_axis;
+                            f.picking = false;
+                        }
+                        if let Some(axis) = &f.axis {
+                            if axis.edge.is_some() {
+                                ui.label(self.i18n.f("pattern-axis-edge", "Edge of { $body }", &[("body", &axis.feature)]));
+                            } else if axis.face.is_some() {
+                                ui.label(self.i18n.f("pattern-axis-face", "Cylindrical face of { $body }", &[("body", &axis.feature)]));
+                            } else {
+                                ui.label(&axis.feature);
+                            }
+                        }
+                    });
+                    if f.picking_axis {
+                        ui.label(self.i18n.t("pattern-axis-hint", "Click a work axis, straight edge or cylindrical face"));
+                    }
+                } else {
+                    f.picking_axis = false;
+                    egui::Grid::new("datum_cut_pattern_grid").num_columns(3).show(ui, |ui| {
+                        ui.label("");
+                        ui.label(self.i18n.t("pattern-count", "Count"));
+                        ui.label(self.i18n.t("pattern-step", "Step"));
+                        ui.end_row();
+                        for (axis, (count, step)) in ["X", "Y"].into_iter().zip(f.counts.iter_mut().zip(&mut f.steps)) {
+                            ui.label(axis);
+                            ui.add_sized([75.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(count));
+                            ui.add_sized([75.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(step));
+                            ui.end_row();
+                        }
+                    });
+                }
                 {
                     ui.horizontal(|ui| {
                         if ui.selectable_label(f.picking, self.i18n.t("pattern-select", "Select elements")).clicked() {
+                            f.picking_axis = false;
                             if !f.picking && f.prior_selection.is_none() {
                                 f.prior_selection = Some(d.model_selection.clone());
                                 if f.target.is_none() {
@@ -7956,7 +8235,14 @@ impl Viewer {
                 if let Some((_, Err(why))) = preview {
                     ui.colored_label(ui.visuals().error_fg_color, why);
                 } else if !ui.ctx().text_edit_focused() {
-                    let error = if f.parsed_counts().is_none() {
+                    let error = if f.circular {
+                        let minimum = if f.editing { 1 } else { 2 };
+                        if f.counts[0].trim().parse::<u32>().is_ok_and(|n| n >= minimum) {
+                            None
+                        } else {
+                            Some(self.i18n.t("pattern-circle-count", "Enter a whole count of at least 2 when creating a pattern"))
+                        }
+                    } else if f.parsed_counts().is_none() {
                         Some(self.i18n.t("pattern-sheet-positive", "Use positive whole numbers for the counts"))
                     } else if !f.editing && f.parsed_counts() == Some([1, 1]) {
                         Some(self.i18n.t("pattern-sheet-copy", "Set at least one count above 1"))
@@ -10070,6 +10356,7 @@ impl Viewer {
             | Act::Home
             | Act::LookAt
             | Act::WorkPlane
+            | Act::WorkAxis
             | Act::ParameterTable
             | Act::MaterialTable
             | Act::RuleTable
@@ -10119,12 +10406,6 @@ impl Viewer {
             // A command of the whole window; for now it measures in a sketch only (D177).
             Act::Measure => self.docs[self.active].sketch.is_some(),
             Act::Rectangle => !self.library.is_empty(),
-            Act::Pattern => {
-                let document = &self.docs[self.active];
-                document.sketch.is_some()
-                    || document.cut_pattern.is_some()
-                    || document.model.as_ref().is_some_and(|m| m.inspect["features"].as_array().into_iter().flatten().any(is_pattern_source))
-            }
             Act::Group => self.docs[self.active].sketch.as_ref().is_some_and(|sk| !sk.selected.is_empty() && sk.selected_group().is_none()),
             Act::Mirror => self.docs[self.active].sketch.as_ref().is_some_and(|sk| !sk.selected.is_empty()),
             Act::Polygon => self.docs[self.active].sketch.as_ref().is_some_and(|sk| crate::polygon::curve(sk).is_some()),
@@ -10142,6 +10423,7 @@ impl Viewer {
             Act::Perspective => self.docs[self.active].camera.perspective,
             Act::NewSketch => self.docs[self.active].picking == Some(Purpose::Sketch),
             Act::WorkPlane => self.docs[self.active].picking == Some(Purpose::Plane),
+            Act::WorkAxis => self.docs[self.active].picking == Some(Purpose::Axis),
             Act::Extrude => self.docs[self.active].extrusion.is_some(),
             Act::Revolve => self.docs[self.active].revolve.is_some(),
             Act::LookAt => self.docs[self.active].picking == Some(Purpose::Look),
@@ -10236,6 +10518,7 @@ impl Viewer {
                     None => self.pick(Purpose::Plane),
                 }
             }
+            Act::WorkAxis => self.pick(Purpose::Axis),
             Act::Flange => {
                 self.leave();
                 self.pick(Purpose::Flange);
@@ -10515,6 +10798,7 @@ impl Viewer {
         let r = ui.menu_button(self.i18n.t("menu-sketch", "Sketch").to_string(), |ui| {
             self.item(ui, Act::NewSketch, true);
             self.item(ui, Act::WorkPlane, true);
+            self.item(ui, Act::WorkAxis, true);
             self.item(ui, Act::Extrude, true);
             self.item(ui, Act::Revolve, true);
             self.item(ui, Act::Flange, true);
@@ -15054,6 +15338,153 @@ mod tests {
         h.key_press(egui::Key::Enter);
         h.run();
         assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("pattern_cuts", p) if p == params)));
+    }
+
+    #[test]
+    fn a_selected_work_axis_starts_the_circular_pattern_with_a() {
+        use datum_math::Vec3;
+
+        for tree in [true, false] {
+            let (mut v, _) = viewer("sheet_circular_pattern.json");
+            let d = &mut v.docs[0];
+            d.model.as_mut().unwrap().feature_values.insert(
+                "axis1".into(),
+                Arc::new(datum_ops::Value::Axis(datum_ops::WorkAxis { origin: Vec3::ZERO, direction: Vec3::new(0.0, 0.0, 1.0) })),
+            );
+            if tree {
+                d.tree.selected = Some("axis1".into());
+            } else {
+                d.selection_mode = SelectionMode::Auxiliary;
+                d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+                let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 450.0));
+                let cursor = rect.center();
+                let hit = v.model_selection_at(rect, cursor);
+                assert!(matches!(&hit, Some(ModelSelection::Axis(name)) if name == "axis1"));
+                v.select_model_object(hit, false);
+            }
+            let mut h = egui_kittest::Harness::builder().with_size([650.0, 450.0]).build_ui_state(
+                |ui, v: &mut Viewer| {
+                    v.shortcuts(ui);
+                    v.cut_pattern_window(ui.ctx());
+                },
+                v,
+            );
+            h.key_press(egui::Key::A);
+            h.run();
+            let form = h.state().docs[0].cut_pattern.as_ref().unwrap();
+            assert!(form.circular);
+            assert_eq!(form.axis.as_ref().unwrap().feature, "axis1");
+            assert!(!form.picking_axis);
+        }
+    }
+
+    #[test]
+    fn a_selected_cylindrical_face_starts_the_circular_pattern_with_a() {
+        use datum_math::Vec3;
+
+        let fixture = "sheet_circular_pattern.json";
+        let (mut v, _) = viewer(fixture);
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models").join(fixture);
+        session.execute("open", &json!({"path": path})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        d.selection_mode = SelectionMode::Auxiliary;
+        d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let m = d.model.as_mut().unwrap();
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 450.0));
+        let (anchor, radius) = sphere(&m.scene);
+        d.camera.fit(m.scene.bounds, f64::from(rect.width() / rect.height()));
+        let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+        let cursor = on_screen(&vp, Vec3::new(24.0, 7.0, 1.0) - anchor, rect).unwrap();
+        let hit = v.model_selection_at(rect, cursor);
+        let Some(ModelSelection::CylinderFace(body, face)) = &hit else { panic!("expected a cylinder at {cursor:?}") };
+        assert_eq!(body, "pattern1");
+        let face = format!("{face:?}");
+        v.select_model_object(hit, false);
+        let mut h = egui_kittest::Harness::builder().build_ui_state(|ui, v: &mut Viewer| v.shortcuts(ui), v);
+        h.key_press(egui::Key::A);
+        h.run();
+        let form = h.state().docs[0].cut_pattern.as_ref().unwrap();
+        assert!(form.circular);
+        let axis = form.axis.as_ref().unwrap();
+        assert_eq!(axis.feature, "pattern1");
+        assert_eq!(axis.face.as_deref(), Some(face.as_str()));
+    }
+
+    #[test]
+    fn a_opens_the_pattern_without_a_source() {
+        let (mut v, _) = viewer("sheet_circular_pattern.json");
+        let d = &mut v.docs[0];
+        d.model.as_mut().unwrap().inspect["features"] = json!([]);
+        d.tree.selected = None;
+        d.model_selection.clear();
+        let mut h = egui_kittest::Harness::builder().build_ui_state(|ui, v: &mut Viewer| v.shortcuts(ui), v);
+        h.key_press(egui::Key::A);
+        h.run();
+        let form = h.state().docs[0].cut_pattern.as_ref().unwrap();
+        assert!(form.target.is_none());
+        assert!(!form.circular);
+    }
+
+    #[test]
+    fn the_pattern_axis_picker_reaches_a_cut_wall_in_element_mode() {
+        use datum_math::Vec3;
+
+        let fixture = "sheet_circular_pattern.json";
+        let (mut v, _) = viewer(fixture);
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models").join(fixture);
+        session.execute("open", &json!({"path": path})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        d.selection_mode = SelectionMode::Elements;
+        d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 2.0, 1.0));
+        let m = d.model.as_mut().unwrap();
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 450.0));
+        let (anchor, radius) = sphere(&m.scene);
+        let aspect = f64::from(rect.width() / rect.height());
+        d.camera.fit(m.scene.bounds, aspect);
+        let (vp, _) = d.camera.matrices(anchor, aspect, radius);
+        let m = v.docs[0].model.as_ref().unwrap();
+        let body_index = m.bodies.iter().position(|name| name == "pattern1").unwrap();
+        let datum_ops::Value::Body(body) = m.feature_values["pattern1"].as_ref() else { panic!("a sheet body") };
+        let mesh = &m.scene.bodies[body_index];
+        assert!(
+            mesh.triangles
+                .iter()
+                .zip(&mesh.faces)
+                .filter(|(_, id)| { body.faces().iter().any(|f| f.id == **id && matches!(f.surface, datum_brep::Surface::Cylinder(c) if !c.convex)) })
+                .any(|(t, id)| {
+                    let cursor = on_screen(&vp, (t[0] + t[1] + t[2]) * (1.0 / 3.0) - anchor, rect);
+                    let id = format!("{id:?}");
+                    cursor
+                        .and_then(|cursor| v.pattern_axis_at(rect, cursor))
+                        .is_some_and(|(axis, _)| axis.feature == "pattern1" && axis.face.as_deref() == Some(id.as_str()))
+                }),
+            "the axis picker must reach a visible inner cylindrical wall"
+        );
+    }
+
+    #[test]
+    fn editing_a_circular_pattern_restores_its_axis_and_sweep() {
+        let (mut v, inbox) = viewer("sheet_circular_pattern.json");
+        v.reedit("pattern1");
+        let mut h = egui_kittest::Harness::builder().with_size([650.0, 450.0]).build_ui_state(|ui, v: &mut Viewer| v.cut_pattern_window(ui.ctx()), v);
+        let params = json!({"name": "pattern1", "body": "cut1", "sources": ["cut1"], "editing": true, "axis": "axis1", "count": 4, "angle": 360.0});
+        h.get_by_label("Circular pattern");
+        h.get_by_label("axis1");
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("pattern_cuts", p))) if p == params)));
+        h.get_by_label("Select axis").click();
+        h.run();
+        assert!(h.state().docs[0].cut_pattern.as_ref().unwrap().picking_axis);
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(None))));
     }
 
     #[test]

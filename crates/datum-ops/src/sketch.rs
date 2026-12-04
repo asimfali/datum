@@ -566,7 +566,7 @@ fn projected<'a>(
                             s.arcs.insert(name.clone(), Arc { center, from, to, construction });
                         }
                         None => {
-                            s.circles.insert(name.clone(), Circle { center, diameter: (2.0 * r).into(), construction });
+                            s.circles.insert(name.clone(), Circle { center, diameter: (2.0 * r).into(), through: None, construction });
                         }
                     }
                 }
@@ -597,7 +597,7 @@ fn projected<'a>(
                 }
                 Shape::Circle(c, _, d) => {
                     let center = add(&mut s, format!("{name}.center"), c)?;
-                    s.circles.insert(name.clone(), Circle { center, diameter: d.into(), construction });
+                    s.circles.insert(name.clone(), Circle { center, diameter: d.into(), through: None, construction });
                 }
             }
         }
@@ -1014,6 +1014,17 @@ pub fn place<'a>(
         }
     };
     let solved = solve(sketch).map_err(|e| BrepError::Sketch(e.to_string()))?;
+    let mut circles = sketch.circles.clone();
+    for (name, circle) in &mut circles {
+        if let Some(through) = &circle.through {
+            let (rim, center) = (solved.points[through], solved.points[&circle.center]);
+            let diameter = 2.0 * libm::hypot(rim.x - center.x, rim.y - center.y);
+            if !diameter.is_finite() || diameter == 0.0 {
+                return Err(BrepError::Degenerate(format!("circle `{name}` needs different center and rim points")));
+            }
+            circle.diameter = diameter.into();
+        }
+    }
     let mut placed = Placed {
         face: on,
         projected: now,
@@ -1024,7 +1035,7 @@ pub fn place<'a>(
         lines: sketch.lines.clone(),
         arcs: sketch.arcs.clone(),
         point_aliases: point_aliases(sketch),
-        circles: sketch.circles.clone(),
+        circles,
         ellipses,
         groups: sketch.groups.clone(),
         tangent: sketch

@@ -886,3 +886,71 @@ fn an_original_cut_and_its_mirror_can_be_reflected_together_on_the_other_axis() 
     );
     assert_holes(&s, 30.0, 14.0, 4.0);
 }
+
+#[test]
+fn circular_sheet_pattern_can_be_created_edited_and_reopened_with_each_axis_support() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("circular_sheet_pattern");
+    std::fs::create_dir_all(root.join("library/rule")).unwrap();
+    std::fs::create_dir_all(root.join("library/material")).unwrap();
+    for record in ["rule/Лист 2 мм.json", "material/Сталь 08пс.json"] {
+        std::fs::copy(repo.join("library").join(record), root.join("library").join(record)).unwrap();
+    }
+    std::fs::write(root.join("datum-project.json"), "{}").unwrap();
+    let mut s = Session::default();
+    let model = repo.join("tests/models/sheet_circular_pattern.json");
+    assert_eq!(run(&mut s, "open", json!({"path": model}))["failed"], json!([]));
+    let face = top_of(&mut s, "plate1");
+    let hole_count = |s: &Session| {
+        let pattern = s.value("pattern1").unwrap().body().unwrap();
+        let blank = datum_ops::unfold(pattern, &face, 0.44).unwrap();
+        blank.counts()[2] - 1 // The circular outline also counts as a circle.
+    };
+    assert_eq!(hole_count(&s), 4);
+    run(&mut s, "remove", json!({"name": "pattern1"}));
+    let mut params = json!({"name": "pattern1", "body": "cut1", "sources": ["cut1"], "axis": "axis1", "count": 4, "angle": 360});
+    assert_eq!(run(&mut s, "pattern_cuts", params.clone())["failed"], json!([]));
+    assert_eq!(hole_count(&s), 4);
+    let edge_list = run(&mut s, "query_edges", json!({"name": "pilot"}));
+    let edge = edge_list["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|edge| {
+            let (a, b) = (&edge["from"]["point"], &edge["to"]["point"]);
+            a[0] == 0.0 && a[1] == 0.0 && b[0] == 0.0 && b[1] == 0.0
+        })
+        .unwrap()["id"]
+        .clone();
+    let cylinder =
+        s.value("plate1").unwrap().body().unwrap().faces().iter().find(|face| matches!(face.surface, datum_brep::Surface::Cylinder(_))).unwrap();
+    let cylinder = json!(format!("{:?}", cylinder.id));
+    for (axis, edge, face, count, angle) in
+        [("axis1", Value::Null, Value::Null, 3, 180), ("pilot", edge, Value::Null, 5, -360), ("plate1", Value::Null, cylinder, 4, 300)]
+    {
+        params["editing"] = json!(true);
+        params["axis"] = json!(axis);
+        params["count"] = json!(count);
+        params["angle"] = json!(angle);
+        for (field, value) in [("edge", &edge), ("face", &face)] {
+            if value.is_null() {
+                params.as_object_mut().unwrap().remove(field);
+            } else {
+                params[field] = value.clone();
+            }
+        }
+        assert_eq!(run(&mut s, "pattern_cuts", params.clone())["failed"], json!([]));
+        assert_eq!(hole_count(&s), count);
+        let hash = s.value("pattern1").unwrap().body().unwrap().hash();
+        let path = root.join(format!("{axis}.json"));
+        run(&mut s, "save", json!({"path": path}));
+        let mut reopened = Session::default();
+        assert_eq!(run(&mut reopened, "open", json!({"path": path}))["failed"], json!([]));
+        let description = feature(&mut reopened, "pattern1");
+        assert_eq!(description["support"], axis);
+        assert_eq!(description["sources"], json!(["cut1"]));
+        assert_eq!(description["circular"]["edge"], edge);
+        assert_eq!(description["circular"]["face"], face);
+        assert_eq!(reopened.value("pattern1").unwrap().body().unwrap().hash(), hash);
+    }
+}

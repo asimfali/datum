@@ -610,7 +610,7 @@ impl Doc {
 
 /// Whether feature `op` makes a body (not a sketch, a plane or a blank).
 pub(crate) fn makes_body(op: &Op) -> bool {
-    !matches!(op, Op::Sketch { .. } | Op::Plane { .. } | Op::Unfold { .. })
+    !matches!(op, Op::Sketch { .. } | Op::Plane { .. } | Op::Axis { .. } | Op::Unfold { .. })
 }
 
 /// The features of the body feature `last` of graph `g` ends in, from `last` back to the one
@@ -807,6 +807,7 @@ fn owns_metadata_element(sketch: &Map<String, Value>, name: &str) -> bool {
     entry("points").is_some_and(Value::is_array)
         || full("lines", &["from", "to"])
         || full("arcs", &["from", "to", "center"])
+        || full("circles", &["center", "through"])
         || (full("circles", &["center"]) && entry("circles").and_then(|v| v.get("diameter")).is_some_and(|v| !v.is_null()))
 }
 

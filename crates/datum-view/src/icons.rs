@@ -31,6 +31,7 @@ pub enum Icon {
     Fillet,
     /// A shape and its mirror across a dashed axis.
     Mirror,
+    Pattern,
     /// A corner and the same corner a step inside it: offset.
     Offset,
     /// A hexagon: a regular polygon on a circle or arc.
@@ -40,6 +41,7 @@ pub enum Icon {
     /// a ruler.
     NewSketch,
     WorkPlane,
+    WorkAxis,
     LookAt,
     Measure,
     /// A profile with an arrow up: extrude.
@@ -201,6 +203,7 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
                 .collect();
             painter.add(egui::Shape::line(pts, stroke));
         }
+        Icon::Pattern => crate::sketch::paint_glyph(painter, c, crate::sketch::Glyph::Pattern, colour),
         Icon::Mirror => {
             for k in 0..4 {
                 let y = -7.0 + 4.0 * k as f32;
@@ -234,6 +237,11 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
             // A pencil down to the plane, its point at the lower left.
             let body = [at(-1.0, 3.0), at(-1.5, 1.0), at(5.0, -5.5), at(6.5, -4.0), at(0.0, 2.5), at(-1.0, 3.0)];
             painter.add(egui::Shape::line(body.to_vec(), stroke));
+        }
+        Icon::WorkAxis => {
+            for start in [-8.0, -2.0, 4.0] {
+                painter.line_segment([at(start, -start), at(start + 4.0, -start - 4.0)], stroke);
+            }
         }
         Icon::WorkPlane => {
             painter.add(egui::Shape::closed_line(plane(), stroke));

@@ -366,7 +366,7 @@ fn equal_radius_and_concentric() {
     assert!((r.measures["r"] - 4.5).abs() < 1e-12, "{:?}", r.measures);
     let bad = |c: &str, why: &str| {
         let mut t = s.clone();
-        t.circles.insert("other".into(), Circle { center: "o".into(), diameter: 3.0.into(), construction: false });
+        t.circles.insert("other".into(), Circle { center: "o".into(), diameter: 3.0.into(), through: None, construction: false });
         t.constraints = serde_json::from_str(&format!("[{c}]")).unwrap();
         match solve(&t) {
             Err(SketchError::Invalid(m)) => assert!(m.contains(why), "{m}"),

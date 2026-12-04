@@ -578,6 +578,9 @@ fn placed_sketch(e: &Value, values: &BTreeMap<String, Value>, at: &[[f64; 2]], m
         *q = json!(mapped(q).ok_or("a point is not [x, y]")?);
     }
     for c in sketch.get_mut("circles").and_then(Value::as_object_mut).into_iter().flat_map(|m| m.values_mut()) {
+        if c["through"].is_string() {
+            continue;
+        }
         // A circle keeps its shape: a diameter given as a number scales with the placement.
         c["diameter"] = match c["diameter"].as_f64() {
             Some(d) => json!(d * place.scale()),

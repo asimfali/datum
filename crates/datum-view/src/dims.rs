@@ -248,7 +248,11 @@ impl SketchEdit {
             }
             Pick::Curve(n) if sketch["circles"].get(n).is_some() => {
                 let n = followed.get(n).unwrap_or(n);
-                Some(Field { entry: Entry::Diameter(n.clone()), text: text_of(&sketch["circles"][n]["diameter"]), at })
+                sketch["circles"][n]["through"].is_null().then(|| Field {
+                    entry: Entry::Diameter(n.clone()),
+                    text: text_of(&sketch["circles"][n]["diameter"]),
+                    at,
+                })
             }
             Pick::Curve(n) | Pick::Copy(n, _) => {
                 // A copy stands for its pattern's cell: one curve's copy edits that curve's
@@ -261,7 +265,11 @@ impl SketchEdit {
                 // A circle's copy stands for the circle's diameter, as the circle itself would.
                 if sketch["circles"].get(n).is_some() {
                     let n: &str = followed.get(n).map(String::as_str).unwrap_or(n);
-                    Some(Field { entry: Entry::Diameter(n.to_string()), text: text_of(&sketch["circles"][n]["diameter"]), at })
+                    sketch["circles"][n]["through"].is_null().then(|| Field {
+                        entry: Entry::Diameter(n.to_string()),
+                        text: text_of(&sketch["circles"][n]["diameter"]),
+                        at,
+                    })
                 } else {
                     // The curve's own sizes: its length, or its share in an angle; of several,
                     // the one whose label stands nearest the click.

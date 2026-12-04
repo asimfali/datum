@@ -1,0 +1,40 @@
+{
+  "format": "datum/1",
+  "features": [
+    {
+      "name": "sketch1",
+      "op": "sketch",
+      "sketch": {
+        "points": { "pivot": [0, 0] },
+        "circles": { "c1": { "center": "origin", "diameter": 50 } }
+      }
+    },
+    { "name": "plate1", "op": "plate", "inputs": ["sketch1"], "thickness": 2 },
+    { "name": "axis1", "op": "axis", "inputs": ["sketch1"], "support": { "point": "pivot" } },
+    {
+      "name": "pilot",
+      "op": "prism",
+      "polygon": [[0, 0], [2, 0], [0, 2]],
+      "z0": 5,
+      "z1": 8
+    },
+    {
+      "name": "hole_sketch",
+      "op": "sketch",
+      "inputs": ["plate1"],
+      "face": "38be82401c2aee62fb8866e88be8ce1e",
+      "sketch": {
+        "points": { "p": [12, 0] },
+        "circles": { "hole": { "center": "p", "diameter": 4 } }
+      }
+    },
+    { "name": "cut1", "op": "extrude", "inputs": ["plate1", "hole_sketch"], "mode": "cut", "through": true, "wall": true },
+    {
+      "name": "pattern1",
+      "op": "pattern_cuts",
+      "inputs": ["cut1", "cut1", "hole_sketch", "axis1"],
+      "circular": { "count": 4, "angle": 360 }
+    }
+  ],
+  "parts": { "plate1": { "rule": "Лист 2 мм" } }
+}

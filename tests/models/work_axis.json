@@ -1,0 +1,16 @@
+{
+  "format": "datum/1",
+  "parameters": {"height": 7},
+  "features": [
+    {"name": "datum_plane", "op": "plane", "base": "xy", "offset": "height"},
+    {
+      "name": "profile", "op": "sketch", "inputs": ["datum_plane"],
+      "sketch": {
+        "points": {"center": [3, 4]},
+        "circles": {"outline": {"center": "center", "diameter": 10}}
+      }
+    },
+    {"name": "boss", "op": "extrude", "inputs": ["profile"], "mode": "new", "z1": 10},
+    {"name": "point_axis", "op": "axis", "inputs": ["profile"], "support": {"point": "center"}}
+  ]
+}

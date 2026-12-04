@@ -214,7 +214,7 @@ pub(super) fn form(
         cut_sketch.frame = [origin, axis.start, z.cross(axis.start), z];
         cut_sketch.face = Some(face);
         cut_sketch.solved.points.insert(circle.center.clone(), Vec2::default());
-        cut_sketch.circles = [(name.to_owned(), Circle { diameter: Num::Value(2.0 * blank_radius), ..circle.clone() })].into();
+        cut_sketch.circles = [(name.to_owned(), Circle { diameter: Num::Value(2.0 * blank_radius), through: None, ..circle.clone() })].into();
         cut::from_face(id("stamp.dimple.blank", 0), blank, &cut_sketch, cut::Reach::Through)?
     } else {
         blank.clone()

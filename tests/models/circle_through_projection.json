@@ -1,0 +1,12 @@
+{
+  "format": "datum/1",
+  "features": [
+    {"name": "source", "op": "sketch", "sketch": {"points": {"point": [4, 6]}}},
+    {
+      "name": "profile", "op": "sketch", "inputs": ["source"],
+      "project": {"rim": {"from": "source", "element": "point", "at": [[4, 6]]}},
+      "sketch": {"points": {"center": [1, 2]}, "circles": {"circle": {"center": "center", "through": "rim"}}}
+    },
+    {"name": "boss", "op": "extrude", "inputs": ["profile"], "mode": "new", "z1": 2}
+  ]
+}

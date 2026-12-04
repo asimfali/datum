@@ -30,6 +30,11 @@
     "main_profile": "afabaa8cb316e5ab20e5280080dbd1b1ce2254c328cae4b58e4f23f367d6131f",
     "main_with_hole": "d99a9f90ffb2d54370d8657b1245b0c8f58feef3c2e2e269f1ece50720b9054e"
   },
+  "circle_through_projection.json": {
+    "boss": "aa3f62b669d068e137e7d9e94dfde76cdbf3b3c6bb67175d2dc2b80fe049aa39",
+    "profile": "c6185fabf9ede070916e2675b504dbd49fbb1c611c9e20d32d6089167b02ec9a",
+    "source": "7a5d09cfc1465c5d85f26bc714db548c8a328088c97c3dff3c48f93ff197f297"
+  },
   "cluster_panel.json": {
     "panel": "fca3648444f0be3a9f9fc77134e177ebb0ce401e22128104ad2084462215f36e",
     "sheet": "a45b8d92d01107e25e4cc8a0f79791906e7814b31d5b259f61ecd77492e761c7"
@@ -380,6 +385,15 @@
     "plate": "335d3181c62cb1adf87360bba62c1582ba180b77fdd8206e2f18b39165a4f496",
     "wire_tab": "e5d079153768b45e0a2e4208cb00e62e2b9627e254a67906a960021b3447cdfc"
   },
+  "sheet_circular_pattern.json": {
+    "axis1": "76d06bb52a8c56874e41ff904c149daf7a16efff68f4904adfa2f21fa324bac1",
+    "cut1": "801cdc9087f5a2ccff51798f823965c6265596405c01f5e7c6434774f62ea986",
+    "hole_sketch": "9df4d9e356d50c1cf2c9e67eb1b38e5886115cb95298a15a7ed7c0f72dbb6ffd",
+    "pattern1": "37998906a7fc9b2dd08f4f00771a17b605f3cdb7435f33fb32c9db2c557dcb5e",
+    "pilot": "308ce11c9f64d1feb402c36717fe35be27c2a60f2ae9d921c831540dca35108a",
+    "plate1": "3113d4ae62907c2dfe150a56e7ce3f40448f7c48cf130281fbcf1d97a32c689c",
+    "sketch1": "e4205f3251c9bf537b6078d9ee9a6e4e860245361164c83708b48ed4cab6b53a"
+  },
   "sheet_cut_inclined.json": {
     "hole_sketch": "469a4ce1c9d0d56f608fdb2e4f3aeadf6b81dbaab4aa1038c6051ad15f87e98e",
     "path": "aa5b0104f2d58edb5fdde36df035daf9675c50399325de7060b2eafe90e0048a",
@@ -708,6 +722,12 @@
     "side": "688d9517b974a9410cb81841ff0c89b5c7f70a4006f98a4ed7e687acac319254",
     "side_profile": "9bb0e68b35ca3b63511c1aab4ad4884fa30e18621e743f371a633402f656df03",
     "wall": "ed94a06b2210234b79f3f879e1fdb69e444c2c2a5e4bbc88a6f03f2e7f244783"
+  },
+  "work_axis.json": {
+    "boss": "f39e3f47fb3b868e9700b18ee81cee60ecd53285d75a1c1b23f97c1cf5a7b936",
+    "datum_plane": "930cdc0c6d7d1e1f4e2c2d795e451522d9ddce7cdf15b15801117bad3d3a8163",
+    "point_axis": "979f406be4ede948ac0c95c8edf73d90a24bfe913e045a39de81f499222bb8f8",
+    "profile": "6663d678fa284309033d70a9fe3a2fb7109cca7b0682db02aaf30205e1e88339"
   },
   "work_planes.json": {
     "back": "7b307885cb5e678c3bb20380956f1cc5c9a48e26f6eb33becdc0445ef72ec3af",

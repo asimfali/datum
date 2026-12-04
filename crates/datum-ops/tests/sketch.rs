@@ -493,6 +493,20 @@ fn near(a: Vec3, b: Vec3) -> bool {
 }
 
 #[test]
+fn circle_diameter_follows_a_moved_projected_point() {
+    let target = sketch_op(
+        serde_json::json!({"points": {"center": [1, 2]}, "circles": {"circle": {"center": "center", "through": "rim"}}}),
+        serde_json::json!({"project": {"rim": {"from": "source", "element": "point", "at": [[4, 6]]}}}),
+    );
+    for (x, expected) in [(4.0, 10.0), (9.0, 2.0 * libm::hypot(8.0, 4.0))] {
+        let source = sketch_op(serde_json::json!({"points": {"point": [x, 6]}}), serde_json::json!({}));
+        let source = eval(&source, "source", &[]).unwrap();
+        let value = eval_named(&target, "target", &[&source], &["source"]).unwrap();
+        assert_close(value.sketch().unwrap().circles["circle"].diameter.value().unwrap(), expected);
+    }
+}
+
+#[test]
 fn sketch_projects_into_a_sketch_on_a_work_plane() {
     let src = source_sketch();
     let wp = plane_at(10.0, Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0));

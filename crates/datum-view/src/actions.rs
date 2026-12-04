@@ -45,6 +45,7 @@ pub enum Act {
     Home,
     LookAt,
     WorkPlane,
+    WorkAxis,
     Flange,
     Loft,
     EdgeFinish,
@@ -118,7 +119,7 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Model, Sketch};
 
-pub const ACTIONS: [Action; 67] = [
+pub const ACTIONS: [Action; 68] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -275,9 +276,10 @@ pub const ACTIONS: [Action; 67] = [
         "model.plane",
         "Plane",
         "A work plane: click an origin plane, a work plane or a plane face, then type its offset (a number or a formula)",
-        plain(Key::CloseBracket),
+        plain(Key::P),
         Model,
     ),
+    action(Act::WorkAxis, "model.axis", "Axis", "Create an axis from a cylindrical face or a point in a planar sketch", plain(Key::Backslash), Model),
     action(
         Act::Flange,
         "sheet.flange",
@@ -575,6 +577,16 @@ mod tests {
         assert_eq!(Keys::default().with(&key), [Act::Fillet, Act::EdgeFinish]);
         assert_eq!(Act::EdgeFinish.action().context, Context::Model);
         assert_eq!(Act::Fillet.action().context, Context::Sketch);
+    }
+
+    #[test]
+    fn work_geometry_shortcuts_respect_the_sketch_context() {
+        let keys = Keys::default();
+        assert_eq!(keys.with(&KeyboardShortcut::new(Modifiers::NONE, Key::P)), [Act::Project, Act::WorkPlane]);
+        assert_eq!(keys.with(&KeyboardShortcut::new(Modifiers::NONE, Key::Backslash)), [Act::WorkAxis]);
+        assert_eq!(Act::Project.action().context, Context::Sketch);
+        assert_eq!(Act::WorkPlane.action().context, Context::Model);
+        assert_eq!(Act::WorkAxis.action().context, Context::Model);
     }
 
     /// A key given to one action is taken from another it would run with, not from one in

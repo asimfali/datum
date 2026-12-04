@@ -813,7 +813,7 @@ impl SketchEdit {
                 Pick::Curve(n) => ["lines", "arcs", "circles"]
                     .iter()
                     .filter_map(|k| sketch[*k].get(n))
-                    .flat_map(|c| ["from", "to", "center"].map(|e| &c[e]))
+                    .flat_map(|c| ["from", "to", "center", "through"].map(|e| &c[e]))
                     .collect(),
                 _ => Vec::new(),
             };
@@ -990,10 +990,10 @@ impl SketchEdit {
         let [(dragged, _)] = &drag.points[..] else { return None };
         let placed = self.placed.as_ref().ok()?;
         let sketch = &self.json["sketch"];
-        let mates: BTreeSet<&str> = ["lines", "arcs"]
+        let mates: BTreeSet<&str> = ["lines", "arcs", "circles"]
             .iter()
             .flat_map(|k| sketch[*k].as_object().into_iter().flat_map(|m| m.values()))
-            .map(|c| [c["from"].as_str(), c["to"].as_str(), c["center"].as_str()])
+            .map(|c| [c["from"].as_str(), c["to"].as_str(), c["center"].as_str(), c["through"].as_str()])
             .filter(|ends| ends.contains(&Some(dragged.as_str())))
             .flat_map(|ends| ends.into_iter().flatten())
             .collect();
@@ -1011,7 +1011,7 @@ impl SketchEdit {
             .iter()
             .filter(|(n, q)| !mates.contains(n.as_str()) && *n != dragged && !at_mate(q))
             .map(|(n, q)| (Join::Point(n.clone()), [q.x, q.y]));
-        let own = |c: &Json| ["from", "to", "center"].iter().any(|e| c[*e].as_str() == Some(dragged.as_str()));
+        let own = |c: &Json| ["from", "to", "center", "through"].iter().any(|e| c[*e].as_str() == Some(dragged.as_str()));
         let middles = placed
             .lines
             .keys()
@@ -1308,7 +1308,7 @@ impl SketchEdit {
         if let Some(e) = p.ellipses.get(name) {
             return std::iter::once(e.center.clone()).chain(e.ends.iter().flatten().cloned()).collect();
         }
-        p.circles.get(name).map(|c| vec![c.center.clone()]).unwrap_or_default()
+        p.circles.get(name).map(|c| std::iter::once(&c.center).chain(c.through.iter()).cloned().collect()).unwrap_or_default()
     }
 
     /// Where dimension `c` (a constraint or a reference dimension, as written) stands on placed
@@ -1409,9 +1409,10 @@ impl SketchEdit {
         for (n, c) in p.circles.iter().filter(|(n, _)| !followed.contains_key(*n)) {
             if let Some(v) = Self::curve_points(p, n) {
                 let d = self.json["sketch"]["circles"][n]["diameter"].clone();
-                let text = if d.is_null() { short(c.diameter.value().unwrap_or(0.0)) } else { shown(&d) };
+                let text = if d.is_null() || c.through.is_some() { short(c.diameter.value().unwrap_or(0.0)) } else { shown(&d) };
                 // Ø: the window's font has no ⌀.
-                out.push(Label { pick: Pick::Curve(n.clone()), at: v[v.len() / 4], line: Vec::new(), text: format!("Ø{text}"), sign: None });
+                let text = if c.through.is_some() { format!("(Ø{text})") } else { format!("Ø{text}") };
+                out.push(Label { pick: Pick::Curve(n.clone()), at: v[v.len() / 4], line: Vec::new(), text, sign: None });
             }
         }
         out
