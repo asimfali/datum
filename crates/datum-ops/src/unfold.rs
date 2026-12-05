@@ -15,7 +15,7 @@ use std::fmt::Write;
 use std::ops::Range;
 
 use datum_brep::{Body, BrepError, Curve, Cylinder, Ix, Surface, TopoId};
-use datum_math::{Sign, Vec2, Vec3, orient2d};
+use datum_math::{Carrier, Sign, Vec2, Vec3, crossings, orient2d};
 
 use crate::sketch::{find_face, opposite_cylinder};
 
@@ -313,15 +313,42 @@ impl Flat {
         let mut met: Vec<Vec<(Vec2, f64)>> = vec![Vec::new(); lines.len()];
         for (l, (c, kerf)) in centres.iter().enumerate().filter_map(|(l, c)| Some((l, (*c)?))) {
             for (k, piece) in pieces.iter_mut().enumerate() {
-                let FlatPiece::Line(p, q) = piece else { continue };
-                if side[k].is_some() || on(c, kerf, *p) == on(c, kerf, *q) {
+                if side[k].is_some() {
                     continue;
                 }
-                let (end, far) = if on(c, kerf, *p) { (&mut *p, *q) } else { (&mut *q, *p) };
-                let was = *end;
-                let crossing = c.crossing(far, was);
-                *end = crossing;
-                met[l].push((was, c.along(crossing)));
+                match piece {
+                    FlatPiece::Line(p, q) => {
+                        if on(c, kerf, *p) == on(c, kerf, *q) {
+                            continue;
+                        }
+                        let (end, far) = if on(c, kerf, *p) { (&mut *p, *q) } else { (&mut *q, *p) };
+                        let was = *end;
+                        let crossing = c.crossing(far, was);
+                        *end = crossing;
+                        met[l].push((was, c.along(crossing)));
+                    }
+                    FlatPiece::Arc { center, radius, start, end } => {
+                        let at_angle = |t: f64| Vec2::new(center.x + *radius * libm::cos(t), center.y + *radius * libm::sin(t));
+                        let (p, q) = (at_angle(*start), at_angle(*end));
+                        if on(c, kerf, p) == on(c, kerf, q) {
+                            continue;
+                        }
+                        let (angle, was) = if on(c, kerf, p) { (start, p) } else { (end, q) };
+                        let carrier = match c {
+                            Centre::Line { a, b, .. } => Carrier::Line(a, b),
+                            Centre::Arc { center: mc, radius: mr, .. } => Carrier::Circle(mc, mr),
+                        };
+                        let hits = crossings(carrier, Carrier::Circle(*center, *radius));
+                        let Some(crossing) =
+                            hits.into_iter().min_by(|a, b| libm::hypot(a.x - was.x, a.y - was.y).total_cmp(&libm::hypot(b.x - was.x, b.y - was.y)))
+                        else {
+                            continue;
+                        };
+                        *angle = libm::atan2(crossing.y - center.y, crossing.x - center.x);
+                        met[l].push((was, c.along(crossing)));
+                    }
+                    _ => {}
+                }
             }
         }
         // Where a side ended at an edge, the line ends where that edge does.

@@ -171,7 +171,6 @@ impl PathFlange {
             }
             outline
         };
-        let outer = 0..outline.len();
         let mut segments = outline;
         let mut inner_loops: Vec<Vec<Segment>> = Vec::new();
         for l in body.face_loops(face_index as Ix).skip(1) {
@@ -185,7 +184,8 @@ impl PathFlange {
                 inner_loops.push(inner);
             }
         }
-        self.append_cut_segments(&mut inner_loops, &project, same_side, k)?;
+        self.append_cut_segments(&mut segments, &mut inner_loops, &project, same_side, k)?;
+        let outer = 0..segments.len();
         let (mut pieces, mut ids, mut ends) =
             (Vec::with_capacity(segments.len()), Vec::with_capacity(segments.len()), Vec::with_capacity(outer.len()));
         for (i, segment) in segments.into_iter().enumerate() {
@@ -267,6 +267,7 @@ impl PathFlange {
 
     fn append_cut_segments(
         &self,
+        outline: &mut Vec<Segment>,
         inner_loops: &mut Vec<Vec<Segment>>,
         project: &dyn Fn(Vec3) -> Vec2,
         same_side: bool,
@@ -308,7 +309,9 @@ impl PathFlange {
                         loop_segs.push(Segment { id, ends, arc });
                     }
                 }
-                inner_loops.push(loop_segs);
+                if !subtract_notch_from_outline(outline, &loop_segs) {
+                    inner_loops.push(loop_segs);
+                }
             }
         }
         Ok(())
@@ -373,4 +376,148 @@ fn check_loop(segments: &[Segment]) -> Result<(), BrepError> {
         return Err(BrepError::Degenerate("unfold: the path flange outline crosses itself".into()));
     }
     Ok(())
+}
+
+fn seg_param(s: Segment, p: Vec2) -> Option<f64> {
+    let [a, b] = s.ends;
+    if let Some((arc, radius)) = s.arc {
+        if (libm::hypot(p.x - arc.center.x, p.y - arc.center.y) - radius).abs() > 1e-6 * radius.max(1.0) {
+            return None;
+        }
+        let sweep = arc.turn(a, b);
+        let da = Vec2::new(a.x - arc.center.x, a.y - arc.center.y);
+        let dp = Vec2::new(p.x - arc.center.x, p.y - arc.center.y);
+        let mut ang = libm::atan2(da.x * dp.y - da.y * dp.x, da.x * dp.x + da.y * dp.y);
+        if arc.ccw {
+            if ang < -1e-9 {
+                ang += TAU;
+            }
+        } else if ang > 1e-9 {
+            ang -= TAU;
+        }
+        let t = ang / sweep;
+        (-1e-9..=1.0 + 1e-9).contains(&t).then_some(t.clamp(0.0, 1.0))
+    } else {
+        let d = Vec2::new(b.x - a.x, b.y - a.y);
+        let len2 = d.x * d.x + d.y * d.y;
+        if len2 == 0.0 {
+            return None;
+        }
+        let t = ((p.x - a.x) * d.x + (p.y - a.y) * d.y) / len2;
+        if !(-1e-9..=1.0 + 1e-9).contains(&t) {
+            return None;
+        }
+        let proj = Vec2::new(a.x + d.x * t, a.y + d.y * t);
+        let dist = libm::hypot(p.x - proj.x, p.y - proj.y);
+        (dist <= 1e-6 * libm::sqrt(len2).max(1.0)).then_some(t.clamp(0.0, 1.0))
+    }
+}
+
+fn seg_eval(s: Segment, t: f64) -> Vec2 {
+    let [a, b] = s.ends;
+    let Some((arc, _)) = s.arc else {
+        return Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+    };
+    let turn = arc.turn(a, b);
+    let dx = a.x - arc.center.x;
+    let dy = a.y - arc.center.y;
+    let (sn, cs) = libm::sincos(turn * t);
+    Vec2::new(arc.center.x + dx * cs - dy * sn, arc.center.y + dx * sn + dy * cs)
+}
+
+fn segs_to_profile(segs: &[Segment]) -> ProfileLoop {
+    ProfileLoop {
+        points: segs.iter().map(|s| s.ends[0]).collect(),
+        arcs: segs.iter().map(|s| s.arc.map(|(a, _)| a)).collect(),
+        vertices: Vec::new(),
+        sides: Vec::new(),
+    }
+}
+
+fn split_seg_against(s: Segment, others: &[Segment]) -> Vec<Segment> {
+    let mut ts = Vec::new();
+    for &o in others {
+        for pt in crossings(s.carrier(), o.carrier()) {
+            if let (Some(t), Some(_)) = (seg_param(s, pt), seg_param(o, pt))
+                && t > 1e-7
+                && t < 1.0 - 1e-7
+            {
+                ts.push(t);
+            }
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    ts.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
+    let mut pts = Vec::with_capacity(ts.len() + 2);
+    pts.push(s.ends[0]);
+    for t in ts {
+        pts.push(seg_eval(s, t));
+    }
+    pts.push(s.ends[1]);
+    pts.windows(2)
+        .enumerate()
+        .map(|(k, w)| {
+            let id = if k == 0 { s.id } else { TopoId::derive("path_flange.flat_split").id(s.id).index(k as u64).finish() };
+            Segment { id, ends: [w[0], w[1]], arc: s.arc }
+        })
+        .collect()
+}
+
+fn subtract_notch_from_outline(outline: &mut Vec<Segment>, cut: &[Segment]) -> bool {
+    let touches = outline.iter().any(|&o| {
+        cut.iter().any(|&c| crossings(o.carrier(), c.carrier()).into_iter().any(|p| seg_param(o, p).is_some() && seg_param(c, p).is_some()))
+    });
+    if !touches {
+        return false;
+    }
+    let out_prof = segs_to_profile(outline);
+    let cut_prof = segs_to_profile(cut);
+    let oriented_cut: Vec<Segment> = if (out_prof.area() >= 0.0) == (cut_prof.area() >= 0.0) {
+        cut.iter()
+            .rev()
+            .map(|&s| Segment { id: s.id, ends: [s.ends[1], s.ends[0]], arc: s.arc.map(|(a, r)| (ProfileArc { ccw: !a.ccw, ..a }, r)) })
+            .collect()
+    } else {
+        cut.to_vec()
+    };
+
+    let mut pool = Vec::new();
+    for &o in outline.iter() {
+        for sub in split_seg_against(o, &oriented_cut) {
+            if cut_prof.winding(seg_eval(sub, 0.5)) == 0 {
+                pool.push(sub);
+            }
+        }
+    }
+    for &c in &oriented_cut {
+        for sub in split_seg_against(c, outline) {
+            if out_prof.winding(seg_eval(sub, 0.5)) != 0 {
+                pool.push(sub);
+            }
+        }
+    }
+    if pool.is_empty() {
+        return false;
+    }
+    let mut ordered = Vec::with_capacity(pool.len());
+    let mut used = vec![false; pool.len()];
+    ordered.push(pool[0]);
+    used[0] = true;
+    while ordered.len() < pool.len() {
+        let Some(last) = ordered.last() else { break };
+        let cur_end = last.ends[1];
+        let next_ix = (0..pool.len()).filter(|&i| !used[i]).min_by(|&a, &b| {
+            let da = libm::hypot(pool[a].ends[0].x - cur_end.x, pool[a].ends[0].y - cur_end.y);
+            let db = libm::hypot(pool[b].ends[0].x - cur_end.x, pool[b].ends[0].y - cur_end.y);
+            da.total_cmp(&db)
+        });
+        let Some(ix) = next_ix else { break };
+        if libm::hypot(pool[ix].ends[0].x - cur_end.x, pool[ix].ends[0].y - cur_end.y) > 1e-4 {
+            return false;
+        }
+        used[ix] = true;
+        ordered.push(pool[ix]);
+    }
+    *outline = ordered;
+    true
 }

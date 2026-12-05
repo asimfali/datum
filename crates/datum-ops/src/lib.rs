@@ -1513,7 +1513,7 @@ impl Op {
         if let Some(Value::PathFlange(target)) = values.first()
             && let Self::Extrude { wall: true, .. } = self
         {
-            let Self::Extrude { mode: Mode::Cut, through: true, z0, z1: None, symmetric: false, profiles, blank_only: false, .. } = self else {
+            let Self::Extrude { mode: Mode::Cut, through: true, z0, z1: None, symmetric: false, profiles, blank_only: false, kerf, .. } = self else {
                 return Err(BrepError::Unsupported("a path flange supports closed cuts through its planar panel".into()));
             };
             let [_, input] = values else {
@@ -1523,7 +1523,14 @@ impl Op {
                 return Err(BrepError::Sketch("a through cut has no z0 offset".into()));
             }
             let sketch = input.sketch().ok_or_else(|| BrepError::Sketch("a path flange cut takes a sketch".into()))?;
-            let flange = target.cut_panel(feature, &*chosen(feature, sketch, profiles)?)?;
+            let chains = sketch::open_chains(sketch)?;
+            let flange = if chains.is_empty() {
+                target.cut_panel(feature, &*chosen(feature, sketch, profiles)?)?
+            } else {
+                let width = line_width(kerf.as_ref().map(num).transpose()?)?;
+                let closed = closed_profiles(feature, sketch, profiles)?;
+                target.cut_lines(feature, sketch, closed.as_deref(), &chains, width)?
+            };
             validated(&flange.body)?;
             return Ok(Value::PathFlange(Box::new(flange)));
         }

@@ -531,3 +531,200 @@ fn sequential_cuts_and_rectangle_enclosing_station_seam_succeed() {
     assert_eq!(updated.shape(), (1, 2));
     tessellate_ok(updated);
 }
+
+#[test]
+fn notch_crossing_torus_bend_and_rim_updates_3d_and_blank() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+
+    // First cut: circular hole inside panel / torus bend.
+    let (cx, cy, r_base) = (71.41011636407126_f64, 164.86084820556852_f64, 200.0 - 71.41011636407126_f64);
+    let mid_r = r_base + 2.356;
+    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+    add_flat_circle_cut(&mut session, "front", "extrude1", datum_math::Vec3::new(cx + mid_r * inv_s2, cy + mid_r * inv_s2, 2.0), 8.0);
+
+    // Second cut: rectangular notch from Panel through toroidal Bend(1) and cylindrical Wall(1) out past Rim(1).
+    let flat = session.flat_of("extrude1").unwrap();
+    let [o, x, y, _] = flat.frame.unwrap();
+    let to_sketch = |px: f64, py: f64| {
+        let d = datum_math::Vec3::new(px, py, 2.0) - o;
+        [d.dot(x), d.dot(y)]
+    };
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "notch_sketch", "op": "sketch", "inputs": ["extrude1"], "flat": "front", "k_factor": 0.5,
+                "sketch": {
+                    "points": {
+                        "p1": to_sketch(170.0, 240.0),
+                        "p2": to_sketch(210.0, 240.0),
+                        "p3": to_sketch(210.0, 275.0),
+                        "p4": to_sketch(170.0, 275.0)
+                    },
+                    "lines": {
+                        "l1": {"from": "p1", "to": "p2"},
+                        "l2": {"from": "p2", "to": "p3"},
+                        "l3": {"from": "p3", "to": "p4"},
+                        "l4": {"from": "p4", "to": "p1"}
+                    },
+                    "constraints": [
+                        {"type": "fix", "point": "p1"},
+                        {"type": "fix", "point": "p2"},
+                        {"type": "fix", "point": "p3"},
+                        {"type": "fix", "point": "p4"}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "extrude2", "op": "extrude", "inputs": ["extrude1", "notch_sketch"],
+                "mode": "cut", "through": true, "wall": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let body = session.value("extrude2").unwrap().body().unwrap();
+    assert_eq!(body.shape(), (1, 1));
+    tessellate_ok(body);
+
+    let cut_flat = session.flat_of("extrude2").unwrap();
+    assert_eq!(cut_flat.counts()[2], 1);
+    assert_eq!(cut_flat.dxf().matches("\nCIRCLE\n").count(), 1);
+    assert!(cut_flat.pieces.len() > flat.pieces.len());
+
+    session.execute("set_flat", &json!({"feature": "flange1", "k_factor": 0.75})).unwrap();
+    let updated = session.value("extrude2").unwrap().body().unwrap();
+    assert_eq!(updated.shape(), (1, 1));
+    tessellate_ok(updated);
+}
+
+#[allow(clippy::unwrap_used)]
+fn add_flat_line_cut(session: &mut Session, input: &str, a: [f64; 2], b: [f64; 2], kerf: f64) {
+    let flat = session.flat_of(input).unwrap();
+    let [o, x, y, _] = flat.frame.unwrap();
+    let to_sketch = |pt: [f64; 2]| {
+        let d = datum_math::Vec3::new(pt[0], pt[1], 2.0) - o;
+        [d.dot(x), d.dot(y)]
+    };
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "line_sketch", "op": "sketch", "inputs": [input], "flat": "front", "k_factor": 0.5,
+                "sketch": {
+                    "points": {
+                        "p1": to_sketch(a),
+                        "p2": to_sketch(b)
+                    },
+                    "lines": {
+                        "l1": {"from": "p1", "to": "p2"}
+                    },
+                    "constraints": [
+                        {"type": "fix", "point": "p1"},
+                        {"type": "fix", "point": "p2"}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "line_cut", "op": "extrude", "inputs": [input, "line_sketch"],
+                "mode": "cut", "through": true, "wall": true, "kerf": kerf
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+}
+
+#[test]
+fn line_cut_crossing_torus_bend_updates_3d_and_closes_kerf_in_blank() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+
+    let base_flat = session.flat_of("flange1").unwrap();
+    let base_counts = base_flat.counts();
+    let base_vol = session.value("flange1").unwrap().body().unwrap().volume();
+
+    add_flat_line_cut(&mut session, "flange1", [165.0, 236.0], [182.0, 252.0], 0.2);
+
+    let body = session.value("line_cut").unwrap().body().unwrap();
+    assert_eq!(body.shape(), (1, 1));
+    assert!(body.volume() < base_vol);
+    tessellate_ok(body);
+
+    let cut_flat = session.flat_of("line_cut").unwrap();
+    assert_eq!(cut_flat.counts(), [base_counts[0] + 1, base_counts[1], base_counts[2]]);
+    assert_eq!(cut_flat.dxf().matches("\nLINE\n").count(), base_flat.dxf().matches("\nLINE\n").count() + 1);
+}
+
+#[test]
+fn line_cut_crossing_torus_bend_and_rim_closes_kerf_and_arc_in_blank() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+
+    let base_flat = session.flat_of("flange1").unwrap();
+    let base_counts = base_flat.counts();
+    let base_vol = session.value("flange1").unwrap().body().unwrap().volume();
+
+    add_flat_line_cut(&mut session, "flange1", [165.0, 236.0], [200.0, 268.0], 0.2);
+
+    let body = session.value("line_cut").unwrap().body().unwrap();
+    assert_eq!(body.shape(), (1, 0));
+    assert!(body.volume() < base_vol);
+    tessellate_ok(body);
+
+    let cut_flat = session.flat_of("line_cut").unwrap();
+    assert_eq!(cut_flat.counts(), [base_counts[0] + 1, base_counts[1] + 1, base_counts[2]]);
+
+    let Some(datum_ops::FlatPiece::Line(_, cut_end)) = cut_flat.pieces.last() else {
+        panic!("expected the closed cut line at the end of pieces");
+    };
+    let touching_arcs = cut_flat
+        .pieces
+        .iter()
+        .filter(|p| match **p {
+            datum_ops::FlatPiece::Arc { center, radius, start, end } => [start, end].into_iter().any(|t| {
+                let pt = datum_math::Vec2::new(center.x + radius * libm::cos(t), center.y + radius * libm::sin(t));
+                libm::hypot(pt.x - cut_end.x, pt.y - cut_end.y) < 1e-6
+            }),
+            _ => false,
+        })
+        .count();
+    assert_eq!(touching_arcs, 2, "expected both split rim arcs to meet the closed cut line");
+}
+
+#[test]
+fn line_cut_inside_panel_updates_3d_and_closes_kerf_in_blank() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+
+    let base_flat = session.flat_of("flange1").unwrap();
+    let base_counts = base_flat.counts();
+    let base_vol = session.value("flange1").unwrap().body().unwrap().volume();
+
+    add_flat_line_cut(&mut session, "flange1", [100.0, 150.0], [130.0, 150.0], 0.2);
+
+    let body = session.value("line_cut").unwrap().body().unwrap();
+    assert_eq!(body.shape(), (1, 1));
+    assert!(body.volume() < base_vol);
+    tessellate_ok(body);
+
+    let cut_flat = session.flat_of("line_cut").unwrap();
+    assert_eq!(cut_flat.counts(), [base_counts[0] + 1, base_counts[1], base_counts[2]]);
+}

@@ -137,6 +137,17 @@ impl PathFlange {
     pub(crate) fn cut_panel(&self, feature: TopoId, sketch: &Placed) -> Result<Self, BrepError> {
         cut::cut_path_flange(self, feature, sketch)
     }
+
+    pub(crate) fn cut_lines(
+        &self,
+        feature: TopoId,
+        sketch: &Placed,
+        closed: Option<&Placed>,
+        chains: &[(String, Vec<crate::sketch::ChainPiece>)],
+        kerf: f64,
+    ) -> Result<Self, BrepError> {
+        cut::cut_path_flange_with_lines(self, feature, sketch, closed, chains, kerf)
+    }
 }
 
 struct Station {

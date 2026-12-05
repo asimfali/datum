@@ -657,7 +657,7 @@ pub(crate) fn interior_slot(feature: TopoId, name: &str, pieces: Vec<ChainPiece>
     slot(feature, name, pieces, kerf, &[])
 }
 
-fn slot(feature: TopoId, name: &str, pieces: Vec<ChainPiece>, kerf: f64, edges: &[[Vec2; 2]]) -> Result<ProfileLoop, BrepError> {
+pub(crate) fn slot(feature: TopoId, name: &str, pieces: Vec<ChainPiece>, kerf: f64, edges: &[[Vec2; 2]]) -> Result<ProfileLoop, BrepError> {
     let half = 0.5 * kerf;
     let n = pieces.len();
     let (first, last) = (way(&pieces[0], false)?, way(&pieces[n - 1], true)?);
