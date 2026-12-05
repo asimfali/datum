@@ -171,19 +171,31 @@ pub fn face_mesh(body: &Body, f: Ix, delaunay: bool, chord: f64) -> Result<FaceM
             let curve = if reversed { curve.reversed() } else { curve };
             let n = inner.len() + 1;
             // On a cylinder or a cone a curve runs around the axis: θ turns with it, by `at(t)` at `t`.
-            let at = |t: f64| match (&frame, &curve) {
-                (None, _) | (_, Curve::Cubic(_)) => 0.0,
-                (Some(fr), Curve::Arc(arc)) => arc.sweep(u, v) * fr.axis.dot(arc.axis).signum() * t,
-                (Some(fr), Curve::Rolled { piece, .. }) => {
-                    fr.axis.dot(piece.dev.axis).signum() / piece.dev.neutral * (piece.at(t).0.x - piece.from.x)
+            if let (Some(fr), Curve::Cubic(_)) = (&frame, &curve) {
+                for p in inner {
+                    let a = fr.angle(p);
+                    theta = a + std::f64::consts::TAU * libm::round((theta - a) / std::f64::consts::TAU);
+                    points.push(p);
+                    vertices.push(Ix::MAX);
+                    angles.push(theta);
                 }
-            };
-            for (k, p) in inner.into_iter().enumerate() {
-                points.push(p);
-                vertices.push(Ix::MAX);
-                angles.push(theta + at((k + 1) as f64 / n as f64));
+                let a = fr.angle(v);
+                theta = a + std::f64::consts::TAU * libm::round((theta - a) / std::f64::consts::TAU);
+            } else {
+                let at = |t: f64| match (&frame, &curve) {
+                    (None, _) | (_, Curve::Cubic(_)) => 0.0,
+                    (Some(fr), Curve::Arc(arc)) => arc.sweep(u, v) * fr.axis.dot(arc.axis).signum() * t,
+                    (Some(fr), Curve::Rolled { piece, .. }) => {
+                        fr.axis.dot(piece.dev.axis).signum() / piece.dev.neutral * (piece.at(t).0.x - piece.from.x)
+                    }
+                };
+                for (k, p) in inner.into_iter().enumerate() {
+                    points.push(p);
+                    vertices.push(Ix::MAX);
+                    angles.push(theta + at((k + 1) as f64 / n as f64));
+                }
+                theta += at(1.0);
             }
-            theta += at(1.0);
         }
         let last = points.len() as Vx - 1;
         next.extend((first..last).map(|k| k + 1).chain([first]));
@@ -321,7 +333,7 @@ fn wall_mesh(body: &Body, f: Ix, w: &crate::Rolled, chord: f64) -> Result<FaceMe
 /// and the pole is a point like any other.
 fn torus_mesh(body: &Body, f: Ix, t: &crate::Torus, chord: f64) -> Result<FaceMesh, BrepError> {
     use std::f64::consts::TAU;
-    let (mut points, mut vertices, mut next) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut points, mut vertices, mut next, mut loop_ranges) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for l in body.face_loops(f) {
         let first = points.len() as Vx;
         for h in body.loop_half_edges(l) {
@@ -339,6 +351,7 @@ fn torus_mesh(body: &Body, f: Ix, t: &crate::Torus, chord: f64) -> Result<FaceMe
         }
         let last = points.len() as Vx - 1;
         next.extend((first..last).map(|k| k + 1).chain([first]));
+        loop_ranges.push(first as usize..points.len());
     }
     let (side, r, wide) = (if t.convex { 1.0 } else { -1.0 }, t.minor, t.major + t.minor);
     // The sphere's axes: the third towards the middle of the face.
@@ -348,22 +361,31 @@ fn torus_mesh(body: &Body, f: Ix, t: &crate::Torus, chord: f64) -> Result<FaceMe
         (c, fr.point(0.0, 0.0, 1.0) - t.center, fr.point(std::f64::consts::FRAC_PI_2, 0.0, 1.0) - t.center)
     });
     let fr = crate::curve::Frame::about(t.center, t.axis);
-    let mut last = t.angles(&fr, points[0]);
-    let mut flat: Vec<Vec2> = points
-        .iter()
-        .map(|&p| match sphere {
-            Some((c, e1, e2)) => {
-                let w = p - t.center;
-                let k = 2.0 * r / (r + w.dot(c));
-                Vec2::new(side * k * w.dot(e1) + 0.0, k * w.dot(e2) + 0.0)
-            }
-            None => {
-                let (a, b) = t.angles(&fr, p);
-                last = (a + TAU * libm::round((last.0 - a) / TAU), b + TAU * libm::round((last.1 - b) / TAU));
-                Vec2::new(side * wide * last.0 + 0.0, r * last.1 + 0.0)
-            }
-        })
-        .collect();
+    let mut flat: Vec<Vec2> = Vec::with_capacity(points.len());
+    let mut outer_mean: Option<(f64, f64)> = None;
+    for range in loop_ranges {
+        let mut last = outer_mean.unwrap_or_else(|| t.angles(&fr, points[range.start]));
+        let (mut sum_a, mut sum_b, count) = (0.0, 0.0, (range.end - range.start) as f64);
+        for &p in &points[range] {
+            flat.push(match sphere {
+                Some((c, e1, e2)) => {
+                    let w = p - t.center;
+                    let k = 2.0 * r / (r + w.dot(c));
+                    Vec2::new(side * k * w.dot(e1) + 0.0, k * w.dot(e2) + 0.0)
+                }
+                None => {
+                    let (a, b) = t.angles(&fr, p);
+                    last = (a + TAU * libm::round((last.0 - a) / TAU), b + TAU * libm::round((last.1 - b) / TAU));
+                    sum_a += last.0;
+                    sum_b += last.1;
+                    Vec2::new(side * wide * last.0 + 0.0, r * last.1 + 0.0)
+                }
+            });
+        }
+        if outer_mean.is_none() {
+            outer_mean = Some((sum_a / count, sum_b / count));
+        }
+    }
     let round = |radius: f64| radius * TAU / crate::curve::per_turn(radius, chord);
     let step = if sphere.is_some() { [round(r); 2] } else { [round(wide), round(r)] };
     let mut triangles = Polygon::new(&flat, next)

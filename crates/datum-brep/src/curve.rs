@@ -1000,6 +1000,7 @@ impl Frame {
 pub(crate) enum Path {
     Arc(Arc, Vec3, Vec3),
     Rolled(Rolled),
+    Cubic(Cubic),
 }
 
 /// Integrals of a face on a cylinder or a cone (a cylinder is a cone of no slope), from the
@@ -1060,6 +1061,18 @@ pub(crate) fn revolution(acc: &mut Integrals, c: &Cone, paths: impl Iterator<Ite
                     (start + s * p.x / w.dev.neutral, z0 + s * p.y, s * d.x / w.dev.neutral)
                 });
             }
+            Path::Cubic(cubic) => {
+                along(4, &|t| {
+                    let (p, dp) = cubic.at(t);
+                    let w = p - c.origin;
+                    let z = w.dot(a);
+                    let (x1, x2) = (w.dot(e1), w.dot(e2));
+                    let (dx1, dx2) = (dp.dot(e1), dp.dot(e2));
+                    let th = libm::atan2(x2, x1);
+                    let dth = (x1 * dx2 - x2 * dx1) / (x1 * x1 + x2 * x2);
+                    (th, z, dth)
+                });
+            }
         }
     }
     acc.add_curved(sum, c.convex);
@@ -1088,14 +1101,23 @@ pub(crate) fn torus(acc: &mut Integrals, t: &Torus, paths: impl Iterator<Item = 
         let m = x * (6.0 * area * height);
         [area, 2.0 * area * height, m.x, m.y, m.z, area * nv.x, area * nv.y, area * nv.z]
     };
-    // The parallels, and — for a sphere — every path, to find the pole its meridians reach.
-    let (parallels, sphere_paths) = if big == 0.0 {
-        let all: Vec<Path> = paths.collect();
-        (all.iter().filter_map(|p| if let Path::Arc(arc, u, v) = p { Some((*arc, *u, *v)) } else { None }).collect::<Vec<_>>(), Some(all))
-    } else {
-        (paths.filter_map(|p| if let Path::Arc(arc, u, v) = p { Some((arc, u, v)) } else { None }).collect::<Vec<_>>(), None)
-    };
-    let Some(&(_, first, _)) = parallels.first() else { return };
+    // The parallels, cubics, and — for a sphere — every path, to find the pole its meridians reach.
+    let mut parallels = Vec::new();
+    let mut cubics = Vec::new();
+    let mut all_paths = Vec::new();
+    for p in paths {
+        match p {
+            Path::Arc(arc, u, v) => parallels.push((arc, u, v)),
+            Path::Cubic(cubic) => cubics.push(cubic),
+            Path::Rolled(_) => {}
+        }
+        if big == 0.0 {
+            all_paths.push(p);
+        }
+    }
+    let sphere_paths = (big == 0.0).then_some(all_paths);
+    let first = parallels.first().map(|&(_, u, _)| u).or_else(|| cubics.first().map(|c| c.points[0]));
+    let Some(first) = first else { return };
     let reference = t.angles(&fr, first).1;
     // A curve's axis along the torus's is a parallel's, square to it a meridian's: the dot tells,
     // 0.5 the middle between the two.
@@ -1149,6 +1171,37 @@ pub(crate) fn torus(acc: &mut Integrals, t: &Torus, paths: impl Iterator<Item = 
                         for (y, wy) in GAUSS {
                             for t in [centre - 0.5 * k * y, centre + 0.5 * k * y] {
                                 let v = f(th, t);
+                                for q in 0..8 {
+                                    sum[q] -= 0.5 * h * wgt * dtheta * 0.5 * k * wy * v[q];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for cubic in cubics {
+        let pieces = 4usize;
+        let h = 1.0 / pieces as f64;
+        for i in 0..pieces {
+            let mid = h * (i as f64 + 0.5);
+            for (x, wgt) in GAUSS {
+                for s in [mid - 0.5 * h * x, mid + 0.5 * h * x] {
+                    let (p, dp) = cubic.at(s);
+                    let w = p - t.center;
+                    let (x1, x2) = (w.dot(fr.e1), w.dot(fr.e2));
+                    let (dx1, dx2) = (dp.dot(fr.e1), dp.dot(fr.e2));
+                    let th = libm::atan2(x2, x1);
+                    let dtheta = (x1 * dx2 - x2 * dx1) / (x1 * x1 + x2 * x2);
+                    let ph = branch(p);
+                    let across = ((ph - base).abs() / FRAC_PI_4).ceil().max(1.0) as usize;
+                    let k = (ph - base) / across as f64;
+                    for j in 0..across {
+                        let centre = base + k * (j as f64 + 0.5);
+                        for (y, wy) in GAUSS {
+                            for phi in [centre - 0.5 * k * y, centre + 0.5 * k * y] {
+                                let v = f(th, phi);
                                 for q in 0..8 {
                                     sum[q] -= 0.5 * h * wgt * dtheta * 0.5 * k * wy * v[q];
                                 }

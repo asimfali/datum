@@ -37,7 +37,7 @@ impl PathFlange {
         if !(0.0..=1.0).contains(&k) {
             return Err(BrepError::Degenerate(format!("a K-factor lies between 0 and 1, got {k}")));
         }
-        let body = &self.body;
+        let body = &*self.base;
         let opposite = self.opposite.ok_or_else(|| BrepError::Unsupported("unfold: a path flange needs two continuous planar sides".into()))?;
         let faces = [self.face, opposite];
         let chosen = face_plane(body, &format!("{:?}", self.face))?;
@@ -173,6 +173,7 @@ impl PathFlange {
         };
         let outer = 0..outline.len();
         let mut segments = outline;
+        let mut inner_loops: Vec<Vec<Segment>> = Vec::new();
         for l in body.face_loops(face_index as Ix).skip(1) {
             if l == loop_ix {
                 segments.append(&mut replacement);
@@ -181,9 +182,10 @@ impl PathFlange {
                 if self.develop_panel_flanges(&mut inner, &mut guides, same_side, k) {
                     check_loop(&inner)?;
                 }
-                segments.extend(inner);
+                inner_loops.push(inner);
             }
         }
+        self.append_cut_segments(&mut inner_loops, &project, same_side, k)?;
         let (mut pieces, mut ids, mut ends) =
             (Vec::with_capacity(segments.len()), Vec::with_capacity(segments.len()), Vec::with_capacity(outer.len()));
         for (i, segment) in segments.into_iter().enumerate() {
@@ -193,6 +195,19 @@ impl PathFlange {
             }
             pieces.push(piece);
             ids.push(segment.id);
+        }
+        for loop_segs in inner_loops {
+            let loop_pieces: Vec<FlatPiece> = loop_segs.iter().map(|s| s.piece()).collect();
+            let loop_ids: Vec<TopoId> = loop_segs.iter().map(|s| s.id).collect();
+            if let Some(whole) = crate::unfold::circle(loop_pieces.iter()) {
+                pieces.push(whole);
+                if let Some(&id) = loop_ids.first() {
+                    ids.push(id);
+                }
+            } else {
+                pieces.extend(loop_pieces);
+                ids.extend(loop_ids);
+            }
         }
         let (lo, hi) = bounds(pieces.iter().flat_map(key_points));
         let shift = |p: Vec2| Vec2::new(p.x - lo.x, p.y - lo.y);
@@ -248,6 +263,55 @@ impl PathFlange {
             ]);
         }
         true
+    }
+
+    fn append_cut_segments(
+        &self,
+        inner_loops: &mut Vec<Vec<Segment>>,
+        project: &dyn Fn(Vec3) -> Vec2,
+        same_side: bool,
+        k: f64,
+    ) -> Result<(), BrepError> {
+        if self.cuts.is_empty() {
+            return Ok(());
+        }
+        let canon = super::cut::canonical_frame(&self.base, self.face)?;
+        let to_3d = |q: Vec2| canon[0] + canon[1] * q.x + canon[2] * q.y;
+        let to_view = |q: Vec2| project(to_3d(q));
+        let strip_layout = super::cut::StripLayout::new(self, &canon, k)?;
+        for cut in &self.cuts {
+            let exact = (cut.k_factor - k).abs() <= 1e-12;
+            let from_layout = (!exact).then(|| super::cut::StripLayout::new(self, &canon, cut.k_factor)).transpose()?;
+            for (loop_ix, cut_loop) in cut.loops.iter().enumerate() {
+                let mut loop_segs = Vec::new();
+                if let Some(from_layout) = from_layout.as_ref().filter(|_| cut_loop.touches_bend_or_wall) {
+                    let mut chord_ix = 0u64;
+                    for edge in &cut_loop.edges {
+                        let steps = if edge.arc.is_some() { 16 } else { 8 };
+                        let pts = super::cut::sample_edge_points(*edge, steps);
+                        let mapped: Vec<Vec2> = pts.into_iter().map(|p| to_view(from_layout.remap_point(p, &strip_layout))).collect();
+                        for w in mapped.windows(2) {
+                            let id = TopoId::derive("path_flange.flat_cut").id(cut.feature).index((loop_ix as u64) << 32 | chord_ix).finish();
+                            chord_ix += 1;
+                            loop_segs.push(Segment { id, ends: [w[0], w[1]], arc: None });
+                        }
+                    }
+                } else {
+                    for (edge_ix, edge) in cut_loop.edges.iter().enumerate() {
+                        let id = TopoId::derive("path_flange.flat_cut").id(cut.feature).index((loop_ix as u64) << 32 | edge_ix as u64).finish();
+                        let ends = edge.ends.map(to_view);
+                        let arc = edge.arc.map(|(center, ccw)| {
+                            let c = to_view(center);
+                            let radius = libm::hypot(ends[0].x - c.x, ends[0].y - c.y);
+                            (ProfileArc { center: c, ccw: if same_side { ccw } else { !ccw } }, radius)
+                        });
+                        loop_segs.push(Segment { id, ends, arc });
+                    }
+                }
+                inner_loops.push(loop_segs);
+            }
+        }
+        Ok(())
     }
 }
 

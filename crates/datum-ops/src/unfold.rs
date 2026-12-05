@@ -1603,7 +1603,7 @@ fn hole_circle<'a>(mut pieces: impl Iterator<Item = &'a FlatPiece>) -> Option<Fl
 
 /// A closed contour of arcs on the same circle. Laying its pieces from different faces can
 /// move their centers and radii by the rounding of the rigid or cylindrical maps.
-fn circle<'a>(mut pieces: impl Iterator<Item = &'a FlatPiece>) -> Option<FlatPiece> {
+pub(crate) fn circle<'a>(mut pieces: impl Iterator<Item = &'a FlatPiece>) -> Option<FlatPiece> {
     use std::f64::consts::TAU;
 
     let &FlatPiece::Arc { center, radius, start, end } = pieces.next()? else { return None };

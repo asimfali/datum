@@ -198,13 +198,13 @@ impl Body {
     }
 
     fn face_paths(&self, f: Ix) -> impl Iterator<Item = Path> + '_ {
-        self.face_curves(f).filter_map(move |(curve, h)| match curve {
+        self.face_curves(f).map(move |(curve, h)| match curve {
             Curve::Arc(arc) => {
                 let (u, v) = (self.point(self.half_edges[h as usize].origin), self.point(self.half_edges[self.next(h) as usize].origin));
-                Some(Path::Arc(arc, u, v))
+                Path::Arc(arc, u, v)
             }
-            Curve::Rolled { piece, .. } => Some(Path::Rolled(piece)),
-            Curve::Cubic(_) => None,
+            Curve::Rolled { piece, .. } => Path::Rolled(piece),
+            Curve::Cubic(cubic) => Path::Cubic(cubic),
         })
     }
 

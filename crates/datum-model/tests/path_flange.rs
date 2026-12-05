@@ -146,6 +146,8 @@ fn the_sketch_and_panel_cut_follow_the_flange_blank() {
     let before_cut = session.flat_of("cut1").unwrap();
     assert_eq!(before_cut.bend_curves, flat.bend_curves);
     assert!(before_cut.pieces.len() > flat.pieces.len());
+    assert_eq!(before_cut.counts()[2], 1);
+    assert_eq!(before_cut.dxf().matches("\nCIRCLE\n").count(), 1);
 
     session.execute("set_flat", &json!({"feature": "flange1", "k_factor": 0.75})).unwrap();
     let sketch = session.value("flat_sketch").unwrap().sketch().unwrap();
@@ -154,6 +156,8 @@ fn the_sketch_and_panel_cut_follow_the_flange_blank() {
     assert!((placed_radius(sketch) - before - change).abs() < 1e-9);
     let final_blank = session.flat_of("cut1").unwrap();
     assert_eq!(final_blank.k_factor, 0.75);
+    assert_eq!(final_blank.counts()[2], 1);
+    assert_eq!(final_blank.dxf().matches("\nCIRCLE\n").count(), 1);
     assert_eq!(session.value("cut1").unwrap().body().unwrap().shape(), (1, 1));
     let right = |flat: &datum_ops::Flat| flat.frame.unwrap()[0].x + flat.size.x;
     let before_edit = right(&final_blank);
@@ -199,4 +203,179 @@ fn an_ordinary_flange_keeps_the_path_flange_in_the_blank() {
     let back = session.value("flange2").unwrap().unfold_sheet(true, 0.5).unwrap();
     assert!((flat.size.x - back.size.x).abs() < 1e-9);
     assert!((flat.size.y - back.size.y).abs() < 1e-9);
+}
+
+#[allow(clippy::unwrap_used)]
+fn tessellate_ok(body: &datum_brep::Body) {
+    for f in 0..body.faces().len() as datum_brep::Ix {
+        datum_brep::face_mesh(body, f, false, 0.1).unwrap();
+    }
+}
+
+#[allow(clippy::unwrap_used)]
+fn add_flat_circle_cut(session: &mut Session, flat_side: &str, name: &str, point_3d: datum_math::Vec3, diameter: f64) -> serde_json::Value {
+    let flat = session.flat_of("flange1").unwrap();
+    let [o, x, y, _] = flat.frame.unwrap();
+    let at = point_3d - o;
+    let center = [at.dot(x), at.dot(y)];
+    let sketch_name = format!("{name}_sketch");
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": sketch_name, "op": "sketch", "inputs": ["flange1"], "flat": flat_side, "k_factor": 0.5,
+                "sketch": {"points": {"center": center}, "circles": {"hole": {"center": "center", "diameter": diameter}},
+                           "constraints": [{"type": "fix", "point": "center"}]}
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": name, "op": "extrude", "inputs": ["flange1", sketch_name], "mode": "cut", "through": true, "wall": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    reply
+}
+
+#[test]
+fn cuts_across_cylindrical_bend_update_3d_and_blank() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+    let uncut = session.value("flange1").unwrap().body().unwrap().volume();
+
+    // 1. Hole strictly inside cylindrical bend l2.
+    add_flat_circle_cut(&mut session, "front", "cut_in_bend", datum_math::Vec3::new(202.35, 80.0, 2.0), 3.0);
+    let body = session.value("cut_in_bend").unwrap().body().unwrap();
+    assert_eq!(body.shape(), (1, 1));
+    assert!(body.volume() < uncut);
+    tessellate_ok(body);
+    let in_bend_flat = session.flat_of("cut_in_bend").unwrap();
+    assert_eq!(in_bend_flat.counts()[2], 1);
+    assert_eq!(in_bend_flat.dxf().matches("\nCIRCLE\n").count(), 1);
+
+    // 2. Hole spanning Panel <-> Cylindrical Bend <-> Wall.
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+    let base_flat = session.flat_of("flange1").unwrap();
+    add_flat_circle_cut(&mut session, "front", "cut_span", datum_math::Vec3::new(202.35, 80.0, 2.0), 8.0);
+    let body = session.value("cut_span").unwrap().body().unwrap();
+    assert_eq!(body.shape(), (1, 1));
+    assert!(body.volume() < uncut);
+    tessellate_ok(body);
+
+    let flat = session.flat_of("cut_span").unwrap();
+    assert_eq!(flat.bend_curves.len(), 4);
+    assert!(flat.pieces.len() > base_flat.pieces.len());
+    assert_eq!(flat.counts()[2], 1);
+    assert_eq!(flat.dxf().matches("\nCIRCLE\n").count(), 1);
+    assert_eq!(flat.dxf().matches("\n  8\nBEND\n").count(), 4);
+
+    // Associative update when K-factor and profile length change.
+    session.execute("set_flat", &json!({"feature": "flange1", "k_factor": 0.75})).unwrap();
+    let k_body = session.value("cut_span").unwrap().body().unwrap();
+    assert_eq!(k_body.shape(), (1, 1));
+    tessellate_ok(k_body);
+    let k_flat = session.flat_of("cut_span").unwrap();
+    assert_eq!(k_flat.counts()[2], 1);
+    assert_eq!(k_flat.dxf().matches("\nCIRCLE\n").count(), 1);
+
+    session
+        .execute(
+            "edit_sketch",
+            &json!({
+                "name": "sketch3",
+                "remove_constraints": [{"type": "length", "line": "l1", "value": 20.0}],
+                "add_constraints": [{"type": "length", "line": "l1", "value": 21.0}]
+            }),
+        )
+        .unwrap();
+    let edited = session.value("cut_span").unwrap().body().unwrap();
+    assert_eq!(edited.shape(), (1, 1));
+    tessellate_ok(edited);
+}
+
+#[test]
+fn cuts_across_toroidal_bend_and_station_seam_update_3d_and_blank() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+    let (cx, cy, r_base) = (71.41011636407126_f64, 164.86084820556852_f64, 200.0 - 71.41011636407126_f64);
+    let mid_r = r_base + 2.356;
+    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let torus_pt = datum_math::Vec3::new(cx + mid_r * inv_s2, cy + mid_r * inv_s2, 2.0);
+
+    // 1. Hole strictly inside toroidal bend a1.
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+    let uncut = session.value("flange1").unwrap().body().unwrap().volume();
+    add_flat_circle_cut(&mut session, "front", "cut_torus", torus_pt, 3.0);
+    let body = session.value("cut_torus").unwrap().body().unwrap();
+    assert_eq!(body.shape(), (1, 1));
+    assert!(body.volume() < uncut);
+    tessellate_ok(body);
+    let torus_flat = session.flat_of("cut_torus").unwrap();
+    assert_eq!(torus_flat.counts()[2], 1);
+    assert_eq!(torus_flat.dxf().matches("\nCIRCLE\n").count(), 1);
+
+    // 2. Hole spanning Panel <-> Torus Bend a1 <-> Cylinder Wall.
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+    let base_flat = session.flat_of("flange1").unwrap();
+    add_flat_circle_cut(&mut session, "front", "cut_torus_span", torus_pt, 8.0);
+    let body = session.value("cut_torus_span").unwrap().body().unwrap();
+    assert_eq!(body.shape(), (1, 1));
+    assert!(body.volume() < uncut);
+    tessellate_ok(body);
+    let flat = session.flat_of("cut_torus_span").unwrap();
+    assert_eq!(flat.bend_curves.len(), 4);
+    assert!(flat.pieces.len() > base_flat.pieces.len());
+    assert_eq!(flat.counts()[2], 1);
+    assert_eq!(flat.dxf().matches("\nCIRCLE\n").count(), 1);
+    let back = session.value("cut_torus_span").unwrap().unfold_sheet(true, 0.5).unwrap();
+    assert!((flat.size.x - back.size.x).abs() < 1e-9);
+    assert!((flat.size.y - back.size.y).abs() < 1e-9);
+
+    session.execute("set_flat", &json!({"feature": "flange1", "k_factor": 0.75})).unwrap();
+    assert_eq!(session.value("cut_torus_span").unwrap().body().unwrap().shape(), (1, 1));
+    let k_torus_flat = session.flat_of("cut_torus_span").unwrap();
+    assert_eq!(k_torus_flat.counts()[2], 1);
+    assert_eq!(k_torus_flat.dxf().matches("\nCIRCLE\n").count(), 1);
+    session
+        .execute(
+            "edit_sketch",
+            &json!({
+                "name": "sketch3",
+                "remove_constraints": [{"type": "length", "line": "l1", "value": 20.0}],
+                "add_constraints": [{"type": "length", "line": "l1", "value": 21.0}]
+            }),
+        )
+        .unwrap();
+    assert_eq!(session.value("cut_torus_span").unwrap().body().unwrap().shape(), (1, 1));
+
+    // 3. Hole crossing the station seam between cylindrical bend l2 and toroidal bend a1.
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+    add_flat_circle_cut(&mut session, "front", "cut_seam", datum_math::Vec3::new(202.35, cy - 0.3, 2.0), 3.0);
+    let seam_body = session.value("cut_seam").unwrap().body().unwrap();
+    assert_eq!(seam_body.shape(), (1, 1));
+    tessellate_ok(seam_body);
+    let seam_flat = session.flat_of("cut_seam").unwrap();
+    assert_eq!(seam_flat.counts()[2], 1);
+    assert_eq!(seam_flat.dxf().matches("\nCIRCLE\n").count(), 1);
+
+    // 4. Cut from a "flat": "back" sketch across toroidal bend a1.
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+    session.execute("set_flat", &json!({"feature": "flange1", "back": true})).unwrap();
+    add_flat_circle_cut(&mut session, "back", "cut_back", torus_pt, 3.0);
+    let back_body = session.value("cut_back").unwrap().body().unwrap();
+    assert_eq!(back_body.shape(), (1, 1));
+    tessellate_ok(back_body);
+    let back_flat = session.flat_of("cut_back").unwrap();
+    assert_eq!(back_flat.counts()[2], 1);
+    assert_eq!(back_flat.dxf().matches("\nCIRCLE\n").count(), 1);
 }

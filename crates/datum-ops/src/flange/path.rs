@@ -1,8 +1,10 @@
 //! A right-angle flange along a planar sheet boundary.
 
+mod cut;
 mod flat;
 
 use std::collections::BTreeSet;
+use std::sync::Arc as StdArc;
 
 use datum_brep::{
     Arc, Body, BrepError, Curve, CurveSpec, Cylinder, FaceSpec, Ix, Plane, ProfileArc, ProfileLoop, Surface, TopoId, Torus, Vertex, build_with_curves,
@@ -17,6 +19,7 @@ use crate::sketch::{nearly_parallel, within_rounding};
 #[derive(Clone, Debug, PartialEq)]
 pub struct PathFlange {
     pub body: Body,
+    base: StdArc<Body>,
     feature: TopoId,
     face: TopoId,
     opposite: Option<TopoId>,
@@ -24,7 +27,28 @@ pub struct PathFlange {
     radius: f64,
     thickness: f64,
     height: f64,
+    inner_is_selected: bool,
     straight: Vec<PanelFlange>,
+    cuts: Vec<PathCut>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PathCut {
+    pub(crate) feature: TopoId,
+    pub(crate) k_factor: f64,
+    pub(crate) loops: Vec<FlatCutLoop>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FlatCutLoop {
+    pub(crate) edges: Vec<FlatCutEdge>,
+    pub(crate) touches_bend_or_wall: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FlatCutEdge {
+    pub(crate) ends: [Vec2; 2],
+    pub(crate) arc: Option<(Vec2, bool)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,6 +106,7 @@ impl PathFlange {
     fn with_body(&self, body: Body, straight: Vec<PanelFlange>) -> Self {
         Self {
             body,
+            base: StdArc::clone(&self.base),
             feature: self.feature,
             face: self.face,
             opposite: self.opposite,
@@ -89,17 +114,14 @@ impl PathFlange {
             radius: self.radius,
             thickness: self.thickness,
             height: self.height,
+            inner_is_selected: self.inner_is_selected,
             straight,
+            cuts: self.cuts.clone(),
         }
     }
 
     pub(crate) fn cut_panel(&self, feature: TopoId, sketch: &Placed) -> Result<Self, BrepError> {
-        let face = sketch.face.ok_or_else(|| BrepError::Sketch("a path flange cut needs a sketch on its planar panel".into()))?;
-        if face != self.face && self.opposite != Some(face) {
-            return Err(BrepError::Unsupported("a cut on the flange or across its bend is not supported yet".into()));
-        }
-        let body = crate::cut::from_face(feature, &self.body, sketch, crate::cut::Reach::Through)?;
-        Ok(self.with_body(body, self.straight.clone()))
+        cut::cut_path_flange(self, feature, sketch)
     }
 }
 
@@ -301,8 +323,10 @@ pub(crate) fn flanges_on_path(
         });
     }
     let edges = path.half_edges.iter().map(|&h| body.edges()[half(h).edge as usize].id).collect();
+    let built = build_with_curves(vertices, faces, curves)?;
     Ok(PathFlange {
-        body: build_with_curves(vertices, faces, curves)?,
+        base: StdArc::new(built.clone()),
+        body: built,
         feature,
         face: path.face,
         opposite: (across_sheet.len() == 1).then(|| across_sheet.first().copied()).flatten(),
@@ -310,7 +334,9 @@ pub(crate) fn flanges_on_path(
         radius,
         thickness,
         height,
+        inner_is_selected,
         straight: Vec::new(),
+        cuts: Vec::new(),
     })
 }
 
