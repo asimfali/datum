@@ -457,3 +457,77 @@ fn test20_cuts_across_panel_flange_and_torus_bend() {
     assert_eq!(updated.shape(), (1, 3));
     tessellate_ok(updated);
 }
+
+#[test]
+fn sequential_cuts_and_rectangle_enclosing_station_seam_succeed() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+
+    // First cut: circular hole crossing toroidal bend a1.
+    let (cx, cy, r_base) = (71.41011636407126_f64, 164.86084820556852_f64, 200.0 - 71.41011636407126_f64);
+    let mid_r = r_base + 2.356;
+    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+    add_flat_circle_cut(&mut session, "front", "extrude1", datum_math::Vec3::new(cx + mid_r * inv_s2, cy + mid_r * inv_s2, 2.0), 8.0);
+    assert_eq!(session.value("extrude1").unwrap().body().unwrap().shape(), (1, 1));
+
+    // Second cut: rectangle enclosing the a1 <-> a2 station bend seam at p3 = (78.38, 293.26).
+    let flat = session.flat_of("extrude1").unwrap();
+    let [o, x, y, _] = flat.frame.unwrap();
+    let to_sketch = |px: f64, py: f64| {
+        let d = datum_math::Vec3::new(px, py, 2.0) - o;
+        [d.dot(x), d.dot(y)]
+    };
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "rect_sketch", "op": "sketch", "inputs": ["extrude1"], "flat": "front", "k_factor": 0.5,
+                "sketch": {
+                    "points": {
+                        "p1": to_sketch(70.0, 290.0),
+                        "p2": to_sketch(86.0, 290.0),
+                        "p3": to_sketch(86.0, 302.0),
+                        "p4": to_sketch(70.0, 302.0)
+                    },
+                    "lines": {
+                        "l1": {"from": "p1", "to": "p2"},
+                        "l2": {"from": "p2", "to": "p3"},
+                        "l3": {"from": "p3", "to": "p4"},
+                        "l4": {"from": "p4", "to": "p1"}
+                    },
+                    "constraints": [
+                        {"type": "fix", "point": "p1"},
+                        {"type": "fix", "point": "p2"},
+                        {"type": "fix", "point": "p3"},
+                        {"type": "fix", "point": "p4"}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "extrude2", "op": "extrude", "inputs": ["extrude1", "rect_sketch"],
+                "mode": "cut", "through": true, "wall": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let body = session.value("extrude2").unwrap().body().unwrap();
+    assert_eq!(body.shape(), (1, 2));
+    tessellate_ok(body);
+
+    let cut_flat = session.flat_of("extrude2").unwrap();
+    assert_eq!(cut_flat.counts()[2], 1);
+    assert_eq!(cut_flat.dxf().matches("\nCIRCLE\n").count(), 1);
+
+    session.execute("set_flat", &json!({"feature": "flange1", "k_factor": 0.75})).unwrap();
+    let updated = session.value("extrude2").unwrap().body().unwrap();
+    assert_eq!(updated.shape(), (1, 2));
+    tessellate_ok(updated);
+}

@@ -673,9 +673,10 @@ pub(crate) fn cut_path_flange(flange: &PathFlange, feature: TopoId, sketch: &Pla
         loop_records.push(FlatCutLoop { edges: lp, touches_bend_or_wall: touches_bw });
     }
 
-    let body = build_cut_body(flange, feature, &canon, &layout, &seams, &seam_crossings, &cut_sub_edges, &loop_records)?;
+    let (body, new_aliases) = build_cut_body(flange, feature, &canon, &layout, &seams, &seam_crossings, &cut_sub_edges, &loop_records)?;
     let mut out = flange.with_body(body, flange.straight.clone());
     out.cuts.push(PathCut { feature, k_factor: k, loops: loop_records });
+    out.face_aliases.extend(new_aliases);
     Ok(out)
 }
 
@@ -786,7 +787,7 @@ fn build_cut_body(
     seam_crossings: &BTreeMap<SeamId, Vec<(f64, Vec2)>>,
     cut_sub_edges: &[(RegionId, FlatCutEdge)],
     loop_records: &[FlatCutLoop],
-) -> Result<Body, BrepError> {
+) -> Result<(Body, Vec<(TopoId, TopoId)>), BrepError> {
     let body = &flange.body;
     let role = |tag, a: TopoId, b: u64| TopoId::derive(tag).id(feature).id(a).index(b).finish();
 
@@ -795,7 +796,7 @@ fn build_cut_body(
     let mut wall_faces: Vec<FaceSpec> = Vec::new();
 
     let opp = flange.opposite.ok_or_else(|| BrepError::Unsupported("path flange cut needs an opposite panel face".into()))?;
-    // Map each `(RegionId, is_face_side)` to its face ID in `body`.
+    // Map each `(RegionId, is_face_side)` to its original base face ID in `body`.
     let face_id_of = |reg: RegionId, is_face_side: bool| -> TopoId {
         match reg {
             RegionId::Panel => {
@@ -818,15 +819,38 @@ fn build_cut_body(
         }
     };
 
-    let seam_edge_map = find_seam_edges(flange, body, canon, layout, seams, &face_id_of)?;
+    let mut face_to_region: BTreeMap<TopoId, (RegionId, bool)> = BTreeMap::new();
+    let mut base_to_orig: BTreeMap<TopoId, TopoId> = BTreeMap::new();
+    for reg in
+        std::iter::once(RegionId::Panel).chain((0..layout.strips.len()).map(RegionId::Bend)).chain((0..layout.strips.len()).map(RegionId::Wall))
+    {
+        for is_face_side in [true, false] {
+            let fid = face_id_of(reg, is_face_side);
+            face_to_region.insert(fid, (reg, is_face_side));
+            base_to_orig.insert(fid, fid);
+        }
+    }
+    for &(alias, orig) in &flange.face_aliases {
+        if let Some(&reg) = face_to_region.get(&orig) {
+            face_to_region.insert(alias, reg);
+            base_to_orig.insert(alias, orig);
+        }
+    }
+    let region_faces = |reg: RegionId, is_face_side: bool| -> Vec<TopoId> {
+        body.faces().iter().filter(|f| face_to_region.get(&f.id) == Some(&(reg, is_face_side))).map(|f| f.id).collect()
+    };
+
+    let seam_edge_map = find_seam_edges(flange, body, canon, layout, seams, &region_faces)?;
 
     let mut split_edge_replacements: BTreeMap<(TopoId, TopoId), Vec<[TopoId; 2]>> = BTreeMap::new();
     let loop_profs: Vec<ProfileLoop> = loop_records.iter().map(|l| loop_to_profile(&l.edges)).collect();
     let point_inside_any_cut = |p: Vec2| loop_profs.iter().any(|lp| lp.winding(p) != 0);
 
     let mut seam_crossing_verts: BTreeMap<SeamId, Vec<(f64, TopoId, TopoId)>> = BTreeMap::new();
-    for (&seam_id, pts) in seam_crossings {
-        let mut sorted = pts.clone();
+    let mut affected_faces: BTreeSet<TopoId> = BTreeSet::new();
+
+    for &(seam_id, seam_edge) in seams {
+        let mut sorted = seam_crossings.get(&seam_id).cloned().unwrap_or_default();
         sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
         sorted.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-7);
         let region_for_eval = match seam_id {
@@ -844,44 +868,60 @@ fn build_cut_body(
             vertices.push(Vertex { id: id_bot, point: p_bot });
             v_list.push((t, id_top, id_bot));
         }
-        seam_crossing_verts.insert(seam_id, v_list.clone());
-
-        let seam_edge = seams.iter().find(|(id, _)| *id == seam_id).ok_or_else(|| BrepError::LostReference("seam edge".into()))?.1;
-        let Some(&(top_a, top_b, bot_a, bot_b, curve_top, curve_bot)) = seam_edge_map.get(&seam_id) else {
-            return Err(BrepError::Unsupported("seam edge was already split by a previous cut".into()));
-        };
-        let mut chain_top = vec![top_a];
-        let mut chain_bot = vec![bot_a];
-        let mut ts = vec![0.0];
-        for &(t, vt, vb) in &v_list {
-            chain_top.push(vt);
-            chain_bot.push(vb);
-            ts.push(t);
+        if !v_list.is_empty() {
+            seam_crossing_verts.insert(seam_id, v_list.clone());
         }
-        chain_top.push(top_b);
-        chain_bot.push(bot_b);
-        ts.push(1.0);
 
-        let mut kept_top = Vec::new();
-        let mut kept_bot = Vec::new();
-        for w in 0..ts.len() - 1 {
-            let mid_t = 0.5 * (ts[w] + ts[w + 1]);
-            let mid_pt = eval_edge(seam_edge, mid_t).0;
-            if !point_inside_any_cut(mid_pt) {
-                kept_top.push([chain_top[w], chain_top[w + 1]]);
-                kept_bot.push([chain_bot[w], chain_bot[w + 1]]);
-                if let Some(c) = curve_top {
-                    new_curves.push(CurveSpec { from: chain_top[w], to: chain_top[w + 1], curve: c });
-                }
-                if let Some(c) = curve_bot {
-                    new_curves.push(CurveSpec { from: chain_bot[w], to: chain_bot[w + 1], curve: c });
+        let Some(sub_edges) = seam_edge_map.get(&seam_id) else {
+            if !v_list.is_empty() {
+                return Err(BrepError::Unsupported("seam edge not found for cut".into()));
+            }
+            continue;
+        };
+        for sub in sub_edges {
+            let inside_crossings: Vec<_> = v_list.iter().copied().filter(|&(t, _, _)| t > sub.t0 + 1e-7 && t < sub.t1 - 1e-7).collect();
+            let mut chain_top = vec![sub.top_a];
+            let mut chain_bot = vec![sub.bot_a];
+            let mut ts = vec![sub.t0];
+            for &(t, vt, vb) in &inside_crossings {
+                chain_top.push(vt);
+                chain_bot.push(vb);
+                ts.push(t);
+            }
+            chain_top.push(sub.top_b);
+            chain_bot.push(sub.bot_b);
+            ts.push(sub.t1);
+
+            let mut kept_top = Vec::new();
+            let mut kept_bot = Vec::new();
+            let mut sub_curves = Vec::new();
+            for w in 0..ts.len() - 1 {
+                let mid_t = 0.5 * (ts[w] + ts[w + 1]);
+                let mid_pt = eval_edge(seam_edge, mid_t).0;
+                if !point_inside_any_cut(mid_pt) {
+                    kept_top.push([chain_top[w], chain_top[w + 1]]);
+                    kept_bot.push([chain_bot[w], chain_bot[w + 1]]);
+                    if let Some(c) = sub.curve_top {
+                        sub_curves.push(CurveSpec { from: chain_top[w], to: chain_top[w + 1], curve: c });
+                    }
+                    if let Some(c) = sub.curve_bot {
+                        sub_curves.push(CurveSpec { from: chain_bot[w], to: chain_bot[w + 1], curve: c });
+                    }
                 }
             }
+            if !inside_crossings.is_empty() || kept_top.len() != 1 {
+                new_curves.extend(sub_curves);
+                split_edge_replacements.insert((sub.top_a, sub.top_b), kept_top.clone());
+                split_edge_replacements.insert((sub.top_b, sub.top_a), kept_top.iter().rev().map(|&[a, b]| [b, a]).collect());
+                split_edge_replacements.insert((sub.bot_a, sub.bot_b), kept_bot.clone());
+                split_edge_replacements.insert((sub.bot_b, sub.bot_a), kept_bot.iter().rev().map(|&[a, b]| [b, a]).collect());
+                let (reg_a, reg_b) = seam_regions(seam_id);
+                affected_faces.extend(region_faces(reg_a, true));
+                affected_faces.extend(region_faces(reg_a, false));
+                affected_faces.extend(region_faces(reg_b, true));
+                affected_faces.extend(region_faces(reg_b, false));
+            }
         }
-        split_edge_replacements.insert((top_a, top_b), kept_top.clone());
-        split_edge_replacements.insert((top_b, top_a), kept_top.iter().rev().map(|&[a, b]| [b, a]).collect());
-        split_edge_replacements.insert((bot_a, bot_b), kept_bot.clone());
-        split_edge_replacements.insert((bot_b, bot_a), kept_bot.iter().rev().map(|&[a, b]| [b, a]).collect());
     }
 
     let mut pt_verts: Vec<(Vec2, TopoId, TopoId)> = Vec::new();
@@ -1009,43 +1049,28 @@ fn build_cut_body(
         }
     }
 
-    let mut affected_faces: BTreeSet<TopoId> = BTreeSet::new();
-    let mut face_to_region: BTreeMap<TopoId, (RegionId, bool)> = BTreeMap::new();
-    for reg in
-        std::iter::once(RegionId::Panel).chain((0..layout.strips.len()).map(RegionId::Bend)).chain((0..layout.strips.len()).map(RegionId::Wall))
-    {
-        let f_top = face_id_of(reg, true);
-        let f_bot = face_id_of(reg, false);
-        face_to_region.insert(f_top, (reg, true));
-        face_to_region.insert(f_bot, (reg, false));
-        if region_cut_edges.contains_key(&(reg, true)) || region_cut_edges.contains_key(&(reg, false)) {
-            affected_faces.insert(f_top);
-            affected_faces.insert(f_bot);
-        }
-    }
-    for &seam_id in seam_crossings.keys() {
-        let regs = match seam_id {
-            SeamId::PanelBend(i) => [RegionId::Panel, RegionId::Bend(i)],
-            SeamId::BendWall(i) => [RegionId::Bend(i), RegionId::Wall(i)],
-            SeamId::StationBend(i) => [RegionId::Bend(i - 1), RegionId::Bend(i)],
-            SeamId::StationWall(i) => [RegionId::Wall(i - 1), RegionId::Wall(i)],
-        };
-        for reg in regs {
-            affected_faces.insert(face_id_of(reg, true));
-            affected_faces.insert(face_id_of(reg, false));
-        }
+    for &(reg, is_face_side) in region_cut_edges.keys() {
+        affected_faces.extend(region_faces(reg, is_face_side));
     }
 
+    type RegionGroup = (TopoId, Surface, Vec<Vec<TopoId>>);
+    let mut new_aliases: Vec<(TopoId, TopoId)> = Vec::new();
     let mut faces: Vec<FaceSpec> = Vec::new();
+    let mut affected_groups: BTreeMap<(RegionId, bool), RegionGroup> = BTreeMap::new();
     for f_ix in 0..body.faces().len() as Ix {
         let spec = body.face_spec(f_ix);
         if !affected_faces.contains(&spec.id) {
             faces.push(spec);
             continue;
         }
-        let (region, is_face_side) = face_to_region[&spec.id];
+        let key = face_to_region[&spec.id];
+        let entry = affected_groups.entry(key).or_insert_with(|| (spec.id, spec.surface, Vec::new()));
+        entry.2.extend(spec.loops);
+    }
+    for ((region, is_face_side), (base_id, surface, loops)) in affected_groups {
+        let orig_base_id = base_to_orig[&base_id];
         let mut directed: Vec<[TopoId; 2]> = Vec::new();
-        for lp in &spec.loops {
+        for lp in &loops {
             for k in 0..lp.len() {
                 let a = lp[k];
                 let b = lp[(k + 1) % lp.len()];
@@ -1060,7 +1085,20 @@ fn build_cut_body(
             directed.extend(cuts.iter().copied());
         }
         let cycles = trace_cycles(&directed)?;
-        let rebuilt = group_cycles_into_faces(spec.id, spec.surface, &cycles, &vertices, region, is_face_side, flange, canon, layout)?;
+        let rebuilt = group_cycles_into_faces(
+            feature,
+            base_id,
+            orig_base_id,
+            surface,
+            &cycles,
+            &vertices,
+            region,
+            is_face_side,
+            flange,
+            canon,
+            layout,
+            &mut new_aliases,
+        )?;
         faces.extend(rebuilt);
     }
     faces.extend(wall_faces);
@@ -1082,7 +1120,16 @@ fn build_cut_body(
     let used_verts: BTreeSet<TopoId> = faces.iter().flat_map(|f| f.loops.iter().flatten().copied()).collect();
     vertices.retain(|v| used_verts.contains(&v.id));
 
-    build_with_curves(vertices, faces, curves)
+    Ok((build_with_curves(vertices, faces, curves)?, new_aliases))
+}
+
+fn seam_regions(seam_id: SeamId) -> (RegionId, RegionId) {
+    match seam_id {
+        SeamId::PanelBend(i) => (RegionId::Panel, RegionId::Bend(i)),
+        SeamId::BendWall(i) => (RegionId::Bend(i), RegionId::Wall(i)),
+        SeamId::StationBend(i) => (RegionId::Bend(i - 1), RegionId::Bend(i)),
+        SeamId::StationWall(i) => (RegionId::Wall(i - 1), RegionId::Wall(i)),
+    }
 }
 
 fn seam_tag(seam: SeamId) -> u32 {
@@ -1094,65 +1141,123 @@ fn seam_tag(seam: SeamId) -> u32 {
     }
 }
 
-#[allow(clippy::type_complexity)]
+struct SeamSubEdge {
+    top_a: TopoId,
+    top_b: TopoId,
+    bot_a: TopoId,
+    bot_b: TopoId,
+    t0: f64,
+    t1: f64,
+    curve_top: Option<Curve>,
+    curve_bot: Option<Curve>,
+}
+
+fn seam_param_3d(flange: &PathFlange, canon: &[Vec3; 4], layout: &StripLayout, seam_id: SeamId, seam_edge: FlatCutEdge, p3: Vec3) -> f64 {
+    match seam_id {
+        SeamId::PanelBend(_) => edge_param(seam_edge, to_2d(canon, p3)).unwrap_or(0.0),
+        SeamId::BendWall(i) => {
+            let s = &layout.strips[i];
+            let q = to_2d(canon, p3);
+            match s.geom {
+                StripGeom::Straight { p0, tangent, len, .. } => {
+                    let rel = Vec2::new(q.x - p0.x, q.y - p0.y);
+                    ((rel.x * tangent.x + rel.y * tangent.y) / len).clamp(0.0, 1.0)
+                }
+                StripGeom::Arc { center, angle0, sweep, ccw, .. } => {
+                    let ang = libm::atan2(q.y - center.y, q.x - center.x);
+                    let mut da = ang - angle0;
+                    if ccw {
+                        da = da.rem_euclid(TAU);
+                    } else {
+                        da = -((-da).rem_euclid(TAU));
+                    }
+                    (da / sweep).clamp(0.0, 1.0)
+                }
+            }
+        }
+        SeamId::StationBend(i) => {
+            let s = &layout.strips[i];
+            let up = if s.inner_is_selected { canon[3] } else { -canon[3] };
+            let out3 = canon[1] * s.out0.x + canon[2] * s.out0.y;
+            let base = if s.inner_is_selected { from_2d(canon, s.p0) } else { from_2d(canon, s.p0) - canon[3] * flange.thickness };
+            let sec_center = base + up * s.radius;
+            let rel = p3 - sec_center;
+            let phi = libm::atan2(rel.dot(out3), -rel.dot(up));
+            (phi / s.angle).clamp(0.0, 1.0)
+        }
+        SeamId::StationWall(i) => {
+            let s = &layout.strips[i];
+            let up = if s.inner_is_selected { canon[3] } else { -canon[3] };
+            let out3 = canon[1] * s.out0.x + canon[2] * s.out0.y;
+            let (sa, ca) = libm::sincos(s.angle);
+            let along = out3 * ca + up * sa;
+            let wall_start = layout.map_point_3d(flange, canon, RegionId::Wall(i), seam_edge.ends[0], true);
+            let span = s.width - s.allowance;
+            ((p3 - wall_start).dot(along) / span).clamp(0.0, 1.0)
+        }
+    }
+}
+
 fn find_seam_edges(
     flange: &PathFlange,
     body: &Body,
     canon: &[Vec3; 4],
     layout: &StripLayout,
     seams: &[(SeamId, FlatCutEdge)],
-    face_id_of: &dyn Fn(RegionId, bool) -> TopoId,
-) -> Result<BTreeMap<SeamId, (TopoId, TopoId, TopoId, TopoId, Option<Curve>, Option<Curve>)>, BrepError> {
-    let shared_edge = |fa_id: TopoId, fb_id: TopoId, target_a: Vec3, target_b: Vec3| -> Option<(TopoId, TopoId, Option<Curve>)> {
-        let fa_ix = body.faces().binary_search_by_key(&fa_id, |f| f.id).ok()? as Ix;
-        let fb_ix = body.faces().binary_search_by_key(&fb_id, |f| f.id).ok()? as Ix;
-        let dist2 = |p: Vec3, q: Vec3| {
-            let d = p - q;
-            d.dot(d)
-        };
-        let mut best: Option<(f64, TopoId, TopoId, Option<Curve>)> = None;
-        for l in body.face_loops(fa_ix) {
-            for h in body.loop_half_edges(l) {
-                let he = &body.half_edges()[h as usize];
-                let tw = &body.half_edges()[he.twin as usize];
-                if body.loops()[tw.loop_ix as usize].face != fb_ix {
-                    continue;
-                }
-                let p0 = body.point(he.origin);
-                let p1 = body.point(tw.origin);
-                let v0 = body.vertices()[he.origin as usize].id;
-                let v1 = body.vertices()[tw.origin as usize].id;
-                let e = &body.edges()[he.edge as usize];
-                let c = body.edge_curve(e);
-                let c_fwd = if e.half == h { c } else { c.map(|cv| cv.reversed()) };
-                let d_fwd = dist2(p0, target_a) + dist2(p1, target_b);
-                let d_rev = dist2(p1, target_a) + dist2(p0, target_b);
-                let (d, a, b, curve) = if d_fwd <= d_rev { (d_fwd, v0, v1, c_fwd) } else { (d_rev, v1, v0, c_fwd.map(|cv| cv.reversed())) };
-                if best.as_ref().is_none_or(|b| d < b.0) {
-                    best = Some((d, a, b, curve));
+    region_faces: &dyn Fn(RegionId, bool) -> Vec<TopoId>,
+) -> Result<BTreeMap<SeamId, Vec<SeamSubEdge>>, BrepError> {
+    let collect_shared = |fa_ids: &[TopoId], fb_ids: &[TopoId], seam_id: SeamId, seam_edge: FlatCutEdge| {
+        let fb_set: BTreeSet<Ix> = fb_ids.iter().filter_map(|id| body.faces().binary_search_by_key(id, |f| f.id).ok().map(|i| i as Ix)).collect();
+        let mut out: Vec<(f64, f64, TopoId, TopoId, Option<Curve>)> = Vec::new();
+        for fa_id in fa_ids {
+            let Ok(fa_ix) = body.faces().binary_search_by_key(fa_id, |f| f.id) else {
+                continue;
+            };
+            for l in body.face_loops(fa_ix as Ix) {
+                for h in body.loop_half_edges(l) {
+                    let he = &body.half_edges()[h as usize];
+                    let tw = &body.half_edges()[he.twin as usize];
+                    if !fb_set.contains(&body.loops()[tw.loop_ix as usize].face) {
+                        continue;
+                    }
+                    let p0 = body.point(he.origin);
+                    let p1 = body.point(tw.origin);
+                    let v0 = body.vertices()[he.origin as usize].id;
+                    let v1 = body.vertices()[tw.origin as usize].id;
+                    let e = &body.edges()[he.edge as usize];
+                    let c = body.edge_curve(e);
+                    let c_fwd = if e.half == h { c } else { c.map(|cv| cv.reversed()) };
+                    let t0 = seam_param_3d(flange, canon, layout, seam_id, seam_edge, p0);
+                    let t1 = seam_param_3d(flange, canon, layout, seam_id, seam_edge, p1);
+                    if t0 <= t1 {
+                        out.push((t0, t1, v0, v1, c_fwd));
+                    } else {
+                        out.push((t1, t0, v1, v0, c_fwd.map(|cv| cv.reversed())));
+                    }
                 }
             }
         }
-        best.map(|(_, a, b, c)| (a, b, c))
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
     };
 
-    let mut map = BTreeMap::new();
+    let mut map: BTreeMap<SeamId, Vec<SeamSubEdge>> = BTreeMap::new();
     for &(seam_id, seam_edge) in seams {
-        let (reg_a, reg_b) = match seam_id {
-            SeamId::PanelBend(i) => (RegionId::Panel, RegionId::Bend(i)),
-            SeamId::BendWall(i) => (RegionId::Bend(i), RegionId::Wall(i)),
-            SeamId::StationBend(i) => (RegionId::Bend(i - 1), RegionId::Bend(i)),
-            SeamId::StationWall(i) => (RegionId::Wall(i - 1), RegionId::Wall(i)),
-        };
-        let t_top_a = layout.map_point_3d(flange, canon, reg_a, seam_edge.ends[0], true);
-        let t_top_b = layout.map_point_3d(flange, canon, reg_a, seam_edge.ends[1], true);
-        let t_bot_a = layout.map_point_3d(flange, canon, reg_a, seam_edge.ends[0], false);
-        let t_bot_b = layout.map_point_3d(flange, canon, reg_a, seam_edge.ends[1], false);
-        if let (Some((top_a, top_b, c_top)), Some((bot_a, bot_b, c_bot))) = (
-            shared_edge(face_id_of(reg_a, true), face_id_of(reg_b, true), t_top_a, t_top_b),
-            shared_edge(face_id_of(reg_a, false), face_id_of(reg_b, false), t_bot_a, t_bot_b),
-        ) {
-            map.insert(seam_id, (top_a, top_b, bot_a, bot_b, c_top, c_bot));
+        let (reg_a, reg_b) = seam_regions(seam_id);
+        let tops = collect_shared(&region_faces(reg_a, true), &region_faces(reg_b, true), seam_id, seam_edge);
+        let mut bots = collect_shared(&region_faces(reg_a, false), &region_faces(reg_b, false), seam_id, seam_edge);
+        if tops.is_empty() || bots.is_empty() {
+            continue;
+        }
+        let mut subs = Vec::new();
+        for (t0, t1, top_a, top_b, curve_top) in tops {
+            if let Some(pos) = bots.iter().position(|b| (b.0 - t0).abs() < 1e-4 && (b.1 - t1).abs() < 1e-4) {
+                let (_, _, bot_a, bot_b, curve_bot) = bots.remove(pos);
+                subs.push(SeamSubEdge { top_a, top_b, bot_a, bot_b, t0, t1, curve_top, curve_bot });
+            }
+        }
+        if !subs.is_empty() {
+            map.insert(seam_id, subs);
         }
     }
     Ok(map)
@@ -1178,7 +1283,9 @@ fn trace_cycles(directed: &[[TopoId; 2]]) -> Result<Vec<Vec<TopoId>>, BrepError>
 
 #[allow(clippy::too_many_arguments)]
 fn group_cycles_into_faces(
+    feature: TopoId,
     base_id: TopoId,
+    orig_base_id: TopoId,
     surface: Surface,
     cycles: &[Vec<TopoId>],
     vertices: &[Vertex],
@@ -1187,6 +1294,7 @@ fn group_cycles_into_faces(
     flange: &PathFlange,
     canon: &[Vec3; 4],
     layout: &StripLayout,
+    new_aliases: &mut Vec<(TopoId, TopoId)>,
 ) -> Result<Vec<FaceSpec>, BrepError> {
     if cycles.len() == 1 {
         return Ok(vec![FaceSpec { id: base_id, surface, loops: cycles.to_vec() }]);
@@ -1275,10 +1383,15 @@ fn group_cycles_into_faces(
     Ok(groups
         .into_iter()
         .enumerate()
-        .map(|(k, loops)| FaceSpec {
-            id: if k == 0 { base_id } else { TopoId::derive("path_flange.split_face").id(base_id).index(k as u64).finish() },
-            surface,
-            loops,
+        .map(|(k, loops)| {
+            let id = if k == 0 {
+                base_id
+            } else {
+                let new_id = TopoId::derive("path_flange.split_face").id(feature).id(base_id).index(k as u64).finish();
+                new_aliases.push((new_id, orig_base_id));
+                new_id
+            };
+            FaceSpec { id, surface, loops }
         })
         .collect())
 }

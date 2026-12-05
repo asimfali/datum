@@ -30,6 +30,7 @@ pub struct PathFlange {
     inner_is_selected: bool,
     straight: Vec<PanelFlange>,
     cuts: Vec<PathCut>,
+    pub(crate) face_aliases: Vec<(TopoId, TopoId)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -129,6 +130,7 @@ impl PathFlange {
             inner_is_selected: self.inner_is_selected,
             straight,
             cuts: self.cuts.clone(),
+            face_aliases: self.face_aliases.clone(),
         }
     }
 
@@ -349,6 +351,7 @@ pub(crate) fn flanges_on_path(
         inner_is_selected,
         straight: Vec::new(),
         cuts: Vec::new(),
+        face_aliases: Vec::new(),
     })
 }
 
