@@ -1765,6 +1765,7 @@ impl BendForm {
 struct FlangeForm {
     path: Option<(String, Result<datum_ops::FlangePath, String>)>,
     profile_sketch: String,
+    picking_profile: bool,
     name: String,
     height: String,
     angle: String,
@@ -6236,7 +6237,8 @@ impl Viewer {
                 .and_then(|model| model.inspect["features"].as_array()?.iter().find(|f| f["name"] == key)?["op"].as_str());
             let is_sketch = op == Some("sketch");
             let is_group = op == Some("feature_group");
-            if is_group {
+            let d = &self.docs[self.active];
+            if is_group || (is_sketch && !waiting && !self.loft_is_picking() && d.sketch.is_none() && d.picking.is_none()) {
                 self.docs[self.active].selection_mode = SelectionMode::Elements;
                 let adding = crate::select::adding(&ui.input(|i| i.modifiers));
                 self.select_model_object(Some(ModelSelection::Element(key.clone())), adding);
@@ -6368,14 +6370,15 @@ impl Viewer {
         let (origin, dir) = d.camera.ray(x, y, aspect, anchor, radius);
         let pattern_picking = d.cut_pattern.as_ref().is_some_and(|f| f.picking);
         let mirror_picking = d.mirror.as_ref().is_some_and(|f| f.picking_sources);
-        let mode = if pattern_picking || mirror_picking { SelectionMode::Elements } else { d.selection_mode };
+        let profile_picking = d.flange.as_ref().is_some_and(|f| f.picking_profile);
+        let mode = if pattern_picking || mirror_picking || profile_picking { SelectionMode::Elements } else { d.selection_mode };
         if mode == SelectionMode::Edges {
             let forms::EdgeHover::Edge { body, id, .. } = self.edge_target_at(rect, cursor, &m.scene.bodies, forms::EdgeTargets::Visible)? else {
                 return None;
             };
             return Some(ModelSelection::Edge(m.bodies.get(body)?.clone(), id));
         }
-        let hit = m.scene.pick(origin, dir);
+        let hit = if profile_picking { None } else { m.scene.pick(origin, dir) };
         match mode {
             SelectionMode::Bodies => return Some(ModelSelection::Body(m.bodies.get(hit?.body)?.clone())),
             SelectionMode::Auxiliary => {
@@ -6425,6 +6428,9 @@ impl Viewer {
         let sketch = curves.chain(points).filter(|(_, dist)| *dist < 6.0).min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((name, _)) = sketch.filter(|_| !pattern_picking && !mirror_picking) {
             return Some(ModelSelection::Element(name.into()));
+        }
+        if profile_picking {
+            return None;
         }
         let hit = hit?;
         let face = m
@@ -6485,6 +6491,7 @@ impl Viewer {
         } else {
             self.view_input(ui, rect, &r);
         }
+        let profile_picking = self.docs[self.active].flange.as_ref().is_some_and(|f| f.picking_profile);
         let select_feature = !placing_stamp
             && self.docs[self.active].sketch.is_none()
             && self.docs[self.active].picking.is_none()
@@ -6495,7 +6502,7 @@ impl Viewer {
             && self.docs[self.active].mirror.as_ref().is_none_or(|f| !f.editing || f.picking_sources)
             && !ui.input(|i| i.modifiers.alt || i.modifiers.shift || i.key_down(egui::Key::Space));
         let mut instance_hover = None;
-        let (loft_hover, edge_hover) = if placing_stamp {
+        let (loft_hover, edge_hover) = if placing_stamp || profile_picking {
             (None, None)
         } else if self.loft_is_picking() {
             let hover = r.hover_pos().or(r.interact_pointer_pos()).and_then(|cursor| self.loft_profile_at(rect, cursor));
@@ -6544,9 +6551,18 @@ impl Viewer {
                 && let Some(at) = r.interact_pointer_pos()
             {
                 let hit = if r.hover_pos() == Some(at) { selection_hover.clone() } else { self.model_selection_at(rect, at) };
-                self.select_model_object(hit, ui.input(|i| i.modifiers.command || i.modifiers.ctrl));
+                if profile_picking {
+                    if let Some(ModelSelection::Element(name)) = hit
+                        && let Some(f) = &mut self.docs[self.active].flange
+                    {
+                        f.profile_sketch = name;
+                        f.picking_profile = false;
+                    }
+                } else {
+                    self.select_model_object(hit, ui.input(|i| i.modifiers.command || i.modifiers.ctrl));
+                }
             }
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if !profile_picking && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.docs[self.active].model_selection.clear();
             }
         }
@@ -6558,7 +6574,11 @@ impl Viewer {
                     _ => None,
                 });
                 let profile = d.flange.as_ref().map(|f| f.profile_sketch.as_str()).filter(|name| !name.is_empty());
-                m.update_feature_outline(profile.or(sketch).or(d.tree.selected.as_deref()));
+                let hover = match &selection_hover {
+                    Some(ModelSelection::Element(name)) if profile_picking => Some(name.as_str()),
+                    _ => None,
+                };
+                m.update_feature_outline(hover.or(profile).or(sketch).or(d.tree.selected.as_deref()));
             }
         }
         let Some(m) = &self.docs[self.active].model else { return };
@@ -7580,19 +7600,30 @@ impl Viewer {
         self.docs[i].table = (!closed).then_some((source, editor));
     }
 
-    fn selected_flange_path(&self) -> Option<&str> {
+    fn selected_flange_path(&self) -> Option<(&str, Option<&str>)> {
         let d = &self.docs[self.active];
         if d.sketch.is_some() {
             return None;
         }
-        let [ModelSelection::Element(name)] = d.model_selection.as_slice() else { return None };
-        d.model.as_ref()?.edge_group(name).map(|_| name.as_str())
+        let model = d.model.as_ref()?;
+        let (mut group, mut sketch) = (None, None);
+        for selected in &d.model_selection {
+            let ModelSelection::Element(name) = selected else { return None };
+            if model.edge_group(name).is_some() && group.is_none() {
+                group = Some(name.as_str());
+            } else if model.feature_values.get(name).is_some_and(|v| v.sketch().is_some()) && sketch.is_none() {
+                sketch = Some(name.as_str());
+            } else {
+                return None;
+            }
+        }
+        Some((group?, sketch))
     }
 
     /// E: the form of an extrusion at `at`, for the sketch open (left), else the only one not
     /// used yet, else the one clicked in the tree.
     fn extrude(&mut self, at: egui::Pos2) {
-        if let Some(group) = self.selected_flange_path().map(str::to_owned) {
+        if let Some((group, sketch)) = self.selected_flange_path().map(|(group, sketch)| (group.to_owned(), sketch.unwrap_or_default().to_owned())) {
             let path = self.docs[self.active]
                 .model
                 .as_ref()
@@ -7603,6 +7634,7 @@ impl Viewer {
             self.open_flange();
             if let Some(form) = &mut self.docs[self.active].flange {
                 form.path = Some((group, path));
+                form.profile_sketch = sketch;
             }
             return;
         }
@@ -7895,6 +7927,7 @@ impl Viewer {
                 self.docs[self.active].flange = Some(FlangeForm {
                     path: None,
                     profile_sketch: String::new(),
+                    picking_profile: false,
                     name: name.to_string(),
                     height: definition(&f["height"]),
                     angle: if f["angle"].is_null() { "90".into() } else { definition(&f["angle"]) },
@@ -9008,6 +9041,7 @@ impl Viewer {
         self.docs[self.active].flange = Some(FlangeForm {
             path: None,
             profile_sketch: String::new(),
+            picking_profile: false,
             name: self.feature_name("flange"),
             height: "20".into(),
             angle: "90".into(),
@@ -9055,21 +9089,23 @@ impl Viewer {
                     match path {
                         Ok(path) => {
                             ui.label(self.i18n.f("flange-path-count", "Edges in path: { $count }", &[("count", &path.half_edges.len().to_string())]));
-                            let dimensions = self.i18n.t("flange-profile-dimensions", "By dimensions");
                             ui.horizontal(|ui| {
                                 ui.label(self.i18n.t("flange-profile-sketch", "Profile sketch"));
-                                let selected = if f.profile_sketch.is_empty() { dimensions } else { f.profile_sketch.as_str() };
-                                egui::ComboBox::from_id_salt("flange-profile-sketch").selected_text(selected).show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut f.profile_sketch, String::new(), dimensions);
-                                    for feature in model.inspect["features"].as_array().into_iter().flatten().filter(|g| g["op"] == "sketch") {
-                                        if let Some(name) = feature["name"].as_str()
-                                            && model.feature_values.get(name).is_some_and(|v| v.sketch().is_some())
-                                        {
-                                            ui.selectable_value(&mut f.profile_sketch, name.to_owned(), name);
-                                        }
-                                    }
-                                });
+                                if !f.profile_sketch.is_empty() {
+                                    ui.label(&f.profile_sketch);
+                                }
+                                let label = if f.profile_sketch.is_empty() {
+                                    self.i18n.t("flange-profile-pick", "Pick sketch")
+                                } else {
+                                    self.i18n.t("flange-profile-repick", "Pick another sketch")
+                                };
+                                if ui.add_enabled(!f.picking_profile, egui::Button::new(label)).clicked() {
+                                    f.picking_profile = true;
+                                }
                             });
+                            if f.picking_profile {
+                                ui.label(self.i18n.t("flange-profile-pick-hint", "Click a sketch in the 3D view"));
+                            }
                             if !f.profile_sketch.is_empty() {
                                 match model.flange_profile(group, path, &f.profile_sketch) {
                                     Ok(points) => {
@@ -9092,8 +9128,11 @@ impl Viewer {
                     }
                     cancel = ui.button(self.i18n.t("cancel", "Cancel")).clicked();
                 });
-            if cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.docs[self.active].flange = None;
+            let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if cancel || (escape && !f.picking_profile) {
+                d.flange = None;
+            } else if escape {
+                f.picking_profile = false;
             }
             return;
         }
@@ -14139,7 +14178,13 @@ mod tests {
         session.execute("open", &json!({"path": path})).unwrap();
         let pic = picture(&session, None, None, &mut MeshCache::default());
         let (mut v, inbox) = viewer("bend_round_plate.json");
-        let m = v.docs[0].model.as_mut().unwrap();
+        let d = &mut v.docs[0];
+        d.camera.set(datum_math::Vec3::new(1.0, 0.0, 0.0), datum_math::Vec3::new(0.0, 0.0, 1.0));
+        d.fitted = false;
+        d.selection_mode = SelectionMode::Elements;
+        let m = d.model.as_mut().unwrap();
+        m.scene = pic.scene;
+        m.shown_sketches = pic.shown_sketches;
         m.inspect = pic.inspect;
         m.bodies = pic.bodies;
         m.begun = pic.begun;
@@ -14154,9 +14199,10 @@ mod tests {
         assert!(datum_ops::flange_path(sheet, &[id(ordered.half_edges[0]), id(ordered.half_edges[2])]).is_err());
 
         v.select_model_object(Some(ModelSelection::Element("group1".into())), false);
-        let mut h = egui_kittest::Harness::builder().build_ui_state(
+        let mut h = egui_kittest::Harness::builder().with_size([1000.0, 600.0]).build_ui_state(
             |ui, v: &mut Viewer| {
                 v.shortcuts(ui);
+                v.viewport(ui, None);
                 v.flange_window(ui.ctx());
             },
             v,
@@ -14172,12 +14218,33 @@ mod tests {
         let segment = points[1] - points[0];
         assert!((segment.dot(segment).sqrt() - 20.0).abs() < 1e-8);
 
-        h.get_by_value("By dimensions").click();
+        let d = &h.state().docs[0];
+        let rect = d.viewport;
+        let (anchor, radius) = sphere(&d.model.as_ref().unwrap().scene);
+        let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+        let cursor = on_screen(&vp, (points[0] + points[1]) * 0.5 - anchor, rect).unwrap();
+
+        h.get_by_label("Pick sketch").click();
         h.run();
-        h.get_by_label("sketch3").click();
-        h.run();
+        assert!(h.state().docs[0].flange.as_ref().unwrap().picking_profile);
+        click_with(&mut h, cursor, egui::Modifiers::NONE);
         assert_eq!(h.state().docs[0].flange.as_ref().unwrap().profile_sketch, "sketch3");
         h.get_by_label("Segments in profile: 1");
+        h.get_by_label("Pick another sketch").click();
+        h.run();
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!h.state().docs[0].flange.as_ref().unwrap().picking_profile);
+        assert_eq!(h.state().docs[0].flange.as_ref().unwrap().profile_sketch, "sketch3");
+        h.get_by_label("Cancel").click();
+        h.run();
+
+        click_with(&mut h, cursor, egui::Modifiers::CTRL);
+        assert_eq!(h.state().selected_flange_path(), Some(("group1", Some("sketch3"))));
+        h.state_mut().docs[0].model_selection.reverse();
+        h.key_press(egui::Key::E);
+        h.run();
+        assert_eq!(h.state().docs[0].flange.as_ref().unwrap().profile_sketch, "sketch3");
         assert!(h.state().docs[0].picking.is_none());
         assert!(!inbox.try_iter().any(|r| matches!(r, Request::Command("add", _) | Request::Preview(Some(_)))));
     }
@@ -16340,6 +16407,7 @@ mod tests {
         let form = FlangeForm {
             path: None,
             profile_sketch: String::new(),
+            picking_profile: false,
             name: "flange1".into(),
             height: "20".into(),
             angle: "h + 5".into(),
@@ -16380,6 +16448,7 @@ mod tests {
         let mut form = FlangeForm {
             path: None,
             profile_sketch: String::new(),
+            picking_profile: false,
             name: "flange1".into(),
             height: "20".into(),
             angle: "45".into(),
