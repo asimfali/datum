@@ -6276,11 +6276,6 @@ impl Viewer {
             let is_group = op == Some("feature_group");
             let d = &self.docs[self.active];
             let flange_picking = d.flange.as_ref().is_some_and(|f| f.picking_profile);
-            if is_group || (is_sketch && !waiting && !self.loft_is_picking() && !flange_picking && d.sketch.is_none() && d.picking.is_none()) {
-                self.docs[self.active].selection_mode = SelectionMode::Elements;
-                let adding = crate::select::adding(&ui.input(|i| i.modifiers));
-                self.select_model_object(Some(ModelSelection::Element(key.clone())), adding);
-            }
             if flange_picking && is_sketch {
                 if let Some(f) = &mut self.docs[self.active].flange {
                     f.profile_sketch = key;
@@ -6291,6 +6286,7 @@ impl Viewer {
             } else if waiting && is_sketch {
                 picked = Some((key, ui.input(|i| i.pointer.interact_pos()).unwrap_or_default()));
             } else {
+                let sync_selection = is_group || (is_sketch && !waiting && d.sketch.is_none() && d.picking.is_none());
                 let tree = &mut self.docs[self.active].tree;
                 if ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
                     if tree.selected.as_ref() == Some(&key) {
@@ -6307,6 +6303,11 @@ impl Viewer {
                 } else {
                     tree.selected = Some(key);
                     tree.additional.clear();
+                }
+                if sync_selection {
+                    let d = &mut self.docs[self.active];
+                    d.selection_mode = SelectionMode::Elements;
+                    d.model_selection = d.tree.selected.iter().chain(&d.tree.additional).cloned().map(ModelSelection::Element).collect();
                 }
             }
         }
@@ -7649,18 +7650,33 @@ impl Viewer {
             return None;
         }
         let model = d.model.as_ref()?;
-        let (mut group, mut sketch) = (None, None);
-        for selected in &d.model_selection {
-            let ModelSelection::Element(name) = selected else { return None };
-            if model.edge_group(name).is_some_and(|(body, _)| model.bodies.iter().any(|visible| visible == body)) && group.is_none() {
-                group = Some(name.as_str());
-            } else if model.feature_values.get(name).is_some_and(|v| v.sketch().is_some()) && sketch.is_none() {
-                sketch = Some(name.as_str());
-            } else {
-                return None;
+        fn resolve<'a>(model: &Model, names: Vec<&'a str>) -> Option<(&'a str, Option<&'a str>)> {
+            let (mut group, mut sketch) = (None, None);
+            for name in names {
+                if model.edge_group(name).is_some_and(|(body, _)| model.bodies.iter().any(|visible| visible == body)) && group.is_none() {
+                    group = Some(name);
+                } else if model.feature_values.get(name).is_some_and(|v| v.sketch().is_some()) && sketch.is_none() {
+                    sketch = Some(name);
+                } else {
+                    return None;
+                }
             }
+            Some((group?, sketch))
         }
-        Some((group?, sketch))
+        let from_tree = resolve(model, d.tree.selected.iter().chain(&d.tree.additional).map(String::as_str).collect());
+        if matches!(from_tree, Some((_, Some(_)))) {
+            return from_tree;
+        }
+        let from_model = d
+            .model_selection
+            .iter()
+            .map(|selected| match selected {
+                ModelSelection::Element(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .and_then(|names| resolve(model, names));
+        from_model.or(from_tree)
     }
 
     /// E: the form of an extrusion at `at`, for the sketch open (left), else the only one not
@@ -14440,6 +14456,41 @@ mod tests {
         h.run();
         let form = h.state().docs[0].flange.as_ref().unwrap();
         assert!(!form.picking_profile);
+        assert_eq!(form.profile_sketch, "sketch3");
+    }
+
+    #[test]
+    fn ctrl_selecting_group_and_sketch_in_tree_prefills_profile_even_after_mode_switch() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": path})).unwrap();
+        session.execute("remove", &json!({"name": "blank1"})).unwrap();
+        session.execute("remove", &json!({"name": "flange1"})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let (mut v, _) = viewer("bend_round_plate.json");
+        let m = v.docs[0].model.as_mut().unwrap();
+        m.inspect = pic.inspect;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+
+        let mut h = egui_kittest::Harness::builder().with_size([1000.0, 600.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.features_section(ui);
+                v.flange_window(ui.ctx());
+            },
+            v,
+        );
+        h.get_by_label_contains("sketch3").click();
+        h.run();
+        // Simulate mode switch / 3D clear leaving tree selection intact.
+        h.state_mut().docs[0].model_selection.clear();
+        h.get_by_label_contains("group1").click_modifiers(egui::Modifiers::CTRL);
+        h.run();
+        h.key_press(egui::Key::E);
+        h.run();
+        let form = h.state().docs[0].flange.as_ref().unwrap();
+        assert_eq!(form.path.as_ref().unwrap().0, "group1");
         assert_eq!(form.profile_sketch, "sketch3");
     }
 
