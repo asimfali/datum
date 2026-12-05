@@ -1145,11 +1145,13 @@ fn build_cut_body(
                     let rad = libm::hypot(q_a.x - center2.x, q_a.y - center2.y);
                     let same_sense = (p_top_a - c_top).cross(p_top_b - c_top).dot(axis) > 0.0;
                     let arc_axis = if same_sense { axis } else { -axis };
+                    let wall_normal = (p_top_b - p_top_a).cross(p_bot_b - p_top_b);
+                    let convex = (p_top_a - c_top).dot(wall_normal) > 0.0;
                     new_curves.push(CurveSpec { from: va_top, to: vb_top, curve: Curve::Arc(Arc { center: c_top, axis: arc_axis, radius: rad }) });
                     new_curves.push(CurveSpec { from: va_bot, to: vb_bot, curve: Curve::Arc(Arc { center: c_bot, axis: arc_axis, radius: rad }) });
                     wall_faces.push(FaceSpec {
                         id: wall_id,
-                        surface: Surface::Cylinder(Cylinder { origin: c_top, axis, radius: rad, convex: false }),
+                        surface: Surface::Cylinder(Cylinder { origin: c_top, axis, radius: rad, convex }),
                         loops: vec![vec![va_top, vb_top, vb_bot, va_bot]],
                     });
                 } else {
@@ -1489,16 +1491,27 @@ fn group_cycles_into_faces(
                             Vec2::new(s, d_out * ca + z * sa)
                         }
                     }
-                    StripGeom::Arc { center, r_base, sense, .. } => {
+                    StripGeom::Arc { center, r_base, angle0, ccw, sense, .. } => {
                         let q = to_2d(canon, p);
                         let rel = Vec2::new(q.x - center.x, q.y - center.y);
-                        let th = libm::atan2(rel.y, rel.x);
+                        let mut da = libm::atan2(rel.y, rel.x) - angle0;
+                        if ccw {
+                            da = da.rem_euclid(TAU);
+                            if da > TAU - 1e-6 {
+                                da -= TAU;
+                            }
+                        } else {
+                            da = -((-da).rem_euclid(TAU));
+                            if da < -TAU + 1e-6 {
+                                da += TAU;
+                            }
+                        }
                         let dist = libm::hypot(rel.x, rel.y);
                         if matches!(region, RegionId::Bend(_)) {
                             let phi = libm::atan2(z - s_info.radius, sense * (dist - r_base));
-                            Vec2::new(th, phi)
+                            Vec2::new(da, phi)
                         } else {
-                            Vec2::new(th, z)
+                            Vec2::new(da, z)
                         }
                     }
                 }

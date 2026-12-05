@@ -728,3 +728,178 @@ fn line_cut_inside_panel_updates_3d_and_closes_kerf_in_blank() {
     let cut_flat = session.flat_of("line_cut").unwrap();
     assert_eq!(cut_flat.counts(), [base_counts[0] + 1, base_counts[1], base_counts[2]]);
 }
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn test20_extrude4_line_and_arc_cut_tessellates_all_faces() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "flange2", "op": "flange", "inputs": ["flange1"], "edges": ["2ea09ae14507d6e7f5e3fbb46db24457"],
+                "flip": true, "angle": 90.0, "height": 20.0, "radius": 2.0
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sketch4", "op": "sketch", "inputs": ["flange2"], "flat": "front", "k_factor": 0.44,
+                "sketch": {
+                    "points": {
+                        "p1": [195.80844529003227, 40.7632256349239],
+                        "p2": [67.3692047231343, 19.771096426123194]
+                    },
+                    "circles": {
+                        "c1": {"center": "p1", "diameter": 39.442719},
+                        "c2": {"center": "p2", "diameter": 19.517453}
+                    },
+                    "constraints": [
+                        {"type": "fix", "point": "p1"},
+                        {"type": "fix", "point": "p2"}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let reply = session
+        .execute("add", &json!({"name": "extrude1", "op": "extrude", "inputs": ["flange2", "sketch4"], "mode": "cut", "through": true, "wall": true}))
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sketch5", "op": "sketch", "inputs": ["extrude1"], "flat": "front", "k_factor": 0.44,
+                "sketch": {
+                    "points": {
+                        "p1": [102.2366683213667, 306.0491677854492],
+                        "p2": [163.45650112533406, 306.0491677854492],
+                        "p3": [163.45650112533406, 271.2086125311588],
+                        "p4": [102.2366683213667, 271.2086125311588]
+                    },
+                    "lines": {
+                        "l1": {"from": "p1", "to": "p2"},
+                        "l2": {"from": "p4", "to": "p1"},
+                        "l3": {"from": "p2", "to": "p3"},
+                        "l4": {"from": "p3", "to": "p4"}
+                    },
+                    "constraints": [
+                        {"type": "fix", "point": "p1"},
+                        {"type": "fix", "point": "p2"},
+                        {"type": "fix", "point": "p3"},
+                        {"type": "fix", "point": "p4"}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let reply = session
+        .execute(
+            "add",
+            &json!({"name": "extrude2", "op": "extrude", "inputs": ["extrude1", "sketch5"], "mode": "cut", "through": true, "wall": true}),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sketch6", "op": "sketch", "inputs": ["extrude2"], "flat": "front", "k_factor": 0.44,
+                "sketch": {
+                    "points": {
+                        "p1": [205.76288964840094, 240.3498350202159],
+                        "p2": [245.58066708187565, 240.3498350202159],
+                        "p3": [245.58066708187565, 303.0628344779385],
+                        "p4": [205.76288964840094, 303.0628344779385]
+                    },
+                    "lines": {
+                        "l1": {"from": "p1", "to": "p2"},
+                        "l2": {"from": "p4", "to": "p1"},
+                        "l3": {"from": "p2", "to": "p3"},
+                        "l4": {"from": "p3", "to": "p4"}
+                    },
+                    "constraints": [
+                        {"type": "fix", "point": "p1"},
+                        {"type": "fix", "point": "p2"},
+                        {"type": "fix", "point": "p3"},
+                        {"type": "fix", "point": "p4"}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let reply = session
+        .execute(
+            "add",
+            &json!({"name": "extrude3", "op": "extrude", "inputs": ["extrude2", "sketch6"], "mode": "cut", "through": true, "wall": true}),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sketch7", "op": "sketch", "inputs": ["extrude3"], "flat": "front", "k_factor": 0.44,
+                "sketch": {
+                    "points": {
+                        "p1": [73.0715070121825, 213.32530279169885],
+                        "p2": [48.477303140610196, 240.3498350202159],
+                        "p3": [32.55555781278596, 273.19950140283254],
+                        "p4": [96.15970456437371, 283.74413660463745]
+                    },
+                    "lines": {
+                        "l1": {"from": "p1", "to": "p2"}
+                    },
+                    "arcs": {
+                        "a1": {"center": "p4", "from": "p3", "to": "p2"}
+                    },
+                    "constraints": [
+                        {"type": "fix", "point": "p1"},
+                        {"type": "fix", "point": "p2"},
+                        {"type": "fix", "point": "p3"},
+                        {"type": "fix", "point": "p4"}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    for kerf in [0.2, 0.1, 0.5] {
+        let name = format!("extrude4_{}", (kerf * 10.0) as u32);
+        let reply = session
+            .execute(
+                "add",
+                &json!({
+                    "name": name, "op": "extrude", "inputs": ["extrude3", "sketch7"],
+                    "mode": "cut", "through": true, "wall": true, "kerf": kerf
+                }),
+            )
+            .unwrap();
+        assert_eq!(reply["failed"], json!([]), "kerf={kerf}: {reply}");
+        let body = session.value(&name).unwrap().body().unwrap();
+        let mut failed_faces = Vec::new();
+        for f in 0..body.faces().len() as datum_brep::Ix {
+            if let Err(e) = datum_brep::face_mesh(body, f, true, body.chord()) {
+                failed_faces.push((f, format!("{:?}", body.faces()[f as usize].surface), e.to_string()));
+            }
+        }
+        assert!(failed_faces.is_empty(), "kerf={kerf} failed_faces={failed_faces:?}");
+        tessellate_ok(body);
+        assert!(session.flat_of(&name).is_ok(), "kerf={kerf} flat_of failed");
+    }
+}
