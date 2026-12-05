@@ -973,7 +973,40 @@ fn the_closed_circle_flange_follows_sketch_angle_and_length() {
     tessellate_ok(flange);
     let volume = flange.volume();
     let hash_45 = flange.hash();
-    assert!(session.flat_of("flange1").is_err());
+
+    // Unfold & DXF for 45° closed circle flange (K = 0.5 -> neutral radius 3.0).
+    {
+        use datum_ops::FlatPiece;
+        use std::f64::consts::{FRAC_PI_4, FRAC_PI_8};
+
+        let flat = session.flat_of("flange1").unwrap();
+        assert!(flat.overlaps.is_empty());
+        assert_eq!(flat.counts(), [0, 0, 1]);
+        let [FlatPiece::Circle { radius: rim_r, .. }] = flat.pieces.as_slice() else { panic!("expected single circle") };
+        assert!((rim_r - (50.0 + FRAC_PI_4 * 3.0 + 20.0)).abs() < 1e-9);
+        assert_eq!(flat.bend_curves.len(), 1);
+        let [FlatPiece::Circle { radius: bend_r, .. }] = flat.bend_curves.as_slice() else { panic!("expected single bend circle") };
+        assert!((bend_r - (50.0 + 3.0 * libm::sin(FRAC_PI_8))).abs() < 1e-9);
+        let dxf = flat.dxf();
+        assert_eq!(dxf.matches("\nCIRCLE\n").count(), 2);
+        assert_eq!(dxf.matches("\n  8\nBEND\n").count(), 1);
+
+        session.execute("set_flat", &json!({"feature": "flange1", "k_factor": 0.75})).unwrap();
+        let thicker = session.flat_of("flange1").unwrap();
+        let [FlatPiece::Circle { radius: rim_r2, .. }] = thicker.pieces.as_slice() else { panic!("expected circle") };
+        assert!((rim_r2 - (50.0 + FRAC_PI_4 * 3.5 + 20.0)).abs() < 1e-9);
+        let [FlatPiece::Circle { radius: bend_r2, .. }] = thicker.bend_curves.as_slice() else { panic!("expected bend circle") };
+        assert!((bend_r2 - (50.0 + 3.5 * libm::sin(FRAC_PI_8))).abs() < 1e-9);
+
+        session.execute("set_flat", &json!({"feature": "flange1", "back": true})).unwrap();
+        let back = session.flat_of("flange1").unwrap();
+        assert!((back.size.x - thicker.size.x).abs() < 1e-9);
+        assert!((back.size.y - thicker.size.y).abs() < 1e-9);
+        let face = format!("{:?}", back.home.unwrap());
+        session.execute("add", &json!({"name": "blank_tmp", "op": "unfold", "inputs": ["flange1"], "face": face, "k_factor": 0.75})).unwrap();
+        assert_eq!(session.value("blank_tmp").unwrap().flat().unwrap().hash, back.hash);
+        session.execute("remove", &json!({"name": "blank_tmp"})).unwrap();
+    }
 
     // Flipping preserves volume and changes hash.
     session.execute("edit", &json!({"name": "flange1", "flip": true})).unwrap();
@@ -1030,7 +1063,7 @@ fn the_open_path_flange_supports_non_right_angles() {
     session.execute("open", &json!({"path": path})).unwrap();
     session.execute("remove", &json!({"name": "blank1"})).unwrap();
 
-    for (angle, p1) in [(45.0, [200.0 + 14.1421356237, 2.0 + 14.1421356237]), (120.0, [190.0, 2.0 + 17.3205080757])] {
+    for (angle, p1) in [(45.0_f64, [200.0 + 14.1421356237, 2.0 + 14.1421356237]), (120.0_f64, [190.0, 2.0 + 17.3205080757])] {
         session
             .execute(
                 "edit",
@@ -1052,7 +1085,21 @@ fn the_open_path_flange_supports_non_right_angles() {
         assert_eq!(flange.shape(), (1, 0));
         assert!(flange.faces().iter().any(|f| matches!(f.surface, Surface::Cone(_))));
         tessellate_ok(flange);
-        assert!(session.flat_of("flange1").is_err());
+
+        let flat = session.flat_of("flange1").unwrap();
+        assert!(flat.overlaps.is_empty());
+        assert_eq!(flat.bend_curves.len(), 4);
+        assert_eq!(flat.dxf().matches("\n  8\nBEND\n").count(), 4);
+        let [origin, x, _, _] = flat.frame.unwrap();
+        let straight_rim = flat
+            .pieces
+            .iter()
+            .filter_map(|p| match p {
+                datum_ops::FlatPiece::Line(a, b) if (a.x - b.x).abs() < 1e-9 => Some((origin + x * a.x).x),
+                _ => None,
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!((straight_rim - (200.0 + angle.to_radians() * 3.0 + 20.0)).abs() < 1e-9);
     }
 }
 

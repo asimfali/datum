@@ -37,12 +37,6 @@ impl PathFlange {
         if !(0.0..=1.0).contains(&k) {
             return Err(BrepError::Degenerate(format!("a K-factor lies between 0 and 1, got {k}")));
         }
-        if self.closed {
-            return Err(BrepError::Unsupported("unfold: closed path flanges are not supported yet".into()));
-        }
-        if !crate::sketch::within_rounding((self.angle - FRAC_PI_2).abs(), 1.0) {
-            return Err(BrepError::Unsupported("unfold: non-right-angle path flanges are not supported yet".into()));
-        }
         let body = &*self.base;
         let opposite = self.opposite.ok_or_else(|| BrepError::Unsupported("unfold: a path flange needs two continuous planar sides".into()))?;
         let faces = [self.face, opposite];
@@ -94,10 +88,11 @@ impl PathFlange {
             Ok(Segment { id: e.id, ends: ends.map(project), arc })
         };
         let r = neutral(self.radius, self.radius + self.thickness, k);
-        let allowance = FRAC_PI_2 * r;
-        // The neutral mid-angle trace lies at r*sin(45°) from the base in plan. Use that
+        let right_angle = crate::sketch::within_rounding((self.angle - FRAC_PI_2).abs(), 1.0);
+        let allowance = if right_angle { FRAC_PI_2 } else { self.angle } * r;
+        // The neutral mid-angle trace lies at r*sin(angle/2) from the base in plan. Use that
         // offset for its length, and the full transverse allowance for the occupied width.
-        let mid = FRAC_1_SQRT_2 * r;
+        let mid = if right_angle { FRAC_1_SQRT_2 } else { libm::sin(0.5 * self.angle) } * r;
         let width = allowance + self.height;
         let mut offsets = Vec::with_capacity(self.path.len() + 1);
         let mut h = start;
@@ -114,7 +109,7 @@ impl PathFlange {
             .iter()
             .enumerate()
             .map(|(i, &h)| {
-                let prev = i.checked_sub(1).map(|j| offsets[j]);
+                let prev = if self.closed && i == 0 { Some(offsets[offsets.len() - 1]) } else { i.checked_sub(1).map(|j| offsets[j]) };
                 let outward = prev
                     .filter(|&before| body.edge_arc(edge(before)).is_some())
                     .map_or_else(|| end_normal(h, false), |before| end_normal(before, true));
@@ -129,41 +124,46 @@ impl PathFlange {
             guides.push(make(h, [at(i, mid), at(i + 1, mid)], mid)?);
             rim.push(make(h, [at(i, width), at(i + 1, width)], width)?);
         }
-        let mut rest = Vec::new();
-        while h != start {
-            let next = body.next(h);
-            rest.push(make(h, [point(h), point(next)], 0.0)?);
-            h = next;
-        }
-        let end0 = project(stations[0].0);
-        let end1 = project(point(far_end));
-        let mut replacement = Vec::with_capacity(rim.len() + 2);
-        if let Some(hit) = trim_joint(rim[0], rest[rest.len() - 1], false)? {
-            rim[0].ends[0] = hit;
-            let last_rest = rest.len() - 1;
-            rest[last_rest].ends[1] = hit;
+        let mut replacement = if self.closed {
+            rim
         } else {
-            replacement.push(Segment {
-                id: TopoId::derive("path_flange.flat_end").id(self.feature).id(self.path[0]).index(0).finish(),
-                ends: [end0, rim[0].ends[0]],
-                arc: None,
-            });
-        }
-        let last_rim = rim.len() - 1;
-        let cap = if let Some(hit) = trim_joint(rim[last_rim], rest[0], true)? {
-            rim[last_rim].ends[1] = hit;
-            rest[0].ends[0] = hit;
-            None
-        } else {
-            Some(Segment {
-                id: TopoId::derive("path_flange.flat_end").id(self.feature).id(self.path[last_rim]).index(1).finish(),
-                ends: [rim[last_rim].ends[1], end1],
-                arc: None,
-            })
+            let mut rest = Vec::new();
+            while h != start {
+                let next = body.next(h);
+                rest.push(make(h, [point(h), point(next)], 0.0)?);
+                h = next;
+            }
+            let end0 = project(stations[0].0);
+            let end1 = project(point(far_end));
+            let mut replacement = Vec::with_capacity(rim.len() + 2);
+            if let Some(hit) = trim_joint(rim[0], rest[rest.len() - 1], false)? {
+                rim[0].ends[0] = hit;
+                let last_rest = rest.len() - 1;
+                rest[last_rest].ends[1] = hit;
+            } else {
+                replacement.push(Segment {
+                    id: TopoId::derive("path_flange.flat_end").id(self.feature).id(self.path[0]).index(0).finish(),
+                    ends: [end0, rim[0].ends[0]],
+                    arc: None,
+                });
+            }
+            let last_rim = rim.len() - 1;
+            let cap = if let Some(hit) = trim_joint(rim[last_rim], rest[0], true)? {
+                rim[last_rim].ends[1] = hit;
+                rest[0].ends[0] = hit;
+                None
+            } else {
+                Some(Segment {
+                    id: TopoId::derive("path_flange.flat_end").id(self.feature).id(self.path[last_rim]).index(1).finish(),
+                    ends: [rim[last_rim].ends[1], end1],
+                    arc: None,
+                })
+            };
+            replacement.extend(rim);
+            replacement.extend(cap);
+            replacement.extend(rest);
+            replacement
         };
-        replacement.extend(rim);
-        replacement.extend(cap);
-        replacement.extend(rest);
         let same_side = normal.dot(chosen.normal) > 0.0;
         self.develop_panel_flanges(&mut replacement, &mut guides, same_side, k);
         check_loop(&replacement)?;
@@ -191,7 +191,7 @@ impl PathFlange {
             }
         }
         self.append_cut_segments(&mut segments, &mut inner_loops, &project, same_side, k)?;
-        let outer = 0..segments.len();
+        let mut outer = 0..segments.len();
         let (mut pieces, mut ids, mut ends) =
             (Vec::with_capacity(segments.len()), Vec::with_capacity(segments.len()), Vec::with_capacity(outer.len()));
         for (i, segment) in segments.into_iter().enumerate() {
@@ -201,6 +201,14 @@ impl PathFlange {
             }
             pieces.push(piece);
             ids.push(segment.id);
+        }
+        if let Some(whole) = crate::unfold::circle(pieces.iter()) {
+            let min_id = ids.iter().copied().min().unwrap_or(self.feature);
+            let start_pt = ends[0][0];
+            pieces = vec![whole];
+            ids = vec![min_id];
+            ends = vec![[start_pt; 2]];
+            outer = 0..1;
         }
         for loop_segs in inner_loops {
             let loop_pieces: Vec<FlatPiece> = loop_segs.iter().map(|s| s.piece()).collect();
@@ -219,18 +227,26 @@ impl PathFlange {
         let shift = |p: Vec2| Vec2::new(p.x - lo.x, p.y - lo.y);
         let ends = ends.into_iter().map(|p| p.map(shift)).collect();
         let pieces = pieces.into_iter().map(|p| p.shifted(lo)).collect();
-        let refs = guides
-            .iter()
-            .map(|s| {
-                let id = TopoId::derive("path_flange.flat_bend").id(self.feature).id(s.id).finish();
-                let mut ends = s.ends.map(shift);
-                if s.arc.is_some_and(|(arc, _)| !arc.ccw) {
-                    ends.reverse();
-                }
-                (id, ends)
-            })
-            .collect();
-        let guides = guides.into_iter().map(|p| p.piece().shifted(lo)).collect();
+        let guide_pieces: Vec<FlatPiece> = guides.iter().map(|p| p.piece().shifted(lo)).collect();
+        let (guides, refs) = if let Some(whole) = crate::unfold::circle(guide_pieces.iter()) {
+            let min_id = guides.iter().map(|s| s.id).min().unwrap_or(self.feature);
+            let id = TopoId::derive("path_flange.flat_bend").id(self.feature).id(min_id).finish();
+            let start_pt = shift(guides[0].ends[0]);
+            (vec![whole], vec![(id, [start_pt; 2])])
+        } else {
+            let refs = guides
+                .iter()
+                .map(|s| {
+                    let id = TopoId::derive("path_flange.flat_bend").id(self.feature).id(s.id).finish();
+                    let mut ends = s.ends.map(shift);
+                    if s.arc.is_some_and(|(arc, _)| !arc.ccw) {
+                        ends.reverse();
+                    }
+                    (id, ends)
+                })
+                .collect();
+            (guide_pieces, refs)
+        };
         let home = Some((home, [origin + x * lo.x + y * lo.y, x, y, normal]));
         let mut flat =
             Flat::new(pieces, ids, Vec2::new(hi.x - lo.x, hi.y - lo.y), Vec::new(), Vec::new(), (outer, ends), home).with_bend_curves(guides);
