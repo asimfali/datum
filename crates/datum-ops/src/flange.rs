@@ -1804,6 +1804,80 @@ pub fn flange_ends(body: &Body) -> Vec<TopoId> {
     (0..body.faces().len() as Ix).filter(|x| !on_sides.contains(x) && end_of(body, *x).is_some()).map(|x| body.faces()[x as usize].id).collect()
 }
 
+/// An open flange path in the direction of its planar sheet boundary.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FlangePath {
+    pub face: TopoId,
+    pub half_edges: Vec<Ix>,
+}
+
+/// Resolve an unordered edge group to one continuous, tangent run on the same side of a sheet.
+pub fn flange_path(body: &Body, edges: &[TopoId]) -> Result<FlangePath, BrepError> {
+    let sides = crate::unfold::side_faces(body)?;
+    let half = |h: Ix| body.half_edges()[h as usize];
+    let mut boundary = None;
+    let mut selected = BTreeSet::new();
+    for &id in edges {
+        let index = body.edges().binary_search_by_key(&id, |e| e.id).map_err(|_| BrepError::LostReference(format!("flange path edge `{id:?}`")))?;
+        let edge = &body.edges()[index];
+        if body.edge_curve(edge).is_some_and(|c| c.arc().is_none()) {
+            return Err(BrepError::Unsupported(format!("flange path edge `{id:?}` is neither straight nor circular")));
+        }
+        let [a, b] = [edge.half, half(edge.half).twin];
+        let face = |h| body.loops()[half(h).loop_ix as usize].face;
+        let h = match (sides.contains(&face(a)), sides.contains(&face(b))) {
+            (true, false) => a,
+            (false, true) => b,
+            _ => return Err(BrepError::Degenerate(format!("flange path edge `{id:?}` is not on the sheet boundary"))),
+        };
+        let lp = half(h).loop_ix;
+        if !matches!(body.faces()[face(h) as usize].surface, Surface::Plane(_)) || *boundary.get_or_insert(lp) != lp {
+            return Err(BrepError::Degenerate("flange path edges must lie on one planar sheet boundary".into()));
+        }
+        if !selected.insert(h) {
+            return Err(BrepError::Degenerate(format!("flange path edge `{id:?}` is repeated")));
+        }
+    }
+    let lp = boundary.ok_or_else(|| BrepError::Degenerate("flange path is empty".into()))?;
+    let mut starts = body.loop_half_edges(lp).filter_map(|h| {
+        let next = body.next(h);
+        (!selected.contains(&h) && selected.contains(&next)).then_some(next)
+    });
+    let mut h = starts.next().ok_or_else(|| BrepError::Degenerate("flange path is closed".into()))?;
+    if starts.next().is_some() {
+        return Err(BrepError::Degenerate("flange path has gaps".into()));
+    }
+    let mut half_edges = Vec::with_capacity(selected.len());
+    while selected.contains(&h) {
+        half_edges.push(h);
+        h = body.next(h);
+    }
+    let tangent = |h, at_end| {
+        let usage = half(h);
+        let edge = &body.edges()[usage.edge as usize];
+        let from = body.point(usage.origin);
+        let to = body.point(half(body.next(h)).origin);
+        match body.edge_arc(edge) {
+            Some(arc) => {
+                let arc = if h == edge.half { arc } else { arc.reversed() };
+                arc.axis.cross((if at_end { to } else { from }) - arc.center)
+            }
+            None => to - from,
+        }
+    };
+    for pair in half_edges.windows(2) {
+        let a = tangent(pair[0], true);
+        let b = tangent(pair[1], false);
+        let c = a.cross(b);
+        if a.dot(b) <= 0.0 || c.dot(c) > (crate::bent::TANGENT * crate::bent::TANGENT) * a.dot(a) * b.dot(b) {
+            let id = body.edges()[half(pair[1]).edge as usize].id;
+            return Err(BrepError::Degenerate(format!("flange path is not tangent at edge `{id:?}`")));
+        }
+    }
+    let face = body.loops()[lp as usize].face;
+    Ok(FlangePath { face: body.faces()[face as usize].id, half_edges })
+}
+
 /// The edges a flange may be picked by that go round one face of a sheet's side: one contour of
 /// it, the outer or a window's. A click on the face takes them at once.
 #[derive(Clone, Debug, PartialEq)]

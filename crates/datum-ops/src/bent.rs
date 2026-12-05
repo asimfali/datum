@@ -567,7 +567,7 @@ pub(crate) fn punch_lines(
 
 /// How far from square two curves of a chain may meet and still be tangent, as a sine: what a
 /// sketch's tangency holds to (its solver's accuracy).
-const TANGENT: f64 = 1e-7;
+pub(crate) const TANGENT: f64 = 1e-7;
 
 /// The way a piece runs at its start or end, unit.
 fn way(c: &ChainPiece, at_end: bool) -> Result<(f64, f64), BrepError> {

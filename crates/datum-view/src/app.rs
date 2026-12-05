@@ -492,6 +492,12 @@ impl Model {
         Some((body, ids))
     }
 
+    fn flange_path(&self, group: &str) -> Result<datum_ops::FlangePath, String> {
+        let (body, ids) = self.edge_group(group).ok_or("the edge group is missing")?;
+        let body = self.feature_values.get(body).and_then(|v| v.body()).ok_or("the group's sheet body is missing")?;
+        datum_ops::flange_path(body, &ids.collect::<Vec<_>>()).map_err(|e| e.to_string())
+    }
+
     fn edge_segments(&self, name: &str, id: datum_brep::TopoId) -> Option<&[[datum_math::Vec3; 2]]> {
         let body = self.bodies.iter().position(|body| body == name)?;
         let mesh = self.scene.bodies.get(body)?;
@@ -1750,6 +1756,7 @@ impl BendForm {
 /// flanges meet get round reliefs and how their walls close them (D229), the face of another body
 /// it reaches (D305), the preview sent last.
 struct FlangeForm {
+    path: Option<(String, Result<datum_ops::FlangePath, String>)>,
     name: String,
     height: String,
     angle: String,
@@ -7559,9 +7566,32 @@ impl Viewer {
         self.docs[i].table = (!closed).then_some((source, editor));
     }
 
+    fn selected_flange_path(&self) -> Option<&str> {
+        let d = &self.docs[self.active];
+        if d.sketch.is_some() {
+            return None;
+        }
+        let [ModelSelection::Element(name)] = d.model_selection.as_slice() else { return None };
+        d.model.as_ref()?.edge_group(name).map(|_| name.as_str())
+    }
+
     /// E: the form of an extrusion at `at`, for the sketch open (left), else the only one not
     /// used yet, else the one clicked in the tree.
     fn extrude(&mut self, at: egui::Pos2) {
+        if let Some(group) = self.selected_flange_path().map(str::to_owned) {
+            let path = self.docs[self.active]
+                .model
+                .as_ref()
+                .ok_or_else(|| "the group's sheet body is missing".to_string())
+                .and_then(|m| m.flange_path(&group));
+            self.leave();
+            self.docs[self.active].flange_edges.clear();
+            self.open_flange();
+            if let Some(form) = &mut self.docs[self.active].flange {
+                form.path = Some((group, path));
+            }
+            return;
+        }
         // Ends of sheet metal picked: a flange on them, not an extrusion.
         if self.docs[self.active].sketch.is_none() && !self.docs[self.active].flange_edges.is_empty() {
             self.open_flange();
@@ -7849,6 +7879,7 @@ impl Viewer {
             }
             Some("flange") => {
                 self.docs[self.active].flange = Some(FlangeForm {
+                    path: None,
                     name: name.to_string(),
                     height: definition(&f["height"]),
                     angle: if f["angle"].is_null() { "90".into() } else { definition(&f["angle"]) },
@@ -8960,6 +8991,7 @@ impl Viewer {
         self.docs[self.active].picking = None;
         self.docs[self.active].under = None;
         self.docs[self.active].flange = Some(FlangeForm {
+            path: None,
             name: self.feature_name("flange"),
             height: "20".into(),
             angle: "90".into(),
@@ -8989,6 +9021,33 @@ impl Viewer {
     /// every change, Enter or OK makes it once the preview of what it says now is not refused,
     /// Esc or Cancel drops it.
     fn flange_window(&mut self, ctx: &egui::Context) {
+        if let Some((group, path)) = self.docs[self.active].flange.as_ref().and_then(|f| f.path.as_ref()) {
+            let mut cancel = false;
+            egui::Window::new(self.i18n.label(Act::Flange))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("feature-group-edges", "Edge group"));
+                        ui.label(group);
+                    });
+                    match path {
+                        Ok(path) => {
+                            ui.label(self.i18n.f("flange-path-count", "Edges in path: { $count }", &[("count", &path.half_edges.len().to_string())]));
+                            ui.label(self.i18n.t("flange-path-pending", "Path verified. Building a flange along it is not available yet."));
+                        }
+                        Err(why) => {
+                            ui.colored_label(ui.visuals().error_fg_color, why);
+                        }
+                    }
+                    cancel = ui.button(self.i18n.t("cancel", "Cancel")).clicked();
+                });
+            if cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.docs[self.active].flange = None;
+            }
+            return;
+        }
         // The work planes made before the flange: what its wall may go to.
         let planes: Vec<String> = {
             let features = self.docs[self.active].model.as_ref().and_then(|m| m.inspect["features"].as_array());
@@ -10750,7 +10809,7 @@ impl Viewer {
                                 && f["name"].as_str().is_some_and(|name| m.begun.iter().any(|b| b == name))
                         })
                     });
-                if sheet_pick && d.flange_edges.is_empty() {
+                if sheet_pick && d.flange_edges.is_empty() && self.selected_flange_path().is_none() {
                     self.leave();
                     self.pick(Purpose::Flange);
                 } else {
@@ -14025,6 +14084,44 @@ mod tests {
     }
 
     #[test]
+    fn e_opens_the_flange_form_for_a_tangent_edge_group() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/path-flange.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": path})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let (mut v, inbox) = viewer("bend_round_plate.json");
+        let m = v.docs[0].model.as_mut().unwrap();
+        m.inspect = pic.inspect;
+        m.bodies = pic.bodies;
+        m.begun = pic.begun;
+        m.feature_values = pic.feature_values;
+        let sheet = session.value("plate1").unwrap().body().unwrap();
+        let mut ids: Vec<_> = m.edge_group("group1").unwrap().1.collect();
+        let ordered = datum_ops::flange_path(sheet, &ids).unwrap();
+        assert_eq!(ordered.half_edges.len(), 4);
+        ids.reverse();
+        assert_eq!(datum_ops::flange_path(sheet, &ids).unwrap(), ordered);
+        let id = |h| sheet.edges()[sheet.half_edges()[h as usize].edge as usize].id;
+        assert!(datum_ops::flange_path(sheet, &[id(ordered.half_edges[0]), id(ordered.half_edges[2])]).is_err());
+
+        v.select_model_object(Some(ModelSelection::Element("group1".into())), false);
+        let mut h = egui_kittest::Harness::builder().build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.flange_window(ui.ctx());
+            },
+            v,
+        );
+        h.key_press(egui::Key::E);
+        h.run();
+        let (group, result) = h.state().docs[0].flange.as_ref().unwrap().path.as_ref().unwrap();
+        assert_eq!(group, "group1");
+        assert_eq!(result.as_ref().unwrap(), &ordered);
+        assert!(h.state().docs[0].picking.is_none());
+        assert!(!inbox.try_iter().any(|r| matches!(r, Request::Command("add", _) | Request::Preview(Some(_)))));
+    }
+
+    #[test]
     fn a_round_sheet_bend_selects_the_moving_panel_and_its_rim_together() {
         let file = "bend_round_plate.json";
         let (mut v, _) = viewer(file);
@@ -16180,6 +16277,7 @@ mod tests {
     fn flange_params_are_the_features_fields() {
         let faces = ["ab".to_string(), "cd".to_string()];
         let form = FlangeForm {
+            path: None,
             name: "flange1".into(),
             height: "20".into(),
             angle: "h + 5".into(),
@@ -16218,6 +16316,7 @@ mod tests {
     fn a_flange_to_a_face_takes_the_face_and_the_height() {
         let face = format!("{:?}", datum_brep::TopoId(0xab));
         let mut form = FlangeForm {
+            path: None,
             name: "flange1".into(),
             height: "20".into(),
             angle: "45".into(),

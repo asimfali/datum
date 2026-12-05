@@ -1,0 +1,164 @@
+{
+  "format": "datum/1",
+  "features": [
+    {
+      "name": "sketch1",
+      "op": "sketch",
+      "sketch": {
+        "arcs": {
+          "a1": {
+            "center": "p4",
+            "from": "p2",
+            "to": "p3"
+          },
+          "a2": {
+            "center": "p6",
+            "from": "p3",
+            "to": "p5"
+          },
+          "a3": {
+            "center": "p8",
+            "from": "p5",
+            "to": "p7"
+          }
+        },
+        "constraints": [
+          {
+            "line": "l1",
+            "type": "length",
+            "value": 200.0
+          },
+          {
+            "line": "l1",
+            "type": "horizontal"
+          },
+          {
+            "line": "l2",
+            "type": "vertical"
+          },
+          {
+            "curves": [
+              "l2",
+              "a1"
+            ],
+            "type": "tangent"
+          },
+          {
+            "curves": [
+              "a1",
+              "a2"
+            ],
+            "type": "tangent"
+          },
+          {
+            "curves": [
+              "a2",
+              "a3"
+            ],
+            "type": "tangent"
+          },
+          {
+            "line": "l3",
+            "type": "vertical"
+          },
+          {
+            "points": [
+              "origin",
+              "p10"
+            ],
+            "type": "vertical"
+          },
+          {
+            "line": "l4",
+            "type": "horizontal"
+          }
+        ],
+        "lines": {
+          "l1": {
+            "from": "origin",
+            "to": "p1"
+          },
+          "l2": {
+            "from": "p1",
+            "to": "p2"
+          },
+          "l3": {
+            "from": "p7",
+            "to": "p9"
+          },
+          "l4": {
+            "from": "p9",
+            "to": "p10"
+          },
+          "l5": {
+            "from": "p10",
+            "to": "origin"
+          }
+        },
+        "points": {
+          "p1": [
+            200.0,
+            0.0
+          ],
+          "p10": [
+            0.0,
+            35.51220117513408
+          ],
+          "p2": [
+            200.0,
+            164.86084820556852
+          ],
+          "p3": [
+            78.37658182875047,
+            293.26188610024883
+          ],
+          "p4": [
+            71.41011636407126,
+            164.86084820556852
+          ],
+          "p5": [
+            -29.177055079339688,
+            148.75149289774885
+          ],
+          "p6": [
+            72.52125232720724,
+            185.34053214746467
+          ],
+          "p7": [
+            72.69092701422588,
+            87.15689907373245
+          ],
+          "p8": [
+            59.71662410183149,
+            180.73368020799836
+          ],
+          "p9": [
+            72.69092701422588,
+            35.51220117513408
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "sketch1"
+      ],
+      "name": "plate1",
+      "op": "plate",
+      "thickness": 2
+    },
+    {
+      "edges": [
+        "7474b2366617251c1b652ae141444bbd",
+        "8a04bf8c008097bff07b34722ea237e6",
+        "ebc53a8ffb62a79908aad25928e93fbb",
+        "ff9e217f2618fde5d524684e9d29ebeb"
+      ],
+      "inputs": [
+        "plate1"
+      ],
+      "name": "group1",
+      "op": "feature_group"
+    }
+  ]
+}
