@@ -43,6 +43,10 @@ git merge-base --is-ancestor "$head" "$base" && die 'The topic branch has no com
 if git diff --quiet "$base...$head" --; then
     die 'The topic branch has no changes for the pull request.'
 fi
+if ! merge_out=$(git merge-tree --write-tree --name-only "$base" "$head" 2>&1); then
+    printf 'Conflicts with origin/main:\n%s\n' "$merge_out" >&2
+    die 'Rebase the topic branch onto origin/main before opening or updating the pull request.'
+fi
 if git diff --quiet "$base...$head" -- . ':(exclude,glob)**/*.md'; then
     echo 'Project checks skipped for a Markdown-only pull request.'
 else
