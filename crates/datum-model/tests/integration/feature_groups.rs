@@ -178,7 +178,7 @@ fn grouped_array_finishes_corners_on_the_bend() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_group_finishes.json");
     let mut session = Session::default();
     run(&mut session, "open", json!({"path": fixture}));
-    for (step, count, on_bend) in [(13, 4, false), (13, 5, true), (15, 4, true)] {
+    for (step, count, on_bend, seam_splits) in [(13, 4, false, 0), (13, 5, true, 0), (15, 4, true, 0), (15, 8, true, 1)] {
         run(&mut session, "edit", json!({"name": "pattern1", "step_x": step, "count_x": count}));
         let body = session.value("pattern1").unwrap().body().unwrap();
         body.validate().unwrap();
@@ -200,6 +200,6 @@ fn grouped_array_finishes_corners_on_the_bend() {
             }
         }
         assert_eq!(rolled > 0, on_bend, "unexpected rolled finish at step {step} with {count} instances");
-        assert_eq!(flat + rolled, 2 * count, "missing a finish at step {step} with {count} instances");
+        assert_eq!(flat + rolled, 2 * count + seam_splits, "unexpected number of finish faces at step {step} with {count} instances");
     }
 }

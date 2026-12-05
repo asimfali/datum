@@ -440,25 +440,32 @@ fn apply_grid(
 }
 
 impl BendFinishes<'_> {
-    /// On the bend, finish the convex corner in the neutral development before splitting it.
+    /// Finish corners on or across a bend in the neutral development before splitting the profile.
     fn round(&mut self, ring: &mut ProfileLoop, blank: &Blank, copy: impl Fn(TopoId) -> TopoId) -> Result<(), BrepError> {
         for finish in self.requested {
             for &[a, b] in &finish.edges {
                 let edge = TopoId::edge(a, b);
                 let Some(k) = ring.vertices.iter().position(|&[u, v]| TopoId::edge(u, v) == edge) else { continue };
                 let at = ring.points[k];
-                let Some(strip) = blank.strips.get(blank.strip(at)) else { continue };
-                if !matches!(strip.lay, Lay::Bend { .. }) {
-                    continue;
-                }
+                let strip = blank.strip(at);
+                let on_bend = blank.strips.get(strip).is_some_and(|s| matches!(s.lay, Lay::Bend { .. }));
                 let n = ring.points.len();
                 let prev = (k + n - 1) % n;
                 let next = (k + 1) % n;
                 let neighbors = [ring.points[prev], ring.points[next]];
                 if ring.arc(prev).is_some() || ring.arc(k).is_some() || orient2d(neighbors[0], at, neighbors[1]) != Sign::Positive {
-                    return Err(BrepError::Unsupported("sheet group: a bend finish needs a convex corner between straight profile segments".into()));
+                    if on_bend {
+                        return Err(BrepError::Unsupported(
+                            "sheet group: a bend finish needs a convex corner between straight profile segments".into(),
+                        ));
+                    }
+                    continue;
                 }
-                let (points, arc) = crate::edge_finish::corner(at, neighbors, finish.size, finish.mode)?;
+                let rounded = crate::edge_finish::corner(at, neighbors, finish.size, finish.mode);
+                if !on_bend && !rounded.as_ref().is_ok_and(|(points, _)| points.iter().any(|&p| blank.strip(p) != strip)) {
+                    continue;
+                }
+                let (points, arc) = rounded?;
                 let corner = |tag| TopoId::derive(tag).id(finish.source).id(edge);
                 let vertices = [0, 1].map(|end| [0, 1].map(|layer| corner("sheet_group.bend_vertex").index(end).index(layer).finish()));
                 ring.points.splice(k..=k, points);
