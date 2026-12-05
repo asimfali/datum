@@ -408,6 +408,8 @@ struct Model {
     solids: Vec<(String, datum_graph::ValueRef)>,
     /// The flat blanks of what the level worked in makes, by feature, or why there is none (D164).
     flats: Vec<(String, Result<Arc<datum_ops::Flat>, String>)>,
+    /// The flat blank of the sketch currently being edited, even if consumed by later features.
+    sketch_flat: Option<Arc<datum_ops::Flat>>,
     /// The sketch being edited (left out of the scene: the window draws it) and its context.
     editing: Option<(String, Context)>,
     forming_edit: Option<(String, datum_model::FormingSketch)>,
@@ -966,6 +968,14 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
         } = picture;
         let forming_edit =
             forming_edit.as_ref().and_then(|(component, sketch)| Some((component.clone(), session.forming_sketch(component, sketch)?)));
+        let sketch_flat = editing.as_ref().and_then(|name| {
+            let feature = inspect["features"].as_array()?.iter().find(|f| f["name"].as_str() == Some(name.as_str()))?;
+            if feature["flat"].is_null() {
+                return None;
+            }
+            let input = feature["inputs"][0].as_str()?;
+            session.flat_of(input).ok()
+        });
         if models
             .send(Model {
                 inspect: if edge_preview || stamp_preview { base.inspect.clone() } else { inspect },
@@ -984,6 +994,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 begun,
                 solids,
                 flats,
+                sketch_flat,
                 editing: context,
                 forming_edit,
                 preview,
@@ -11613,8 +11624,10 @@ impl Viewer {
         let d = &mut self.docs[self.active];
         let Some(sk) = &d.sketch else { return };
         let blank = d.model.as_ref().and_then(|m| {
-            let input = sk.json["inputs"][0].as_str()?;
-            m.flats.iter().find(|(n, _)| n == input).and_then(|(_, f)| f.as_ref().ok().cloned())
+            m.sketch_flat.clone().or_else(|| {
+                let input = sk.json["inputs"][0].as_str()?;
+                m.flats.iter().find(|(n, _)| n == input).and_then(|(_, f)| f.as_ref().ok().cloned())
+            })
         });
         let offset = r.hover_pos().or(r.interact_pointer_pos()).map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
         if let (Some(sk), Some(flat)) = (&mut d.sketch, &blank)
@@ -11906,6 +11919,7 @@ mod tests {
                 begun: Vec::new(),
                 solids: Vec::new(),
                 flats: Vec::new(),
+                sketch_flat: None,
                 editing: None,
                 forming_edit: None,
                 preview: None,

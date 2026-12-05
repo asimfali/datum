@@ -379,3 +379,81 @@ fn cuts_across_toroidal_bend_and_station_seam_update_3d_and_blank() {
     assert_eq!(back_flat.counts()[2], 1);
     assert_eq!(back_flat.dxf().matches("\nCIRCLE\n").count(), 1);
 }
+
+#[test]
+fn test20_cuts_across_panel_flange_and_torus_bend() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name":"flange2", "op":"flange", "inputs":["flange1"], "edges":["2ea09ae14507d6e7f5e3fbb46db24457"],
+                "flip":true, "angle":90.0, "height":20.0, "radius":2.0
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let flat = session.flat_of("flange2").unwrap();
+    let [o, x, y, _] = flat.frame.unwrap();
+    let to_sketch = |p3: datum_math::Vec3| {
+        let d = p3 - o;
+        [d.dot(x), d.dot(y)]
+    };
+    let (cx, cy, r_base) = (71.41011636407126_f64, 164.86084820556852_f64, 200.0 - 71.41011636407126_f64);
+    let mid_r = r_base + 2.356;
+    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let c3_pt = datum_math::Vec3::new(cx + mid_r * inv_s2, cy + mid_r * inv_s2, 2.0);
+    // flange2 is on l5 (x = 0, y in [0, 35.51]); c1 crosses l5's bend line, c2 is on the panel, c3 crosses a1's torus bend.
+    let c1_pt = to_sketch(datum_math::Vec3::new(0.0, 18.0, 2.0));
+    let c2_pt = to_sketch(datum_math::Vec3::new(150.0, 40.0, 2.0));
+    let c3_pt = to_sketch(c3_pt);
+
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sketch4", "op": "sketch", "inputs": ["flange2"], "flat": "front", "k_factor": 0.44,
+                "sketch": {
+                    "points": {"p1": c1_pt, "p2": c2_pt, "p3": c3_pt},
+                    "circles": {
+                        "c1": {"center": "p1", "diameter": 16.0},
+                        "c2": {"center": "p2", "diameter": 20.0},
+                        "c3": {"center": "p3", "diameter": 8.0}
+                    },
+                    "constraints": [
+                        {"type": "fix", "point": "p1"},
+                        {"type": "fix", "point": "p2"},
+                        {"type": "fix", "point": "p3"}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "extrude1", "op": "extrude", "inputs": ["flange2", "sketch4"],
+                "mode": "cut", "through": true, "wall": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let body = session.value("extrude1").unwrap().body().unwrap();
+    assert_eq!(body.shape(), (1, 3));
+    tessellate_ok(body);
+
+    let cut_flat = session.flat_of("extrude1").unwrap();
+    assert_eq!(cut_flat.counts()[2], 3);
+    assert_eq!(cut_flat.dxf().matches("\nCIRCLE\n").count(), 3);
+
+    session.execute("set_flat", &json!({"feature": "flange2", "k_factor": 0.5})).unwrap();
+    let updated = session.value("extrude1").unwrap().body().unwrap();
+    assert_eq!(updated.shape(), (1, 3));
+    tessellate_ok(updated);
+}

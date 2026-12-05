@@ -52,12 +52,14 @@ pub(crate) struct FlatCutEdge {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct PanelFlange {
-    feature: TopoId,
-    edge: TopoId,
-    radius: f64,
-    angle: f64,
-    wall: f64,
+pub(crate) struct PanelFlange {
+    pub(crate) feature: TopoId,
+    pub(crate) key: TopoId,
+    pub(crate) edge: TopoId,
+    pub(crate) radius: f64,
+    pub(crate) angle: f64,
+    pub(crate) wall: f64,
+    pub(crate) inner_is_selected: bool,
 }
 
 impl PathFlange {
@@ -82,13 +84,23 @@ impl PathFlange {
                     .flat_map(|l| self.body.loop_half_edges(l))
                     .map(|h| self.body.edges()[self.body.half_edges()[h as usize].edge as usize].id)
                     .collect();
+                let chosen_normal = crate::sketch::face_plane(&self.body, &format!("{:?}", self.face)).ok().map(|p| p.normal);
                 let describe = |name: &str| {
                     let id = TopoId::parse(name)?;
                     let base = super::base(&self.body, id, dims.flip, &BTreeSet::new()).ok()?;
                     let edge_id = |[a, b]: [Ix; 2]| TopoId::edge(self.body.vertices()[a as usize].id, self.body.vertices()[b as usize].id);
                     let edge = [base.inner, base.outer].map(edge_id).into_iter().find(|e| boundary.contains(e) && !self.path.contains(e))?;
                     let shape = super::Shape::of(&self.body, &base, dims).ok()?;
-                    Some(PanelFlange { feature, edge, radius: shape.radius, angle: dims.angle.to_radians(), wall: shape.wall })
+                    let inner_is_selected = chosen_normal.is_some_and(|n| base.up.dot(n) > 0.0);
+                    Some(PanelFlange {
+                        feature,
+                        key: base.key,
+                        edge,
+                        radius: shape.radius,
+                        angle: dims.angle.to_radians(),
+                        wall: shape.wall,
+                        inner_is_selected,
+                    })
                 };
                 if let Some(records) = edges.iter().map(|e| describe(e)).collect::<Option<Vec<_>>>() {
                     for record in records {
