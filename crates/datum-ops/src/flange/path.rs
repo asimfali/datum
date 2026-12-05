@@ -24,6 +24,16 @@ pub struct PathFlange {
     radius: f64,
     thickness: f64,
     height: f64,
+    straight: Vec<PanelFlange>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PanelFlange {
+    feature: TopoId,
+    edge: TopoId,
+    radius: f64,
+    angle: f64,
+    wall: f64,
 }
 
 impl PathFlange {
@@ -36,13 +46,41 @@ impl PathFlange {
         super::flange_loops_on(&self.body, &planes)
     }
 
-    pub(crate) fn cut_panel(&self, feature: TopoId, sketch: &Placed) -> Result<Self, BrepError> {
-        let face = sketch.face.ok_or_else(|| BrepError::Sketch("a path flange cut needs a sketch on its planar panel".into()))?;
-        if face != self.face && self.opposite != Some(face) {
-            return Err(BrepError::Unsupported("a cut on the flange or across its bend is not supported yet".into()));
+    /// Keep the development of full-edge flanges added directly to the original panel.
+    pub(crate) fn with_panel_flanges(&self, feature: TopoId, edges: &[String], dims: super::FlangeDims, result: Body) -> crate::Value {
+        let mut added = self.straight.clone();
+        if dims.width.is_edge() && dims.corner.is_open() && !dims.flush && dims.round.is_none() && dims.to.is_empty() && dims.to_face.is_none() {
+            let support = self.body.faces().iter().position(|face| face.id == self.face);
+            if let Some(support) = support {
+                let boundary: BTreeSet<_> = self
+                    .body
+                    .face_loops(support as Ix)
+                    .flat_map(|l| self.body.loop_half_edges(l))
+                    .map(|h| self.body.edges()[self.body.half_edges()[h as usize].edge as usize].id)
+                    .collect();
+                let describe = |name: &str| {
+                    let id = TopoId::parse(name)?;
+                    let base = super::base(&self.body, id, dims.flip, &BTreeSet::new()).ok()?;
+                    let edge_id = |[a, b]: [Ix; 2]| TopoId::edge(self.body.vertices()[a as usize].id, self.body.vertices()[b as usize].id);
+                    let edge = [base.inner, base.outer].map(edge_id).into_iter().find(|e| boundary.contains(e) && !self.path.contains(e))?;
+                    let shape = super::Shape::of(&self.body, &base, dims).ok()?;
+                    Some(PanelFlange { feature, edge, radius: shape.radius, angle: dims.angle.to_radians(), wall: shape.wall })
+                };
+                if let Some(records) = edges.iter().map(|e| describe(e)).collect::<Option<Vec<_>>>() {
+                    for record in records {
+                        if !added.iter().any(|f| f.edge == record.edge) {
+                            added.push(record);
+                        }
+                    }
+                    return crate::Value::PathFlange(Box::new(self.with_body(result, added)));
+                }
+            }
         }
-        let body = crate::cut::from_face(feature, &self.body, sketch, crate::cut::Reach::Through)?;
-        Ok(Self {
+        crate::Value::Body(result)
+    }
+
+    fn with_body(&self, body: Body, straight: Vec<PanelFlange>) -> Self {
+        Self {
             body,
             feature: self.feature,
             face: self.face,
@@ -51,7 +89,17 @@ impl PathFlange {
             radius: self.radius,
             thickness: self.thickness,
             height: self.height,
-        })
+            straight,
+        }
+    }
+
+    pub(crate) fn cut_panel(&self, feature: TopoId, sketch: &Placed) -> Result<Self, BrepError> {
+        let face = sketch.face.ok_or_else(|| BrepError::Sketch("a path flange cut needs a sketch on its planar panel".into()))?;
+        if face != self.face && self.opposite != Some(face) {
+            return Err(BrepError::Unsupported("a cut on the flange or across its bend is not supported yet".into()));
+        }
+        let body = crate::cut::from_face(feature, &self.body, sketch, crate::cut::Reach::Through)?;
+        Ok(self.with_body(body, self.straight.clone()))
     }
 }
 
@@ -262,6 +310,7 @@ pub(crate) fn flanges_on_path(
         radius,
         thickness,
         height,
+        straight: Vec::new(),
     })
 }
 

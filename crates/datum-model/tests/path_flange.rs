@@ -171,3 +171,32 @@ fn the_sketch_and_panel_cut_follow_the_flange_blank() {
     assert!((right(&session.flat_of("cut1").unwrap()) - before_edit - 1.0).abs() < 1e-9);
     assert_eq!(session.value("cut1").unwrap().body().unwrap().shape(), (1, 1));
 }
+
+#[test]
+fn an_ordinary_flange_keeps_the_path_flange_in_the_blank() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+    let first = session.flat_of("flange1").unwrap();
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name":"flange2", "op":"flange", "inputs":["flange1"], "edges":["2ea09ae14507d6e7f5e3fbb46db24457"],
+                "flip":true, "angle":90.0, "height":20.0, "radius":2.0
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let final_value = session.value("flange2").unwrap();
+    assert_eq!(final_value.body().unwrap().shape(), (1, 0));
+    let flat = session.flat_of("flange2").unwrap();
+    assert_eq!(flat.bend_curves.len(), first.bend_curves.len() + 1);
+    assert_eq!(flat.bend_curves.iter().filter(|p| matches!(p, datum_ops::FlatPiece::Arc { .. })).count(), 3);
+    assert_eq!(flat.bend_geometry().count(), 5);
+    assert_eq!(flat.dxf().matches("\n  8\nBEND\n").count(), 5);
+    assert_ne!(flat.hash, first.hash);
+    let back = session.value("flange2").unwrap().unfold_sheet(true, 0.5).unwrap();
+    assert!((flat.size.x - back.size.x).abs() < 1e-9);
+    assert!((flat.size.y - back.size.y).abs() < 1e-9);
+}

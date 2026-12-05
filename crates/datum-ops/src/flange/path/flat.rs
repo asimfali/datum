@@ -158,16 +158,30 @@ impl PathFlange {
         replacement.extend(rim);
         replacement.extend(cap);
         replacement.extend(rest);
+        let same_side = normal.dot(chosen.normal) > 0.0;
+        self.develop_panel_flanges(&mut replacement, &mut guides, same_side, k);
         check_loop(&replacement)?;
         let read_loop = |l| body.loop_half_edges(l).map(|h| make(h, [point(h), point(body.next(h))], 0.0)).collect::<Result<Vec<_>, _>>();
-        let outline = if loop_ix == face.first_loop { std::mem::take(&mut replacement) } else { read_loop(face.first_loop)? };
+        let outline = if loop_ix == face.first_loop {
+            std::mem::take(&mut replacement)
+        } else {
+            let mut outline = read_loop(face.first_loop)?;
+            if self.develop_panel_flanges(&mut outline, &mut guides, same_side, k) {
+                check_loop(&outline)?;
+            }
+            outline
+        };
         let outer = 0..outline.len();
         let mut segments = outline;
         for l in body.face_loops(face_index as Ix).skip(1) {
             if l == loop_ix {
                 segments.append(&mut replacement);
             } else {
-                segments.extend(read_loop(l)?);
+                let mut inner = read_loop(l)?;
+                if self.develop_panel_flanges(&mut inner, &mut guides, same_side, k) {
+                    check_loop(&inner)?;
+                }
+                segments.extend(inner);
             }
         }
         let (mut pieces, mut ids, mut ends) =
@@ -203,6 +217,37 @@ impl PathFlange {
         flat.k_factor = k;
         flat.planes.extend(flat.frame);
         Ok(flat)
+    }
+
+    fn develop_panel_flanges(&self, outline: &mut Vec<Segment>, guides: &mut Vec<Segment>, same_side: bool, k: f64) -> bool {
+        if !outline.iter().any(|piece| self.straight.iter().any(|f| f.edge == piece.id)) {
+            return false;
+        }
+        let old = std::mem::take(outline);
+        outline.reserve(old.len() + 2 * self.straight.len());
+        for piece in old {
+            let Some(f) = self.straight.iter().find(|f| f.edge == piece.id) else {
+                outline.push(piece);
+                continue;
+            };
+            let [a, b] = piece.ends;
+            let length = libm::hypot(b.x - a.x, b.y - a.y);
+            let sign = if same_side { 1.0 } else { -1.0 };
+            let dx = sign * (b.y - a.y) / length;
+            let dy = -sign * (b.x - a.x) / length;
+            let shift = |p: Vec2, d: f64| Vec2::new(p.x + dx * d, p.y + dy * d);
+            let allowance = f.angle * neutral(f.radius, f.radius + self.thickness, k);
+            let width = allowance + f.wall;
+            let far = piece.ends.map(|p| shift(p, width));
+            let id = |tag, index| TopoId::derive(tag).id(f.feature).id(f.edge).index(index).finish();
+            guides.push(Segment { id: id("panel_flange.bend", 0), ends: piece.ends.map(|p| shift(p, allowance * 0.5)), arc: None });
+            outline.extend([
+                Segment { id: id("panel_flange.cap", 0), ends: [a, far[0]], arc: None },
+                Segment { ends: far, ..piece },
+                Segment { id: id("panel_flange.cap", 1), ends: [far[1], b], arc: None },
+            ]);
+        }
+        true
     }
 }
 

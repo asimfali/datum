@@ -1954,7 +1954,12 @@ impl Op {
                 if let Value::Formed(sheet) = values[0] {
                     return component::flange_stamped_sheet(feature, sheet, edges, dims);
                 }
-                flanges(feature, inputs[0], edges, dims)?
+                let result = flanges(feature, inputs[0], edges, dims)?;
+                if let Value::PathFlange(target) = values[0] {
+                    validated(&result)?;
+                    return Ok(target.with_panel_flanges(feature, edges, dims, result));
+                }
+                result
             }
             // Made above, before inputs are taken as bodies.
             Self::Plane { .. } | Self::Axis { .. } | Self::FeatureGroup { .. } | Self::Flange { path: true, .. } => {
