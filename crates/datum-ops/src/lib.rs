@@ -41,8 +41,8 @@ use datum_math::expr::{ExprError, Num};
 use datum_math::{Rigid, Vec2, Vec3};
 pub use edge_finish::{EdgeMode, edge_finish_caps, edge_finish_face, edge_finish_targets};
 pub use flange::{
-    BendPosition, BendRelief, Closing, Extent, FaceTarget, FlangeDims, FlangeLoop, Limit, Notch, Relief, WallTo, Width, flange_edges, flange_ends,
-    flange_face_near, flange_loops, flanges,
+    BendPosition, BendRelief, Closing, Extent, FaceTarget, FlangeDims, FlangeLoop, FlangePath, Limit, Notch, PathFlange, Relief, WallTo, Width,
+    flange_edges, flange_ends, flange_face_near, flange_loops, flange_path, flange_profile, flanges,
 };
 pub use loft::{DEFAULT_LOFT_GAP, LoftDims, loft};
 pub use mirror::TurnAxis;
@@ -70,8 +70,11 @@ pub enum PatternSource {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
-    /// A named selection of features. It does not consume its inputs.
-    FeatureGroup {},
+    /// A named selection of features, or edges of its sole input body.
+    FeatureGroup {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        edges: Vec<String>,
+    },
     /// The first input, a body, across a plane (D247): the origin plane `base`, the work plane
     /// that is the second input, or plane face `face` of the second input (none: of the first).
     /// `turn`: not reflected but the same part half a turn about that axis of the plane, through
@@ -283,6 +286,10 @@ pub enum Op {
     /// `height_along`: along the flange from where its outer surface meets the
     /// sheet's, D205). The input: the sheet, then the work planes named in `to`.
     Flange {
+        /// The inputs are the sheet, an edge group of that sheet and an optional profile sketch.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        path: bool,
+        #[serde(default)]
         edges: Vec<String>,
         /// The wall's height (D205): square to the sheet, up to its highest point. With `to_face`
         /// (D305) it is still this height; a non-right angle there makes the wall's length along
@@ -632,12 +639,12 @@ fn sketch_value(
     };
     // The sheet's blank, if the sketch lies on it.
     let blank = match (flat, host) {
-        (Some(side), Some(body)) => {
+        (Some(side), Some(_)) => {
             if plane.is_some() || face.is_some() {
                 return Err(BrepError::Sketch("a sketch on the blank takes no plane or face".into()));
             }
             let k = k_factor.ok_or_else(|| BrepError::Sketch("a sketch on the blank needs the sheet's k_factor".into()))?;
-            Some(values[0].with_stamp_cuts(unfold_side(body, side == FlatSide::Back, num(k)?)?)?)
+            Some(values[0].with_stamp_cuts(values[0].unfold_sheet(side == FlatSide::Back, num(k)?)?)?)
         }
         _ => None,
     };
@@ -661,6 +668,7 @@ fn sketch_value(
             }
             Some(Value::Body(b)) => Ok(Source::Body(b)),
             Some(Value::Formed(f)) => Ok(Source::Body(&f.body)),
+            Some(Value::PathFlange(f)) => Ok(Source::Body(&f.body)),
             Some(Value::Sketch(s)) => Ok(Source::Sketch(s)),
             Some(Value::Plane(_)) => {
                 Err(BrepError::Sketch("a projection names the input it takes geometry from (`from`), not the work plane".into()))
@@ -842,7 +850,9 @@ impl WorkAxis {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     FeatureGroup,
+    EdgeGroup(Vec<TopoId>),
     Body(Body),
+    PathFlange(Box<PathFlange>),
     /// Boxed: a placed sketch is much larger than the rest.
     Sketch(Box<Placed>),
     /// Boxed, as a sketch: a blank is larger than a body.
@@ -859,7 +869,16 @@ impl Value {
     pub fn hash(&self) -> [u8; 32] {
         match self {
             Self::FeatureGroup => *blake3::hash(b"feature_group").as_bytes(),
+            Self::EdgeGroup(edges) => {
+                let mut h = blake3::Hasher::new();
+                h.update(b"edge_group");
+                for id in edges {
+                    h.update(&id.0.to_le_bytes());
+                }
+                *h.finalize().as_bytes()
+            }
             Self::Body(b) => b.hash(),
+            Self::PathFlange(f) => f.body.hash(),
             Self::Formed(f) => f.body.hash(),
             Self::Sketch(s) => s.hash,
             Self::Flat(f) => f.hash,
@@ -884,6 +903,7 @@ impl Value {
     pub fn body(&self) -> Option<&Body> {
         match self {
             Self::Body(b) => Some(b),
+            Self::PathFlange(f) => Some(&f.body),
             Self::Formed(f) => Some(&f.body),
             _ => None,
         }
@@ -894,6 +914,14 @@ impl Value {
         match self {
             Self::Formed(f) => Some(&f.blank),
             _ => self.body(),
+        }
+    }
+
+    /// Lay out either side of a sheet, using the path flange's neutral trace when present.
+    pub fn unfold_sheet(&self, back: bool, k: f64) -> Result<Flat, BrepError> {
+        match self {
+            Self::PathFlange(f) => f.unfold(None, back, k),
+            _ => unfold_side(self.blank().ok_or_else(|| BrepError::Sketch("unfold takes a sheet".into()))?, back, k),
         }
     }
 
@@ -943,7 +971,7 @@ fn z_axis() -> Vec3 {
 impl Op {
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::FeatureGroup {} => "feature_group",
+            Self::FeatureGroup { .. } => "feature_group",
             Self::Mirror { .. } => "mirror",
             Self::MirrorCuts { .. } => "mirror_cuts",
             Self::MirrorFlange { .. } => "mirror_flange",
@@ -989,7 +1017,8 @@ impl Op {
         match self {
             Self::Prism { .. } | Self::Terrain { .. } => 0..=0,
             Self::Sketch { .. } => 0..=usize::MAX,
-            Self::FeatureGroup {} => 1..=usize::MAX,
+            Self::FeatureGroup { edges } if !edges.is_empty() => 1..=1,
+            Self::FeatureGroup { .. } => 1..=usize::MAX,
             Self::Plane { .. } => 0..=3,
             Self::Extrude { .. } => 1..=3,
             Self::Mirror { .. } => 1..=2,
@@ -1006,6 +1035,7 @@ impl Op {
             | Self::Revolve { .. }
             | Self::Rolled { .. } => 1..=1,
             Self::Loft { .. } | Self::Bend { .. } => 2..=2,
+            Self::Flange { path: true, .. } => 2..=3,
             Self::Flange { .. } => 1..=4,
             Self::Boolean { .. } => 2..=usize::MAX,
             Self::Trim { .. } | Self::Saddle { .. } | Self::BranchHole { .. } | Self::Rib { .. } | Self::Component { .. } => 2..=2,
@@ -1151,6 +1181,7 @@ impl Op {
                 k_factor: k_factor.as_ref().map(|n| r(n, "k_factor")).transpose()?,
             },
             Self::Flange {
+                path,
                 edges,
                 height,
                 height_along,
@@ -1171,6 +1202,7 @@ impl Op {
                 to,
                 to_face,
             } => Self::Flange {
+                path: *path,
                 edges: edges.clone(),
                 height: height.as_ref().map(|n| r(n, "height")).transpose()?,
                 height_along: *height_along,
@@ -1207,7 +1239,7 @@ impl Op {
                 radius: radius.as_ref().map(|n| r(n, "radius")).transpose()?,
                 k_factor: k_factor.as_ref().map(|n| r(n, "k_factor")).transpose()?,
             },
-            Self::Boolean { .. } | Self::Terrain { .. } | Self::Axis { .. } | Self::FeatureGroup {} => return Ok(Cow::Borrowed(self)),
+            Self::Boolean { .. } | Self::Terrain { .. } | Self::Axis { .. } | Self::FeatureGroup { .. } => return Ok(Cow::Borrowed(self)),
         }))
     }
 
@@ -1220,7 +1252,11 @@ impl Op {
         };
         let value = |n: &Num| n.value().unwrap_or(f64::NAN);
         match self {
-            Self::FeatureGroup {} => {}
+            Self::FeatureGroup { edges } => {
+                if !edges.is_empty() {
+                    h.update(format!("{edges:?}").as_bytes());
+                }
+            }
             Self::Prism { polygon, z0, z1 } => {
                 [polygon.len() as f64, value(z0), value(z1)].into_iter().for_each(&mut num);
                 polygon.iter().flat_map(|p| [p.x, p.y]).for_each(num);
@@ -1384,7 +1420,26 @@ impl Op {
         if !self.arity().contains(&values.len()) {
             return Err(BrepError::Invalid(format!("{} takes {} input(s), got {}", self.kind(), describe_arity(self.arity()), values.len())));
         }
-        if matches!(self, Self::FeatureGroup {}) {
+        if let Self::FeatureGroup { edges } = self {
+            if !edges.is_empty() {
+                let [input] = values else {
+                    return Err(BrepError::Invalid("an edge group needs one input body".into()));
+                };
+                let body = input.body().ok_or_else(|| BrepError::Invalid("an edge group needs a body".into()))?;
+                let mut ids = Vec::with_capacity(edges.len());
+                for edge in edges {
+                    let id = TopoId::parse(edge).ok_or_else(|| BrepError::Invalid(format!("invalid edge ID `{edge}`")))?;
+                    if body.edges().binary_search_by_key(&id, |e| e.id).is_err() {
+                        return Err(BrepError::LostReference(format!("edge `{edge}` is missing from the group's body")));
+                    }
+                    ids.push(id);
+                }
+                ids.sort_unstable();
+                if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+                    return Err(BrepError::Invalid("an edge appears twice in its group".into()));
+                }
+                return Ok(Value::EdgeGroup(ids));
+            }
             return Ok(Value::FeatureGroup);
         }
         if let Self::Axis { support } = self {
@@ -1402,6 +1457,82 @@ impl Op {
                 }
             };
             return Ok(Value::Axis(axis));
+        }
+        if let Self::Flange {
+            path: true,
+            edges,
+            height,
+            height_along,
+            angle,
+            radius,
+            flip,
+            relief,
+            corner,
+            level_walls,
+            extent,
+            bend_relief,
+            bend_position,
+            to,
+            to_face,
+            ..
+        } = self
+        {
+            if !edges.is_empty()
+                || *height_along
+                || num(angle)? != 90.0
+                || !relief.is_square()
+                || !corner.is_open()
+                || *level_walls
+                || !extent.is_edge()
+                || !bend_relief.is_none()
+                || !bend_position.is_outside()
+                || !to.is_empty()
+                || to_face.is_some()
+            {
+                return Err(BrepError::Unsupported("a path flange takes a group and a height or a profile sketch".into()));
+            }
+            let Value::Body(body) = values[0] else {
+                return Err(BrepError::Unsupported("a path flange needs a sheet body".into()));
+            };
+            let Value::EdgeGroup(ids) = values[1] else {
+                return Err(BrepError::Invalid("a path flange needs an edge group".into()));
+            };
+            let Some(radius) = radius else {
+                return Err(BrepError::Invalid(NO_SHEET_RULE.into()));
+            };
+            let profile = values.get(2).map(|_| input_sketch(values, 2, "a path flange profile")).transpose()?;
+            let height = match height {
+                Some(height) => num(height)?,
+                None if profile.is_some() => 0.0,
+                None => return Err(BrepError::Invalid("a path flange needs a height or a profile sketch".into())),
+            };
+            let flange = flange::flanges_on_path(feature, body, ids, profile, height, num(radius)?, *flip)?;
+            validated(&flange.body)?;
+            return Ok(Value::PathFlange(Box::new(flange)));
+        }
+        if let Some(Value::PathFlange(target)) = values.first()
+            && let Self::Extrude { wall: true, .. } = self
+        {
+            let Self::Extrude { mode: Mode::Cut, through: true, z0, z1: None, symmetric: false, profiles, blank_only: false, kerf, .. } = self else {
+                return Err(BrepError::Unsupported("a path flange supports closed cuts through its planar panel".into()));
+            };
+            let [_, input] = values else {
+                return Err(BrepError::Sketch("a path flange cut needs its body and sketch".into()));
+            };
+            if num(z0)? != 0.0 {
+                return Err(BrepError::Sketch("a through cut has no z0 offset".into()));
+            }
+            let sketch = input.sketch().ok_or_else(|| BrepError::Sketch("a path flange cut takes a sketch".into()))?;
+            let chains = sketch::open_chains(sketch)?;
+            let flange = if chains.is_empty() {
+                target.cut_panel(feature, &*chosen(feature, sketch, profiles)?)?
+            } else {
+                let width = line_width(kerf.as_ref().map(num).transpose()?)?;
+                let closed = closed_profiles(feature, sketch, profiles)?;
+                target.cut_lines(feature, sketch, closed.as_deref(), &chains, width)?
+            };
+            validated(&flange.body)?;
+            return Ok(Value::PathFlange(Box::new(flange)));
         }
         if values.iter().any(|v| v.has_stamp()) {
             match self {
@@ -1604,7 +1735,14 @@ impl Op {
                     names,
                 )?)));
             }
-            Self::Unfold { face, k_factor } => return Ok(Value::Flat(Box::new(unfold(inputs[0], face, num(k_factor)?)?))),
+            Self::Unfold { face, k_factor } => {
+                let k = num(k_factor)?;
+                let flat = match values[0] {
+                    Value::PathFlange(f) => f.unfold(Some(face), false, k)?,
+                    _ => unfold(inputs[0], face, k)?,
+                };
+                return Ok(Value::Flat(Box::new(flat)));
+            }
             Self::Extrude { .. } => extrude(feature, values, self)?,
             Self::Rib { flip, diameter, depth, shoulder, min_length, tool } => {
                 let (Some(d), Some(h), Some(s)) = (diameter, depth, shoulder) else {
@@ -1717,6 +1855,7 @@ impl Op {
                 )?
             }
             Self::Flange {
+                path: false,
                 edges,
                 height,
                 height_along,
@@ -1822,10 +1961,15 @@ impl Op {
                 if let Value::Formed(sheet) = values[0] {
                     return component::flange_stamped_sheet(feature, sheet, edges, dims);
                 }
-                flanges(feature, inputs[0], edges, dims)?
+                let result = flanges(feature, inputs[0], edges, dims)?;
+                if let Value::PathFlange(target) = values[0] {
+                    validated(&result)?;
+                    return Ok(target.with_panel_flanges(feature, edges, dims, result));
+                }
+                result
             }
             // Made above, before inputs are taken as bodies.
-            Self::Plane { .. } | Self::Axis { .. } | Self::FeatureGroup {} => {
+            Self::Plane { .. } | Self::Axis { .. } | Self::FeatureGroup { .. } | Self::Flange { path: true, .. } => {
                 return Err(BrepError::Invalid("construction geometry is no body".into()));
             }
         };

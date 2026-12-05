@@ -30,6 +30,8 @@ pub struct BodyMesh {
     pub faces: Vec<TopoId>,
     /// B-rep edges (not triangle edges), arcs as chords: what an engineer reads a part by.
     pub edges: Vec<[Vec3; 2]>,
+    /// The display segments belonging to each selectable B-rep edge.
+    pub(crate) edge_ranges: BTreeMap<TopoId, std::ops::Range<usize>>,
     /// Straight visible corners between planar faces, with their B-rep IDs for the Edge tool.
     pub(crate) finish_edges: Vec<FinishEdge>,
     /// Other visible straight edges, available as references.
@@ -110,8 +112,10 @@ impl BodyMesh {
             mesh.faces.extend(f.faces);
         }
         mesh.contours = contours(&mesh.triangles, &mesh.normals, &round);
-        for (points, edge) in drawn_body_edges(body, formed, chord) {
+        for (id, points, edge) in drawn_body_edges(body, formed, chord) {
+            let start = mesh.edges.len();
             mesh.edges.extend(points.windows(2).map(|w| [w[0], w[1]]));
+            mesh.edge_ranges.insert(id, start..mesh.edges.len());
             match edge {
                 Some((edge, true)) => mesh.finish_edges.push(edge),
                 Some((edge, false)) => mesh.reference_edges.push(edge),
@@ -144,7 +148,7 @@ pub(crate) fn bounds_edges((lo, hi): (Vec3, Vec3)) -> Vec<[Vec3; 2]> {
 pub(crate) fn body_outline(body: &Body, formed: bool) -> Vec<[Vec3; 2]> {
     let chord = if body.has_curves() { body.chord() } else { 0.0 };
     let mut lines = Vec::new();
-    for (points, _) in drawn_body_edges(body, formed, chord) {
+    for (_, points, _) in drawn_body_edges(body, formed, chord) {
         lines.extend(points.windows(2).map(|w| [w[0], w[1]]));
     }
     lines
@@ -152,7 +156,7 @@ pub(crate) fn body_outline(body: &Body, formed: bool) -> Vec<[Vec3; 2]> {
 
 /// Edges along sharp turns and the boundaries between flat and curved faces.
 /// Seams between nearly coplanar faces and the tangent seams of formed surfaces stay hidden.
-fn drawn_body_edges(body: &Body, formed: bool, chord: f64) -> impl Iterator<Item = (Vec<Vec3>, Option<(FinishEdge, bool)>)> + '_ {
+fn drawn_body_edges(body: &Body, formed: bool, chord: f64) -> impl Iterator<Item = (TopoId, Vec<Vec3>, Option<(FinishEdge, bool)>)> + '_ {
     let surface = |h: Ix| {
         let face = body.loops()[body.half_edges()[h as usize].loop_ix as usize].face;
         &body.faces()[face as usize].surface
@@ -170,7 +174,7 @@ fn drawn_body_edges(body: &Body, formed: bool, chord: f64) -> impl Iterator<Item
         }
         let straight =
             body.edge_curve(edge).is_none().then(|| (FinishEdge { id: edge.id, ends: [points[0], points[1]], normals }, flat(a) && flat(b)));
-        Some((points, straight))
+        Some((edge.id, points, straight))
     })
 }
 
@@ -250,10 +254,11 @@ impl Scene {
         for v in values {
             match v {
                 Value::Body(b) => s.bodies.push(cache.get(b, false)),
+                Value::PathFlange(f) => s.bodies.push(cache.get(&f.body, false)),
                 Value::Formed(f) => s.bodies.push(cache.get(&f.body, true)),
                 // A flat blank is for export (DXF), not drawn in the 3D scene.
                 // Work planes are drawn over the picture, from the model's inspection.
-                Value::Flat(_) | Value::Plane(_) | Value::Axis(_) | Value::FeatureGroup => {}
+                Value::Flat(_) | Value::Plane(_) | Value::Axis(_) | Value::FeatureGroup | Value::EdgeGroup(_) => {}
                 Value::Sketch(p) => {
                     let start = s.sketch_lines.len();
                     sketch_lines(p, &mut s.sketch_lines);

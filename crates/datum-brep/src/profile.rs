@@ -126,6 +126,15 @@ impl ProfileLoop {
         })
     }
 
+    /// Whether any pair accepted by `check` shares a point, excluding neighbouring edges.
+    pub fn touches_nonadjacent(&self, edges: std::ops::Range<usize>, check: impl Fn(usize, usize) -> bool) -> bool {
+        let n = self.points.len();
+        edges.into_iter().any(|i| {
+            let a = self.piece(i);
+            (0..n).filter(|&j| j != i && j != (i + 1) % n && i != (j + 1) % n && check(i, j)).any(|j| touch(&a, &self.piece(j)))
+        })
+    }
+
     /// The winding number of the loop around `p`, exact: its polygon of chords, and for every arc
     /// the circular segment between chord and arc, counted with the arc's turning sense. `p`
     /// must lie on no edge.

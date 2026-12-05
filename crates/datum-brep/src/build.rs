@@ -175,7 +175,7 @@ fn attach_curves(body: &mut Body, curves: Vec<CurveSpec>) -> Result<(), BrepErro
             if let Curve::Cubic(c) = a.curve {
                 let twin = &body.half_edges[he.twin as usize];
                 let supported = [he, twin].iter().all(|h| match body.faces[body.loops[h.loop_ix as usize].face as usize].surface {
-                    Surface::Plane(_) => true,
+                    Surface::Plane(_) | Surface::Cylinder(_) | Surface::Torus(_) => true,
                     Surface::Bicubic(p) => {
                         p.boundaries().iter().any(|edge| edge.points == c.points || edge.points.into_iter().eq(c.points.into_iter().rev()))
                     }
@@ -185,7 +185,7 @@ fn attach_curves(body: &mut Body, curves: Vec<CurveSpec>) -> Result<(), BrepErro
                     _ => false,
                 });
                 if !supported {
-                    return Err(BrepError::Unsupported("a cubic edge must bound a plane or match a cubic wall boundary".into()));
+                    return Err(BrepError::Unsupported("a cubic edge must bound a plane, cylinder, torus, or match a cubic wall boundary".into()));
                 }
                 let (from, to) = if a.from == ends.0 { (he.origin, twin.origin) } else { (twin.origin, he.origin) };
                 if c.points[0] != body.point(from)

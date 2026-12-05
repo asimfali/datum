@@ -666,19 +666,19 @@ fn blank_shapes(name: &str, which: &str, flat: &Flat, frame: &[Vec3; 4]) -> Resu
     let centre = |p: Vec2| (o + x * p.x + y * p.y, None);
     // Each piece with its ends where the outline has them: the very vertices it meets others at.
     let mut pieces: Vec<(String, FlatPiece, Option<[Vec2; 2]>)> = Vec::new();
-    let bend_lines = || flat.bends.iter().zip(&flat.bend_ids).map(|(b, id)| (*id, FlatPiece::Line(b[0], b[1])));
+    let bend_lines = || flat.bend_geometry();
     match which {
         OUTLINE => {
             for (i, e) in flat.outer.clone().zip(&flat.ends) {
                 pieces.push((part_name(name, flat.ids[i]), flat.pieces[i].clone(), Some(*e)));
             }
         }
-        BENDS => pieces.extend(bend_lines().map(|(id, p)| (part_name(name, id), p, None))),
+        BENDS => pieces.extend(bend_lines().map(|(id, p, ends)| (part_name(name, id), p, Some(ends)))),
         id => {
             let id = u128::from_str_radix(id, 16).map(TopoId).map_err(|_| BrepError::Sketch(format!("projection `{name}`: `{id}` is not an ID")))?;
             let at = flat.ids.iter().position(|i| *i == id);
             let piece = at.map(|i| (flat.pieces[i].clone(), flat.outer.contains(&i).then(|| flat.ends[i - flat.outer.start])));
-            let piece = piece.or_else(|| bend_lines().find(|b| b.0 == id).map(|b| (b.1, None)));
+            let piece = piece.or_else(|| bend_lines().find(|b| b.0 == id).map(|(_, p, ends)| (p, Some(ends))));
             let (piece, ends) = piece.ok_or_else(|| BrepError::LostReference(format!("projection `{name}`: no line {id:?} on the blank")))?;
             pieces.push((name.to_string(), piece, ends));
         }

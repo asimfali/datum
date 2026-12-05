@@ -137,7 +137,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "export_dxf",
-        description: "Write the flat blank of feature `name` as DXF (R2000: lines, arcs, circles on layer 0, mm; no bend lines) to `path`: \
+        description: "Write the flat blank of feature `name` as DXF (R2000: lines, arcs, circles on layer 0, mm; path flange guides on BEND) to `path`: \
                       an `unfold` feature's, or a sheet or plate body's, seen from the side `set_flat` chose (front by default). \
                       Curves DXF has no exact entity for (a trim's cut through a rolled sheet, a branch's hole or end) are refused; with `approximate: true` \
                       they are written as polylines within 0.001 mm and told of in `<path>.txt`. That is the engineer's decision: \
@@ -201,17 +201,20 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "feature_group",
-        description: "Group body features from one history for display. Members are stored in history order and can belong to one group. \
-                      With editing: true, replace the named group's members with features preceding it. Use remove to ungroup.",
+        description: "Group features from one body history, or group edges on one body. With editing: true, replace the named group's selection. Use remove to ungroup.",
         params: || {
             json!({
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
                     "members": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
+                    "body": {"type": "string"},
+                    "edges": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
                     "editing": {"type": "boolean"}
                 },
-                "required": ["name", "members"], "additionalProperties": false
+                "required": ["name"],
+                "oneOf": [{"required": ["members"]}, {"required": ["body", "edges"]}],
+                "additionalProperties": false
             })
         },
         run: |s, p| s.feature_group(p),
@@ -472,7 +475,15 @@ const COMMANDS: &[Command] = &[
             // A flange's inputs follow the planes its wall goes to (D229): the sheet, then those,
             // then the body whose face it reaches (D305).
             let inputs = match (&op, inputs) {
-                (Op::Flange { to, to_face, .. }, _) => {
+                (Op::Flange { path: true, .. }, Some(inputs)) => {
+                    let names: Vec<String> = serde_json::from_value(inputs.clone()).map_err(|_| "path flange inputs must be feature names")?;
+                    let all = names.iter().map(|name| s.find(name)).collect::<Result<Vec<_>, _>>()?;
+                    if all.is_empty() || all.first() != s.graph.nodes()[ix as usize].inputs.first() {
+                        return Err("the body of an existing flange cannot be changed".into());
+                    }
+                    Some(all)
+                }
+                (Op::Flange { path: false, to, to_face, .. }, _) => {
                     let planes = to.iter().map(|p| match s.graph.find(&p.plane) {
                         Some(i) if i < ix => Ok(i),
                         _ => Err(format!("a flange goes to `{}`, not a feature before it", p.plane)),
@@ -1918,7 +1929,13 @@ impl Session {
                 _ => None,
             })
         };
-        match (self.doc.flats.get(name), made()) {
+        let setting = self.doc.flats.get(name).or_else(|| {
+            crate::levels::body_chain(&self.graph, ix).find_map(|n| {
+                let node = &self.graph.nodes()[n as usize];
+                if matches!(node.op, Op::Flange { path: true, .. }) { self.doc.flats.get(&node.name) } else { None }
+            })
+        });
+        match (setting, made()) {
             (None, Some(k)) => Ok(k),
             (set, _) => set.cloned().unwrap_or_default().k_factor.resolve(lookup).map_err(|e| format!("k_factor: {e}")),
         }
@@ -1960,6 +1977,9 @@ impl Session {
         if value.has_stamp() && !blank_only.is_empty() {
             return Err(format!("`{name}` has a tongue and cuts on its blank only: their combined blank cannot be made yet"));
         }
+        if matches!(value.as_ref(), Feature::PathFlange(_)) && !blank_only.is_empty() {
+            return Err(format!("`{name}` has blank-only cuts on a path flange: its blank cannot be made yet"));
+        }
         let mut h = blake3::Hasher::new();
         h.update(&value.hash());
         h.update(&[u8::from(settings.back)]);
@@ -1986,11 +2006,8 @@ impl Session {
                     Err(e) => return Arc::new(Err(format!("`{name}` on the blank: {e}"))),
                 }
             }
-            Arc::new(
-                datum_ops::unfold_side(&cut, settings.back, k)
-                    .and_then(|f| value.with_stamp_cuts(f.with_lines_closed(&closed)))
-                    .map_err(|e| e.to_string()),
-            )
+            let flat = if blank_only.is_empty() { value.unfold_sheet(settings.back, k) } else { datum_ops::unfold_side(&cut, settings.back, k) };
+            Arc::new(flat.and_then(|f| value.with_stamp_cuts(f.with_lines_closed(&closed))).map_err(|e| e.to_string()))
         });
         match made.as_ref() {
             Ok(f) => Ok(Arc::new(f.clone())),
@@ -2043,7 +2060,7 @@ impl Session {
                         v["width"] = json!(f.size.x);
                         v["height"] = json!(f.size.y);
                         v["pieces"] = json!({"lines": lines, "arcs": arcs, "circles": circles});
-                        v["bend_lines"] = json!(f.bends.len());
+                        v["bend_lines"] = json!(f.bends.len() + f.bend_curves.len());
                         if !f.overlaps.is_empty() {
                             let places: Vec<Value> = f.overlaps.iter().map(|[a, b]| json!([[a.x, a.y], [b.x, b.y]])).collect();
                             v["overlaps"] = json!(places);
@@ -2332,20 +2349,61 @@ impl Session {
         let nodes = self.graph.nodes();
         let group = if editing {
             let ix = self.find(name)?;
-            if !matches!(nodes[ix as usize].op, Op::FeatureGroup {}) {
+            if !matches!(nodes[ix as usize].op, Op::FeatureGroup { .. }) {
                 return Err(format!("`{name}` is not a feature group"));
             }
             Some(ix)
         } else {
             None
         };
+        if p.contains_key("body") || p.contains_key("edges") {
+            if p.contains_key("members") {
+                return Err("choose either features or edges for the group".into());
+            }
+            let body = text(p, "body")?;
+            let input = self.find(body)?;
+            if let Some(ix) = group
+                && (!matches!(&nodes[ix as usize].op, Op::FeatureGroup { edges } if !edges.is_empty())
+                    || nodes[ix as usize].inputs.as_slice() != [input])
+            {
+                return Err("an edge group must keep its input body".into());
+            }
+            let edges = p.get("edges").and_then(Value::as_array).filter(|edges| !edges.is_empty()).ok_or("choose at least one edge")?;
+            let mut unique = BTreeSet::new();
+            for edge in edges {
+                let id = edge.as_str().and_then(TopoId::parse).ok_or("group edges must be topology IDs")?;
+                if !unique.insert(id) {
+                    return Err(format!("edge `{id:?}` is listed more than once"));
+                }
+            }
+            let edges: Vec<_> = unique.into_iter().map(|id| format!("{id:?}")).collect();
+            let op = Op::FeatureGroup { edges: edges.clone() };
+            op.eval(TopoId(0), &[self.value(body)?]).map_err(|e| e.to_string())?;
+            let ix = if let Some(ix) = group {
+                self.graph.set_op(ix, op).map_err(|e| e.to_string())?;
+                ix
+            } else {
+                let body = &nodes[input as usize].name;
+                let fields = Map::from_iter([
+                    ("name".into(), json!(name)),
+                    ("op".into(), json!("feature_group")),
+                    ("inputs".into(), json!([body])),
+                    ("edges".into(), json!(edges)),
+                ]);
+                add_feature(&mut self.graph, fields)?
+            };
+            return Ok(self.rebuild_recording(ix));
+        }
+        if group.is_some_and(|ix| matches!(&nodes[ix as usize].op, Op::FeatureGroup { edges } if !edges.is_empty())) {
+            return Err("an edge group needs edges".into());
+        }
         let members = p.get("members").and_then(Value::as_array).filter(|members| !members.is_empty()).ok_or("choose at least one body feature")?;
         let mut chosen = BTreeSet::new();
         for member in members {
             let member = member.as_str().ok_or("group members must be feature names")?;
             let ix = self.find(member)?;
             let op = &nodes[ix as usize].op;
-            if matches!(op, Op::FeatureGroup {}) || !crate::levels::makes_body(op) {
+            if matches!(op, Op::FeatureGroup { .. }) || !crate::levels::makes_body(op) {
                 return Err(format!("`{member}` must be a body feature"));
             }
             if group.is_some_and(|group| ix >= group) {
@@ -2362,7 +2420,7 @@ impl Session {
         }
         for (ix, node) in nodes.iter().enumerate() {
             if Some(ix as NodeIx) != group
-                && matches!(node.op, Op::FeatureGroup {})
+                && matches!(&node.op, Op::FeatureGroup { edges } if edges.is_empty())
                 && let Some(member) = node.inputs.iter().find(|&&member| chosen.contains(&member))
             {
                 return Err(format!("`{}` already belongs to group `{}`", nodes[*member as usize].name, node.name));
@@ -2430,7 +2488,10 @@ impl Session {
         let mut chosen = BTreeMap::new();
         for ix in selected {
             let node = &nodes[ix as usize];
-            let group = matches!(node.op, Op::FeatureGroup {}).then_some(ix);
+            if matches!(&node.op, Op::FeatureGroup { edges } if !edges.is_empty()) {
+                return Err(format!("`{}` contains edges, use a group of operations", node.name));
+            }
+            let group = matches!(node.op, Op::FeatureGroup { .. }).then_some(ix);
             let members = if group.is_some() { node.inputs.as_slice() } else { std::slice::from_ref(&ix) };
             for &member in members {
                 if chosen.insert(member, group).is_some() {
@@ -2866,7 +2927,7 @@ impl Session {
             if seen.insert(source) {
                 sources.push(name(source));
             }
-            at += if matches!(nodes[source as usize].op, Op::FeatureGroup {}) { 1 } else { stride };
+            at += if matches!(nodes[source as usize].op, Op::FeatureGroup { .. }) { 1 } else { stride };
         }
         fields.insert("sources".into(), json!(sources));
     }
@@ -2879,14 +2940,14 @@ impl Session {
             .map(|(i, r)| {
                 let mut f = feature_json(&self.graph, i);
                 self.inspect_transform_selection(i, &mut f);
-                if matches!(self.graph.nodes()[i as usize].op, Op::FeatureGroup {}) {
+                if matches!(&self.graph.nodes()[i as usize].op, Op::FeatureGroup { edges } if edges.is_empty()) {
                     f.insert("members".into(), f["inputs"].clone());
                 }
                 match r {
                     Ok(v) => {
                         let hash: String = v.hash()[..8].iter().map(|x| format!("{x:02x}")).collect();
                         let status = match v.as_ref() {
-                            Feature::Body(_) | Feature::Formed(_) => v.body().map_or(Value::Null, |b| {
+                            Feature::Body(_) | Feature::PathFlange(_) | Feature::Formed(_) => v.body().map_or(Value::Null, |b| {
                                 json!({"volume": b.volume(), "faces": b.faces().len(), "edges": b.edges().len(), "vertices": b.vertices().len(), "hash": hash})
                             }),
                             Feature::Sketch(s) => {
@@ -2923,7 +2984,7 @@ impl Session {
                             }
                             Feature::Plane(p) => json!({"plane": {"origin": p.origin, "x_axis": p.x_axis, "normal": p.normal}, "hash": hash}),
                             Feature::Axis(a) => json!({"axis": {"origin": a.origin, "direction": a.direction}, "hash": hash}),
-                            Feature::FeatureGroup => json!({"hash": hash}),
+                            Feature::FeatureGroup | Feature::EdgeGroup(_) => json!({"hash": hash}),
                         };
                         f.insert("status".into(), status);
                         let warnings = self.warnings_of(i);

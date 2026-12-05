@@ -408,6 +408,8 @@ struct Model {
     solids: Vec<(String, datum_graph::ValueRef)>,
     /// The flat blanks of what the level worked in makes, by feature, or why there is none (D164).
     flats: Vec<(String, Result<Arc<datum_ops::Flat>, String>)>,
+    /// The flat blank of the sketch currently being edited, even if consumed by later features.
+    sketch_flat: Option<Arc<datum_ops::Flat>>,
     /// The sketch being edited (left out of the scene: the window draws it) and its context.
     editing: Option<(String, Context)>,
     forming_edit: Option<(String, datum_model::FormingSketch)>,
@@ -485,6 +487,32 @@ impl EdgeBase {
 }
 
 impl Model {
+    fn edge_group(&self, name: &str) -> Option<(&str, impl Iterator<Item = datum_brep::TopoId> + '_)> {
+        let group = self.inspect["features"].as_array()?.iter().find(|f| f["name"] == name && f["op"] == "feature_group")?;
+        let body = group["inputs"][0].as_str()?;
+        let ids = group["edges"].as_array()?.iter().filter_map(|id| datum_brep::TopoId::parse(id.as_str()?));
+        Some((body, ids))
+    }
+
+    fn flange_path(&self, group: &str) -> Result<datum_ops::FlangePath, String> {
+        let (body, ids) = self.edge_group(group).ok_or("the edge group is missing")?;
+        let body = self.feature_values.get(body).and_then(|v| v.body()).ok_or("the group's sheet body is missing")?;
+        datum_ops::flange_path(body, &ids.collect::<Vec<_>>()).map_err(|e| e.to_string())
+    }
+
+    fn flange_profile(&self, group: &str, path: &datum_ops::FlangePath, sketch: &str) -> Result<Vec<datum_math::Vec3>, String> {
+        let (body, _) = self.edge_group(group).ok_or("the edge group is missing")?;
+        let body = self.feature_values.get(body).and_then(|v| v.body()).ok_or("the group's sheet body is missing")?;
+        let sketch = self.feature_values.get(sketch).and_then(|v| v.sketch()).ok_or("the profile sketch is missing")?;
+        datum_ops::flange_profile(body, path, sketch).map_err(|e| e.to_string())
+    }
+
+    fn edge_segments(&self, name: &str, id: datum_brep::TopoId) -> Option<&[[datum_math::Vec3; 2]]> {
+        let body = self.bodies.iter().position(|body| body == name)?;
+        let mesh = self.scene.bodies.get(body)?;
+        Some(&mesh.edges[mesh.edge_ranges.get(&id)?.clone()])
+    }
+
     fn cylinder_axis(&self, body: &str, face: datum_brep::TopoId) -> Option<datum_ops::WorkAxis> {
         let body = self.feature_values.get(body)?.body()?;
         datum_ops::WorkAxis::from_face(body, &format!("{face:?}")).ok()
@@ -905,7 +933,8 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 match session.trial(command, params, |s, reply| (picture(s, &mut meshes), reply.clone(), instance_contours(s))) {
                     Ok((p, reply, contours)) => {
                         let reply = previewed(reply, &params["name"]);
-                        let keep_body = edge_preview || stamp_preview || cut_pattern_preview || *command == "mirror_cuts";
+                        let path_flange = params["path"] == true && params["op"] == "flange";
+                        let keep_body = edge_preview || stamp_preview || cut_pattern_preview || path_flange || *command == "mirror_cuts";
                         let (p, contours) =
                             if keep_body && reply.is_err() { (committed(&session, &mut meshes), instance_contours(&session)) } else { (p, contours) };
                         (p, Some((params.clone(), reply)), contours)
@@ -939,6 +968,14 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
         } = picture;
         let forming_edit =
             forming_edit.as_ref().and_then(|(component, sketch)| Some((component.clone(), session.forming_sketch(component, sketch)?)));
+        let sketch_flat = editing.as_ref().and_then(|name| {
+            let feature = inspect["features"].as_array()?.iter().find(|f| f["name"].as_str() == Some(name.as_str()))?;
+            if feature["flat"].is_null() {
+                return None;
+            }
+            let input = feature["inputs"][0].as_str()?;
+            session.flat_of(input).ok()
+        });
         if models
             .send(Model {
                 inspect: if edge_preview || stamp_preview { base.inspect.clone() } else { inspect },
@@ -957,6 +994,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 begun,
                 solids,
                 flats,
+                sketch_flat,
                 editing: context,
                 forming_edit,
                 preview,
@@ -1178,14 +1216,23 @@ fn picture_at_input(session: &Session, editing: Option<&str>, using: Option<&str
     }
     // The edges a flange may stand on, and of sheet metal their contours: the body's place among
     // the bodies shown.
-    let bodies_shown = || shown.iter().filter_map(|(n, v)| Some((*n, v.body()?))).enumerate();
+    let bodies_shown = shown.iter().filter(|(_, v)| v.body().is_some()).enumerate();
     let is_sheet = |n: &str| graph.find(n).is_some_and(|i| crate::uses::sheet_metal(graph, i as usize));
-    let contours: Vec<(usize, datum_ops::FlangeLoop)> = bodies_shown()
-        .filter(|(_, (n, _))| is_sheet(n))
-        .flat_map(|(k, (_, b))| datum_ops::flange_loops(b).into_iter().map(move |l| (k, l)))
-        .collect();
-    let ends: Vec<(usize, datum_brep::TopoId, [datum_math::Vec3; 2])> =
-        bodies_shown().flat_map(|(k, (_, b))| datum_ops::flange_edges(b).into_iter().map(move |(f, e)| (k, f, e))).collect();
+    let mut contours = Vec::new();
+    let mut ends = Vec::new();
+    for (k, (name, v)) in bodies_shown {
+        let loops = match *v {
+            datum_ops::Value::PathFlange(flange) => flange.flange_loops(),
+            v => v.body().map_or_else(Vec::new, datum_ops::flange_loops),
+        };
+        let mut edges: Vec<_> = loops.iter().flat_map(|l| l.edges.iter().copied()).collect();
+        edges.sort_by_key(|e| e.0);
+        edges.dedup_by_key(|e| e.0);
+        ends.extend(edges.into_iter().map(|(id, points)| (k, id, points)));
+        if is_sheet(name) {
+            contours.extend(loops.into_iter().map(|l| (k, l)));
+        }
+    }
     let loft_profiles = graph
         .nodes()
         .iter()
@@ -1439,6 +1486,7 @@ enum SelectionMode {
     Elements,
     #[default]
     Bodies,
+    Edges,
     Auxiliary,
 }
 
@@ -1446,6 +1494,7 @@ enum SelectionMode {
 enum ModelSelection {
     Element(String),
     Body(String),
+    Edge(String, datum_brep::TopoId),
     Origin(usize),
     Plane(String),
     Axis(String),
@@ -1735,6 +1784,9 @@ impl BendForm {
 /// flanges meet get round reliefs and how their walls close them (D229), the face of another body
 /// it reaches (D305), the preview sent last.
 struct FlangeForm {
+    path: Option<(String, Result<datum_ops::FlangePath, String>)>,
+    profile_sketch: String,
+    picking_profile: bool,
     name: String,
     height: String,
     angle: String,
@@ -1831,6 +1883,16 @@ impl FlangeForm {
         }
         j["inputs"] = json!(inputs);
         j["edges"] = json!(edges);
+        j
+    }
+
+    fn path_params(&self, body: &str, group: &str) -> Json {
+        let mut j = json!({"name": self.name, "op": "flange", "path": true, "inputs": [body, group], "flip": self.flip});
+        if self.profile_sketch.is_empty() {
+            j["height"] = value_of(&self.height);
+        } else {
+            j["inputs"] = json!([body, group, self.profile_sketch]);
+        }
         j
     }
 }
@@ -4767,7 +4829,13 @@ impl Viewer {
                     .as_object()
                     .map(|p| p.iter().filter_map(|(n, v)| Some((n.clone(), v["value"].as_f64()?))).collect())
                     .unwrap_or_default();
-                (context.clone(), feature.clone(), params)
+                let mut fields = feature.clone();
+                if !fields["flat"].is_null()
+                    && let Some(k) = m.feature_values.get(&name).and_then(|v| v.sketch()).and_then(|s| s.k_factor)
+                {
+                    fields["k_factor"] = json!(k);
+                }
+                (context.clone(), fields, params)
             });
             (feature.is_some(), context)
         };
@@ -4873,7 +4941,7 @@ impl Viewer {
                     format!(
                         "{}\n{}",
                         self.keys.labelled(ui.ctx(), &self.i18n, act),
-                        self.i18n.t("feature-group-about", "Ctrl-click features in Elements selection mode, then group them.")
+                        self.i18n.t("feature-group-about", "Ctrl-click features or edges in their selection mode, then group them.")
                     )
                 } else if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
                     format!(
@@ -4951,6 +5019,7 @@ impl Viewer {
         let label = |mode| match mode {
             SelectionMode::Elements => self.i18n.t("selection-mode-elements", "Elements"),
             SelectionMode::Bodies => self.i18n.t("selection-mode-bodies", "Bodies"),
+            SelectionMode::Edges => self.i18n.t("selection-mode-edges", "Edges"),
             SelectionMode::Auxiliary => self.i18n.t("selection-mode-auxiliary", "Auxiliary geometry"),
         };
         let before = d.selection_mode;
@@ -4958,7 +5027,7 @@ impl Viewer {
             egui::ComboBox::from_id_salt("model-selection-mode")
                 .selected_text(label(before))
                 .show_ui(ui, |ui| {
-                    for mode in [SelectionMode::Elements, SelectionMode::Bodies, SelectionMode::Auxiliary] {
+                    for mode in [SelectionMode::Elements, SelectionMode::Bodies, SelectionMode::Edges, SelectionMode::Auxiliary] {
                         ui.selectable_value(&mut d.selection_mode, mode, label(mode));
                     }
                 })
@@ -4967,6 +5036,13 @@ impl Viewer {
         });
         if d.selection_mode != before {
             d.model_selection.clear();
+            if d.selection_mode == SelectionMode::Edges
+                && let (Some(model), Some(group)) = (&d.model, &d.tree.selected)
+                && let Some((body, edges)) = model.edge_group(group)
+            {
+                d.model_selection
+                    .extend(edges.filter(|id| model.edge_segments(body, *id).is_some()).map(|id| ModelSelection::Edge(body.to_owned(), id)));
+            }
         }
     }
 
@@ -5085,6 +5161,7 @@ impl Viewer {
                 d.model_selection.retain(|selection| match selection {
                     ModelSelection::Element(name) => m.feature_values.contains_key(name),
                     ModelSelection::Body(name) => m.bodies.contains(name),
+                    ModelSelection::Edge(name, id) => m.edge_segments(name, *id).is_some(),
                     ModelSelection::Origin(_) => true,
                     ModelSelection::CylinderFace(body, face) => m.cylinder_axis(body, *face).is_some(),
                     ModelSelection::Axis(name) => matches!(m.feature_values.get(name).map(AsRef::as_ref), Some(datum_ops::Value::Axis(_))),
@@ -5134,6 +5211,11 @@ impl Viewer {
         // The file this rebuild opened or saved: its state now, for the next Open to compare.
         if let Some(p) = &m.wrote {
             self.docs[i].file_state = file_stamp(p);
+        }
+        if let Some(form) = &mut self.docs[i].flange
+            && let Some((group, path)) = &mut form.path
+        {
+            *path = m.flange_path(group);
         }
         self.docs[i].model = if m.closed { None } else { Some(m) };
         self.sync_sketch(i);
@@ -5821,12 +5903,41 @@ impl Viewer {
         let d = &self.docs[self.active];
         let model = d.model.as_ref()?;
         let features = model.inspect["features"].as_array()?;
+        if d.selection_mode == SelectionMode::Edges {
+            let mut selected = d.model_selection.iter();
+            if let Some(ModelSelection::Edge(body, first)) = selected.next() {
+                let mut edges = vec![format!("{first:?}")];
+                for selection in selected {
+                    let ModelSelection::Edge(owner, id) = selection else { return None };
+                    if body != owner {
+                        return None;
+                    }
+                    edges.push(format!("{id:?}"));
+                }
+                let editing = d.tree.selected.as_deref().filter(|name| {
+                    d.tree.additional.is_empty()
+                        && features
+                            .iter()
+                            .any(|f| f["name"] == *name && f["op"] == "feature_group" && f["inputs"][0] == *body && f["edges"].is_array())
+                });
+                if from_tree && editing.is_none() {
+                    return None;
+                }
+                return Some(json!({
+                    "name": editing.map(str::to_owned).unwrap_or_else(|| free_feature_name(&model.inspect, "group")),
+                    "body": body, "edges": edges, "editing": editing.is_some()
+                }));
+            }
+        }
         let params = |names: Vec<&str>| {
             let mut groups = Vec::new();
             let mut members = Vec::new();
             for name in names {
                 let feature = features.iter().find(|feature| feature["name"] == name)?;
                 if feature["op"] == "feature_group" {
+                    if feature["edges"].is_array() {
+                        return None;
+                    }
                     groups.push(name);
                 } else if feature["status"]["volume"].is_number() {
                     members.push(name);
@@ -5894,7 +6005,9 @@ impl Viewer {
         let owners: BTreeMap<_, _> = features
             .values()
             .filter(|feature| feature["op"] == "feature_group")
-            .flat_map(|group| group["inputs"].as_array().into_iter().flatten().filter_map(|member| Some((member.as_str()?, group["name"].as_str()?))))
+            .flat_map(|group| {
+                group["members"].as_array().into_iter().flatten().filter_map(|member| Some((member.as_str()?, group["name"].as_str()?)))
+            })
             .collect();
         let mut ordered = Vec::new();
         for feature in m.inspect["features"].as_array().into_iter().flatten() {
@@ -5905,7 +6018,7 @@ impl Viewer {
             ordered.push((None, feature));
             if feature["op"] == "feature_group" {
                 ordered.extend(
-                    feature["inputs"].as_array().into_iter().flatten().filter_map(|member| Some((Some(name), *features.get(member.as_str()?)?))),
+                    feature["members"].as_array().into_iter().flatten().filter_map(|member| Some((Some(name), *features.get(member.as_str()?)?))),
                 );
             }
         }
@@ -5937,8 +6050,20 @@ impl Viewer {
                             {
                                 ui.data_mut(|data| data.insert_temp(expansion_id, !open));
                             }
-                            tree.label(ui, &self.i18n, f, Icon::Done, self.i18n.t("feature-group-name", "Group"));
+                            let label = if f["edges"].is_array() {
+                                self.i18n.t("feature-group-edges", "Edge group")
+                            } else {
+                                self.i18n.t("feature-group-name", "Group")
+                            };
+                            tree.label(ui, &self.i18n, f, Icon::Done, label);
                         });
+                        if open {
+                            for id in f["edges"].as_array().into_iter().flatten().filter_map(Json::as_str) {
+                                ui.indent(expansion_id, |ui| {
+                                    ui.monospace(id);
+                                });
+                            }
+                        }
                     }
                     // A flat blank: its size, and its DXF for the turret press.
                     None if f["status"]["flat"].is_object() => {
@@ -6149,16 +6274,19 @@ impl Viewer {
                 .and_then(|model| model.inspect["features"].as_array()?.iter().find(|f| f["name"] == key)?["op"].as_str());
             let is_sketch = op == Some("sketch");
             let is_group = op == Some("feature_group");
-            if is_group {
-                self.docs[self.active].selection_mode = SelectionMode::Elements;
-                let adding = crate::select::adding(&ui.input(|i| i.modifiers));
-                self.select_model_object(Some(ModelSelection::Element(key.clone())), adding);
-            }
-            if self.loft_is_picking() && is_sketch {
+            let d = &self.docs[self.active];
+            let flange_picking = d.flange.as_ref().is_some_and(|f| f.picking_profile);
+            if flange_picking && is_sketch {
+                if let Some(f) = &mut self.docs[self.active].flange {
+                    f.profile_sketch = key;
+                    f.picking_profile = false;
+                }
+            } else if self.loft_is_picking() && is_sketch {
                 self.pick_loft_profile(&key);
             } else if waiting && is_sketch {
                 picked = Some((key, ui.input(|i| i.pointer.interact_pos()).unwrap_or_default()));
             } else {
+                let sync_selection = is_group || (is_sketch && !waiting && d.sketch.is_none() && d.picking.is_none());
                 let tree = &mut self.docs[self.active].tree;
                 if ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
                     if tree.selected.as_ref() == Some(&key) {
@@ -6175,6 +6303,11 @@ impl Viewer {
                 } else {
                     tree.selected = Some(key);
                     tree.additional.clear();
+                }
+                if sync_selection {
+                    let d = &mut self.docs[self.active];
+                    d.selection_mode = SelectionMode::Elements;
+                    d.model_selection = d.tree.selected.iter().chain(&d.tree.additional).cloned().map(ModelSelection::Element).collect();
                 }
             }
         }
@@ -6279,10 +6412,17 @@ impl Viewer {
         let x = f64::from(2.0 * offset.x / rect.width().max(1.0));
         let y = f64::from(-2.0 * offset.y / rect.height().max(1.0));
         let (origin, dir) = d.camera.ray(x, y, aspect, anchor, radius);
-        let hit = m.scene.pick(origin, dir);
         let pattern_picking = d.cut_pattern.as_ref().is_some_and(|f| f.picking);
         let mirror_picking = d.mirror.as_ref().is_some_and(|f| f.picking_sources);
-        let mode = if pattern_picking || mirror_picking { SelectionMode::Elements } else { d.selection_mode };
+        let profile_picking = d.flange.as_ref().is_some_and(|f| f.picking_profile);
+        let mode = if pattern_picking || mirror_picking || profile_picking { SelectionMode::Elements } else { d.selection_mode };
+        if mode == SelectionMode::Edges {
+            let forms::EdgeHover::Edge { body, id, .. } = self.edge_target_at(rect, cursor, &m.scene.bodies, forms::EdgeTargets::Visible)? else {
+                return None;
+            };
+            return Some(ModelSelection::Edge(m.bodies.get(body)?.clone(), id));
+        }
+        let hit = if profile_picking { None } else { m.scene.pick(origin, dir) };
         match mode {
             SelectionMode::Bodies => return Some(ModelSelection::Body(m.bodies.get(hit?.body)?.clone())),
             SelectionMode::Auxiliary => {
@@ -6307,7 +6447,7 @@ impl Viewer {
                         Some(ModelSelection::CylinderFace(body.clone(), hit.face))
                     });
             }
-            SelectionMode::Elements => {}
+            SelectionMode::Elements | SelectionMode::Edges => {}
         }
         let (vp, _) = d.camera.matrices(anchor, aspect, radius);
         let project = |p| on_screen(&vp, p - anchor, rect);
@@ -6332,6 +6472,9 @@ impl Viewer {
         let sketch = curves.chain(points).filter(|(_, dist)| *dist < 6.0).min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((name, _)) = sketch.filter(|_| !pattern_picking && !mirror_picking) {
             return Some(ModelSelection::Element(name.into()));
+        }
+        if profile_picking {
+            return None;
         }
         let hit = hit?;
         let face = m
@@ -6392,6 +6535,7 @@ impl Viewer {
         } else {
             self.view_input(ui, rect, &r);
         }
+        let profile_picking = self.docs[self.active].flange.as_ref().is_some_and(|f| f.picking_profile);
         let select_feature = !placing_stamp
             && self.docs[self.active].sketch.is_none()
             && self.docs[self.active].picking.is_none()
@@ -6402,7 +6546,7 @@ impl Viewer {
             && self.docs[self.active].mirror.as_ref().is_none_or(|f| !f.editing || f.picking_sources)
             && !ui.input(|i| i.modifiers.alt || i.modifiers.shift || i.key_down(egui::Key::Space));
         let mut instance_hover = None;
-        let (loft_hover, edge_hover) = if placing_stamp {
+        let (loft_hover, edge_hover) = if placing_stamp || profile_picking {
             (None, None)
         } else if self.loft_is_picking() {
             let hover = r.hover_pos().or(r.interact_pointer_pos()).and_then(|cursor| self.loft_profile_at(rect, cursor));
@@ -6451,9 +6595,18 @@ impl Viewer {
                 && let Some(at) = r.interact_pointer_pos()
             {
                 let hit = if r.hover_pos() == Some(at) { selection_hover.clone() } else { self.model_selection_at(rect, at) };
-                self.select_model_object(hit, ui.input(|i| i.modifiers.command || i.modifiers.ctrl));
+                if profile_picking {
+                    if let Some(ModelSelection::Element(name)) = hit
+                        && let Some(f) = &mut self.docs[self.active].flange
+                    {
+                        f.profile_sketch = name;
+                        f.picking_profile = false;
+                    }
+                } else {
+                    self.select_model_object(hit, ui.input(|i| i.modifiers.command || i.modifiers.ctrl));
+                }
             }
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if !profile_picking && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.docs[self.active].model_selection.clear();
             }
         }
@@ -6464,7 +6617,12 @@ impl Viewer {
                     ModelSelection::Element(name) if m.feature_values.get(name).is_some_and(|v| v.sketch().is_some()) => Some(name.as_str()),
                     _ => None,
                 });
-                m.update_feature_outline(sketch.or(d.tree.selected.as_deref()));
+                let profile = d.flange.as_ref().map(|f| f.profile_sketch.as_str()).filter(|name| !name.is_empty());
+                let hover = match &selection_hover {
+                    Some(ModelSelection::Element(name)) if profile_picking => Some(name.as_str()),
+                    _ => None,
+                };
+                m.update_feature_outline(hover.or(profile).or(sketch).or(d.tree.selected.as_deref()));
             }
         }
         let Some(m) = &self.docs[self.active].model else { return };
@@ -6556,7 +6714,27 @@ impl Viewer {
         let edge_lines =
             self.edge_finish_selection().into_iter().flatten().map(|line| (line, egui::Stroke::new(2.0, egui::Color32::from_rgb(235, 110, 20))));
         let hover_lines = edge_hover.into_iter().flatten().map(|line| (line, egui::Stroke::new(3.0, crate::draw::DRAFT)));
-        for ([a, b], stroke) in edge_lines.chain(hover_lines) {
+        let model_edges = document
+            .model_selection
+            .iter()
+            .map(|s| (s, egui::Color32::from_rgb(235, 110, 20)))
+            .chain(selection_hover.iter().filter(|s| !document.model_selection.contains(s)).map(|s| (s, crate::draw::DRAFT)))
+            .filter_map(|(selection, color)| match selection {
+                ModelSelection::Edge(body, id) if !sketched => Some((m.edge_segments(body, *id)?, egui::Stroke::new(3.0, color))),
+                _ => None,
+            })
+            .flat_map(|(segments, stroke)| segments.iter().copied().map(move |line| (line, stroke)));
+        let selected_group_edges = document
+            .model_selection
+            .iter()
+            .filter(|_| !sketched)
+            .filter_map(|selection| {
+                let ModelSelection::Element(name) = selection else { return None };
+                m.edge_group(name)
+            })
+            .flat_map(|(body, edges)| edges.filter_map(move |id| m.edge_segments(body, id)).flatten().copied())
+            .map(|line| (line, egui::Stroke::new(3.0, egui::Color32::from_rgb(235, 110, 20))));
+        for ([a, b], stroke) in edge_lines.chain(hover_lines).chain(model_edges).chain(selected_group_edges) {
             if let (Some(a), Some(b)) = (on_screen(&view_projection, a - anchor, rect), on_screen(&view_projection, b - anchor, rect)) {
                 painter.line_segment([a, b], stroke);
             }
@@ -7466,12 +7644,62 @@ impl Viewer {
         self.docs[i].table = (!closed).then_some((source, editor));
     }
 
+    fn selected_flange_path(&self) -> Option<(&str, Option<&str>)> {
+        let d = &self.docs[self.active];
+        if d.sketch.is_some() || d.picking == Some(Purpose::Flange) || !d.flange_edges.is_empty() {
+            return None;
+        }
+        let model = d.model.as_ref()?;
+        fn resolve<'a>(model: &Model, names: Vec<&'a str>) -> Option<(&'a str, Option<&'a str>)> {
+            let (mut group, mut sketch) = (None, None);
+            for name in names {
+                if model.edge_group(name).is_some_and(|(body, _)| model.bodies.iter().any(|visible| visible == body)) && group.is_none() {
+                    group = Some(name);
+                } else if model.feature_values.get(name).is_some_and(|v| v.sketch().is_some()) && sketch.is_none() {
+                    sketch = Some(name);
+                } else {
+                    return None;
+                }
+            }
+            Some((group?, sketch))
+        }
+        let from_tree = resolve(model, d.tree.selected.iter().chain(&d.tree.additional).map(String::as_str).collect());
+        if matches!(from_tree, Some((_, Some(_)))) {
+            return from_tree;
+        }
+        let from_model = d
+            .model_selection
+            .iter()
+            .map(|selected| match selected {
+                ModelSelection::Element(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .and_then(|names| resolve(model, names));
+        from_model.or(from_tree)
+    }
+
     /// E: the form of an extrusion at `at`, for the sketch open (left), else the only one not
     /// used yet, else the one clicked in the tree.
     fn extrude(&mut self, at: egui::Pos2) {
         // Ends of sheet metal picked: a flange on them, not an extrusion.
         if self.docs[self.active].sketch.is_none() && !self.docs[self.active].flange_edges.is_empty() {
             self.open_flange();
+            return;
+        }
+        if let Some((group, sketch)) = self.selected_flange_path().map(|(group, sketch)| (group.to_owned(), sketch.unwrap_or_default().to_owned())) {
+            let path = self.docs[self.active]
+                .model
+                .as_ref()
+                .ok_or_else(|| "the group's sheet body is missing".to_string())
+                .and_then(|m| m.flange_path(&group));
+            self.leave();
+            self.docs[self.active].flange_edges.clear();
+            self.open_flange();
+            if let Some(form) = &mut self.docs[self.active].flange {
+                form.path = Some((group, path));
+                form.profile_sketch = sketch;
+            }
             return;
         }
         // The contours selected in the open sketch; with none selected and several regions, they
@@ -7755,9 +7983,19 @@ impl Viewer {
                 });
             }
             Some("flange") => {
+                let path = (f["path"] == true).then(|| {
+                    let group = input(1);
+                    let path = self.docs[self.active].model.as_ref().ok_or_else(|| "No model".to_string()).and_then(|m| m.flange_path(&group));
+                    (group, path)
+                });
+                let profile_sketch = if path.is_some() { input(2) } else { String::new() };
+                let height = if path.is_some() && f["height"].is_null() { "20".into() } else { definition(&f["height"]) };
                 self.docs[self.active].flange = Some(FlangeForm {
+                    path,
+                    profile_sketch,
+                    picking_profile: false,
                     name: name.to_string(),
-                    height: definition(&f["height"]),
+                    height,
                     angle: if f["angle"].is_null() { "90".into() } else { definition(&f["angle"]) },
                     flip: f["flip"] == true,
                     round: f["relief"] == "round",
@@ -7868,6 +8106,9 @@ impl Viewer {
         let editing = self.edited_feature().is_some();
         let d = &mut self.docs[self.active];
         let (Some(m), Some((x, y)), true, true) = (&d.model, offset, adding, editing) else { return };
+        if d.flange.as_ref().is_some_and(|f| f.path.is_some()) {
+            return;
+        }
         let Some(u) = &m.uses else { return };
         let (anchor, radius) = sphere(&m.scene);
         let (vp, _) = d.camera.matrices(anchor, aspect, radius);
@@ -8379,7 +8620,9 @@ impl Viewer {
             ));
         }
 
-        let forms::EdgeHover::Edge { body, id, ends } = self.edge_target_at(rect, cursor, &m.scene.bodies, false)? else { return None };
+        let forms::EdgeHover::Edge { body, id, ends } = self.edge_target_at(rect, cursor, &m.scene.bodies, forms::EdgeTargets::Straight)? else {
+            return None;
+        };
         Some((PatternAxis { feature: m.bodies.get(body)?.clone(), edge: Some(format!("{id:?}")), face: None }, ends))
     }
 
@@ -8865,6 +9108,9 @@ impl Viewer {
         self.docs[self.active].picking = None;
         self.docs[self.active].under = None;
         self.docs[self.active].flange = Some(FlangeForm {
+            path: None,
+            profile_sketch: String::new(),
+            picking_profile: false,
             name: self.feature_name("flange"),
             height: "20".into(),
             angle: "90".into(),
@@ -8890,10 +9136,117 @@ impl Viewer {
         });
     }
 
+    fn path_flange_window(&mut self, ctx: &egui::Context) {
+        let d = &mut self.docs[self.active];
+        let (Some(f), Some(model)) = (&mut d.flange, &d.model) else { return };
+        let Some((group, path)) = &f.path else { return };
+        let profile = path.as_ref().ok().filter(|_| !f.profile_sketch.is_empty()).map(|path| model.flange_profile(group, path, &f.profile_sketch));
+        let body = model.edge_group(group).map(|(body, _)| body);
+        let ready = path.is_ok() && profile.as_ref().is_none_or(Result::is_ok);
+        let params = body.filter(|_| ready && !f.picking_profile).map(|body| f.path_params(body, group));
+        let preview = model.preview.as_ref().filter(|(p, _)| params.as_ref() == Some(p)).map(|(_, r)| r);
+        let ok = preview.is_some_and(Result::is_ok);
+        let (mut add, mut cancel) = (false, false);
+        egui::Window::new(self.i18n.label(Act::Flange))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(self.i18n.t("feature-group-edges", "Edge group"));
+                    ui.label(group);
+                });
+                match path {
+                    Ok(path) => {
+                        ui.label(self.i18n.f("flange-path-count", "Edges in path: { $count }", &[("count", &path.half_edges.len().to_string())]));
+                        ui.horizontal(|ui| {
+                            ui.label(self.i18n.t("flange-profile-sketch", "Profile sketch"));
+                            if !f.profile_sketch.is_empty() {
+                                ui.label(&f.profile_sketch);
+                            }
+                            let label = if f.profile_sketch.is_empty() {
+                                self.i18n.t("flange-profile-pick", "Pick sketch")
+                            } else {
+                                self.i18n.t("flange-profile-repick", "Pick another sketch")
+                            };
+                            if ui.add_enabled(!f.picking_profile, egui::Button::new(label)).clicked() {
+                                f.picking_profile = true;
+                            }
+                        });
+                        if f.picking_profile {
+                            ui.label(self.i18n.t("flange-profile-pick-hint", "Click a sketch in the 3D view or tree"));
+                        }
+                        match &profile {
+                            Some(Ok(points)) => {
+                                ui.label(self.i18n.f(
+                                    "flange-profile-count",
+                                    "Segments in profile: { $count }",
+                                    &[("count", &(points.len() - 1).to_string())],
+                                ));
+                            }
+                            Some(Err(why)) => {
+                                ui.colored_label(ui.visuals().error_fg_color, why);
+                            }
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.label(self.i18n.t("flange-path-length", "Straight length"));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut f.height)
+                                            .desired_width(120.0)
+                                            .hint_text(self.i18n.t("plane-offset-hint", "number or formula")),
+                                    );
+                                });
+                            }
+                        }
+                        if flip_tile(ui, self.i18n.t("flange-flip", "Other side"), f.flip).clicked() {
+                            f.flip = !f.flip;
+                        }
+                    }
+                    Err(why) => {
+                        ui.colored_label(ui.visuals().error_fg_color, why);
+                    }
+                }
+                if let Some(Err(why)) = preview {
+                    ui.colored_label(ui.visuals().error_fg_color, why);
+                }
+                ui.horizontal(|ui| {
+                    add = ui.add_enabled(ok && !f.picking_profile, egui::Button::new(self.i18n.t("ok", "OK"))).clicked();
+                    cancel = ui.button(self.i18n.t("cancel", "Cancel")).clicked();
+                });
+            });
+        let (enter, escape) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        if cancel || (escape && !f.picking_profile) {
+            d.flange = None;
+            self.send(Request::Preview(None));
+            return;
+        }
+        if escape {
+            f.picking_profile = false;
+        }
+        let command = if f.editing { "edit" } else { "add" };
+        let current = body.filter(|_| ready && !f.picking_profile).map(|body| f.path_params(body, group));
+        if let Some(current) = current {
+            if (add || enter) && ok && params.as_ref() == Some(&current) {
+                d.flange = None;
+                self.send(Request::Preview(None));
+                self.send(Request::Command(command, current));
+            } else if f.sent.as_ref() != Some(&current) {
+                f.sent = Some(current.clone());
+                self.send(Request::Preview(Some((command, current))));
+            }
+        } else if f.sent.take().is_some() {
+            self.send(Request::Preview(None));
+        }
+    }
+
     /// The flange form: height and angle (numbers or formulas), the side; the command previewed at
     /// every change, Enter or OK makes it once the preview of what it says now is not refused,
     /// Esc or Cancel drops it.
     fn flange_window(&mut self, ctx: &egui::Context) {
+        if self.docs[self.active].flange.as_ref().is_some_and(|f| f.path.is_some()) {
+            self.path_flange_window(ctx);
+            return;
+        }
         // The work planes made before the flange: what its wall may go to.
         let planes: Vec<String> = {
             let features = self.docs[self.active].model.as_ref().and_then(|m| m.inspect["features"].as_array());
@@ -10655,7 +11008,7 @@ impl Viewer {
                                 && f["name"].as_str().is_some_and(|name| m.begun.iter().any(|b| b == name))
                         })
                     });
-                if sheet_pick && d.flange_edges.is_empty() {
+                if sheet_pick && d.flange_edges.is_empty() && self.selected_flange_path().is_none() {
                     self.leave();
                     self.pick(Purpose::Flange);
                 } else {
@@ -10696,10 +11049,10 @@ impl Viewer {
                     || self.docs[self.active].model.as_ref().is_some_and(|m| m.scene.bodies.iter().any(|b| !b.finish_edges.is_empty()))
             }
             Act::CloseProject => self.project.is_some(),
-            Act::Extrude | Act::Revolve => self.docs[self.active]
-                .model
-                .as_ref()
-                .is_some_and(|m| m.inspect["features"].as_array().into_iter().flatten().any(|f| f["op"] == "sketch")),
+            Act::Extrude | Act::Revolve => self.docs[self.active].model.as_ref().is_some_and(|m| {
+                (a.act == Act::Extrude && (!m.ends.is_empty() || !m.contours.is_empty()))
+                    || m.inspect["features"].as_array().into_iter().flatten().any(|f| f["op"] == "sketch")
+            }),
             // Something to lay flat, or the pane open to close.
             Act::Trim => self.docs[self.active].model.as_ref().is_some_and(|m| {
                 m.inspect["features"].as_array().into_iter().flatten().any(|f| f["op"] == "plane")
@@ -10712,7 +11065,7 @@ impl Viewer {
                 d.model.as_ref().is_some_and(|m| match d.selection_mode {
                     SelectionMode::Bodies => m.begun.iter().any(|b| !is_turned_copy(&m.inspect, b)),
                     SelectionMode::Elements => m.inspect["features"].as_array().into_iter().flatten().any(is_mirror_source),
-                    SelectionMode::Auxiliary => false,
+                    SelectionMode::Edges | SelectionMode::Auxiliary => false,
                 })
             }
             Act::Branch => self.docs[self.active].model.as_ref().is_some_and(|m| (0..m.bodies.len()).filter(|&k| rolled_part(m, k)).count() >= 2),
@@ -11293,8 +11646,10 @@ impl Viewer {
         let d = &mut self.docs[self.active];
         let Some(sk) = &d.sketch else { return };
         let blank = d.model.as_ref().and_then(|m| {
-            let input = sk.json["inputs"][0].as_str()?;
-            m.flats.iter().find(|(n, _)| n == input).and_then(|(_, f)| f.as_ref().ok().cloned())
+            m.sketch_flat.clone().or_else(|| {
+                let input = sk.json["inputs"][0].as_str()?;
+                m.flats.iter().find(|(n, _)| n == input).and_then(|(_, f)| f.as_ref().ok().cloned())
+            })
         });
         let offset = r.hover_pos().or(r.interact_pointer_pos()).map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
         if let (Some(sk), Some(flat)) = (&mut d.sketch, &blank)
@@ -11335,7 +11690,7 @@ impl Viewer {
             let chosen = d.flat.chosen.clone().filter(|c| m.flats.iter().any(|(n, _)| n == c)).unwrap_or_else(|| m.flats[0].0.clone());
             let by_hand = m.inspect["features"].as_array().into_iter().flatten().any(|f| f["name"] == chosen.as_str() && f["op"] == "unfold");
             let back = m.inspect["flats"][&chosen]["back"].as_bool().unwrap_or(false);
-            let blank_ok = matches!(m.flats.iter().find(|(n, _)| *n == chosen), Some((_, Ok(_))));
+            let flat = m.flats.iter().find(|(n, _)| *n == chosen).and_then(|(_, flat)| flat.as_ref().ok());
             let sketching = d.sketch.is_some();
             ui.horizontal(|ui| {
                 if m.flats.len() > 1 {
@@ -11357,11 +11712,15 @@ impl Viewer {
                         set_back = Some(on);
                     }
                 }
-                if blank_ok {
-                    let hint = self.i18n.t("flat-dxf-hint", "The blank for the turret press: DXF R2000, lines, arcs and circles, no bend lines");
+                if let Some(flat) = flat {
+                    let hint = if flat.bend_curves.is_empty() {
+                        self.i18n.t("flat-dxf-hint", "The blank for the turret press: DXF R2000, lines, arcs and circles, no bend lines")
+                    } else {
+                        self.i18n.t("flat-dxf-bend-layer", "DXF R2000: cutting outline on layer 0, bend guides on layer BEND")
+                    };
                     export = ui.button("DXF…").on_hover_text(hint).clicked();
                 }
-                if blank_ok && !by_hand {
+                if flat.is_some() && !by_hand {
                     let hint = self.i18n.t(
                         "flat-sketch-hint",
                         "A sketch on the blank: its outline and bend lines to dimension from; E cuts a closed profile through the sheet",
@@ -11582,6 +11941,7 @@ mod tests {
                 begun: Vec::new(),
                 solids: Vec::new(),
                 flats: Vec::new(),
+                sketch_flat: None,
                 editing: None,
                 forming_edit: None,
                 preview: None,
@@ -13883,6 +14243,258 @@ mod tests {
     }
 
     #[test]
+    fn model_edge_selection_toggles_straight_and_curved_edges_by_topology_id() {
+        use datum_math::Vec3;
+
+        let file = "symmetric_plate.json";
+        let (mut v, inbox) = viewer(file);
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models").join(file);
+        session.execute("open", &json!({"path": path})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        d.selection_mode = SelectionMode::Edges;
+        let m = d.model.as_mut().unwrap();
+        m.inspect = pic.inspect;
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0));
+        d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        d.camera.fit(m.scene.bounds, 2.0);
+        let (anchor, radius) = sphere(&m.scene);
+        let (vp, _) = d.camera.matrices(anchor, 2.0, radius);
+        let mesh = &m.scene.bodies[0];
+        let targets = [false, true].map(|curved| {
+            let (&id, range) =
+                mesh.edge_ranges.iter().find(|(_, range)| (range.len() > 1) == curved && mesh.edges[range.start].iter().all(|p| p.z == 4.0)).unwrap();
+            let [a, b] = mesh.edges[range.start + range.len() / 2];
+            let cursor = on_screen(&vp, (a + b) * 0.5 - anchor, rect).unwrap();
+            (id, cursor)
+        });
+        for (i, (id, cursor)) in targets.into_iter().enumerate() {
+            let hit = v.model_selection_at(rect, cursor);
+            assert!(hit == Some(ModelSelection::Edge("plate".into(), id)), "edge {id:?}");
+            v.select_model_object(hit, i > 0);
+        }
+        assert_eq!(v.docs[0].model_selection.len(), 2);
+        v.select_model_object(v.model_selection_at(rect, targets[1].1), true);
+        assert!(v.docs[0].model_selection == [ModelSelection::Edge("plate".into(), targets[0].0)]);
+        v.select_model_object(v.model_selection_at(rect, targets[1].1), true);
+        let expected = json!({
+            "name": "group1", "body": "plate", "edges": targets.map(|(id, _)| format!("{id:?}")), "editing": false
+        });
+        let mut h = egui_kittest::Harness::builder().build_ui_state(|ui, v: &mut Viewer| v.shortcuts(ui), v);
+        h.key_press(egui::Key::G);
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("feature_group", p) if p == expected)));
+    }
+
+    #[test]
+    fn e_opens_the_flange_form_for_a_tangent_edge_group() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": path})).unwrap();
+        session.execute("remove", &json!({"name": "blank1"})).unwrap();
+        session.execute("remove", &json!({"name": "flange1"})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let (mut v, inbox) = viewer("bend_round_plate.json");
+        let d = &mut v.docs[0];
+        d.camera.set(datum_math::Vec3::new(1.0, 0.0, 0.0), datum_math::Vec3::new(0.0, 0.0, 1.0));
+        d.fitted = false;
+        d.selection_mode = SelectionMode::Elements;
+        let m = d.model.as_mut().unwrap();
+        m.scene = pic.scene;
+        m.shown_sketches = pic.shown_sketches;
+        m.inspect = pic.inspect;
+        m.bodies = pic.bodies;
+        m.begun = pic.begun;
+        m.feature_values = pic.feature_values;
+        let sheet = session.value("plate1").unwrap().body().unwrap();
+        let mut ids: Vec<_> = m.edge_group("group1").unwrap().1.collect();
+        let ordered = datum_ops::flange_path(sheet, &ids).unwrap();
+        assert_eq!(ordered.half_edges.len(), 4);
+        ids.reverse();
+        assert_eq!(datum_ops::flange_path(sheet, &ids).unwrap(), ordered);
+        let id = |h| sheet.edges()[sheet.half_edges()[h as usize].edge as usize].id;
+        assert!(datum_ops::flange_path(sheet, &[id(ordered.half_edges[0]), id(ordered.half_edges[2])]).is_err());
+
+        v.select_model_object(Some(ModelSelection::Element("group1".into())), false);
+        let mut h = egui_kittest::Harness::builder().with_size([1000.0, 600.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.viewport(ui, None);
+                v.flange_window(ui.ctx());
+            },
+            v,
+        );
+        h.key_press(egui::Key::E);
+        h.run();
+        let (group, result) = h.state().docs[0].flange.as_ref().unwrap().path.as_ref().unwrap();
+        assert_eq!(group, "group1");
+        assert_eq!(result.as_ref().unwrap(), &ordered);
+        h.get_by_label("Straight length");
+        let dimensional = json!({
+            "name": "flange1", "op": "flange", "path": true, "inputs": ["plate1", "group1"], "height": 20.0, "flip": false
+        });
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("add", p))) if p == dimensional)));
+        let profile = session.value("sketch3").unwrap().sketch().unwrap();
+        let points = datum_ops::flange_profile(sheet, &ordered, profile).unwrap();
+        assert_eq!(points.len(), 2);
+        let segment = points[1] - points[0];
+        assert!((segment.dot(segment).sqrt() - 20.0).abs() < 1e-8);
+
+        let mut dimensional_trial = dimensional;
+        // The reference fixture supplies its radius directly, while the window uses the sheet rule.
+        dimensional_trial["radius"] = json!(2.0);
+        assert!(session.trial("add", &dimensional_trial, |_, reply| previewed(reply.clone(), &dimensional_trial["name"])).unwrap().is_ok());
+
+        let d = &h.state().docs[0];
+        let rect = d.viewport;
+        let (anchor, radius) = sphere(&d.model.as_ref().unwrap().scene);
+        let (vp, _) = d.camera.matrices(anchor, f64::from(rect.width() / rect.height()), radius);
+        let cursor = on_screen(&vp, (points[0] + points[1]) * 0.5 - anchor, rect).unwrap();
+
+        h.get_by_label("Pick sketch").click();
+        h.run();
+        assert!(h.state().docs[0].flange.as_ref().unwrap().picking_profile);
+        click_with(&mut h, cursor, egui::Modifiers::NONE);
+        assert_eq!(h.state().docs[0].flange.as_ref().unwrap().profile_sketch, "sketch3");
+        h.get_by_label("Segments in profile: 1");
+        h.get_by_label("Pick another sketch").click();
+        h.run();
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!h.state().docs[0].flange.as_ref().unwrap().picking_profile);
+        assert_eq!(h.state().docs[0].flange.as_ref().unwrap().profile_sketch, "sketch3");
+        h.get_by_label("Cancel").click();
+        h.run();
+
+        click_with(&mut h, cursor, egui::Modifiers::CTRL);
+        assert_eq!(h.state().selected_flange_path(), Some(("group1", Some("sketch3"))));
+        h.state_mut().docs[0].model_selection.reverse();
+        h.key_press(egui::Key::E);
+        h.run();
+        assert_eq!(h.state().docs[0].flange.as_ref().unwrap().profile_sketch, "sketch3");
+        assert!(h.state().docs[0].picking.is_none());
+        let profiled = json!({
+            "name": "flange1", "op": "flange", "path": true, "inputs": ["plate1", "group1", "sketch3"], "flip": false
+        });
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(sent.iter().any(|r| matches!(r, Request::Preview(Some(("add", p))) if *p == profiled)));
+        assert!(!sent.iter().any(|r| matches!(r, Request::Command("add", _))));
+        let mut profiled_trial = profiled.clone();
+        profiled_trial["radius"] = json!(2.0);
+        let reply = session.execute("add", &profiled_trial).unwrap();
+        let preview = previewed(reply, &profiled["name"]);
+        assert!(preview.is_ok(), "{preview:?}");
+        h.state_mut().docs[0].model.as_mut().unwrap().preview = Some((profiled.clone(), preview));
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("add", p) if p == profiled)));
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let model = h.state_mut().docs[0].model.as_mut().unwrap();
+        model.inspect = pic.inspect;
+        model.bodies = pic.bodies;
+        model.begun = pic.begun;
+        model.feature_values = pic.feature_values;
+        model.ends = pic.ends;
+        assert!(!model.ends.is_empty(), "ordinary edge targets are still available after a path flange");
+        assert!(h.state().selected_flange_path().is_none(), "the old input body's group cannot take the next E");
+        h.key_press(egui::Key::E);
+        h.run();
+        assert!(h.state().docs[0].picking == Some(Purpose::Flange));
+        let edge = h.state().docs[0].model.as_ref().unwrap().ends[0].1;
+        let trial = json!({"name": "flange2", "op": "flange", "inputs": ["flange1"],
+            "edges": [format!("{edge:?}")], "height": 20.0, "radius": 2.0});
+        let normal_flange = session.trial("add", &trial, |_, reply| previewed(reply.clone(), &trial["name"])).unwrap();
+        assert!(normal_flange.is_ok(), "{normal_flange:?}");
+
+        h.state_mut().docs[0].flange_edges = vec![("flange1".into(), edge)];
+        h.key_press(egui::Key::E);
+        h.run();
+        assert!(h.state().docs[0].flange.as_ref().is_some_and(|form| form.path.is_none()));
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("add", p))) if p["edges"] == json!([format!("{edge:?}")]))));
+        h.state_mut().docs[0].model.as_mut().unwrap().inspect = session.inspect();
+        h.state_mut().docs[0].model.as_mut().unwrap().preview = None;
+        h.state_mut().reedit("flange1");
+        h.run();
+        let form = h.state().docs[0].flange.as_ref().unwrap();
+        assert!(form.editing);
+        assert_eq!(form.path.as_ref().unwrap().0, "group1");
+        assert_eq!(form.profile_sketch, "sketch3");
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("edit", p))) if p == profiled)));
+    }
+
+    #[test]
+    fn picking_path_flange_profile_from_the_tree() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": path})).unwrap();
+        session.execute("remove", &json!({"name": "blank1"})).unwrap();
+        session.execute("remove", &json!({"name": "flange1"})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let (mut v, _) = viewer("bend_round_plate.json");
+        let m = v.docs[0].model.as_mut().unwrap();
+        m.inspect = pic.inspect;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        v.select_model_object(Some(ModelSelection::Element("group1".into())), false);
+        let mut h = egui_kittest::Harness::builder().with_size([1000.0, 600.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.features_section(ui);
+                v.flange_window(ui.ctx());
+            },
+            v,
+        );
+        h.key_press(egui::Key::E);
+        h.run();
+        h.get_by_label("Pick sketch").click();
+        h.run();
+        assert!(h.state().docs[0].flange.as_ref().unwrap().picking_profile);
+        h.get_by_label_contains("sketch3").click();
+        h.run();
+        let form = h.state().docs[0].flange.as_ref().unwrap();
+        assert!(!form.picking_profile);
+        assert_eq!(form.profile_sketch, "sketch3");
+    }
+
+    #[test]
+    fn ctrl_selecting_group_and_sketch_in_tree_prefills_profile_even_after_mode_switch() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": path})).unwrap();
+        session.execute("remove", &json!({"name": "blank1"})).unwrap();
+        session.execute("remove", &json!({"name": "flange1"})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let (mut v, _) = viewer("bend_round_plate.json");
+        let m = v.docs[0].model.as_mut().unwrap();
+        m.inspect = pic.inspect;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+
+        let mut h = egui_kittest::Harness::builder().with_size([1000.0, 600.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.features_section(ui);
+                v.flange_window(ui.ctx());
+            },
+            v,
+        );
+        h.get_by_label_contains("sketch3").click();
+        h.run();
+        // Simulate mode switch / 3D clear leaving tree selection intact.
+        h.state_mut().docs[0].model_selection.clear();
+        h.get_by_label_contains("group1").click_modifiers(egui::Modifiers::CTRL);
+        h.run();
+        h.key_press(egui::Key::E);
+        h.run();
+        let form = h.state().docs[0].flange.as_ref().unwrap();
+        assert_eq!(form.path.as_ref().unwrap().0, "group1");
+        assert_eq!(form.profile_sketch, "sketch3");
+    }
+
+    #[test]
     fn a_round_sheet_bend_selects_the_moving_panel_and_its_rim_together() {
         let file = "bend_round_plate.json";
         let (mut v, _) = viewer(file);
@@ -16038,6 +16650,9 @@ mod tests {
     fn flange_params_are_the_features_fields() {
         let faces = ["ab".to_string(), "cd".to_string()];
         let form = FlangeForm {
+            path: None,
+            profile_sketch: String::new(),
+            picking_profile: false,
             name: "flange1".into(),
             height: "20".into(),
             angle: "h + 5".into(),
@@ -16076,6 +16691,9 @@ mod tests {
     fn a_flange_to_a_face_takes_the_face_and_the_height() {
         let face = format!("{:?}", datum_brep::TopoId(0xab));
         let mut form = FlangeForm {
+            path: None,
+            profile_sketch: String::new(),
+            picking_profile: false,
             name: "flange1".into(),
             height: "20".into(),
             angle: "45".into(),

@@ -17,6 +17,7 @@ fn hashes(g: &Graph, ev: &Evaluator) -> Vec<[u8; 32]> {
 /// A flange on its sheet reaching a face of the body named `from` (D305).
 fn flange_to_face(from: &str) -> Op {
     Op::Flange {
+        path: false,
         edges: Vec::new(),
         height: Some(5.0.into()),
         height_along: false,
@@ -76,6 +77,40 @@ fn early_cutoff_stops_at_an_unchanged_body() {
     g.set_op(a, identity(Vec3::new(1.0, 0.0, 0.0))).unwrap();
     let e = ev.evaluate(&g);
     assert_eq!((e.computed, e.reused), (1, 2));
+}
+
+#[test]
+fn a_path_flange_follows_group_edits_on_its_own_body() {
+    let mut g = Graph::default();
+    let polygon = [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [0.0, 30.0]].map(|[x, y]| Vec2::new(x, y)).to_vec();
+    let base = g.add("sheet", Op::Prism { polygon, z0: 0.0.into(), z1: 2.0.into() }, &[]).unwrap();
+    let copy = g.add("copy", turn(0.0, Vec3::ZERO), &[base]).unwrap();
+    let ev = Evaluator::default();
+    let model = ev.evaluate(&g);
+    let body = model.results[base as usize].as_ref().unwrap().body().unwrap();
+    let edges: Vec<_> = body
+        .edges()
+        .iter()
+        .filter(|edge| {
+            let a = &body.half_edges()[edge.half as usize];
+            let b = &body.half_edges()[a.twin as usize];
+            [a.origin, b.origin].into_iter().all(|i| body.point(i).z == 2.0)
+        })
+        .map(|edge| format!("{:?}", edge.id))
+        .collect();
+    let group_op = |i: usize| Op::FeatureGroup { edges: vec![edges[i].clone()] };
+    let group = g.add("group", group_op(0), &[base]).unwrap();
+    let flange: Op = serde_json::from_value(serde_json::json!({"op": "flange", "path": true, "height": 5.0, "radius": 2.0})).unwrap();
+    let valid = g.add("rim", flange.clone(), &[base, group]).unwrap();
+    let mismatched = g.add("wrong_body", flange, &[copy, group]).unwrap();
+    let first = ev.evaluate(&g);
+    let first_body = first.results[valid as usize].as_ref().unwrap().body().unwrap();
+    assert!(matches!(&first.results[mismatched as usize], Err(EvalError::Op(BrepError::LostReference(_)))));
+
+    g.set_op(group, group_op(1)).unwrap();
+    let second = ev.evaluate(&g);
+    let second_body = second.results[valid as usize].as_ref().unwrap().body().unwrap();
+    assert_ne!(first_body.hash(), second_body.hash());
 }
 
 #[test]

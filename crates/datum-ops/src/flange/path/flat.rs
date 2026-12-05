@@ -1,0 +1,545 @@
+//! Neutral blank for a right-angle boundary flange.
+
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, TAU};
+
+use datum_brep::{BrepError, Curve, Ix, ProfileArc, ProfileLoop, TopoId, segments_touch};
+use datum_math::{Arc2, Carrier, Vec2, Vec3, crossings, segment_touches_arc};
+
+use super::{PathFlange, path_direction, unit};
+use crate::sketch::face_plane;
+use crate::unfold::{Flat, FlatPiece, arc_piece, bounds, key_points, neutral};
+
+#[derive(Clone, Copy)]
+struct Segment {
+    id: TopoId,
+    ends: [Vec2; 2],
+    arc: Option<(ProfileArc, f64)>,
+}
+
+impl Segment {
+    fn piece(self) -> FlatPiece {
+        let [a, b] = self.ends;
+        let Some((arc, radius)) = self.arc else { return FlatPiece::Line(a, b) };
+        let FlatPiece::Arc { center, start, end, .. } = arc_piece(arc.center, a, b, arc.ccw) else { unreachable!() };
+        FlatPiece::Arc { center, radius, start, end }
+    }
+
+    fn carrier(self) -> Carrier {
+        match self.arc {
+            Some((arc, radius)) => Carrier::Circle(arc.center, radius),
+            None => Carrier::Line(self.ends[0], self.ends[1]),
+        }
+    }
+}
+
+impl PathFlange {
+    pub(crate) fn unfold(&self, view: Option<&str>, back: bool, k: f64) -> Result<Flat, BrepError> {
+        if !(0.0..=1.0).contains(&k) {
+            return Err(BrepError::Degenerate(format!("a K-factor lies between 0 and 1, got {k}")));
+        }
+        let body = &*self.base;
+        let opposite = self.opposite.ok_or_else(|| BrepError::Unsupported("unfold: a path flange needs two continuous planar sides".into()))?;
+        let faces = [self.face, opposite];
+        let chosen = face_plane(body, &format!("{:?}", self.face))?;
+        let direction = [chosen.normal.z, chosen.normal.y, chosen.normal.x].into_iter().find(|&v| v != 0.0).unwrap_or(1.0);
+        let home = match view {
+            Some(face) => TopoId::parse(face)
+                .filter(|id| faces.contains(id))
+                .ok_or_else(|| BrepError::Unsupported("unfold: choose a planar side of the original sheet for a path flange".into()))?,
+            None => faces[usize::from(back == (direction > 0.0))],
+        };
+        let plane = face_plane(body, &format!("{home:?}"))?;
+        let (origin, normal) = (plane.origin, plane.normal);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let y = if normal.cross(up) == Vec3::ZERO { Vec3::new(0.0, 1.0, 0.0) } else { unit(up - normal * up.dot(normal)) };
+        let x = y.cross(normal);
+        let face_index =
+            body.faces().binary_search_by_key(&self.face, |face| face.id).map_err(|_| BrepError::LostReference("path flange sheet face".into()))?;
+        let face = &body.faces()[face_index];
+        let half = |h: Ix| body.half_edges()[h as usize];
+        let edge = |h: Ix| &body.edges()[half(h).edge as usize];
+        let start = body
+            .face_loops(face_index as Ix)
+            .flat_map(|l| body.loop_half_edges(l))
+            .find(|&h| edge(h).id == self.path[0])
+            .ok_or_else(|| BrepError::LostReference("path flange's first edge".into()))?;
+        let loop_ix = half(start).loop_ix;
+        let project = |p: Vec3| {
+            let p = p - origin;
+            Vec2::new(p.dot(x), p.dot(y))
+        };
+        let point = |h| body.point(half(h).origin);
+        let end_normal = |h, at_end| unit(path_direction(body, h, at_end)).cross(chosen.normal);
+        let make = |h: Ix, ends: [Vec3; 2], offset: f64| -> Result<Segment, BrepError> {
+            let e = edge(h);
+            let arc = match body.edge_curve(e) {
+                None => None,
+                Some(Curve::Arc(a)) => {
+                    let ccw = (a.axis.dot(normal) > 0.0) == (h == e.half);
+                    let towards_center = (end_normal(h, false).dot(a.center - point(h))) > 0.0;
+                    let radius = a.radius + if towards_center { -offset } else { offset };
+                    if radius <= 0.0 {
+                        return Err(BrepError::Degenerate("unfold: path flange crosses a turn's centre".into()));
+                    }
+                    Some((ProfileArc { center: project(a.center), ccw }, radius))
+                }
+                _ => return Err(BrepError::Unsupported("unfold: a path flange blank needs straight or circular sheet boundaries".into())),
+            };
+            Ok(Segment { id: e.id, ends: ends.map(project), arc })
+        };
+        let r = neutral(self.radius, self.radius + self.thickness, k);
+        let right_angle = crate::sketch::within_rounding((self.angle - FRAC_PI_2).abs(), 1.0);
+        let allowance = if right_angle { FRAC_PI_2 } else { self.angle } * r;
+        // The neutral mid-angle trace lies at r*sin(angle/2) from the base in plan. Use that
+        // offset for its length, and the full transverse allowance for the occupied width.
+        let mid = if right_angle { FRAC_1_SQRT_2 } else { libm::sin(0.5 * self.angle) } * r;
+        let width = allowance + self.height;
+        let mut offsets = Vec::with_capacity(self.path.len() + 1);
+        let mut h = start;
+        for &id in &self.path {
+            if edge(h).id != id {
+                return Err(BrepError::LostReference("path flange boundary order".into()));
+            }
+            offsets.push(h);
+            h = body.next(h);
+        }
+        let far_end = h;
+        let last = offsets[offsets.len() - 1];
+        let stations: Vec<_> = offsets
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| {
+                let prev = if self.closed && i == 0 { Some(offsets[offsets.len() - 1]) } else { i.checked_sub(1).map(|j| offsets[j]) };
+                let outward = prev
+                    .filter(|&before| body.edge_arc(edge(before)).is_some())
+                    .map_or_else(|| end_normal(h, false), |before| end_normal(before, true));
+                (point(h), outward)
+            })
+            .chain(std::iter::once((point(far_end), end_normal(last, true))))
+            .collect();
+        let at = |i: usize, d: f64| stations[i].0 + stations[i].1 * d;
+        let mut guides = Vec::with_capacity(offsets.len());
+        let mut rim = Vec::with_capacity(offsets.len());
+        for (i, h) in offsets.into_iter().enumerate() {
+            guides.push(make(h, [at(i, mid), at(i + 1, mid)], mid)?);
+            rim.push(make(h, [at(i, width), at(i + 1, width)], width)?);
+        }
+        let mut replacement = if self.closed {
+            rim
+        } else {
+            let mut rest = Vec::new();
+            while h != start {
+                let next = body.next(h);
+                rest.push(make(h, [point(h), point(next)], 0.0)?);
+                h = next;
+            }
+            let end0 = project(stations[0].0);
+            let end1 = project(point(far_end));
+            let mut replacement = Vec::with_capacity(rim.len() + 2);
+            if let Some(hit) = trim_joint(rim[0], rest[rest.len() - 1], false)? {
+                rim[0].ends[0] = hit;
+                let last_rest = rest.len() - 1;
+                rest[last_rest].ends[1] = hit;
+            } else {
+                replacement.push(Segment {
+                    id: TopoId::derive("path_flange.flat_end").id(self.feature).id(self.path[0]).index(0).finish(),
+                    ends: [end0, rim[0].ends[0]],
+                    arc: None,
+                });
+            }
+            let last_rim = rim.len() - 1;
+            let cap = if let Some(hit) = trim_joint(rim[last_rim], rest[0], true)? {
+                rim[last_rim].ends[1] = hit;
+                rest[0].ends[0] = hit;
+                None
+            } else {
+                Some(Segment {
+                    id: TopoId::derive("path_flange.flat_end").id(self.feature).id(self.path[last_rim]).index(1).finish(),
+                    ends: [rim[last_rim].ends[1], end1],
+                    arc: None,
+                })
+            };
+            replacement.extend(rim);
+            replacement.extend(cap);
+            replacement.extend(rest);
+            replacement
+        };
+        let same_side = normal.dot(chosen.normal) > 0.0;
+        self.develop_panel_flanges(&mut replacement, &mut guides, same_side, k);
+        check_loop(&replacement)?;
+        let read_loop = |l| body.loop_half_edges(l).map(|h| make(h, [point(h), point(body.next(h))], 0.0)).collect::<Result<Vec<_>, _>>();
+        let outline = if loop_ix == face.first_loop {
+            std::mem::take(&mut replacement)
+        } else {
+            let mut outline = read_loop(face.first_loop)?;
+            if self.develop_panel_flanges(&mut outline, &mut guides, same_side, k) {
+                check_loop(&outline)?;
+            }
+            outline
+        };
+        let mut segments = outline;
+        let mut inner_loops: Vec<Vec<Segment>> = Vec::new();
+        for l in body.face_loops(face_index as Ix).skip(1) {
+            if l == loop_ix {
+                segments.append(&mut replacement);
+            } else {
+                let mut inner = read_loop(l)?;
+                if self.develop_panel_flanges(&mut inner, &mut guides, same_side, k) {
+                    check_loop(&inner)?;
+                }
+                inner_loops.push(inner);
+            }
+        }
+        self.append_cut_segments(&mut segments, &mut inner_loops, &project, same_side, k)?;
+        let mut outer = 0..segments.len();
+        let (mut pieces, mut ids, mut ends) =
+            (Vec::with_capacity(segments.len()), Vec::with_capacity(segments.len()), Vec::with_capacity(outer.len()));
+        for (i, segment) in segments.into_iter().enumerate() {
+            let piece = segment.piece();
+            if outer.contains(&i) {
+                ends.push(if segment.arc.is_some_and(|(a, _)| !a.ccw) { [segment.ends[1], segment.ends[0]] } else { segment.ends });
+            }
+            pieces.push(piece);
+            ids.push(segment.id);
+        }
+        if let Some(whole) = crate::unfold::circle(pieces.iter()) {
+            let min_id = ids.iter().copied().min().unwrap_or(self.feature);
+            let start_pt = ends[0][0];
+            pieces = vec![whole];
+            ids = vec![min_id];
+            ends = vec![[start_pt; 2]];
+            outer = 0..1;
+        }
+        for loop_segs in inner_loops {
+            let loop_pieces: Vec<FlatPiece> = loop_segs.iter().map(|s| s.piece()).collect();
+            let loop_ids: Vec<TopoId> = loop_segs.iter().map(|s| s.id).collect();
+            if let Some(whole) = crate::unfold::circle(loop_pieces.iter()) {
+                pieces.push(whole);
+                if let Some(&id) = loop_ids.first() {
+                    ids.push(id);
+                }
+            } else {
+                pieces.extend(loop_pieces);
+                ids.extend(loop_ids);
+            }
+        }
+        let (lo, hi) = bounds(pieces.iter().flat_map(key_points));
+        let shift = |p: Vec2| Vec2::new(p.x - lo.x, p.y - lo.y);
+        let ends = ends.into_iter().map(|p| p.map(shift)).collect();
+        let pieces = pieces.into_iter().map(|p| p.shifted(lo)).collect();
+        let guide_pieces: Vec<FlatPiece> = guides.iter().map(|p| p.piece().shifted(lo)).collect();
+        let (guides, refs) = if let Some(whole) = crate::unfold::circle(guide_pieces.iter()) {
+            let min_id = guides.iter().map(|s| s.id).min().unwrap_or(self.feature);
+            let id = TopoId::derive("path_flange.flat_bend").id(self.feature).id(min_id).finish();
+            let start_pt = shift(guides[0].ends[0]);
+            (vec![whole], vec![(id, [start_pt; 2])])
+        } else {
+            let refs = guides
+                .iter()
+                .map(|s| {
+                    let id = TopoId::derive("path_flange.flat_bend").id(self.feature).id(s.id).finish();
+                    let mut ends = s.ends.map(shift);
+                    if s.arc.is_some_and(|(arc, _)| !arc.ccw) {
+                        ends.reverse();
+                    }
+                    (id, ends)
+                })
+                .collect();
+            (guide_pieces, refs)
+        };
+        let home = Some((home, [origin + x * lo.x + y * lo.y, x, y, normal]));
+        let mut flat =
+            Flat::new(pieces, ids, Vec2::new(hi.x - lo.x, hi.y - lo.y), Vec::new(), Vec::new(), (outer, ends), home).with_bend_curves(guides);
+        flat.bend_curve_refs = refs;
+        flat.k_factor = k;
+        flat.planes.extend(flat.frame);
+        Ok(flat)
+    }
+
+    fn develop_panel_flanges(&self, outline: &mut Vec<Segment>, guides: &mut Vec<Segment>, same_side: bool, k: f64) -> bool {
+        if !outline.iter().any(|piece| self.straight.iter().any(|f| f.edge == piece.id)) {
+            return false;
+        }
+        let old = std::mem::take(outline);
+        outline.reserve(old.len() + 2 * self.straight.len());
+        for piece in old {
+            let Some(f) = self.straight.iter().find(|f| f.edge == piece.id) else {
+                outline.push(piece);
+                continue;
+            };
+            let [a, b] = piece.ends;
+            let length = libm::hypot(b.x - a.x, b.y - a.y);
+            let sign = if same_side { 1.0 } else { -1.0 };
+            let dx = sign * (b.y - a.y) / length;
+            let dy = -sign * (b.x - a.x) / length;
+            let shift = |p: Vec2, d: f64| Vec2::new(p.x + dx * d, p.y + dy * d);
+            let allowance = f.angle * neutral(f.radius, f.radius + self.thickness, k);
+            let width = allowance + f.wall;
+            let far = piece.ends.map(|p| shift(p, width));
+            let id = |tag, index| TopoId::derive(tag).id(f.feature).id(f.edge).index(index).finish();
+            guides.push(Segment { id: id("panel_flange.bend", 0), ends: piece.ends.map(|p| shift(p, allowance * 0.5)), arc: None });
+            outline.extend([
+                Segment { id: id("panel_flange.cap", 0), ends: [a, far[0]], arc: None },
+                Segment { ends: far, ..piece },
+                Segment { id: id("panel_flange.cap", 1), ends: [far[1], b], arc: None },
+            ]);
+        }
+        true
+    }
+
+    fn append_cut_segments(
+        &self,
+        outline: &mut Vec<Segment>,
+        inner_loops: &mut Vec<Vec<Segment>>,
+        project: &dyn Fn(Vec3) -> Vec2,
+        same_side: bool,
+        k: f64,
+    ) -> Result<(), BrepError> {
+        if self.cuts.is_empty() {
+            return Ok(());
+        }
+        let canon = super::cut::canonical_frame(&self.base, self.face)?;
+        let to_3d = |q: Vec2| canon[0] + canon[1] * q.x + canon[2] * q.y;
+        let to_view = |q: Vec2| project(to_3d(q));
+        let strip_layout = super::cut::StripLayout::new(self, &canon, k)?;
+        for cut in &self.cuts {
+            let exact = (cut.k_factor - k).abs() <= 1e-12;
+            let from_layout = (!exact).then(|| super::cut::StripLayout::new(self, &canon, cut.k_factor)).transpose()?;
+            for (loop_ix, cut_loop) in cut.loops.iter().enumerate() {
+                let mut loop_segs = Vec::new();
+                if let Some(from_layout) = from_layout.as_ref().filter(|_| cut_loop.touches_bend_or_wall) {
+                    let mut chord_ix = 0u64;
+                    for edge in &cut_loop.edges {
+                        let steps = if edge.arc.is_some() { 16 } else { 8 };
+                        let pts = super::cut::sample_edge_points(*edge, steps);
+                        let mapped: Vec<Vec2> = pts.into_iter().map(|p| to_view(from_layout.remap_point(p, &strip_layout))).collect();
+                        for w in mapped.windows(2) {
+                            let id = TopoId::derive("path_flange.flat_cut").id(cut.feature).index((loop_ix as u64) << 32 | chord_ix).finish();
+                            chord_ix += 1;
+                            loop_segs.push(Segment { id, ends: [w[0], w[1]], arc: None });
+                        }
+                    }
+                } else {
+                    for (edge_ix, edge) in cut_loop.edges.iter().enumerate() {
+                        let id = TopoId::derive("path_flange.flat_cut").id(cut.feature).index((loop_ix as u64) << 32 | edge_ix as u64).finish();
+                        let ends = edge.ends.map(to_view);
+                        let arc = edge.arc.map(|(center, ccw)| {
+                            let c = to_view(center);
+                            let radius = libm::hypot(ends[0].x - c.x, ends[0].y - c.y);
+                            (ProfileArc { center: c, ccw: if same_side { ccw } else { !ccw } }, radius)
+                        });
+                        loop_segs.push(Segment { id, ends, arc });
+                    }
+                }
+                if !subtract_notch_from_outline(outline, &loop_segs) {
+                    inner_loops.push(loop_segs);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// At the oblique end of a run, the developed rim can extend into the parent panel. Keep the
+// panel and splice the two outlines at their intersection. The neutral trace stays untrimmed.
+fn trim_joint(rim: Segment, boundary: Segment, end: bool) -> Result<Option<Vec2>, BrepError> {
+    let [a, b] = boundary.ends;
+    let at = rim.arc.map(|(arc, _)| {
+        let [from, to] = if arc.ccw { rim.ends } else { [rim.ends[1], rim.ends[0]] };
+        Arc2 { center: arc.center, from, to }
+    });
+    let touches = match (at, boundary.arc) {
+        (None, None) => segments_touch(rim.ends[0], rim.ends[1], a, b),
+        (Some(arc), None) => segment_touches_arc(a, b, &arc),
+        (None, Some((arc, _))) => {
+            let [from, to] = if arc.ccw { [a, b] } else { [b, a] };
+            segment_touches_arc(rim.ends[0], rim.ends[1], &Arc2 { center: arc.center, from, to })
+        }
+        (Some(arc), Some((other, _))) => {
+            let [from, to] = if other.ccw { [a, b] } else { [b, a] };
+            datum_math::arcs_touch(&arc, &Arc2 { center: other.center, from, to })
+        }
+    };
+    if !touches {
+        return Ok(None);
+    }
+    let contains = |s: Segment, p: Vec2| {
+        let [a, b] = s.ends;
+        match s.arc {
+            Some((arc, _)) => {
+                let angle = arc.turn(a, p).abs();
+                angle > 0.0 && angle < arc.turn(a, b).abs() && angle < TAU
+            }
+            None => {
+                let u = Vec2::new(b.x - a.x, b.y - a.y);
+                let along = (p.x - a.x) * u.x + (p.y - a.y) * u.y;
+                along > 0.0 && along < u.x * u.x + u.y * u.y
+            }
+        }
+    };
+    let near = rim.ends[usize::from(end)];
+    let distance = |p: Vec2| (p.x - near.x).powi(2) + (p.y - near.y).powi(2);
+    crossings(rim.carrier(), boundary.carrier())
+        .into_iter()
+        .filter(|&p| contains(rim, p) && contains(boundary, p))
+        .min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
+        .map(Some)
+        .ok_or_else(|| BrepError::Degenerate("unfold: the path flange touches its neighbouring edge at a degenerate joint".into()))
+}
+
+fn check_loop(segments: &[Segment]) -> Result<(), BrepError> {
+    let rim = ProfileLoop {
+        points: segments.iter().map(|s| s.ends[0]).collect(),
+        arcs: segments.iter().map(|s| s.arc.map(|(a, _)| a)).collect(),
+        vertices: Vec::new(),
+        sides: Vec::new(),
+    };
+    if rim.touches_nonadjacent(0..segments.len(), |_, _| true) {
+        return Err(BrepError::Degenerate("unfold: the path flange outline crosses itself".into()));
+    }
+    Ok(())
+}
+
+fn seg_param(s: Segment, p: Vec2) -> Option<f64> {
+    let [a, b] = s.ends;
+    if let Some((arc, radius)) = s.arc {
+        if (libm::hypot(p.x - arc.center.x, p.y - arc.center.y) - radius).abs() > 1e-6 * radius.max(1.0) {
+            return None;
+        }
+        let sweep = arc.turn(a, b);
+        let da = Vec2::new(a.x - arc.center.x, a.y - arc.center.y);
+        let dp = Vec2::new(p.x - arc.center.x, p.y - arc.center.y);
+        let mut ang = libm::atan2(da.x * dp.y - da.y * dp.x, da.x * dp.x + da.y * dp.y);
+        if arc.ccw {
+            if ang < -1e-9 {
+                ang += TAU;
+            }
+        } else if ang > 1e-9 {
+            ang -= TAU;
+        }
+        let t = ang / sweep;
+        (-1e-9..=1.0 + 1e-9).contains(&t).then_some(t.clamp(0.0, 1.0))
+    } else {
+        let d = Vec2::new(b.x - a.x, b.y - a.y);
+        let len2 = d.x * d.x + d.y * d.y;
+        if len2 == 0.0 {
+            return None;
+        }
+        let t = ((p.x - a.x) * d.x + (p.y - a.y) * d.y) / len2;
+        if !(-1e-9..=1.0 + 1e-9).contains(&t) {
+            return None;
+        }
+        let proj = Vec2::new(a.x + d.x * t, a.y + d.y * t);
+        let dist = libm::hypot(p.x - proj.x, p.y - proj.y);
+        (dist <= 1e-6 * libm::sqrt(len2).max(1.0)).then_some(t.clamp(0.0, 1.0))
+    }
+}
+
+fn seg_eval(s: Segment, t: f64) -> Vec2 {
+    let [a, b] = s.ends;
+    let Some((arc, _)) = s.arc else {
+        return Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+    };
+    let turn = arc.turn(a, b);
+    let dx = a.x - arc.center.x;
+    let dy = a.y - arc.center.y;
+    let (sn, cs) = libm::sincos(turn * t);
+    Vec2::new(arc.center.x + dx * cs - dy * sn, arc.center.y + dx * sn + dy * cs)
+}
+
+fn segs_to_profile(segs: &[Segment]) -> ProfileLoop {
+    ProfileLoop {
+        points: segs.iter().map(|s| s.ends[0]).collect(),
+        arcs: segs.iter().map(|s| s.arc.map(|(a, _)| a)).collect(),
+        vertices: Vec::new(),
+        sides: Vec::new(),
+    }
+}
+
+fn split_seg_against(s: Segment, others: &[Segment]) -> Vec<Segment> {
+    let mut ts = Vec::new();
+    for &o in others {
+        for pt in crossings(s.carrier(), o.carrier()) {
+            if let (Some(t), Some(_)) = (seg_param(s, pt), seg_param(o, pt))
+                && t > 1e-7
+                && t < 1.0 - 1e-7
+            {
+                ts.push(t);
+            }
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    ts.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
+    let mut pts = Vec::with_capacity(ts.len() + 2);
+    pts.push(s.ends[0]);
+    for t in ts {
+        pts.push(seg_eval(s, t));
+    }
+    pts.push(s.ends[1]);
+    pts.windows(2)
+        .enumerate()
+        .map(|(k, w)| {
+            let id = if k == 0 { s.id } else { TopoId::derive("path_flange.flat_split").id(s.id).index(k as u64).finish() };
+            Segment { id, ends: [w[0], w[1]], arc: s.arc }
+        })
+        .collect()
+}
+
+fn subtract_notch_from_outline(outline: &mut Vec<Segment>, cut: &[Segment]) -> bool {
+    let touches = outline.iter().any(|&o| {
+        cut.iter().any(|&c| crossings(o.carrier(), c.carrier()).into_iter().any(|p| seg_param(o, p).is_some() && seg_param(c, p).is_some()))
+    });
+    if !touches {
+        return false;
+    }
+    let out_prof = segs_to_profile(outline);
+    let cut_prof = segs_to_profile(cut);
+    let oriented_cut: Vec<Segment> = if (out_prof.area() >= 0.0) == (cut_prof.area() >= 0.0) {
+        cut.iter()
+            .rev()
+            .map(|&s| Segment { id: s.id, ends: [s.ends[1], s.ends[0]], arc: s.arc.map(|(a, r)| (ProfileArc { ccw: !a.ccw, ..a }, r)) })
+            .collect()
+    } else {
+        cut.to_vec()
+    };
+
+    let mut pool = Vec::new();
+    for &o in outline.iter() {
+        for sub in split_seg_against(o, &oriented_cut) {
+            if cut_prof.winding(seg_eval(sub, 0.5)) == 0 {
+                pool.push(sub);
+            }
+        }
+    }
+    for &c in &oriented_cut {
+        for sub in split_seg_against(c, outline) {
+            if out_prof.winding(seg_eval(sub, 0.5)) != 0 {
+                pool.push(sub);
+            }
+        }
+    }
+    if pool.is_empty() {
+        return false;
+    }
+    let mut ordered = Vec::with_capacity(pool.len());
+    let mut used = vec![false; pool.len()];
+    ordered.push(pool[0]);
+    used[0] = true;
+    while ordered.len() < pool.len() {
+        let Some(last) = ordered.last() else { break };
+        let cur_end = last.ends[1];
+        let next_ix = (0..pool.len()).filter(|&i| !used[i]).min_by(|&a, &b| {
+            let da = libm::hypot(pool[a].ends[0].x - cur_end.x, pool[a].ends[0].y - cur_end.y);
+            let db = libm::hypot(pool[b].ends[0].x - cur_end.x, pool[b].ends[0].y - cur_end.y);
+            da.total_cmp(&db)
+        });
+        let Some(ix) = next_ix else { break };
+        if libm::hypot(pool[ix].ends[0].x - cur_end.x, pool[ix].ends[0].y - cur_end.y) > 1e-4 {
+            return false;
+        }
+        used[ix] = true;
+        ordered.push(pool[ix]);
+    }
+    *outline = ordered;
+    true
+}

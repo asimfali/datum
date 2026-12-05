@@ -832,3 +832,264 @@ fn a_cubic_seam_has_one_geometry_in_brep_mesh_and_step() {
     let file = step(&[&body], "cubic seam", false).unwrap();
     assert_eq!(file.text.matches("B_SPLINE_CURVE_WITH_KNOTS").count(), 1);
 }
+
+#[test]
+fn torus_and_cylinder_with_cubic_hole_validate_and_tessellate() {
+    use std::f64::consts::FRAC_PI_2;
+
+    // 1. Torus sector: major = 20, minor in [4, 6], theta in [0, PI/2], phi in [0, PI/2].
+    let (major, r_in, r_out) = (20.0, 4.0, 6.0);
+    let torus_pt = |r: f64, th: f64, ph: f64| {
+        let (st, ct) = libm::sincos(th);
+        let (sp, cp) = libm::sincos(ph);
+        let q = major + r * cp;
+        Vec3::new(q * ct, q * st, r * sp)
+    };
+    let torus_d = |r: f64, th: f64, ph: f64, dth: f64, dph: f64| {
+        let (st, ct) = libm::sincos(th);
+        let (sp, cp) = libm::sincos(ph);
+        let q = major + r * cp;
+        let p_th = Vec3::new(-q * st, q * ct, 0.0);
+        let p_ph = Vec3::new(-r * sp * ct, -r * sp * st, r * cp);
+        p_th * dth + p_ph * dph
+    };
+    let corners = [(0.0, 0.0), (FRAC_PI_2, 0.0), (FRAC_PI_2, FRAC_PI_2), (0.0, FRAC_PI_2)];
+    let mut verts = Vec::new();
+    let mut v_in = Vec::new();
+    let mut v_out = Vec::new();
+    for (k, &(th, ph)) in corners.iter().enumerate() {
+        let a = id(&format!("t.in.{k}"));
+        let b = id(&format!("t.out.{k}"));
+        verts.push(Vertex { id: a, point: torus_pt(r_in, th, ph) });
+        verts.push(Vertex { id: b, point: torus_pt(r_out, th, ph) });
+        v_in.push(a);
+        v_out.push(b);
+    }
+    let arc_spec = |from, to, center, axis, radius| CurveSpec { from, to, curve: Curve::Arc(Arc { center, axis, radius }) };
+    let vx = Vec3::new(1.0, 0.0, 0.0);
+    let vy = Vec3::new(0.0, 1.0, 0.0);
+    let vz = Vec3::new(0.0, 0.0, 1.0);
+    let mut curves = vec![
+        arc_spec(v_in[0], v_in[1], Vec3::ZERO, vz, major + r_in),
+        arc_spec(v_out[0], v_out[1], Vec3::ZERO, vz, major + r_out),
+        arc_spec(v_in[3], v_in[2], Vec3::new(0.0, 0.0, r_in), vz, major),
+        arc_spec(v_out[3], v_out[2], Vec3::new(0.0, 0.0, r_out), vz, major),
+        arc_spec(v_in[1], v_in[2], Vec3::new(0.0, major, 0.0), vx, r_in),
+        arc_spec(v_out[1], v_out[2], Vec3::new(0.0, major, 0.0), vx, r_out),
+        arc_spec(v_in[0], v_in[3], Vec3::new(major, 0.0, 0.0), -vy, r_in),
+        arc_spec(v_out[0], v_out[3], Vec3::new(major, 0.0, 0.0), -vy, r_out),
+    ];
+    let base_faces = vec![
+        FaceSpec {
+            id: id("t.inner"),
+            surface: Surface::Torus(Torus { center: Vec3::ZERO, axis: vz, major, minor: r_in, convex: false }),
+            loops: vec![vec![v_in[0], v_in[3], v_in[2], v_in[1]]],
+        },
+        FaceSpec {
+            id: id("t.outer"),
+            surface: Surface::Torus(Torus { center: Vec3::ZERO, axis: vz, major, minor: r_out, convex: true }),
+            loops: vec![vec![v_out[0], v_out[1], v_out[2], v_out[3]]],
+        },
+        FaceSpec {
+            id: id("t.phi0"),
+            surface: Surface::Plane(Plane { origin: Vec3::ZERO, normal: -vz }),
+            loops: vec![vec![v_in[0], v_in[1], v_out[1], v_out[0]]],
+        },
+        FaceSpec {
+            id: id("t.phi1"),
+            surface: Surface::Cylinder(Cylinder { origin: Vec3::ZERO, axis: vz, radius: major, convex: false }),
+            loops: vec![vec![v_in[2], v_in[3], v_out[3], v_out[2]]],
+        },
+        FaceSpec {
+            id: id("t.th0"),
+            surface: Surface::Plane(Plane { origin: Vec3::ZERO, normal: -vy }),
+            loops: vec![vec![v_in[0], v_out[0], v_out[3], v_in[3]]],
+        },
+        FaceSpec {
+            id: id("t.th1"),
+            surface: Surface::Plane(Plane { origin: Vec3::ZERO, normal: -vx }),
+            loops: vec![vec![v_in[1], v_in[2], v_out[2], v_out[1]]],
+        },
+    ];
+    let uncut = build_with_curves(verts.clone(), base_faces.clone(), curves.clone()).unwrap();
+    uncut.validate().unwrap();
+
+    // Add a 4-segment cubic hole centered at (PI/4, PI/4) with radius 0.08 in (theta, phi).
+    let (th0, ph0, rad) = (0.5 * FRAC_PI_2, 0.5 * FRAC_PI_2, 0.08);
+    let mut h_in = Vec::new();
+    let mut h_out = Vec::new();
+    let hole_angles: Vec<_> = (0..4).map(|k| k as f64 * FRAC_PI_2).collect();
+    for (k, &ang) in hole_angles.iter().enumerate() {
+        let (sa, ca) = libm::sincos(ang);
+        let (th, ph) = (th0 + rad * ca, ph0 + rad * sa);
+        let a = id(&format!("t.hin.{k}"));
+        let b = id(&format!("t.hout.{k}"));
+        verts.push(Vertex { id: a, point: torus_pt(r_in, th, ph) });
+        verts.push(Vertex { id: b, point: torus_pt(r_out, th, ph) });
+        h_in.push(a);
+        h_out.push(b);
+    }
+    let mut faces = base_faces;
+    // Inner face: hole loop is CCW in (theta, phi); outer face: hole loop is CW in (theta, phi).
+    faces[0].loops.push(vec![h_in[0], h_in[1], h_in[2], h_in[3]]);
+    faces[1].loops.push(vec![h_out[0], h_out[3], h_out[2], h_out[1]]);
+    for k in 0..4 {
+        let next = (k + 1) % 4;
+        let (a0, a1) = (hole_angles[k], hole_angles[next]);
+        let (s0, c0) = libm::sincos(a0);
+        let (s1, c1) = libm::sincos(a1);
+        let (th_a, ph_a) = (th0 + rad * c0, ph0 + rad * s0);
+        let (th_b, ph_b) = (th0 + rad * c1, ph0 + rad * s1);
+        let (dth_a, dph_a) = (-rad * s0 * FRAC_PI_2, rad * c0 * FRAC_PI_2);
+        let (dth_b, dph_b) = (-rad * s1 * FRAC_PI_2, rad * c1 * FRAC_PI_2);
+        let p_in_a = torus_pt(r_in, th_a, ph_a);
+        let p_in_b = torus_pt(r_in, th_b, ph_b);
+        let p_out_a = torus_pt(r_out, th_a, ph_a);
+        let p_out_b = torus_pt(r_out, th_b, ph_b);
+        let d_in_a = torus_d(r_in, th_a, ph_a, dth_a, dph_a);
+        let d_in_b = torus_d(r_in, th_b, ph_b, dth_b, dph_b);
+        let d_out_a = torus_d(r_out, th_a, ph_a, dth_a, dph_a);
+        let d_out_b = torus_d(r_out, th_b, ph_b, dth_b, dph_b);
+        let c_in = Cubic::hermite([p_in_a, p_in_b], [d_in_a, d_in_b]);
+        let c_out = Cubic::hermite([p_out_a, p_out_b], [d_out_a, d_out_b]);
+        curves.push(CurveSpec { from: h_in[k], to: h_in[next], curve: Curve::Cubic(c_in) });
+        curves.push(CurveSpec { from: h_out[k], to: h_out[next], curve: Curve::Cubic(c_out) });
+        let wall = Bicubic::hermite([
+            [p_in_b, -d_in_b, p_out_b - p_in_b, -(d_out_b - d_in_b)],
+            [p_out_b, -d_out_b, p_out_b - p_in_b, -(d_out_b - d_in_b)],
+            [p_in_a, -d_in_a, p_out_a - p_in_a, -(d_out_a - d_in_a)],
+            [p_out_a, -d_out_a, p_out_a - p_in_a, -(d_out_a - d_in_a)],
+        ]);
+        faces.push(FaceSpec {
+            id: id(&format!("t.hwall.{k}")),
+            surface: Surface::Bicubic(wall),
+            loops: vec![vec![h_in[next], h_in[k], h_out[k], h_out[next]]],
+        });
+    }
+    let cut_torus = build_with_curves(verts, faces, curves).unwrap();
+    cut_torus.validate().unwrap();
+    assert_eq!(cut_torus.shape(), (1, 1));
+    assert!(cut_torus.volume() < uncut.volume());
+    for f in 0..cut_torus.faces().len() as Ix {
+        let mesh = face_mesh(&cut_torus, f, false, 0.05).unwrap();
+        assert!(!mesh.triangles.is_empty());
+    }
+
+    // 2. Cylinder sector: r in [10, 12], theta in [0, PI/2], z in [0, 10].
+    let (cr_in, cr_out, height) = (10.0, 12.0, 10.0);
+    let cyl_pt = |r: f64, th: f64, z: f64| {
+        let (st, ct) = libm::sincos(th);
+        Vec3::new(r * ct, r * st, z)
+    };
+    let cyl_d = |r: f64, th: f64, dth: f64, dz: f64| {
+        let (st, ct) = libm::sincos(th);
+        Vec3::new(-r * st * dth, r * ct * dth, dz)
+    };
+    let cyl_corners = [(0.0, 0.0), (FRAC_PI_2, 0.0), (FRAC_PI_2, height), (0.0, height)];
+    let (mut c_verts, mut c_in, mut c_out) = (Vec::new(), Vec::new(), Vec::new());
+    for (k, &(th, z)) in cyl_corners.iter().enumerate() {
+        let a = id(&format!("c.in.{k}"));
+        let b = id(&format!("c.out.{k}"));
+        c_verts.push(Vertex { id: a, point: cyl_pt(cr_in, th, z) });
+        c_verts.push(Vertex { id: b, point: cyl_pt(cr_out, th, z) });
+        c_in.push(a);
+        c_out.push(b);
+    }
+    let mut c_curves = vec![
+        arc_spec(c_in[0], c_in[1], Vec3::ZERO, vz, cr_in),
+        arc_spec(c_out[0], c_out[1], Vec3::ZERO, vz, cr_out),
+        arc_spec(c_in[3], c_in[2], Vec3::new(0.0, 0.0, height), vz, cr_in),
+        arc_spec(c_out[3], c_out[2], Vec3::new(0.0, 0.0, height), vz, cr_out),
+    ];
+    let c_base_faces = vec![
+        FaceSpec {
+            id: id("c.inner"),
+            surface: Surface::Cylinder(Cylinder { origin: Vec3::ZERO, axis: vz, radius: cr_in, convex: false }),
+            loops: vec![vec![c_in[0], c_in[3], c_in[2], c_in[1]]],
+        },
+        FaceSpec {
+            id: id("c.outer"),
+            surface: Surface::Cylinder(Cylinder { origin: Vec3::ZERO, axis: vz, radius: cr_out, convex: true }),
+            loops: vec![vec![c_out[0], c_out[1], c_out[2], c_out[3]]],
+        },
+        FaceSpec {
+            id: id("c.z0"),
+            surface: Surface::Plane(Plane { origin: Vec3::ZERO, normal: -vz }),
+            loops: vec![vec![c_in[0], c_in[1], c_out[1], c_out[0]]],
+        },
+        FaceSpec {
+            id: id("c.z1"),
+            surface: Surface::Plane(Plane { origin: Vec3::new(0.0, 0.0, height), normal: vz }),
+            loops: vec![vec![c_in[2], c_in[3], c_out[3], c_out[2]]],
+        },
+        FaceSpec {
+            id: id("c.th0"),
+            surface: Surface::Plane(Plane { origin: Vec3::ZERO, normal: -vy }),
+            loops: vec![vec![c_in[0], c_out[0], c_out[3], c_in[3]]],
+        },
+        FaceSpec {
+            id: id("c.th1"),
+            surface: Surface::Plane(Plane { origin: Vec3::ZERO, normal: -vx }),
+            loops: vec![vec![c_in[1], c_in[2], c_out[2], c_out[1]]],
+        },
+    ];
+    let c_uncut = build_with_curves(c_verts.clone(), c_base_faces.clone(), c_curves.clone()).unwrap();
+    c_uncut.validate().unwrap();
+
+    let (cth0, cz0, crad_th, crad_z) = (0.5 * FRAC_PI_2, 5.0, 0.1, 1.0);
+    let (mut ch_in, mut ch_out) = (Vec::new(), Vec::new());
+    for (k, &ang) in hole_angles.iter().enumerate() {
+        let (sa, ca) = libm::sincos(ang);
+        let (th, z) = (cth0 + crad_th * ca, cz0 + crad_z * sa);
+        let a = id(&format!("c.hin.{k}"));
+        let b = id(&format!("c.hout.{k}"));
+        c_verts.push(Vertex { id: a, point: cyl_pt(cr_in, th, z) });
+        c_verts.push(Vertex { id: b, point: cyl_pt(cr_out, th, z) });
+        ch_in.push(a);
+        ch_out.push(b);
+    }
+    let mut c_faces = c_base_faces;
+    c_faces[0].loops.push(vec![ch_in[0], ch_in[1], ch_in[2], ch_in[3]]);
+    c_faces[1].loops.push(vec![ch_out[0], ch_out[3], ch_out[2], ch_out[1]]);
+    for k in 0..4 {
+        let next = (k + 1) % 4;
+        let (a0, a1) = (hole_angles[k], hole_angles[next]);
+        let (s0, c0) = libm::sincos(a0);
+        let (s1, c1) = libm::sincos(a1);
+        let (th_a, z_a) = (cth0 + crad_th * c0, cz0 + crad_z * s0);
+        let (th_b, z_b) = (cth0 + crad_th * c1, cz0 + crad_z * s1);
+        let (dth_a, dz_a) = (-crad_th * s0 * FRAC_PI_2, crad_z * c0 * FRAC_PI_2);
+        let (dth_b, dz_b) = (-crad_th * s1 * FRAC_PI_2, crad_z * c1 * FRAC_PI_2);
+        let p_in_a = cyl_pt(cr_in, th_a, z_a);
+        let p_in_b = cyl_pt(cr_in, th_b, z_b);
+        let p_out_a = cyl_pt(cr_out, th_a, z_a);
+        let p_out_b = cyl_pt(cr_out, th_b, z_b);
+        let d_in_a = cyl_d(cr_in, th_a, dth_a, dz_a);
+        let d_in_b = cyl_d(cr_in, th_b, dth_b, dz_b);
+        let d_out_a = cyl_d(cr_out, th_a, dth_a, dz_a);
+        let d_out_b = cyl_d(cr_out, th_b, dth_b, dz_b);
+        let c_in_curve = Cubic::hermite([p_in_a, p_in_b], [d_in_a, d_in_b]);
+        let c_out_curve = Cubic::hermite([p_out_a, p_out_b], [d_out_a, d_out_b]);
+        c_curves.push(CurveSpec { from: ch_in[k], to: ch_in[next], curve: Curve::Cubic(c_in_curve) });
+        c_curves.push(CurveSpec { from: ch_out[k], to: ch_out[next], curve: Curve::Cubic(c_out_curve) });
+        let wall = Bicubic::hermite([
+            [p_in_b, -d_in_b, p_out_b - p_in_b, -(d_out_b - d_in_b)],
+            [p_out_b, -d_out_b, p_out_b - p_in_b, -(d_out_b - d_in_b)],
+            [p_in_a, -d_in_a, p_out_a - p_in_a, -(d_out_a - d_in_a)],
+            [p_out_a, -d_out_a, p_out_a - p_in_a, -(d_out_a - d_in_a)],
+        ]);
+        c_faces.push(FaceSpec {
+            id: id(&format!("c.hwall.{k}")),
+            surface: Surface::Bicubic(wall),
+            loops: vec![vec![ch_in[next], ch_in[k], ch_out[k], ch_out[next]]],
+        });
+    }
+    let cut_cyl = build_with_curves(c_verts, c_faces, c_curves).unwrap();
+    cut_cyl.validate().unwrap();
+    assert_eq!(cut_cyl.shape(), (1, 1));
+    assert!(cut_cyl.volume() < c_uncut.volume());
+    for f in 0..cut_cyl.faces().len() as Ix {
+        let c_mesh = face_mesh(&cut_cyl, f, false, 0.05).unwrap();
+        assert!(!c_mesh.triangles.is_empty());
+    }
+}
