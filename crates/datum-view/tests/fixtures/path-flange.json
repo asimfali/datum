@@ -159,6 +159,51 @@
       ],
       "name": "group1",
       "op": "feature_group"
+    },
+    {
+      "face": "15328460b412043b68eb6f924ea83939",
+      "inputs": [
+        "plate1"
+      ],
+      "name": "sketch3",
+      "op": "sketch",
+      "project": {
+        "v1": {
+          "at": [
+            [
+              200.0,
+              2.0
+            ]
+          ],
+          "from": "plate1",
+          "id": "0b1181f4b9e1cff3cb29ed7ecee17fda"
+        }
+      },
+      "sketch": {
+        "constraints": [
+          {
+            "line": "l1",
+            "type": "length",
+            "value": 20.0
+          },
+          {
+            "line": "l1",
+            "type": "vertical"
+          }
+        ],
+        "lines": {
+          "l1": {
+            "from": "v1",
+            "to": "p1"
+          }
+        },
+        "points": {
+          "p1": [
+            200.0,
+            22.0
+          ]
+        }
+      }
     }
   ]
 }

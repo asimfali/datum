@@ -498,6 +498,13 @@ impl Model {
         datum_ops::flange_path(body, &ids.collect::<Vec<_>>()).map_err(|e| e.to_string())
     }
 
+    fn flange_profile(&self, group: &str, path: &datum_ops::FlangePath, sketch: &str) -> Result<Vec<datum_math::Vec3>, String> {
+        let (body, _) = self.edge_group(group).ok_or("the edge group is missing")?;
+        let body = self.feature_values.get(body).and_then(|v| v.body()).ok_or("the group's sheet body is missing")?;
+        let sketch = self.feature_values.get(sketch).and_then(|v| v.sketch()).ok_or("the profile sketch is missing")?;
+        datum_ops::flange_profile(body, path, sketch).map_err(|e| e.to_string())
+    }
+
     fn edge_segments(&self, name: &str, id: datum_brep::TopoId) -> Option<&[[datum_math::Vec3; 2]]> {
         let body = self.bodies.iter().position(|body| body == name)?;
         let mesh = self.scene.bodies.get(body)?;
@@ -1757,6 +1764,7 @@ impl BendForm {
 /// it reaches (D305), the preview sent last.
 struct FlangeForm {
     path: Option<(String, Result<datum_ops::FlangePath, String>)>,
+    profile_sketch: String,
     name: String,
     height: String,
     angle: String,
@@ -5166,6 +5174,11 @@ impl Viewer {
         if let Some(p) = &m.wrote {
             self.docs[i].file_state = file_stamp(p);
         }
+        if let Some(form) = &mut self.docs[i].flange
+            && let Some((group, path)) = &mut form.path
+        {
+            *path = m.flange_path(group);
+        }
         self.docs[i].model = if m.closed { None } else { Some(m) };
         self.sync_sketch(i);
     }
@@ -6544,7 +6557,8 @@ impl Viewer {
                     ModelSelection::Element(name) if m.feature_values.get(name).is_some_and(|v| v.sketch().is_some()) => Some(name.as_str()),
                     _ => None,
                 });
-                m.update_feature_outline(sketch.or(d.tree.selected.as_deref()));
+                let profile = d.flange.as_ref().map(|f| f.profile_sketch.as_str()).filter(|name| !name.is_empty());
+                m.update_feature_outline(profile.or(sketch).or(d.tree.selected.as_deref()));
             }
         }
         let Some(m) = &self.docs[self.active].model else { return };
@@ -7880,6 +7894,7 @@ impl Viewer {
             Some("flange") => {
                 self.docs[self.active].flange = Some(FlangeForm {
                     path: None,
+                    profile_sketch: String::new(),
                     name: name.to_string(),
                     height: definition(&f["height"]),
                     angle: if f["angle"].is_null() { "90".into() } else { definition(&f["angle"]) },
@@ -8992,6 +9007,7 @@ impl Viewer {
         self.docs[self.active].under = None;
         self.docs[self.active].flange = Some(FlangeForm {
             path: None,
+            profile_sketch: String::new(),
             name: self.feature_name("flange"),
             height: "20".into(),
             angle: "90".into(),
@@ -9021,7 +9037,11 @@ impl Viewer {
     /// every change, Enter or OK makes it once the preview of what it says now is not refused,
     /// Esc or Cancel drops it.
     fn flange_window(&mut self, ctx: &egui::Context) {
-        if let Some((group, path)) = self.docs[self.active].flange.as_ref().and_then(|f| f.path.as_ref()) {
+        let d = &mut self.docs[self.active];
+        if let Some(f) = &mut d.flange
+            && let Some((group, path)) = &f.path
+            && let Some(model) = &d.model
+        {
             let mut cancel = false;
             egui::Window::new(self.i18n.label(Act::Flange))
                 .collapsible(false)
@@ -9035,6 +9055,35 @@ impl Viewer {
                     match path {
                         Ok(path) => {
                             ui.label(self.i18n.f("flange-path-count", "Edges in path: { $count }", &[("count", &path.half_edges.len().to_string())]));
+                            let dimensions = self.i18n.t("flange-profile-dimensions", "By dimensions");
+                            ui.horizontal(|ui| {
+                                ui.label(self.i18n.t("flange-profile-sketch", "Profile sketch"));
+                                let selected = if f.profile_sketch.is_empty() { dimensions } else { f.profile_sketch.as_str() };
+                                egui::ComboBox::from_id_salt("flange-profile-sketch").selected_text(selected).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut f.profile_sketch, String::new(), dimensions);
+                                    for feature in model.inspect["features"].as_array().into_iter().flatten().filter(|g| g["op"] == "sketch") {
+                                        if let Some(name) = feature["name"].as_str()
+                                            && model.feature_values.get(name).is_some_and(|v| v.sketch().is_some())
+                                        {
+                                            ui.selectable_value(&mut f.profile_sketch, name.to_owned(), name);
+                                        }
+                                    }
+                                });
+                            });
+                            if !f.profile_sketch.is_empty() {
+                                match model.flange_profile(group, path, &f.profile_sketch) {
+                                    Ok(points) => {
+                                        ui.label(self.i18n.f(
+                                            "flange-profile-count",
+                                            "Segments in profile: { $count }",
+                                            &[("count", &(points.len() - 1).to_string())],
+                                        ));
+                                    }
+                                    Err(why) => {
+                                        ui.colored_label(ui.visuals().error_fg_color, why);
+                                    }
+                                }
+                            }
                             ui.label(self.i18n.t("flange-path-pending", "Path verified. Building a flange along it is not available yet."));
                         }
                         Err(why) => {
@@ -14117,6 +14166,18 @@ mod tests {
         let (group, result) = h.state().docs[0].flange.as_ref().unwrap().path.as_ref().unwrap();
         assert_eq!(group, "group1");
         assert_eq!(result.as_ref().unwrap(), &ordered);
+        let profile = session.value("sketch3").unwrap().sketch().unwrap();
+        let points = datum_ops::flange_profile(sheet, &ordered, profile).unwrap();
+        assert_eq!(points.len(), 2);
+        let segment = points[1] - points[0];
+        assert!((segment.dot(segment).sqrt() - 20.0).abs() < 1e-8);
+
+        h.get_by_value("By dimensions").click();
+        h.run();
+        h.get_by_label("sketch3").click();
+        h.run();
+        assert_eq!(h.state().docs[0].flange.as_ref().unwrap().profile_sketch, "sketch3");
+        h.get_by_label("Segments in profile: 1");
         assert!(h.state().docs[0].picking.is_none());
         assert!(!inbox.try_iter().any(|r| matches!(r, Request::Command("add", _) | Request::Preview(Some(_)))));
     }
@@ -16278,6 +16339,7 @@ mod tests {
         let faces = ["ab".to_string(), "cd".to_string()];
         let form = FlangeForm {
             path: None,
+            profile_sketch: String::new(),
             name: "flange1".into(),
             height: "20".into(),
             angle: "h + 5".into(),
@@ -16317,6 +16379,7 @@ mod tests {
         let face = format!("{:?}", datum_brep::TopoId(0xab));
         let mut form = FlangeForm {
             path: None,
+            profile_sketch: String::new(),
             name: "flange1".into(),
             height: "20".into(),
             angle: "45".into(),

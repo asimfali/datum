@@ -1852,22 +1852,9 @@ pub fn flange_path(body: &Body, edges: &[TopoId]) -> Result<FlangePath, BrepErro
         half_edges.push(h);
         h = body.next(h);
     }
-    let tangent = |h, at_end| {
-        let usage = half(h);
-        let edge = &body.edges()[usage.edge as usize];
-        let from = body.point(usage.origin);
-        let to = body.point(half(body.next(h)).origin);
-        match body.edge_arc(edge) {
-            Some(arc) => {
-                let arc = if h == edge.half { arc } else { arc.reversed() };
-                arc.axis.cross((if at_end { to } else { from }) - arc.center)
-            }
-            None => to - from,
-        }
-    };
     for pair in half_edges.windows(2) {
-        let a = tangent(pair[0], true);
-        let b = tangent(pair[1], false);
+        let a = path_direction(body, pair[0], true);
+        let b = path_direction(body, pair[1], false);
         let c = a.cross(b);
         if a.dot(b) <= 0.0 || c.dot(c) > (crate::bent::TANGENT * crate::bent::TANGENT) * a.dot(a) * b.dot(b) {
             let id = body.edges()[half(pair[1]).edge as usize].id;
@@ -1876,6 +1863,65 @@ pub fn flange_path(body: &Body, edges: &[TopoId]) -> Result<FlangePath, BrepErro
     }
     let face = body.loops()[lp as usize].face;
     Ok(FlangePath { face: body.faces()[face as usize].id, half_edges })
+}
+
+fn path_direction(body: &Body, h: Ix, at_end: bool) -> Vec3 {
+    let half = |h: Ix| body.half_edges()[h as usize];
+    let usage = half(h);
+    let edge = &body.edges()[usage.edge as usize];
+    let from = body.point(usage.origin);
+    let to = body.point(half(body.next(h)).origin);
+    match body.edge_arc(edge) {
+        Some(arc) => {
+            let arc = if h == edge.half { arc } else { arc.reversed() };
+            arc.axis.cross((if at_end { to } else { from }) - arc.center)
+        }
+        None => to - from,
+    }
+}
+
+/// A planar polyline profile, oriented from the selected sheet boundary towards the free end.
+pub fn flange_profile(body: &Body, path: &FlangePath, sketch: &crate::Placed) -> Result<Vec<Vec3>, BrepError> {
+    let contours = sketch.contours(&|_, construction| !construction);
+    let [profile] = contours.paths.as_slice() else {
+        return Err(BrepError::Sketch("the flange profile must be one open chain".into()));
+    };
+    if sketch.developed.is_some()
+        || !contours.loops.is_empty()
+        || !contours.branches.is_empty()
+        || sketch.circles.values().any(|c| !c.construction)
+        || profile.iter().any(|step| sketch.arcs.contains_key(step.curve))
+    {
+        return Err(BrepError::Sketch("the flange profile must be a planar polyline".into()));
+    }
+    let [origin, x, y, normal] = sketch.frame;
+    let mut points = Vec::with_capacity(profile.len() + 1);
+    for name in std::iter::once(profile[0].from).chain(profile.iter().map(|step| step.to)) {
+        let p = sketch.solved.points.get(name).ok_or_else(|| BrepError::Sketch(format!("missing flange profile point `{name}`")))?;
+        points.push(origin + x * p.x + y * p.y);
+    }
+    let Some((&first, &last)) = path.half_edges.first().zip(path.half_edges.last()) else {
+        return Err(BrepError::Degenerate("flange path is empty".into()));
+    };
+    let half = |h: Ix| body.half_edges()[h as usize];
+    let ends = [(first, false), (last, true)].map(|(h, at_end)| {
+        let vertex = half(if at_end { body.next(h) } else { h }).origin;
+        (body.point(vertex), path_direction(body, h, at_end))
+    });
+    let attached = |p: Vec3| {
+        ends.iter().any(|&(end, tangent)| {
+            let delta = p - end;
+            let size = p.to_array().into_iter().chain(end.to_array()).map(f64::abs).fold(1.0, f64::max);
+            within_rounding(delta.dot(delta).sqrt(), size) && nearly_parallel(normal, tangent)
+        })
+    };
+    if !attached(points[0]) {
+        if !attached(points[points.len() - 1]) {
+            return Err(BrepError::Sketch("the flange profile must start at a path end and lie across it".into()));
+        }
+        points.reverse();
+    }
+    Ok(points)
 }
 
 /// The edges a flange may be picked by that go round one face of a sheet's side: one contour of
