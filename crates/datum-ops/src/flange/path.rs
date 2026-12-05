@@ -27,6 +27,15 @@ pub struct PathFlange {
 }
 
 impl PathFlange {
+    /// Ordinary flange targets along the remaining sides of the original flat panel.
+    pub fn flange_loops(&self) -> Vec<super::FlangeLoop> {
+        let planes = std::iter::once(self.face)
+            .chain(self.opposite)
+            .filter_map(|id| self.body.faces().binary_search_by_key(&id, |f| f.id).ok().map(|i| i as Ix))
+            .collect();
+        super::flange_loops_on(&self.body, &planes)
+    }
+
     pub(crate) fn cut_panel(&self, feature: TopoId, sketch: &Placed) -> Result<Self, BrepError> {
         let face = sketch.face.ok_or_else(|| BrepError::Sketch("a path flange cut needs a sketch on its planar panel".into()))?;
         if face != self.face && self.opposite != Some(face) {

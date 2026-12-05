@@ -1205,14 +1205,23 @@ fn picture_at_input(session: &Session, editing: Option<&str>, using: Option<&str
     }
     // The edges a flange may stand on, and of sheet metal their contours: the body's place among
     // the bodies shown.
-    let bodies_shown = || shown.iter().filter_map(|(n, v)| Some((*n, v.body()?))).enumerate();
+    let bodies_shown = shown.iter().filter(|(_, v)| v.body().is_some()).enumerate();
     let is_sheet = |n: &str| graph.find(n).is_some_and(|i| crate::uses::sheet_metal(graph, i as usize));
-    let contours: Vec<(usize, datum_ops::FlangeLoop)> = bodies_shown()
-        .filter(|(_, (n, _))| is_sheet(n))
-        .flat_map(|(k, (_, b))| datum_ops::flange_loops(b).into_iter().map(move |l| (k, l)))
-        .collect();
-    let ends: Vec<(usize, datum_brep::TopoId, [datum_math::Vec3; 2])> =
-        bodies_shown().flat_map(|(k, (_, b))| datum_ops::flange_edges(b).into_iter().map(move |(f, e)| (k, f, e))).collect();
+    let mut contours = Vec::new();
+    let mut ends = Vec::new();
+    for (k, (name, v)) in bodies_shown {
+        let loops = match *v {
+            datum_ops::Value::PathFlange(flange) => flange.flange_loops(),
+            v => v.body().map_or_else(Vec::new, datum_ops::flange_loops),
+        };
+        let mut edges: Vec<_> = loops.iter().flat_map(|l| l.edges.iter().copied()).collect();
+        edges.sort_by_key(|e| e.0);
+        edges.dedup_by_key(|e| e.0);
+        ends.extend(edges.into_iter().map(|(id, points)| (k, id, points)));
+        if is_sheet(name) {
+            contours.extend(loops.into_iter().map(|l| (k, l)));
+        }
+    }
     let loft_profiles = graph
         .nodes()
         .iter()
@@ -7619,14 +7628,14 @@ impl Viewer {
 
     fn selected_flange_path(&self) -> Option<(&str, Option<&str>)> {
         let d = &self.docs[self.active];
-        if d.sketch.is_some() {
+        if d.sketch.is_some() || d.picking == Some(Purpose::Flange) || !d.flange_edges.is_empty() {
             return None;
         }
         let model = d.model.as_ref()?;
         let (mut group, mut sketch) = (None, None);
         for selected in &d.model_selection {
             let ModelSelection::Element(name) = selected else { return None };
-            if model.edge_group(name).is_some() && group.is_none() {
+            if model.edge_group(name).is_some_and(|(body, _)| model.bodies.iter().any(|visible| visible == body)) && group.is_none() {
                 group = Some(name.as_str());
             } else if model.feature_values.get(name).is_some_and(|v| v.sketch().is_some()) && sketch.is_none() {
                 sketch = Some(name.as_str());
@@ -7640,6 +7649,11 @@ impl Viewer {
     /// E: the form of an extrusion at `at`, for the sketch open (left), else the only one not
     /// used yet, else the one clicked in the tree.
     fn extrude(&mut self, at: egui::Pos2) {
+        // Ends of sheet metal picked: a flange on them, not an extrusion.
+        if self.docs[self.active].sketch.is_none() && !self.docs[self.active].flange_edges.is_empty() {
+            self.open_flange();
+            return;
+        }
         if let Some((group, sketch)) = self.selected_flange_path().map(|(group, sketch)| (group.to_owned(), sketch.unwrap_or_default().to_owned())) {
             let path = self.docs[self.active]
                 .model
@@ -7653,11 +7667,6 @@ impl Viewer {
                 form.path = Some((group, path));
                 form.profile_sketch = sketch;
             }
-            return;
-        }
-        // Ends of sheet metal picked: a flange on them, not an extrusion.
-        if self.docs[self.active].sketch.is_none() && !self.docs[self.active].flange_edges.is_empty() {
-            self.open_flange();
             return;
         }
         // The contours selected in the open sketch; with none selected and several regions, they
@@ -11007,10 +11016,10 @@ impl Viewer {
                     || self.docs[self.active].model.as_ref().is_some_and(|m| m.scene.bodies.iter().any(|b| !b.finish_edges.is_empty()))
             }
             Act::CloseProject => self.project.is_some(),
-            Act::Extrude | Act::Revolve => self.docs[self.active]
-                .model
-                .as_ref()
-                .is_some_and(|m| m.inspect["features"].as_array().into_iter().flatten().any(|f| f["op"] == "sketch")),
+            Act::Extrude | Act::Revolve => self.docs[self.active].model.as_ref().is_some_and(|m| {
+                (a.act == Act::Extrude && (!m.ends.is_empty() || !m.contours.is_empty()))
+                    || m.inspect["features"].as_array().into_iter().flatten().any(|f| f["op"] == "sketch")
+            }),
             // Something to lay flat, or the pane open to close.
             Act::Trim => self.docs[self.active].model.as_ref().is_some_and(|m| {
                 m.inspect["features"].as_array().into_iter().flatten().any(|f| f["op"] == "plane")
@@ -14346,6 +14355,29 @@ mod tests {
         h.key_press(egui::Key::Enter);
         h.run();
         assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("add", p) if p == profiled)));
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let model = h.state_mut().docs[0].model.as_mut().unwrap();
+        model.inspect = pic.inspect;
+        model.bodies = pic.bodies;
+        model.begun = pic.begun;
+        model.feature_values = pic.feature_values;
+        model.ends = pic.ends;
+        assert!(!model.ends.is_empty(), "ordinary edge targets are still available after a path flange");
+        assert!(h.state().selected_flange_path().is_none(), "the old input body's group cannot take the next E");
+        h.key_press(egui::Key::E);
+        h.run();
+        assert!(h.state().docs[0].picking == Some(Purpose::Flange));
+        let edge = h.state().docs[0].model.as_ref().unwrap().ends[0].1;
+        let trial = json!({"name": "flange2", "op": "flange", "inputs": ["flange1"],
+            "edges": [format!("{edge:?}")], "height": 20.0, "radius": 2.0});
+        let normal_flange = session.trial("add", &trial, |_, reply| previewed(reply.clone(), &trial["name"])).unwrap();
+        assert!(normal_flange.is_ok(), "{normal_flange:?}");
+
+        h.state_mut().docs[0].flange_edges = vec![("flange1".into(), edge)];
+        h.key_press(egui::Key::E);
+        h.run();
+        assert!(h.state().docs[0].flange.as_ref().is_some_and(|form| form.path.is_none()));
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("add", p))) if p["edges"] == json!([format!("{edge:?}")]))));
         h.state_mut().docs[0].model.as_mut().unwrap().inspect = session.inspect();
         h.state_mut().docs[0].model.as_mut().unwrap().preview = None;
         h.state_mut().reedit("flange1");

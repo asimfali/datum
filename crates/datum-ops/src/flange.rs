@@ -1941,8 +1941,12 @@ pub struct FlangeLoop {
 /// them: each end's long edge, each flat wall's edge on a flat side face (D205); a window's as well
 /// as the outer one. A contour with no such edge is left out.
 pub fn flange_loops(body: &Body) -> Vec<FlangeLoop> {
-    let he = |h: Ix| body.half_edges()[h as usize];
     let Ok(on_sides) = crate::unfold::side_faces(body) else { return Vec::new() };
+    flange_loops_on(body, &on_sides)
+}
+
+fn flange_loops_on(body: &Body, on_sides: &BTreeSet<Ix>) -> Vec<FlangeLoop> {
+    let he = |h: Ix| body.half_edges()[h as usize];
     let flat = |x: Ix| matches!(body.faces()[x as usize].surface, Surface::Plane(_));
     let mut out = Vec::new();
     for &x in on_sides.iter().filter(|&&x| flat(x)) {
@@ -1955,7 +1959,7 @@ pub fn flange_loops(body: &Body) -> Vec<FlangeLoop> {
                 }
                 // A side face's edge along a wall, or an end's long edge.
                 let end = end_of(body, y).is_some_and(|(long, _)| long.contains(&he(h).twin));
-                if end || side_face(body, y, &on_sides) {
+                if end || side_face(body, y, on_sides) {
                     edges.push((body.edges()[he(h).edge as usize].id, [body.point(he(h).origin), body.point(he(body.next(h)).origin)]));
                 }
             }
