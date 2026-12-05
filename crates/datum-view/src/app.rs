@@ -6275,12 +6275,18 @@ impl Viewer {
             let is_sketch = op == Some("sketch");
             let is_group = op == Some("feature_group");
             let d = &self.docs[self.active];
-            if is_group || (is_sketch && !waiting && !self.loft_is_picking() && d.sketch.is_none() && d.picking.is_none()) {
+            let flange_picking = d.flange.as_ref().is_some_and(|f| f.picking_profile);
+            if is_group || (is_sketch && !waiting && !self.loft_is_picking() && !flange_picking && d.sketch.is_none() && d.picking.is_none()) {
                 self.docs[self.active].selection_mode = SelectionMode::Elements;
                 let adding = crate::select::adding(&ui.input(|i| i.modifiers));
                 self.select_model_object(Some(ModelSelection::Element(key.clone())), adding);
             }
-            if self.loft_is_picking() && is_sketch {
+            if flange_picking && is_sketch {
+                if let Some(f) = &mut self.docs[self.active].flange {
+                    f.profile_sketch = key;
+                    f.picking_profile = false;
+                }
+            } else if self.loft_is_picking() && is_sketch {
                 self.pick_loft_profile(&key);
             } else if waiting && is_sketch {
                 picked = Some((key, ui.input(|i| i.pointer.interact_pos()).unwrap_or_default()));
@@ -9152,7 +9158,7 @@ impl Viewer {
                             }
                         });
                         if f.picking_profile {
-                            ui.label(self.i18n.t("flange-profile-pick-hint", "Click a sketch in the 3D view"));
+                            ui.label(self.i18n.t("flange-profile-pick-hint", "Click a sketch in the 3D view or tree"));
                         }
                         match &profile {
                             Some(Ok(points)) => {
@@ -14401,6 +14407,40 @@ mod tests {
         assert_eq!(form.path.as_ref().unwrap().0, "group1");
         assert_eq!(form.profile_sketch, "sketch3");
         assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("edit", p))) if p == profiled)));
+    }
+
+    #[test]
+    fn picking_path_flange_profile_from_the_tree() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": path})).unwrap();
+        session.execute("remove", &json!({"name": "blank1"})).unwrap();
+        session.execute("remove", &json!({"name": "flange1"})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let (mut v, _) = viewer("bend_round_plate.json");
+        let m = v.docs[0].model.as_mut().unwrap();
+        m.inspect = pic.inspect;
+        m.bodies = pic.bodies;
+        m.feature_values = pic.feature_values;
+        v.select_model_object(Some(ModelSelection::Element("group1".into())), false);
+        let mut h = egui_kittest::Harness::builder().with_size([1000.0, 600.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                v.shortcuts(ui);
+                v.features_section(ui);
+                v.flange_window(ui.ctx());
+            },
+            v,
+        );
+        h.key_press(egui::Key::E);
+        h.run();
+        h.get_by_label("Pick sketch").click();
+        h.run();
+        assert!(h.state().docs[0].flange.as_ref().unwrap().picking_profile);
+        h.get_by_label_contains("sketch3").click();
+        h.run();
+        let form = h.state().docs[0].flange.as_ref().unwrap();
+        assert!(!form.picking_profile);
+        assert_eq!(form.profile_sketch, "sketch3");
     }
 
     #[test]
