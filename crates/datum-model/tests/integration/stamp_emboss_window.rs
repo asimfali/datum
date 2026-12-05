@@ -7,7 +7,7 @@ use datum_model::Session;
 use datum_ops::FlatPiece;
 use serde_json::{Value, json};
 
-const MODEL: &str = include_str!("../../../tests/models/stamp-emboss-window.json");
+const MODEL: &str = include_str!("../../../../tests/models/stamp-emboss-window.json");
 
 #[test]
 fn emboss_window_is_open_in_both_skins_and_closed_on_the_blank() {

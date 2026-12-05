@@ -11,7 +11,11 @@ fn main() -> io::Result<()> {
 
     // Cargo applies the package profile to the library and its test targets.
     // Override its opt-level only for the test harness and integration tests.
-    if env::var("CARGO_PKG_NAME").as_deref() == Ok("datum-ops") && args.iter().any(|arg| arg == "--test") {
+    if matches!(
+        env::var("CARGO_PKG_NAME").as_deref(),
+        Ok("datum-math" | "datum-brep" | "datum-ops" | "datum-sketch")
+    ) && args.iter().any(|arg| arg == "--test")
+    {
         compiler.arg("-Copt-level=0");
     }
 

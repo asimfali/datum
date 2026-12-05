@@ -9,10 +9,10 @@ use datum_ops::FlatPiece;
 use serde_json::{Value, json};
 use std::path::Path;
 
-const MODEL: &str = include_str!("../../../tests/models/stamp-tongue-straight.json");
-const ROUNDED: &str = include_str!("../../../tests/models/stamp-tongue-rounded.json");
-const NOSE: &str = include_str!("../../../tests/models/stamp-tongue-nose.json");
-const FLANGE: &str = include_str!("../../../tests/models/stamp-tongue-flange.json");
+const MODEL: &str = include_str!("../../../../tests/models/stamp-tongue-straight.json");
+const ROUNDED: &str = include_str!("../../../../tests/models/stamp-tongue-rounded.json");
+const NOSE: &str = include_str!("../../../../tests/models/stamp-tongue-nose.json");
+const FLANGE: &str = include_str!("../../../../tests/models/stamp-tongue-flange.json");
 
 fn run(session: &mut Session, command: &str, params: Value) -> Value {
     session.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"))
@@ -721,7 +721,7 @@ fn check_slot_cuts(session: &mut Session, model: &Value) {
 
 #[test]
 fn formed_slot_leaves_two_side_openings_and_joins_both_ends_to_the_plate() {
-    let model: Value = serde_json::from_str(include_str!("../../../tests/models/stamp-slot.json")).unwrap();
+    let model: Value = serde_json::from_str(include_str!("../../../../tests/models/stamp-slot.json")).unwrap();
     let mut session = Session::default();
     add_base(&mut session, &model);
     let reply = add_stamp(&mut session, &model);
@@ -768,7 +768,7 @@ fn a_thin_tongue_clears_the_independent_slot_in_its_working_position() {
     add_stamp(&mut tongue_session, &tongue);
     let tongue = tongue_session.value("stamp").unwrap().body().unwrap();
 
-    let mut slot: Value = serde_json::from_str(include_str!("../../../tests/models/stamp-slot.json")).unwrap();
+    let mut slot: Value = serde_json::from_str(include_str!("../../../../tests/models/stamp-slot.json")).unwrap();
     slot["features"][2]["sketch"]["points"]["p1"][0] = json!(5.0);
     let mut slot_session = Session::default();
     add_base(&mut slot_session, &slot);
@@ -789,7 +789,7 @@ fn a_thin_tongue_clears_the_independent_slot_in_its_working_position() {
 
 #[test]
 fn a_rounded_slot_uses_the_sheet_radius_at_all_four_bends() {
-    let model: Value = serde_json::from_str(include_str!("../../../tests/models/stamp-slot-rounded.json")).unwrap();
+    let model: Value = serde_json::from_str(include_str!("../../../../tests/models/stamp-slot-rounded.json")).unwrap();
     for radius in [0.4, 0.6] {
         let mut model = model.clone();
         model["features"][3]["radius"] = json!(radius);
@@ -835,7 +835,7 @@ fn rounded_slot_rebuilds_with_the_open_projects_sheet_rule() {
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("datum-project.json"), r#"{"folders":{"library":"Библиотека"}}"#).unwrap();
     let path = root.join("stamp-slot-rounded.json");
-    std::fs::write(&path, include_str!("../../../tests/models/stamp-slot-rounded.json")).unwrap();
+    std::fs::write(&path, include_str!("../../../../tests/models/stamp-slot-rounded.json")).unwrap();
 
     let mut session = Session::default();
     run(&mut session, "open", json!({"path": path, "project": project}));
@@ -879,7 +879,7 @@ fn rounded_slot_rebuilds_with_the_open_projects_sheet_rule() {
 
 #[test]
 fn pocket_rounds_both_bends_at_each_corner_and_preserves_one_slit() {
-    let model: Value = serde_json::from_str(include_str!("../../../tests/models/stamp-pocket.json")).unwrap();
+    let model: Value = serde_json::from_str(include_str!("../../../../tests/models/stamp-pocket.json")).unwrap();
     let mut original_cut = None;
     for radius in [0.5, 0.75] {
         let mut model = model.clone();
@@ -942,7 +942,7 @@ fn check_torus_tangencies(body: &datum_brep::Body) {
 
 #[test]
 fn closed_emboss_uses_the_section_slope_and_leaves_the_blank_uncut() {
-    let model: Value = serde_json::from_str(include_str!("../../../tests/models/stamp-emboss.json")).unwrap();
+    let model: Value = serde_json::from_str(include_str!("../../../../tests/models/stamp-emboss.json")).unwrap();
     for (thickness, radius) in [(0.5, 0.5), (0.65, 0.75)] {
         let mut model = model.clone();
         model["features"][1]["thickness"] = json!(thickness);

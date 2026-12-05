@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 #[test]
 fn louver_opens_a_slit_and_returns_to_the_wall_at_both_ends() {
-    let model: Value = serde_json::from_str(include_str!("../../../tests/models/stamp-louver.json")).unwrap();
+    let model: Value = serde_json::from_str(include_str!("../../../../tests/models/stamp-louver.json")).unwrap();
     let mut session = Session::default();
     for feature in model["features"].as_array().unwrap() {
         let reply = session.execute("add", feature).unwrap();

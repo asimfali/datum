@@ -6,10 +6,10 @@ use datum_model::Session;
 use datum_ops::FlatPiece;
 use serde_json::{Value, json};
 
-const SPHERE: &str = include_str!("../../../tests/models/stamp-dimple-sphere.json");
-const CONE: &str = include_str!("../../../tests/models/stamp-dimple-cone.json");
-const PIERCED: &str = include_str!("../../../tests/models/stamp-dimple-pierced.json");
-const TORUS: &str = include_str!("../../../tests/models/stamp-torus.json");
+const SPHERE: &str = include_str!("../../../../tests/models/stamp-dimple-sphere.json");
+const CONE: &str = include_str!("../../../../tests/models/stamp-dimple-cone.json");
+const PIERCED: &str = include_str!("../../../../tests/models/stamp-dimple-pierced.json");
+const TORUS: &str = include_str!("../../../../tests/models/stamp-torus.json");
 
 fn build(model: &Value) -> Session {
     let mut session = Session::default();
