@@ -37,6 +37,12 @@ impl PathFlange {
         if !(0.0..=1.0).contains(&k) {
             return Err(BrepError::Degenerate(format!("a K-factor lies between 0 and 1, got {k}")));
         }
+        if self.closed {
+            return Err(BrepError::Unsupported("unfold: closed path flanges are not supported yet".into()));
+        }
+        if !crate::sketch::within_rounding((self.angle - FRAC_PI_2).abs(), 1.0) {
+            return Err(BrepError::Unsupported("unfold: non-right-angle path flanges are not supported yet".into()));
+        }
         let body = &*self.base;
         let opposite = self.opposite.ok_or_else(|| BrepError::Unsupported("unfold: a path flange needs two continuous planar sides".into()))?;
         let faces = [self.face, opposite];

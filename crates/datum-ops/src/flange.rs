@@ -1809,11 +1809,12 @@ pub fn flange_ends(body: &Body) -> Vec<TopoId> {
     (0..body.faces().len() as Ix).filter(|x| !on_sides.contains(x) && end_of(body, *x).is_some()).map(|x| body.faces()[x as usize].id).collect()
 }
 
-/// An open flange path in the direction of its planar sheet boundary.
+/// A flange path in the direction of its planar sheet boundary.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FlangePath {
     pub face: TopoId,
     pub half_edges: Vec<Ix>,
+    pub closed: bool,
 }
 
 /// Resolve an unordered edge group to one continuous, tangent run on the same side of a sheet.
@@ -1848,26 +1849,49 @@ pub fn flange_path(body: &Body, edges: &[TopoId]) -> Result<FlangePath, BrepErro
         let next = body.next(h);
         (!selected.contains(&h) && selected.contains(&next)).then_some(next)
     });
-    let mut h = starts.next().ok_or_else(|| BrepError::Degenerate("flange path is closed".into()))?;
-    if starts.next().is_some() {
-        return Err(BrepError::Degenerate("flange path has gaps".into()));
-    }
-    let mut half_edges = Vec::with_capacity(selected.len());
-    while selected.contains(&h) {
-        half_edges.push(h);
-        h = body.next(h);
-    }
-    for pair in half_edges.windows(2) {
-        let a = path_direction(body, pair[0], true);
-        let b = path_direction(body, pair[1], false);
+    let (half_edges, closed) = if let Some(mut h) = starts.next() {
+        if starts.next().is_some() {
+            return Err(BrepError::Degenerate("flange path has gaps".into()));
+        }
+        let mut half_edges = Vec::with_capacity(selected.len());
+        while selected.contains(&h) {
+            half_edges.push(h);
+            h = body.next(h);
+        }
+        (half_edges, false)
+    } else {
+        if selected.len() != body.loop_half_edges(lp).count() {
+            return Err(BrepError::Degenerate("flange path has gaps".into()));
+        }
+        let mut h = body
+            .loop_half_edges(lp)
+            .min_by_key(|&h| body.edges()[half(h).edge as usize].id)
+            .ok_or_else(|| BrepError::Degenerate("flange path is empty".into()))?;
+        let mut half_edges = Vec::with_capacity(selected.len());
+        for _ in 0..selected.len() {
+            half_edges.push(h);
+            h = body.next(h);
+        }
+        (half_edges, true)
+    };
+    let check_tangent = |first_h, second_h| {
+        let a = path_direction(body, first_h, true);
+        let b = path_direction(body, second_h, false);
         let c = a.cross(b);
         if a.dot(b) <= 0.0 || c.dot(c) > (crate::bent::TANGENT * crate::bent::TANGENT) * a.dot(a) * b.dot(b) {
-            let id = body.edges()[half(pair[1]).edge as usize].id;
+            let id = body.edges()[half(second_h).edge as usize].id;
             return Err(BrepError::Degenerate(format!("flange path is not tangent at edge `{id:?}`")));
         }
+        Ok(())
+    };
+    for pair in half_edges.windows(2) {
+        check_tangent(pair[0], pair[1])?;
+    }
+    if closed {
+        check_tangent(half_edges[half_edges.len() - 1], half_edges[0])?;
     }
     let face = body.loops()[lp as usize].face;
-    Ok(FlangePath { face: body.faces()[face as usize].id, half_edges })
+    Ok(FlangePath { face: body.faces()[face as usize].id, half_edges, closed })
 }
 
 fn path_direction(body: &Body, h: Ix, at_end: bool) -> Vec3 {
@@ -1882,6 +1906,24 @@ fn path_direction(body: &Body, h: Ix, at_end: bool) -> Vec3 {
             arc.axis.cross((if at_end { to } else { from }) - arc.center)
         }
         None => to - from,
+    }
+}
+
+pub(crate) fn path_attachment(body: &Body, path: &FlangePath, point: Vec3, sketch_normal: Vec3) -> Option<(Ix, bool)> {
+    let half = |h: Ix| body.half_edges()[h as usize];
+    let matches = |(h, at_end): (Ix, bool)| {
+        let vertex = half(if at_end { body.next(h) } else { h }).origin;
+        let end = body.point(vertex);
+        let tangent = path_direction(body, h, at_end);
+        let delta = point - end;
+        let size = point.to_array().into_iter().chain(end.to_array()).map(f64::abs).fold(1.0, f64::max);
+        within_rounding(delta.dot(delta).sqrt(), size) && nearly_parallel(sketch_normal, tangent)
+    };
+    if path.closed {
+        path.half_edges.iter().map(|&h| (h, false)).find(|&pair| matches(pair))
+    } else {
+        let (&first, &last) = path.half_edges.first().zip(path.half_edges.last())?;
+        [(first, false), (last, true)].into_iter().find(|&pair| matches(pair))
     }
 }
 
@@ -1905,24 +1947,17 @@ pub fn flange_profile(body: &Body, path: &FlangePath, sketch: &crate::Placed) ->
         let p = sketch.solved.points.get(name).ok_or_else(|| BrepError::Sketch(format!("missing flange profile point `{name}`")))?;
         points.push(origin + x * p.x + y * p.y);
     }
-    let Some((&first, &last)) = path.half_edges.first().zip(path.half_edges.last()) else {
+    if path.half_edges.is_empty() {
         return Err(BrepError::Degenerate("flange path is empty".into()));
-    };
-    let half = |h: Ix| body.half_edges()[h as usize];
-    let ends = [(first, false), (last, true)].map(|(h, at_end)| {
-        let vertex = half(if at_end { body.next(h) } else { h }).origin;
-        (body.point(vertex), path_direction(body, h, at_end))
-    });
-    let attached = |p: Vec3| {
-        ends.iter().any(|&(end, tangent)| {
-            let delta = p - end;
-            let size = p.to_array().into_iter().chain(end.to_array()).map(f64::abs).fold(1.0, f64::max);
-            within_rounding(delta.dot(delta).sqrt(), size) && nearly_parallel(normal, tangent)
-        })
-    };
-    if !attached(points[0]) {
-        if !attached(points[points.len() - 1]) {
-            return Err(BrepError::Sketch("the flange profile must start at a path end and lie across it".into()));
+    }
+    if path_attachment(body, path, points[0], normal).is_none() {
+        if path_attachment(body, path, points[points.len() - 1], normal).is_none() {
+            let msg = if path.closed {
+                "the flange profile must start on the path and lie across it"
+            } else {
+                "the flange profile must start at a path end and lie across it"
+            };
+            return Err(BrepError::Sketch(msg.into()));
         }
         points.reverse();
     }

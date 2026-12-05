@@ -4,14 +4,16 @@ mod cut;
 mod flat;
 
 use std::collections::BTreeSet;
+use std::f64::consts::FRAC_PI_2;
 use std::sync::Arc as StdArc;
 
 use datum_brep::{
-    Arc, Body, BrepError, Curve, CurveSpec, Cylinder, FaceSpec, Ix, Plane, ProfileArc, ProfileLoop, Surface, TopoId, Torus, Vertex, build_with_curves,
+    Arc, Body, BrepError, Cone, Curve, CurveSpec, Cylinder, FaceSpec, Ix, Plane, ProfileArc, ProfileLoop, Surface, TopoId, Torus, Vertex,
+    build_with_curves,
 };
 use datum_math::{Vec2, Vec3};
 
-use super::{flange_path, flange_profile, path_direction, unit};
+use super::{flange_path, flange_profile, path_attachment, path_direction, unit};
 use crate::Placed;
 use crate::sketch::{nearly_parallel, within_rounding};
 
@@ -27,6 +29,8 @@ pub struct PathFlange {
     radius: f64,
     thickness: f64,
     height: f64,
+    angle: f64,
+    closed: bool,
     inner_is_selected: bool,
     straight: Vec<PanelFlange>,
     cuts: Vec<PathCut>,
@@ -127,6 +131,8 @@ impl PathFlange {
             radius: self.radius,
             thickness: self.thickness,
             height: self.height,
+            angle: self.angle,
+            closed: self.closed,
             inner_is_selected: self.inner_is_selected,
             straight,
             cuts: self.cuts.clone(),
@@ -173,19 +179,29 @@ pub(crate) fn flanges_on_path(
     let path = flange_path(body, ids)?;
     let face = body.faces().binary_search_by_key(&path.face, |f| f.id).map_err(|_| BrepError::LostReference("flange path face".into()))?;
     let normal = unit(body.faces()[face].surface.plane().ok_or_else(|| BrepError::Degenerate("flange path needs a planar sheet".into()))?.normal);
-    let (height, towards_face) = if let Some(profile) = profile {
+    let (height, angle, towards_face) = if let Some(profile) = profile {
         let points = flange_profile(body, &path, profile)?;
         let [from, to] = points.as_slice() else {
             return Err(BrepError::Unsupported("a path flange currently needs a one-segment profile".into()));
         };
         let direction = *to - *from;
-        if !nearly_parallel(normal, direction) {
-            return Err(BrepError::Unsupported("a path flange profile must rise at a right angle to the sheet".into()));
+        let len = direction.dot(direction).sqrt();
+        let (attach_h, attach_end) = path_attachment(body, &path, *from, profile.frame[3])
+            .ok_or_else(|| BrepError::Sketch("the flange profile must start on the path and lie across it".into()))?;
+        let attach_tangent = unit(path_direction(body, attach_h, attach_end));
+        let attach_outward = attach_tangent.cross(normal);
+        let u = direction.dot(attach_outward);
+        let v = direction.dot(normal);
+        if within_rounding(v.abs(), len) {
+            return Err(BrepError::Degenerate("a path flange profile cannot lie in the sheet plane".into()));
         }
-        let height = direction.dot(normal);
-        (height.abs(), height > 0.0)
+        let mut angle = libm::atan2(v.abs(), u);
+        if within_rounding((angle - FRAC_PI_2).abs(), 1.0) {
+            angle = FRAC_PI_2;
+        }
+        (len, angle, v > 0.0)
     } else {
-        (height, true)
+        (height, FRAC_PI_2, true)
     };
     if !(height.is_finite() && height > 0.0 && radius.is_finite() && radius > 0.0) {
         return Err(BrepError::Degenerate("a path flange needs a positive radius and straight length".into()));
@@ -222,6 +238,12 @@ pub(crate) fn flanges_on_path(
         }
         pairs.push([origin(body.next(h)), origin(back)]);
     }
+    if path.closed {
+        if pairs.last() != pairs.first() {
+            return Err(BrepError::Degenerate("the opposite sheet edges do not meet".into()));
+        }
+        pairs.pop();
+    }
     let thickness = (body.point(pairs[0][0]) - body.point(pairs[0][1])).dot(normal);
     if thickness <= 0.0 {
         return Err(BrepError::Degenerate("the flange path has no sheet thickness".into()));
@@ -230,9 +252,11 @@ pub(crate) fn flanges_on_path(
     let mut vertices = body.vertices().to_vec();
     let mut curves = body.curve_specs();
     let mut stations = Vec::with_capacity(pairs.len());
+    let (s, c) = if within_rounding((angle - FRAC_PI_2).abs(), 1.0) { (1.0, 0.0) } else { libm::sincos(angle) };
+    let right_angle = c == 0.0;
     let far = radius + thickness;
-    let offsets = [0.0, radius, radius, far, far, 0.0];
-    let heights = [0.0, radius, radius + height, radius + height, radius, -thickness];
+    let offsets = [0.0, radius * s, radius * s + height * c, far * s + height * c, far * s, 0.0];
+    let heights = [0.0, radius * (1.0 - c), radius * (1.0 - c) + height * s, radius - far * c + height * s, radius - far * c, -thickness];
     for (i, [chosen, other]) in pairs.into_iter().enumerate() {
         let a = body.point(chosen);
         let b = body.point(other);
@@ -242,7 +266,11 @@ pub(crate) fn flanges_on_path(
             return Err(BrepError::Unsupported("path flange needs constant thickness across its entire boundary".into()));
         }
         // At a tangent joint, a curved edge gives the direction analytically.
-        let before = i.checked_sub(1).map(|j| (path.half_edges[j], true));
+        let before = if path.closed && i == 0 {
+            Some((path.half_edges[path.half_edges.len() - 1], true))
+        } else {
+            i.checked_sub(1).map(|j| (path.half_edges[j], true))
+        };
         let after = path.half_edges.get(i).map(|&h| (h, false));
         let (h, at_end) = before
             .into_iter()
@@ -277,55 +305,94 @@ pub(crate) fn flanges_on_path(
         }
         ids
     };
-    for (i, pair) in stations.windows(2).enumerate() {
-        let [a, b] = pair else { unreachable!() };
+    for i in 0..path.half_edges.len() {
+        let a = &stations[i];
+        let b = &stations[(i + 1) % stations.len()];
         let h = path.half_edges[i];
         let edge = &body.edges()[half(h).edge as usize];
         let tangent = unit(path_direction(body, h, false));
         let section_center = a.base + up * radius;
-        let (bends, walls) = if let Some(turn) = body.edge_arc(edge) {
+        let (bends, walls, tip) = if let Some(turn) = body.edge_arc(edge) {
             let axis = if h == edge.half { turn.axis } else { -turn.axis };
             let center = |z| turn.center + up * ((a.base - turn.center).dot(up) + z);
             let radial = unit(body.point(origin(h)) - turn.center);
             let sense = if a.outward.dot(radial) > 0.0 { 1.0 } else { -1.0 };
-            let at = |s| turn.radius + sense * s;
-            if at(far) <= 0.0 {
+            let at = |o| turn.radius + sense * o;
+            if offsets[1..5].iter().any(|&o| at(o) <= 0.0) || (angle > FRAC_PI_2 && at(far) <= 0.0) {
                 return Err(BrepError::Degenerate("path flange crosses the axis of a turn".into()));
             }
             for k in 1..5 {
                 curves.push(arc(a.ids[k], b.ids[k], center(heights[k]), axis, at(offsets[k])));
             }
-            (
-                [false, true].map(|outer| {
-                    Surface::Torus(Torus {
-                        center: center(radius),
-                        axis: normal,
-                        major: turn.radius,
-                        minor: if outer { far } else { radius },
-                        convex: outer,
-                    })
-                }),
-                [false, true].map(|outer| {
-                    Surface::Cylinder(Cylinder {
-                        origin: center(radius),
-                        axis: normal,
-                        radius: at(if outer { far } else { radius }),
-                        convex: outer == (sense > 0.0),
-                    })
-                }),
-            )
+            let bends = [false, true].map(|outer| {
+                Surface::Torus(Torus {
+                    center: center(radius),
+                    axis: normal,
+                    major: turn.radius,
+                    minor: if outer { far } else { radius },
+                    convex: outer,
+                })
+            });
+            let (walls, tip) = if right_angle {
+                (
+                    [false, true].map(|outer| {
+                        Surface::Cylinder(Cylinder {
+                            origin: center(radius),
+                            axis: normal,
+                            radius: at(if outer { far } else { radius }),
+                            convex: outer == (sense > 0.0),
+                        })
+                    }),
+                    Surface::Plane(Plane { origin: a.base + up * heights[2], normal: up }),
+                )
+            } else {
+                (
+                    [false, true].map(|outer| {
+                        let k = if outer { 4 } else { 1 };
+                        Surface::Cone(Cone {
+                            origin: center(heights[k]),
+                            axis: up,
+                            radius: at(offsets[k]),
+                            slope: sense * c / s,
+                            convex: outer == (sense > 0.0),
+                        })
+                    }),
+                    Surface::Cone(Cone {
+                        origin: center(heights[2]),
+                        axis: up,
+                        radius: at(offsets[2]),
+                        slope: -sense * s / c,
+                        convex: (c * sense) > 0.0,
+                    }),
+                )
+            };
+            (bends, walls, tip)
         } else {
+            let (walls, tip) = if right_angle {
+                (
+                    [-1.0, 1.0].map(|sign| {
+                        let d = if sign > 0.0 { far } else { radius };
+                        Surface::Plane(Plane { origin: a.base + a.outward * d, normal: a.outward * sign })
+                    }),
+                    Surface::Plane(Plane { origin: a.base + up * heights[2], normal: up }),
+                )
+            } else {
+                (
+                    [
+                        Surface::Plane(Plane { origin: a.base + a.outward * offsets[1] + up * heights[1], normal: -a.outward * s + up * c }),
+                        Surface::Plane(Plane { origin: a.base + a.outward * offsets[4] + up * heights[4], normal: a.outward * s - up * c }),
+                    ],
+                    Surface::Plane(Plane { origin: a.base + a.outward * offsets[2] + up * heights[2], normal: a.outward * c + up * s }),
+                )
+            };
             (
                 [false, true].map(|outer| {
                     Surface::Cylinder(Cylinder { origin: section_center, axis: tangent, radius: if outer { far } else { radius }, convex: outer })
                 }),
-                [-1.0, 1.0].map(|sign| {
-                    let s = if sign > 0.0 { far } else { radius };
-                    Surface::Plane(Plane { origin: a.base + a.outward * s, normal: a.outward * sign })
-                }),
+                walls,
+                tip,
             )
         };
-        let tip = Surface::Plane(Plane { origin: a.base + up * heights[2], normal: up });
         for (k, surface) in [bends[0], walls[0], tip, walls[1], bends[1]].into_iter().enumerate() {
             faces.push(FaceSpec {
                 id: role("path_flange.face", edge.id, k as u64),
@@ -334,18 +401,23 @@ pub(crate) fn flanges_on_path(
             });
         }
     }
-    check_footprint(body, &path.half_edges, &stations, normal, far)?;
-    let [first, last] = [0, stations.len() - 1].map(|i| &stations[i]);
-    for (station, end) in [(first, false), (last, true)] {
-        let mut ids = station.ids.to_vec();
-        if !end {
-            ids.reverse();
+    let max_outward = offsets[1..5].iter().copied().fold(0.0_f64, f64::max);
+    if max_outward > 0.0 {
+        check_footprint(body, &path.half_edges, &stations, normal, max_outward, path.closed)?;
+    }
+    if !path.closed {
+        let [first, last] = [0, stations.len() - 1].map(|i| &stations[i]);
+        for (station, end) in [(first, false), (last, true)] {
+            let mut ids = station.ids.to_vec();
+            if !end {
+                ids.reverse();
+            }
+            faces.push(FaceSpec {
+                id: role("path_flange.cap", station.ids[0], u64::from(end)),
+                surface: Surface::Plane(Plane { origin: station.base, normal: if end { station.tangent } else { -station.tangent } }),
+                loops: vec![orient(ids)],
+            });
         }
-        faces.push(FaceSpec {
-            id: role("path_flange.cap", station.ids[0], u64::from(end)),
-            surface: Surface::Plane(Plane { origin: station.base, normal: if end { station.tangent } else { -station.tangent } }),
-            loops: vec![orient(ids)],
-        });
     }
     let edges = path.half_edges.iter().map(|&h| body.edges()[half(h).edge as usize].id).collect();
     let built = build_with_curves(vertices, faces, curves)?;
@@ -359,6 +431,8 @@ pub(crate) fn flanges_on_path(
         radius,
         thickness,
         height,
+        angle,
+        closed: path.closed,
         inner_is_selected,
         straight: Vec::new(),
         cuts: Vec::new(),
@@ -369,7 +443,7 @@ pub(crate) fn flanges_on_path(
 // Check the projected rim against itself and the rest of its sheet boundary.
 // The two terminating neighbours may overlap the projection of a bend at an oblique end;
 // their local relief is a separate geometric operation.
-fn check_footprint(body: &Body, path: &[Ix], stations: &[Station], normal: Vec3, width: f64) -> Result<(), BrepError> {
+fn check_footprint(body: &Body, path: &[Ix], stations: &[Station], normal: Vec3, width: f64, closed: bool) -> Result<(), BrepError> {
     let [first, last] = [path[0], path[path.len() - 1]];
     let half = |h: Ix| body.half_edges()[h as usize];
     let origin = body.point(half(first).origin);
@@ -383,6 +457,16 @@ fn check_footprint(body: &Body, path: &[Ix], stations: &[Station], normal: Vec3,
         let e = &body.edges()[half(h).edge as usize];
         body.edge_arc(e).map(|arc| ProfileArc { center: project(arc.center), ccw: (arc.axis.dot(normal) > 0.0) == (h == e.half) })
     };
+    if closed {
+        let points: Vec<_> = stations.iter().map(|s| project(s.base + s.outward * width)).collect();
+        let arcs: Vec<_> = path.iter().map(|&h| profile_arc(h)).collect();
+        let new_edges = arcs.len();
+        let footprint = ProfileLoop { points, arcs, vertices: Vec::new(), sides: Vec::new() };
+        if footprint.touches_nonadjacent(0..new_edges, |_, _| false) {
+            return Err(BrepError::Degenerate("the path flange crosses the sheet boundary or itself".into()));
+        }
+        return Ok(());
+    }
     let rim = stations.iter().map(|s| project(s.base + s.outward * width));
     let mut points = vec![Vec2::new(0.0, 0.0)];
     points.extend(rim);
