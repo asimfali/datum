@@ -130,6 +130,15 @@ pub fn uses(graph: &Graph, evaluation: &Evaluation, name: &str, cache: &mut Mesh
                 }
             }
         }
+        Op::Flange { path: true, .. } => {
+            let b = input(0)?.body()?;
+            let Value::EdgeGroup(edges) = input(1)?.as_ref() else { return None };
+            for id in edges {
+                if let Ok(edge) = b.edges().binary_search_by_key(id, |e| e.id) {
+                    u.lines.extend(datum_brep::edge_points(b, edge as datum_brep::Ix, b.chord()).windows(2).map(|p| [p[0], p[1]]));
+                }
+            }
+        }
         Op::Flange { edges, to_face, .. } => {
             let b = input(0).and_then(|v| v.body())?;
             u.edges = datum_ops::flange_edges(b).into_iter().map(|(id, ends)| (ends, id)).collect();

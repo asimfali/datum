@@ -204,6 +204,17 @@
           ]
         }
       }
+    },
+    {
+      "name": "flange1",
+      "op": "flange",
+      "path": true,
+      "inputs": [
+        "plate1",
+        "group1",
+        "sketch3"
+      ],
+      "radius": 2
     }
   ]
 }

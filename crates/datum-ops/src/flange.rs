@@ -5,6 +5,10 @@
 //! edge (a sheet's side, a plate's square corner): it joins that face, as a bend's side is part of
 //! the sheet's side face.
 
+mod path;
+
+pub(crate) use path::flanges_on_path;
+
 use std::collections::BTreeSet;
 
 use datum_brep::{Arc, Body, BrepError, Curve, CurveSpec, Cylinder, FaceSpec, Ix, Plane, Surface, TopoId, Vertex, build_with_curves};

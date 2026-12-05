@@ -931,7 +931,8 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 match session.trial(command, params, |s, reply| (picture(s, &mut meshes), reply.clone(), instance_contours(s))) {
                     Ok((p, reply, contours)) => {
                         let reply = previewed(reply, &params["name"]);
-                        let keep_body = edge_preview || stamp_preview || cut_pattern_preview || *command == "mirror_cuts";
+                        let path_flange = params["path"] == true && params["op"] == "flange";
+                        let keep_body = edge_preview || stamp_preview || cut_pattern_preview || path_flange || *command == "mirror_cuts";
                         let (p, contours) =
                             if keep_body && reply.is_err() { (committed(&session, &mut meshes), instance_contours(&session)) } else { (p, contours) };
                         (p, Some((params.clone(), reply)), contours)
@@ -1862,6 +1863,16 @@ impl FlangeForm {
         }
         j["inputs"] = json!(inputs);
         j["edges"] = json!(edges);
+        j
+    }
+
+    fn path_params(&self, body: &str, group: &str) -> Json {
+        let mut j = json!({"name": self.name, "op": "flange", "path": true, "inputs": [body, group], "flip": self.flip});
+        if self.profile_sketch.is_empty() {
+            j["height"] = value_of(&self.height);
+        } else {
+            j["inputs"] = json!([body, group, self.profile_sketch]);
+        }
         j
     }
 }
@@ -7924,12 +7935,19 @@ impl Viewer {
                 });
             }
             Some("flange") => {
+                let path = (f["path"] == true).then(|| {
+                    let group = input(1);
+                    let path = self.docs[self.active].model.as_ref().ok_or_else(|| "No model".to_string()).and_then(|m| m.flange_path(&group));
+                    (group, path)
+                });
+                let profile_sketch = if path.is_some() { input(2) } else { String::new() };
+                let height = if path.is_some() && f["height"].is_null() { "20".into() } else { definition(&f["height"]) };
                 self.docs[self.active].flange = Some(FlangeForm {
-                    path: None,
-                    profile_sketch: String::new(),
+                    path,
+                    profile_sketch,
                     picking_profile: false,
                     name: name.to_string(),
-                    height: definition(&f["height"]),
+                    height,
                     angle: if f["angle"].is_null() { "90".into() } else { definition(&f["angle"]) },
                     flip: f["flip"] == true,
                     round: f["relief"] == "round",
@@ -8040,6 +8058,9 @@ impl Viewer {
         let editing = self.edited_feature().is_some();
         let d = &mut self.docs[self.active];
         let (Some(m), Some((x, y)), true, true) = (&d.model, offset, adding, editing) else { return };
+        if d.flange.as_ref().is_some_and(|f| f.path.is_some()) {
+            return;
+        }
         let Some(u) = &m.uses else { return };
         let (anchor, radius) = sphere(&m.scene);
         let (vp, _) = d.camera.matrices(anchor, aspect, radius);
@@ -9067,73 +9088,115 @@ impl Viewer {
         });
     }
 
+    fn path_flange_window(&mut self, ctx: &egui::Context) {
+        let d = &mut self.docs[self.active];
+        let (Some(f), Some(model)) = (&mut d.flange, &d.model) else { return };
+        let Some((group, path)) = &f.path else { return };
+        let profile = path.as_ref().ok().filter(|_| !f.profile_sketch.is_empty()).map(|path| model.flange_profile(group, path, &f.profile_sketch));
+        let body = model.edge_group(group).map(|(body, _)| body);
+        let ready = path.is_ok() && profile.as_ref().is_none_or(Result::is_ok);
+        let params = body.filter(|_| ready && !f.picking_profile).map(|body| f.path_params(body, group));
+        let preview = model.preview.as_ref().filter(|(p, _)| params.as_ref() == Some(p)).map(|(_, r)| r);
+        let ok = preview.is_some_and(Result::is_ok);
+        let (mut add, mut cancel) = (false, false);
+        egui::Window::new(self.i18n.label(Act::Flange))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(self.i18n.t("feature-group-edges", "Edge group"));
+                    ui.label(group);
+                });
+                match path {
+                    Ok(path) => {
+                        ui.label(self.i18n.f("flange-path-count", "Edges in path: { $count }", &[("count", &path.half_edges.len().to_string())]));
+                        ui.horizontal(|ui| {
+                            ui.label(self.i18n.t("flange-profile-sketch", "Profile sketch"));
+                            if !f.profile_sketch.is_empty() {
+                                ui.label(&f.profile_sketch);
+                            }
+                            let label = if f.profile_sketch.is_empty() {
+                                self.i18n.t("flange-profile-pick", "Pick sketch")
+                            } else {
+                                self.i18n.t("flange-profile-repick", "Pick another sketch")
+                            };
+                            if ui.add_enabled(!f.picking_profile, egui::Button::new(label)).clicked() {
+                                f.picking_profile = true;
+                            }
+                        });
+                        if f.picking_profile {
+                            ui.label(self.i18n.t("flange-profile-pick-hint", "Click a sketch in the 3D view"));
+                        }
+                        match &profile {
+                            Some(Ok(points)) => {
+                                ui.label(self.i18n.f(
+                                    "flange-profile-count",
+                                    "Segments in profile: { $count }",
+                                    &[("count", &(points.len() - 1).to_string())],
+                                ));
+                            }
+                            Some(Err(why)) => {
+                                ui.colored_label(ui.visuals().error_fg_color, why);
+                            }
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.label(self.i18n.t("flange-path-length", "Straight length"));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut f.height)
+                                            .desired_width(120.0)
+                                            .hint_text(self.i18n.t("plane-offset-hint", "number or formula")),
+                                    );
+                                });
+                            }
+                        }
+                        if flip_tile(ui, self.i18n.t("flange-flip", "Other side"), f.flip).clicked() {
+                            f.flip = !f.flip;
+                        }
+                    }
+                    Err(why) => {
+                        ui.colored_label(ui.visuals().error_fg_color, why);
+                    }
+                }
+                if let Some(Err(why)) = preview {
+                    ui.colored_label(ui.visuals().error_fg_color, why);
+                }
+                ui.horizontal(|ui| {
+                    add = ui.add_enabled(ok && !f.picking_profile, egui::Button::new(self.i18n.t("ok", "OK"))).clicked();
+                    cancel = ui.button(self.i18n.t("cancel", "Cancel")).clicked();
+                });
+            });
+        let (enter, escape) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        if cancel || (escape && !f.picking_profile) {
+            d.flange = None;
+            self.send(Request::Preview(None));
+            return;
+        }
+        if escape {
+            f.picking_profile = false;
+        }
+        let command = if f.editing { "edit" } else { "add" };
+        let current = body.filter(|_| ready && !f.picking_profile).map(|body| f.path_params(body, group));
+        if let Some(current) = current {
+            if (add || enter) && ok && params.as_ref() == Some(&current) {
+                d.flange = None;
+                self.send(Request::Preview(None));
+                self.send(Request::Command(command, current));
+            } else if f.sent.as_ref() != Some(&current) {
+                f.sent = Some(current.clone());
+                self.send(Request::Preview(Some((command, current))));
+            }
+        } else if f.sent.take().is_some() {
+            self.send(Request::Preview(None));
+        }
+    }
+
     /// The flange form: height and angle (numbers or formulas), the side; the command previewed at
     /// every change, Enter or OK makes it once the preview of what it says now is not refused,
     /// Esc or Cancel drops it.
     fn flange_window(&mut self, ctx: &egui::Context) {
-        let d = &mut self.docs[self.active];
-        if let Some(f) = &mut d.flange
-            && let Some((group, path)) = &f.path
-            && let Some(model) = &d.model
-        {
-            let mut cancel = false;
-            egui::Window::new(self.i18n.label(Act::Flange))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0))
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(self.i18n.t("feature-group-edges", "Edge group"));
-                        ui.label(group);
-                    });
-                    match path {
-                        Ok(path) => {
-                            ui.label(self.i18n.f("flange-path-count", "Edges in path: { $count }", &[("count", &path.half_edges.len().to_string())]));
-                            ui.horizontal(|ui| {
-                                ui.label(self.i18n.t("flange-profile-sketch", "Profile sketch"));
-                                if !f.profile_sketch.is_empty() {
-                                    ui.label(&f.profile_sketch);
-                                }
-                                let label = if f.profile_sketch.is_empty() {
-                                    self.i18n.t("flange-profile-pick", "Pick sketch")
-                                } else {
-                                    self.i18n.t("flange-profile-repick", "Pick another sketch")
-                                };
-                                if ui.add_enabled(!f.picking_profile, egui::Button::new(label)).clicked() {
-                                    f.picking_profile = true;
-                                }
-                            });
-                            if f.picking_profile {
-                                ui.label(self.i18n.t("flange-profile-pick-hint", "Click a sketch in the 3D view"));
-                            }
-                            if !f.profile_sketch.is_empty() {
-                                match model.flange_profile(group, path, &f.profile_sketch) {
-                                    Ok(points) => {
-                                        ui.label(self.i18n.f(
-                                            "flange-profile-count",
-                                            "Segments in profile: { $count }",
-                                            &[("count", &(points.len() - 1).to_string())],
-                                        ));
-                                    }
-                                    Err(why) => {
-                                        ui.colored_label(ui.visuals().error_fg_color, why);
-                                    }
-                                }
-                            }
-                            ui.label(self.i18n.t("flange-path-pending", "Path verified. Building a flange along it is not available yet."));
-                        }
-                        Err(why) => {
-                            ui.colored_label(ui.visuals().error_fg_color, why);
-                        }
-                    }
-                    cancel = ui.button(self.i18n.t("cancel", "Cancel")).clicked();
-                });
-            let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-            if cancel || (escape && !f.picking_profile) {
-                d.flange = None;
-            } else if escape {
-                f.picking_profile = false;
-            }
+        if self.docs[self.active].flange.as_ref().is_some_and(|f| f.path.is_some()) {
+            self.path_flange_window(ctx);
             return;
         }
         // The work planes made before the flange: what its wall may go to.
@@ -14173,9 +14236,10 @@ mod tests {
 
     #[test]
     fn e_opens_the_flange_form_for_a_tangent_edge_group() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/path-flange.json");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
         let mut session = Session::default();
         session.execute("open", &json!({"path": path})).unwrap();
+        session.execute("remove", &json!({"name": "flange1"})).unwrap();
         let pic = picture(&session, None, None, &mut MeshCache::default());
         let (mut v, inbox) = viewer("bend_round_plate.json");
         let d = &mut v.docs[0];
@@ -14212,11 +14276,21 @@ mod tests {
         let (group, result) = h.state().docs[0].flange.as_ref().unwrap().path.as_ref().unwrap();
         assert_eq!(group, "group1");
         assert_eq!(result.as_ref().unwrap(), &ordered);
+        h.get_by_label("Straight length");
+        let dimensional = json!({
+            "name": "flange1", "op": "flange", "path": true, "inputs": ["plate1", "group1"], "height": 20.0, "flip": false
+        });
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("add", p))) if p == dimensional)));
         let profile = session.value("sketch3").unwrap().sketch().unwrap();
         let points = datum_ops::flange_profile(sheet, &ordered, profile).unwrap();
         assert_eq!(points.len(), 2);
         let segment = points[1] - points[0];
         assert!((segment.dot(segment).sqrt() - 20.0).abs() < 1e-8);
+
+        let mut dimensional_trial = dimensional;
+        // The reference fixture supplies its radius directly, while the window uses the sheet rule.
+        dimensional_trial["radius"] = json!(2.0);
+        assert!(session.trial("add", &dimensional_trial, |_, reply| previewed(reply.clone(), &dimensional_trial["name"])).unwrap().is_ok());
 
         let d = &h.state().docs[0];
         let rect = d.viewport;
@@ -14246,7 +14320,30 @@ mod tests {
         h.run();
         assert_eq!(h.state().docs[0].flange.as_ref().unwrap().profile_sketch, "sketch3");
         assert!(h.state().docs[0].picking.is_none());
-        assert!(!inbox.try_iter().any(|r| matches!(r, Request::Command("add", _) | Request::Preview(Some(_)))));
+        let profiled = json!({
+            "name": "flange1", "op": "flange", "path": true, "inputs": ["plate1", "group1", "sketch3"], "flip": false
+        });
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(sent.iter().any(|r| matches!(r, Request::Preview(Some(("add", p))) if *p == profiled)));
+        assert!(!sent.iter().any(|r| matches!(r, Request::Command("add", _))));
+        let mut profiled_trial = profiled.clone();
+        profiled_trial["radius"] = json!(2.0);
+        let reply = session.execute("add", &profiled_trial).unwrap();
+        let preview = previewed(reply, &profiled["name"]);
+        assert!(preview.is_ok(), "{preview:?}");
+        h.state_mut().docs[0].model.as_mut().unwrap().preview = Some((profiled.clone(), preview));
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("add", p) if p == profiled)));
+        h.state_mut().docs[0].model.as_mut().unwrap().inspect = session.inspect();
+        h.state_mut().docs[0].model.as_mut().unwrap().preview = None;
+        h.state_mut().reedit("flange1");
+        h.run();
+        let form = h.state().docs[0].flange.as_ref().unwrap();
+        assert!(form.editing);
+        assert_eq!(form.path.as_ref().unwrap().0, "group1");
+        assert_eq!(form.profile_sketch, "sketch3");
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Preview(Some(("edit", p))) if p == profiled)));
     }
 
     #[test]

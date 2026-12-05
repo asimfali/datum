@@ -475,7 +475,15 @@ const COMMANDS: &[Command] = &[
             // A flange's inputs follow the planes its wall goes to (D229): the sheet, then those,
             // then the body whose face it reaches (D305).
             let inputs = match (&op, inputs) {
-                (Op::Flange { to, to_face, .. }, _) => {
+                (Op::Flange { path: true, .. }, Some(inputs)) => {
+                    let names: Vec<String> = serde_json::from_value(inputs.clone()).map_err(|_| "path flange inputs must be feature names")?;
+                    let all = names.iter().map(|name| s.find(name)).collect::<Result<Vec<_>, _>>()?;
+                    if all.is_empty() || all.first() != s.graph.nodes()[ix as usize].inputs.first() {
+                        return Err("the body of an existing flange cannot be changed".into());
+                    }
+                    Some(all)
+                }
+                (Op::Flange { path: false, to, to_face, .. }, _) => {
                     let planes = to.iter().map(|p| match s.graph.find(&p.plane) {
                         Some(i) if i < ix => Ok(i),
                         _ => Err(format!("a flange goes to `{}`, not a feature before it", p.plane)),
@@ -2970,7 +2978,7 @@ impl Session {
                             }
                             Feature::Plane(p) => json!({"plane": {"origin": p.origin, "x_axis": p.x_axis, "normal": p.normal}, "hash": hash}),
                             Feature::Axis(a) => json!({"axis": {"origin": a.origin, "direction": a.direction}, "hash": hash}),
-                            Feature::FeatureGroup => json!({"hash": hash}),
+                            Feature::FeatureGroup | Feature::EdgeGroup(_) => json!({"hash": hash}),
                         };
                         f.insert("status".into(), status);
                         let warnings = self.warnings_of(i);

@@ -702,6 +702,12 @@ impl<'a> Run<'a> {
         if node.enabled.resolve(&lookup).map_err(|e| EvalError::Parameter(format!("enabled: {e}")))? == 0.0 {
             return inputs.into_iter().next().ok_or(EvalError::Disabled);
         }
+        if matches!(node.op, Op::Flange { path: true, .. }) {
+            let group = &self.graph.nodes[indices[1] as usize];
+            if group.inputs.as_slice() != &indices[..1] || !matches!(&group.op, Op::FeatureGroup { edges } if !edges.is_empty()) {
+                return Err(EvalError::Op(BrepError::LostReference(format!("`{}` is not an edge group of the flange's input body", group.name))));
+            }
+        }
         let mut op = node.op.resolve(&lookup).map_err(EvalError::Parameter)?;
         prepare_sheet_pattern(self.graph, indices, &mut op, &mut inputs, &lookup, |ix| self.results[ix as usize].get()?.as_ref().ok().cloned())?;
         if matches!(op.as_ref(), Op::MirrorFlange { .. })
