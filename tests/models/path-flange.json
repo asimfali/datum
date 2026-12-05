@@ -215,6 +215,15 @@
         "sketch3"
       ],
       "radius": 2
+    },
+    {
+      "name": "blank1",
+      "op": "unfold",
+      "inputs": [
+        "flange1"
+      ],
+      "face": "38be82401c2aee62fb8866e88be8ce1e",
+      "k_factor": 0.5
     }
   ]
 }

@@ -1,5 +1,7 @@
 //! A right-angle flange along a planar sheet boundary.
 
+mod flat;
+
 use std::collections::BTreeSet;
 
 use datum_brep::{
@@ -10,6 +12,19 @@ use datum_math::{Vec2, Vec3};
 use super::{flange_path, flange_profile, path_direction, unit};
 use crate::Placed;
 use crate::sketch::{nearly_parallel, within_rounding};
+
+/// A path flange and the dimensions needed for its neutral blank.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathFlange {
+    pub body: Body,
+    feature: TopoId,
+    face: TopoId,
+    opposite: Option<TopoId>,
+    path: Vec<TopoId>,
+    radius: f64,
+    thickness: f64,
+    height: f64,
+}
 
 struct Station {
     base: Vec3,
@@ -30,7 +45,7 @@ pub(crate) fn flanges_on_path(
     height: f64,
     radius: f64,
     flip: bool,
-) -> Result<Body, BrepError> {
+) -> Result<PathFlange, BrepError> {
     let path = flange_path(body, ids)?;
     let face = body.faces().binary_search_by_key(&path.face, |f| f.id).map_err(|_| BrepError::LostReference("flange path face".into()))?;
     let normal = unit(body.faces()[face].surface.plane().ok_or_else(|| BrepError::Degenerate("flange path needs a planar sheet".into()))?.normal);
@@ -57,6 +72,7 @@ pub(crate) fn flanges_on_path(
     let face_of = |h| body.loops()[half(h).loop_ix as usize].face;
     let origin = |h| half(h).origin;
     let mut gone = BTreeSet::new();
+    let mut across_sheet = BTreeSet::new();
     let mut pairs = Vec::with_capacity(path.half_edges.len() + 1);
     for &h in &path.half_edges {
         let wall = half(h).twin;
@@ -71,6 +87,7 @@ pub(crate) fn flanges_on_path(
         if !opposite_face.surface.plane().is_some_and(|p| nearly_parallel(p.normal, normal) && p.normal.dot(normal) < 0.0) {
             return Err(BrepError::Unsupported("a path flange needs opposite planar sheet faces".into()));
         }
+        across_sheet.insert(opposite_face.id);
         let start = [origin(h), origin(opposite)];
         if let Some(previous) = pairs.last() {
             if *previous != start {
@@ -206,7 +223,17 @@ pub(crate) fn flanges_on_path(
             loops: vec![orient(ids)],
         });
     }
-    build_with_curves(vertices, faces, curves)
+    let edges = path.half_edges.iter().map(|&h| body.edges()[half(h).edge as usize].id).collect();
+    Ok(PathFlange {
+        body: build_with_curves(vertices, faces, curves)?,
+        feature,
+        face: path.face,
+        opposite: (across_sheet.len() == 1).then(|| across_sheet.first().copied()).flatten(),
+        path: edges,
+        radius,
+        thickness,
+        height,
+    })
 }
 
 // Check the projected rim against itself and the rest of its sheet boundary.

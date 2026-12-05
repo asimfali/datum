@@ -1971,6 +1971,9 @@ impl Session {
         if value.has_stamp() && !blank_only.is_empty() {
             return Err(format!("`{name}` has a tongue and cuts on its blank only: their combined blank cannot be made yet"));
         }
+        if matches!(value.as_ref(), Feature::PathFlange(_)) && !blank_only.is_empty() {
+            return Err(format!("`{name}` has blank-only cuts on a path flange: its blank cannot be made yet"));
+        }
         let mut h = blake3::Hasher::new();
         h.update(&value.hash());
         h.update(&[u8::from(settings.back)]);
@@ -1997,11 +2000,8 @@ impl Session {
                     Err(e) => return Arc::new(Err(format!("`{name}` on the blank: {e}"))),
                 }
             }
-            Arc::new(
-                datum_ops::unfold_side(&cut, settings.back, k)
-                    .and_then(|f| value.with_stamp_cuts(f.with_lines_closed(&closed)))
-                    .map_err(|e| e.to_string()),
-            )
+            let flat = if blank_only.is_empty() { value.unfold_sheet(settings.back, k) } else { datum_ops::unfold_side(&cut, settings.back, k) };
+            Arc::new(flat.and_then(|f| value.with_stamp_cuts(f.with_lines_closed(&closed))).map_err(|e| e.to_string()))
         });
         match made.as_ref() {
             Ok(f) => Ok(Arc::new(f.clone())),
@@ -2054,7 +2054,7 @@ impl Session {
                         v["width"] = json!(f.size.x);
                         v["height"] = json!(f.size.y);
                         v["pieces"] = json!({"lines": lines, "arcs": arcs, "circles": circles});
-                        v["bend_lines"] = json!(f.bends.len());
+                        v["bend_lines"] = json!(f.bends.len() + f.bend_curves.len());
                         if !f.overlaps.is_empty() {
                             let places: Vec<Value> = f.overlaps.iter().map(|[a, b]| json!([[a.x, a.y], [b.x, b.y]])).collect();
                             v["overlaps"] = json!(places);
@@ -2941,7 +2941,7 @@ impl Session {
                     Ok(v) => {
                         let hash: String = v.hash()[..8].iter().map(|x| format!("{x:02x}")).collect();
                         let status = match v.as_ref() {
-                            Feature::Body(_) | Feature::Formed(_) => v.body().map_or(Value::Null, |b| {
+                            Feature::Body(_) | Feature::PathFlange(_) | Feature::Formed(_) => v.body().map_or(Value::Null, |b| {
                                 json!({"volume": b.volume(), "faces": b.faces().len(), "edges": b.edges().len(), "vertices": b.vertices().len(), "hash": hash})
                             }),
                             Feature::Sketch(s) => {

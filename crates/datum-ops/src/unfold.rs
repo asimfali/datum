@@ -49,7 +49,7 @@ pub const POLYLINE_DEVIATION: f64 = 1e-3;
 
 impl FlatPiece {
     /// The same piece moved by `-lo`.
-    fn shifted(&self, lo: Vec2) -> Self {
+    pub(crate) fn shifted(&self, lo: Vec2) -> Self {
         let s = |p: Vec2| Vec2::new(p.x - lo.x, p.y - lo.y);
         match self {
             Self::Line(a, b) => Self::Line(s(*a), s(*b)),
@@ -72,6 +72,8 @@ pub struct Flat {
     pub ids: Vec<TopoId>,
     /// The bend lines (both tangent lines of each bend): guides on the blank, not in its DXF.
     pub bends: Vec<[Vec2; 2]>,
+    /// The center guides of bends along a path, exported on the DXF's BEND layer.
+    pub bend_curves: Vec<FlatPiece>,
     /// The name of each bend line: from the two strips of the sheet it lies between, on the side
     /// the blank is seen from (the other side's are other faces).
     pub bend_ids: Vec<TopoId>,
@@ -94,7 +96,7 @@ pub struct Flat {
     /// Where the blank lies on itself, metal on metal, so it can't be cut in one piece until a corner
     /// is cut: a box about each such place. Not in the hash: it follows from the pieces.
     pub overlaps: Vec<[Vec2; 2]>,
-    /// Of the pieces, what the DXF holds.
+    /// Of the outline pieces and bend center guides the DXF holds.
     pub hash: [u8; 32],
     /// How each wall lies, as `frame` does for the first: what finds a line of an earlier blank on
     /// this one, whichever face it is laid from now. Not in the hash: it follows from the laying.
@@ -249,7 +251,8 @@ impl Flat {
             planes: self.planes,
             plane_faces: self.plane_faces,
             ..Self::new(self.pieces, self.ids, self.size, self.bends, self.bend_ids, (self.outer, self.ends), self.home.zip(self.frame))
-        })
+        }
+        .with_bend_curves(self.bend_curves))
     }
 
     /// The blank with cuts along lines `lines` (ends in space, width; D235) as the laser cuts them:
@@ -371,6 +374,7 @@ impl Flat {
             plane_faces: self.plane_faces.clone(),
             ..Self::new(pieces, ids, self.size, self.bends.clone(), self.bend_ids.clone(), (range, ends), home)
         }
+        .with_bend_curves(self.bend_curves.clone())
     }
 }
 
@@ -1276,7 +1280,7 @@ fn chords_of(p: &FlatPiece, [from, to]: [Vec2; 2]) -> Vec<[Vec2; 2]> {
 }
 
 /// Endpoints and axis extrema of the piece, for the blank's bounding box.
-fn key_points(p: &FlatPiece) -> Vec<Vec2> {
+pub(crate) fn key_points(p: &FlatPiece) -> Vec<Vec2> {
     let on = |c: Vec2, r: f64, x: f64, y: f64| Vec2::new(c.x + r * x, c.y + r * y);
     match *p {
         FlatPiece::Line(a, b) => vec![a, b],
@@ -1302,7 +1306,7 @@ fn key_points(p: &FlatPiece) -> Vec<Vec2> {
 }
 
 /// The lowest and highest corners of the box around `points`.
-fn bounds(points: impl Iterator<Item = Vec2>) -> (Vec2, Vec2) {
+pub(crate) fn bounds(points: impl Iterator<Item = Vec2>) -> (Vec2, Vec2) {
     points.fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |(lo, hi), p| {
         (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y)))
     })
@@ -1418,7 +1422,7 @@ impl Flat {
     /// A blank of `pieces` named `ids`, its `size` and bend lines, the `outer` pieces its outline
     /// with their ends, and `home`, the face it is laid from with the sketch frame on it; hashed by what the DXF
     /// holds.
-    fn new(
+    pub(crate) fn new(
         pieces: Vec<FlatPiece>,
         ids: Vec<TopoId>,
         size: Vec2,
@@ -1427,8 +1431,46 @@ impl Flat {
         (outer, ends): (Range<usize>, Vec<[Vec2; 2]>),
         home: Option<(TopoId, [Vec3; 4])>,
     ) -> Self {
-        let mut bytes = Vec::with_capacity(pieces.len() * 41);
-        for p in &pieces {
+        debug_assert!(unique(&ids) && unique(&bend_ids), "two lines of a blank with one name");
+        let hash = flat_hash(&pieces, &[]);
+        Self {
+            pieces,
+            ids,
+            size,
+            bends,
+            bend_curves: Vec::new(),
+            bend_ids,
+            outer,
+            ends,
+            frame: home.map(|h| h.1),
+            home: home.map(|h| h.0),
+            k_factor: 0.5,
+            overlaps: Vec::new(),
+            hash,
+            planes: Vec::new(),
+            plane_faces: Vec::new(),
+        }
+    }
+
+    /// Replace the bend center guides, updating the hash of the exported geometry.
+    #[must_use]
+    pub fn with_bend_curves(mut self, bend_curves: Vec<FlatPiece>) -> Self {
+        if !self.bend_curves.is_empty() || !bend_curves.is_empty() {
+            self.hash = flat_hash(&self.pieces, &bend_curves);
+        }
+        self.bend_curves = bend_curves;
+        self
+    }
+}
+
+/// Preserve the outline's encoding and mark the start of the BEND layer when one is exported.
+fn flat_hash(pieces: &[FlatPiece], bend_curves: &[FlatPiece]) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity((pieces.len() + bend_curves.len()) * 41);
+    for (layer, pieces) in [pieces, bend_curves].into_iter().enumerate() {
+        if layer == 1 && !pieces.is_empty() {
+            bytes.push(4);
+        }
+        for p in pieces {
             let (tag, v): (u8, [f64; 5]) = match *p {
                 FlatPiece::Line(a, b) => (0, [a.x, a.y, b.x, b.y, 0.0]),
                 FlatPiece::Arc { center, radius, start, end } => (1, [center.x, center.y, radius, start, end]),
@@ -1443,24 +1485,8 @@ impl Flat {
             bytes.push(tag);
             bytes.extend(v.iter().flat_map(|x| x.to_bits().to_le_bytes()));
         }
-        debug_assert!(unique(&ids) && unique(&bend_ids), "two lines of a blank with one name");
-        Self {
-            pieces,
-            ids,
-            size,
-            bends,
-            bend_ids,
-            outer,
-            ends,
-            frame: home.map(|h| h.1),
-            home: home.map(|h| h.0),
-            k_factor: 0.5,
-            overlaps: Vec::new(),
-            hash: *blake3::hash(&bytes).as_bytes(),
-            planes: Vec::new(),
-            plane_faces: Vec::new(),
-        }
     }
+    *blake3::hash(&bytes).as_bytes()
 }
 
 /// The pieces of a closed run of the outline, each with where it starts and the face beside it,
@@ -1541,7 +1567,7 @@ fn unique(ids: &[TopoId]) -> bool {
 }
 
 /// An arc around `center` from `from` to `to`, turning counterclockwise if `ccw`.
-fn arc_piece(center: Vec2, from: Vec2, to: Vec2, ccw: bool) -> FlatPiece {
+pub(crate) fn arc_piece(center: Vec2, from: Vec2, to: Vec2, ccw: bool) -> FlatPiece {
     let (a, b) = if ccw { (from, to) } else { (to, from) };
     let angle = |p: Vec2| libm::atan2(p.y - center.y, p.x - center.x);
     FlatPiece::Arc { center, radius: libm::hypot(a.x - center.x, a.y - center.y), start: angle(a), end: angle(b) }
@@ -1594,20 +1620,22 @@ impl Flat {
         n
     }
 
-    /// How many of its pieces are polylines: curves with no exact DXF entity, written only when
+    /// How many exported pieces are polylines: curves with no exact DXF entity, written only when
     /// the engineer agrees (D147, D211).
     pub fn polylines(&self) -> usize {
-        self.pieces.iter().filter(|p| matches!(p, FlatPiece::Polyline(_))).count()
+        self.pieces.iter().chain(&self.bend_curves).filter(|p| matches!(p, FlatPiece::Polyline(_))).count()
     }
 
-    /// The blank as DXF R2000 (AC1015, D211): lines, arcs, circles and lightweight polylines on
-    /// layer 0, millimetres. The sections a DXF R2000 needs besides its entities (tables, blocks,
+    /// The blank as DXF R2000 (AC1015, D211): lines, arcs, circles and lightweight polylines in
+    /// millimetres, cuts on layer 0 and bend center guides on BEND. The other sections (tables, blocks,
     /// objects) are a fixed file made by ezdxf (`dxf2000.dxf`); the entities go into its model
     /// space with handles after the file's own, and its handle seed follows them.
     pub fn dxf(&self) -> String {
         const TEMPLATE: &str = include_str!("dxf2000.dxf");
         const SEED: &str = "$HANDSEED\n  5\n32\n";
         const ENTITIES: &str = "ENTITIES\n  0\nENDSEC\n";
+        const LAYER_TABLE: &str = "LAYER\n  5\n1\n330\n0\n100\nAcDbSymbolTable\n 70\n2\n";
+        const BEND_LAYER: &str = "BEND";
         // The template's handle seed, and its model space's block record.
         const FIRST: u32 = 0x32;
         const MODEL_SPACE: &str = "17";
@@ -1619,9 +1647,25 @@ impl Flat {
         fn num(s: &mut String, code: u32, x: f64) {
             let _ = writeln!(s, "{code:>3}\n{x:?}");
         }
-        let mut s = String::with_capacity(self.pieces.len() * 160 + 200);
+        let mut s = String::with_capacity((self.pieces.len() + self.bend_curves.len()) * 160 + 200);
         let mut handle = FIRST;
-        for p in &self.pieces {
+        let bend_table = (!self.bend_curves.is_empty()).then(|| {
+            let mut table = LAYER_TABLE.replacen(" 70\n2\n", " 70\n3\n", 1);
+            put(&mut table, 0, "LAYER");
+            put(&mut table, 5, format_args!("{handle:X}"));
+            put(&mut table, 330, "1");
+            put(&mut table, 100, "AcDbSymbolTableRecord");
+            put(&mut table, 100, "AcDbLayerTableRecord");
+            put(&mut table, 2, BEND_LAYER);
+            put(&mut table, 70, 0);
+            put(&mut table, 62, 7);
+            put(&mut table, 6, "Continuous");
+            handle += 1;
+            table
+        });
+        let cuts = self.pieces.iter().map(|p| ("0", p));
+        let guides = self.bend_curves.iter().map(|p| (BEND_LAYER, p));
+        for (layer, p) in cuts.chain(guides) {
             let (kind, class) = match p {
                 FlatPiece::Line(..) => ("LINE", "AcDbLine"),
                 FlatPiece::Arc { .. } | FlatPiece::Circle { .. } => (if matches!(p, FlatPiece::Arc { .. }) { "ARC" } else { "CIRCLE" }, "AcDbCircle"),
@@ -1631,7 +1675,7 @@ impl Flat {
             put(&mut s, 5, format_args!("{handle:X}"));
             put(&mut s, 330, MODEL_SPACE);
             put(&mut s, 100, "AcDbEntity");
-            put(&mut s, 8, "0");
+            put(&mut s, 8, layer);
             put(&mut s, 100, class);
             handle += 1;
             match p {
@@ -1660,7 +1704,11 @@ impl Flat {
                 }
             }
         }
-        TEMPLATE.replacen(SEED, &format!("$HANDSEED\n  5\n{handle:X}\n"), 1).replacen(ENTITIES, &format!("ENTITIES\n{s}  0\nENDSEC\n"), 1)
+        let dxf = TEMPLATE.replacen(SEED, &format!("$HANDSEED\n  5\n{handle:X}\n"), 1).replacen(ENTITIES, &format!("ENTITIES\n{s}  0\nENDSEC\n"), 1);
+        match bend_table {
+            Some(table) => dxf.replacen(LAYER_TABLE, &table, 1),
+            None => dxf,
+        }
     }
 }
 
@@ -1668,9 +1716,35 @@ impl Flat {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
-    use super::{FlatPiece, StampCut, Surface, TopoId, Vec3, unfold};
+    use super::{Flat, FlatPiece, StampCut, Surface, TopoId, Vec2, Vec3, arc_piece, unfold};
     use crate::Op;
     use serde_json::json;
+
+    #[test]
+    fn straight_and_curved_bend_guides_export_on_a_registered_layer() {
+        let point = Vec2::new;
+        let cut = FlatPiece::Line(point(0.0, 0.0), point(10.0, 0.0));
+        let flat = Flat::new(vec![cut], vec![TopoId(1)], point(10.0, 10.0), vec![], vec![], (0..1, vec![]), None);
+        let original = flat.dxf();
+        let line = FlatPiece::Line(point(0.0, 5.0), point(10.0, 5.0));
+        let arc = arc_piece(point(5.0, 5.0), point(10.0, 5.0), point(5.0, 10.0), true);
+        let with_guides = flat.clone().with_bend_curves(vec![line.clone(), arc]);
+        let dxf = with_guides.dxf();
+        let (tables, entities) = dxf.split_once("\nENTITIES\n").unwrap();
+        assert!(!original.contains("\nBEND\n"));
+        assert!(tables.contains("AcDbLayerTableRecord\n  2\nBEND\n"));
+        assert!(tables.contains("$HANDSEED\n  5\n36\n"));
+        let lines: Vec<_> = entities.lines().map(str::trim).collect();
+        let entity =
+            |kind, handle, layer| lines.windows(10).any(|window| window == ["0", kind, "5", handle, "330", "17", "100", "AcDbEntity", "8", layer]);
+        assert!(entity("LINE", "33", "0") && entity("LINE", "34", "BEND") && entity("ARC", "35", "BEND"));
+        assert_eq!(with_guides.counts(), flat.counts());
+        assert_ne!(with_guides.hash, flat.hash);
+        assert_ne!(with_guides.hash, flat.clone().with_bend_curves(vec![line]).hash);
+        let restored = with_guides.with_bend_curves(Vec::new());
+        assert_eq!(restored.hash, flat.hash);
+        assert_eq!(restored.dxf(), original);
+    }
 
     #[test]
     fn stamp_cut_is_laid_from_another_wall_on_either_side() {

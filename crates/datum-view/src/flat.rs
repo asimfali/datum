@@ -80,33 +80,47 @@ impl FlatView {
 /// The blank's outline in `ink` and its bend lines dashed in `bend`, `screen` taking a blank
 /// point to the painter's, `scale` pixels per millimetre.
 fn paint(painter: &egui::Painter, flat: &Flat, screen: impl Fn([f64; 2]) -> egui::Pos2, scale: f64, ink: egui::Color32, bend: egui::Color32) {
+    let point = |p: datum_math::Vec2| screen([p.x, p.y]);
+    let arc_points = |center: datum_math::Vec2, radius: f64, start: f64, end: f64| {
+        use std::f64::consts::TAU;
+
+        let sweep = (end - start).rem_euclid(TAU);
+        let sweep = if sweep == 0.0 { TAU } else { sweep };
+        let n = (sweep / TAU * 64.0).ceil().max(2.0) as usize;
+        (0..=n)
+            .map(|k| {
+                let (s, c) = libm::sincos(start + sweep * k as f64 / n as f64);
+                screen([center.x + radius * c, center.y + radius * s])
+            })
+            .collect::<Vec<_>>()
+    };
     let guide = egui::Stroke::new(1.0, bend);
     for [a, b] in &flat.bends {
-        crate::draw::dashed(painter, &[screen([a.x, a.y]), screen([b.x, b.y])], guide, 7.0, 4.0);
+        crate::draw::dashed(painter, &[point(*a), point(*b)], guide, 7.0, 4.0);
+    }
+    for piece in &flat.bend_curves {
+        let points = match *piece {
+            FlatPiece::Line(a, b) => vec![point(a), point(b)],
+            FlatPiece::Arc { center, radius, start, end } => arc_points(center, radius, start, end),
+            FlatPiece::Circle { center, radius } => arc_points(center, radius, 0.0, 0.0),
+            FlatPiece::Polyline(ref pts) => pts.iter().copied().map(point).collect(),
+        };
+        crate::draw::dashed(painter, &points, guide, 7.0, 4.0);
     }
     let stroke = egui::Stroke::new(1.2, ink);
     for piece in &flat.pieces {
         match *piece {
             FlatPiece::Line(a, b) => {
-                painter.line_segment([screen([a.x, a.y]), screen([b.x, b.y])], stroke);
+                painter.line_segment([point(a), point(b)], stroke);
             }
             FlatPiece::Arc { center, radius, start, end } => {
-                let sweep = (end - start).rem_euclid(std::f64::consts::TAU);
-                let sweep = if sweep == 0.0 { std::f64::consts::TAU } else { sweep };
-                let n = (sweep / std::f64::consts::TAU * 64.0).ceil().max(2.0) as usize;
-                let pts = (0..=n)
-                    .map(|k| {
-                        let (s, c) = libm::sincos(start + sweep * k as f64 / n as f64);
-                        screen([center.x + radius * c, center.y + radius * s])
-                    })
-                    .collect();
-                painter.add(egui::Shape::line(pts, stroke));
+                painter.add(egui::Shape::line(arc_points(center, radius, start, end), stroke));
             }
             FlatPiece::Circle { center, radius } => {
-                painter.circle_stroke(screen([center.x, center.y]), (radius * scale) as f32, stroke);
+                painter.circle_stroke(point(center), (radius * scale) as f32, stroke);
             }
             FlatPiece::Polyline(ref pts) => {
-                painter.add(egui::Shape::line(pts.iter().map(|q| screen([q.x, q.y])).collect(), stroke));
+                painter.add(egui::Shape::line(pts.iter().copied().map(point).collect(), stroke));
             }
         }
     }

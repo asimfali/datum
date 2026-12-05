@@ -11640,7 +11640,8 @@ impl Viewer {
             let chosen = d.flat.chosen.clone().filter(|c| m.flats.iter().any(|(n, _)| n == c)).unwrap_or_else(|| m.flats[0].0.clone());
             let by_hand = m.inspect["features"].as_array().into_iter().flatten().any(|f| f["name"] == chosen.as_str() && f["op"] == "unfold");
             let back = m.inspect["flats"][&chosen]["back"].as_bool().unwrap_or(false);
-            let blank_ok = matches!(m.flats.iter().find(|(n, _)| *n == chosen), Some((_, Ok(_))));
+            let flat = m.flats.iter().find(|(n, _)| *n == chosen).and_then(|(_, flat)| flat.as_ref().ok());
+            let path_flange = m.feature_values.get(&chosen).is_some_and(|v| matches!(v.as_ref(), datum_ops::Value::PathFlange(_)));
             let sketching = d.sketch.is_some();
             ui.horizontal(|ui| {
                 if m.flats.len() > 1 {
@@ -11662,11 +11663,15 @@ impl Viewer {
                         set_back = Some(on);
                     }
                 }
-                if blank_ok {
-                    let hint = self.i18n.t("flat-dxf-hint", "The blank for the turret press: DXF R2000, lines, arcs and circles, no bend lines");
+                if let Some(flat) = flat {
+                    let hint = if flat.bend_curves.is_empty() {
+                        self.i18n.t("flat-dxf-hint", "The blank for the turret press: DXF R2000, lines, arcs and circles, no bend lines")
+                    } else {
+                        self.i18n.t("flat-dxf-bend-layer", "DXF R2000: cutting outline on layer 0, bend guides on layer BEND")
+                    };
                     export = ui.button("DXF…").on_hover_text(hint).clicked();
                 }
-                if blank_ok && !by_hand {
+                if flat.is_some() && !by_hand && !path_flange {
                     let hint = self.i18n.t(
                         "flat-sketch-hint",
                         "A sketch on the blank: its outline and bend lines to dimension from; E cuts a closed profile through the sheet",
@@ -14239,6 +14244,7 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
         let mut session = Session::default();
         session.execute("open", &json!({"path": path})).unwrap();
+        session.execute("remove", &json!({"name": "blank1"})).unwrap();
         session.execute("remove", &json!({"name": "flange1"})).unwrap();
         let pic = picture(&session, None, None, &mut MeshCache::default());
         let (mut v, inbox) = viewer("bend_round_plate.json");

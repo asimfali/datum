@@ -7,6 +7,7 @@
 
 mod path;
 
+pub use path::PathFlange;
 pub(crate) use path::flanges_on_path;
 
 use std::collections::BTreeSet;

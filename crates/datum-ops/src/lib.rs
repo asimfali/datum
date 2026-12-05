@@ -41,8 +41,8 @@ use datum_math::expr::{ExprError, Num};
 use datum_math::{Rigid, Vec2, Vec3};
 pub use edge_finish::{EdgeMode, edge_finish_caps, edge_finish_face, edge_finish_targets};
 pub use flange::{
-    BendPosition, BendRelief, Closing, Extent, FaceTarget, FlangeDims, FlangeLoop, FlangePath, Limit, Notch, Relief, WallTo, Width, flange_edges,
-    flange_ends, flange_face_near, flange_loops, flange_path, flange_profile, flanges,
+    BendPosition, BendRelief, Closing, Extent, FaceTarget, FlangeDims, FlangeLoop, FlangePath, Limit, Notch, PathFlange, Relief, WallTo, Width,
+    flange_edges, flange_ends, flange_face_near, flange_loops, flange_path, flange_profile, flanges,
 };
 pub use loft::{DEFAULT_LOFT_GAP, LoftDims, loft};
 pub use mirror::TurnAxis;
@@ -640,6 +640,9 @@ fn sketch_value(
     // The sheet's blank, if the sketch lies on it.
     let blank = match (flat, host) {
         (Some(side), Some(body)) => {
+            if matches!(values[0], Value::PathFlange(_)) {
+                return Err(BrepError::Unsupported("sketches on the blank of a path flange are not available yet".into()));
+            }
             if plane.is_some() || face.is_some() {
                 return Err(BrepError::Sketch("a sketch on the blank takes no plane or face".into()));
             }
@@ -851,6 +854,7 @@ pub enum Value {
     FeatureGroup,
     EdgeGroup(Vec<TopoId>),
     Body(Body),
+    PathFlange(Box<PathFlange>),
     /// Boxed: a placed sketch is much larger than the rest.
     Sketch(Box<Placed>),
     /// Boxed, as a sketch: a blank is larger than a body.
@@ -876,6 +880,7 @@ impl Value {
                 *h.finalize().as_bytes()
             }
             Self::Body(b) => b.hash(),
+            Self::PathFlange(f) => f.body.hash(),
             Self::Formed(f) => f.body.hash(),
             Self::Sketch(s) => s.hash,
             Self::Flat(f) => f.hash,
@@ -900,6 +905,7 @@ impl Value {
     pub fn body(&self) -> Option<&Body> {
         match self {
             Self::Body(b) => Some(b),
+            Self::PathFlange(f) => Some(&f.body),
             Self::Formed(f) => Some(&f.body),
             _ => None,
         }
@@ -910,6 +916,14 @@ impl Value {
         match self {
             Self::Formed(f) => Some(&f.blank),
             _ => self.body(),
+        }
+    }
+
+    /// Lay out either side of a sheet, using the path flange's neutral trace when present.
+    pub fn unfold_sheet(&self, back: bool, k: f64) -> Result<Flat, BrepError> {
+        match self {
+            Self::PathFlange(f) => f.unfold(None, back, k),
+            _ => unfold_side(self.blank().ok_or_else(|| BrepError::Sketch("unfold takes a sheet".into()))?, back, k),
         }
     }
 
@@ -1494,9 +1508,9 @@ impl Op {
                 None if profile.is_some() => 0.0,
                 None => return Err(BrepError::Invalid("a path flange needs a height or a profile sketch".into())),
             };
-            let body = flange::flanges_on_path(feature, body, ids, profile, height, num(radius)?, *flip)?;
-            validated(&body)?;
-            return Ok(Value::Body(body));
+            let flange = flange::flanges_on_path(feature, body, ids, profile, height, num(radius)?, *flip)?;
+            validated(&flange.body)?;
+            return Ok(Value::PathFlange(Box::new(flange)));
         }
         if values.iter().any(|v| v.has_stamp()) {
             match self {
@@ -1699,7 +1713,14 @@ impl Op {
                     names,
                 )?)));
             }
-            Self::Unfold { face, k_factor } => return Ok(Value::Flat(Box::new(unfold(inputs[0], face, num(k_factor)?)?))),
+            Self::Unfold { face, k_factor } => {
+                let k = num(k_factor)?;
+                let flat = match values[0] {
+                    Value::PathFlange(f) => f.unfold(Some(face), false, k)?,
+                    _ => unfold(inputs[0], face, k)?,
+                };
+                return Ok(Value::Flat(Box::new(flat)));
+            }
             Self::Extrude { .. } => extrude(feature, values, self)?,
             Self::Rib { flip, diameter, depth, shoulder, min_length, tool } => {
                 let (Some(d), Some(h), Some(s)) = (diameter, depth, shoulder) else {

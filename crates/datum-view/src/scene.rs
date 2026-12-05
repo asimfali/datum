@@ -254,6 +254,7 @@ impl Scene {
         for v in values {
             match v {
                 Value::Body(b) => s.bodies.push(cache.get(b, false)),
+                Value::PathFlange(f) => s.bodies.push(cache.get(&f.body, false)),
                 Value::Formed(f) => s.bodies.push(cache.get(&f.body, true)),
                 // A flat blank is for export (DXF), not drawn in the 3D scene.
                 // Work planes are drawn over the picture, from the model's inspection.
