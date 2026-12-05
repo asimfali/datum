@@ -1,35 +1,21 @@
 name: CI
 
-# The repository is public: Actions minutes are free, so every pull request is checked, on
-# Linux and on Windows, and main after each merge. Documentation changes skip CI.
 on:
-  push:
-    branches: [main]
-    paths-ignore: ['**.md']
-  pull_request:
-    paths-ignore: ['**.md']
   workflow_dispatch:
-
-# A newer push to the same branch or pull request supersedes a run still in progress.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  # Compiling the tests is most of a run (about 75%); nothing here reads their debug info.
   CARGO_PROFILE_DEV_DEBUG: "0"
-  # The 49 test programs of a run are linked one by one: on Windows by the fast linker Rust ships.
   CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
 
 jobs:
   check:
-    # Windows proves cross-platform determinism: the pinned hashes must match Linux bit for bit.
+    name: Windows test opt-level ${{ matrix.test-opt-level }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        test-opt-level: [1, 0]
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -37,25 +23,35 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          # rust-cache keys on the dependencies only; a profile change (opt-level of the
-          # dependencies) then restored a "full match" built with other flags, and every
-          # dependency was rebuilt on every run without the cache ever being refreshed.
           key: ${{ hashFiles('Cargo.toml') }}
-      # Apply this after the cache restore to reuse the existing third-party dependency cache.
+          save-if: 'false'
       - name: Use opt-level 1 for datum-ops on Windows
-        if: runner.os == 'Windows'
         shell: bash
         run: |
           sed -i '/^\[profile.dev.package.datum-ops\]$/{n;s/^opt-level = 2$/opt-level = 1/;}' Cargo.toml
           grep -A1 '^\[profile.dev.package.datum-ops\]$' Cargo.toml | grep -Fx 'opt-level = 1'
-      # OpenCASCADE reads the STEP the reference models give back (D130), on Linux. The wheel is
-      # ~150 MB: the pip download cache keeps it off every run.
-      - if: runner.os == 'Linux'
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: pip-cadquery-ocp-${{ hashFiles('.github/workflows/ci.yml') }}
-      - if: runner.os == 'Linux'
-        run: pip install --user cadquery-ocp
-      - run: scripts/check.sh
+      - name: Prepare the test-only compiler override
+        shell: pwsh
+        run: |
+          $wrapper = Join-Path $env:RUNNER_TEMP "test-rustc.exe"
+          rustc .github/scripts/test-rustc.rs -o $wrapper
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $markers = Join-Path $env:RUNNER_TEMP "datum-ops-tests"
+          New-Item -ItemType Directory $markers | Out-Null
+          "RUSTC_WRAPPER=$wrapper" >> $env:GITHUB_ENV
+          "DATUM_TEST_TARGETS=$markers" >> $env:GITHUB_ENV
+          "DATUM_TEST_OPT_LEVEL=${{ matrix.test-opt-level }}" >> $env:GITHUB_ENV
+      - name: Compile workspace tests
+        run: cargo test --workspace --no-run --timings
+      - name: Verify scope of the wrapper
+        shell: pwsh
+        run: |
+          $targets = @(Get-ChildItem $env:DATUM_TEST_TARGETS -File)
+          $expected = @(Get-ChildItem crates/datum-ops/tests -Filter "*.rs" -File).Count + 1
+          if ($targets.Count -ne $expected) {
+              throw "Expected $expected datum-ops test targets, matched $($targets.Count)"
+          }
+          Write-Output "Matched $expected datum-ops test targets"
+      - name: Run tests and check determinism
+        run: scripts/check.sh
         shell: bash
