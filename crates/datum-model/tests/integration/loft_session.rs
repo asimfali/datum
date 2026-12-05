@@ -10,12 +10,12 @@ fn run(s: &mut Session, command: &str, params: Value) -> Value {
 
 #[test]
 fn loft_uses_the_sheet_rule_and_flat_sketch() {
-    check_loft("loft_session_rule_flat", include_str!("../../../tests/models/loft-02-bend.json"), "profile_a", "profile_b", "profile");
+    check_loft("loft_session_rule_flat", include_str!("../../../../tests/models/loft-02-bend.json"), "profile_a", "profile_b", "profile");
 }
 
 #[test]
 fn trapezoid_wings_use_the_sheet_rule_and_flat_sketch() {
-    check_loft("loft_session_trapezoid_wings", include_str!("../../../tests/models/loft-03-trapezoid-wings.json"), "sketch1", "sketch2", "l1");
+    check_loft("loft_session_trapezoid_wings", include_str!("../../../../tests/models/loft-03-trapezoid-wings.json"), "sketch1", "sketch2", "l1");
 }
 
 #[test]
@@ -41,7 +41,7 @@ fn closed_loft_seam_gap_is_parametric_and_can_reset_to_its_default() {
         "put_library",
         json!({"level": "rule", "element": {"name": "Sheet", "kind": "sheet", "material": "Steel", "thickness": 2, "radius": 2, "k_factor": 0.44}}),
     );
-    let model: Value = serde_json::from_str(include_str!("../../../tests/models/loft-circle-rectangle.json")).unwrap();
+    let model: Value = serde_json::from_str(include_str!("../../../../tests/models/loft-circle-rectangle.json")).unwrap();
     for feature in model["features"].as_array().unwrap().iter().take(3) {
         run(&mut s, "add", feature.clone());
     }

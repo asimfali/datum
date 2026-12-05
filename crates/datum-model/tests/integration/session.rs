@@ -915,7 +915,7 @@ fn insert_stamp_places_on_a_face_or_sketch_point_and_rolls_back_a_failed_drop() 
         }}),
     );
 
-    let fixture: Value = serde_json::from_str(include_str!("../../../tests/models/stamp-dimple-sphere.json")).unwrap();
+    let fixture: Value = serde_json::from_str(include_str!("../../../../tests/models/stamp-dimple-sphere.json")).unwrap();
     let features = fixture["features"].as_array().unwrap();
     for feature in &features[..3] {
         run(&mut s, "add", feature.clone());

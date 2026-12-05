@@ -4,7 +4,7 @@
 use datum_model::Session;
 use serde_json::{Value, json};
 
-const MODEL: &str = include_str!("../../../tests/models/edge-finish.json");
+const MODEL: &str = include_str!("../../../../tests/models/edge-finish.json");
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"))
@@ -255,7 +255,7 @@ fn edge_finish_combines_faces_and_edges_then_excludes_corners() {
 
 #[test]
 fn flange_face_finishes_only_free_corners() {
-    let model: Value = serde_json::from_str(include_str!("../../../tests/models/sheet_tray.json")).unwrap();
+    let model: Value = serde_json::from_str(include_str!("../../../../tests/models/sheet_tray.json")).unwrap();
     let mut s = Session::default();
     for feature in &model["features"].as_array().unwrap()[..2] {
         run(&mut s, "add", feature.clone());
