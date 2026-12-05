@@ -172,3 +172,34 @@ fn grouped_array_and_mirror_repeat_the_join_cut_and_both_fillets() {
         assert!((edited - expected).abs() < 1e-7, "{result} after editing: got {edited}, expected {expected}");
     }
 }
+
+#[test]
+fn grouped_array_finishes_corners_on_the_bend() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_group_finishes.json");
+    let mut session = Session::default();
+    run(&mut session, "open", json!({"path": fixture}));
+    for (step, count, on_bend) in [(13, 4, false), (13, 5, true), (15, 4, true)] {
+        run(&mut session, "edit", json!({"name": "pattern1", "step_x": step, "count_x": count}));
+        let body = session.value("pattern1").unwrap().body().unwrap();
+        body.validate().unwrap();
+        let mut rolled = 0;
+        let mut flat = 0;
+        for face in body.faces() {
+            match face.surface {
+                datum_brep::Surface::Cylinder(cylinder) if (cylinder.radius - 1.2).abs() < 1e-9 => flat += 1,
+                datum_brep::Surface::Wall(wall)
+                    if wall.arc.is_some_and(|arc| {
+                        let x = wall.from.x - arc.center.x;
+                        let y = wall.from.y - arc.center.y;
+                        (x * x + y * y - 1.2 * 1.2).abs() < 1e-9
+                    }) =>
+                {
+                    rolled += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(rolled > 0, on_bend, "unexpected rolled finish at step {step} with {count} instances");
+        assert_eq!(flat + rolled, 2 * count, "missing a finish at step {step} with {count} instances");
+    }
+}

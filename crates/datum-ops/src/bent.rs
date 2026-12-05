@@ -61,6 +61,34 @@ pub(crate) enum PatternLayout<'a> {
 
 /// Lay each source profile in the sheet's common blank, batching consecutive effects of the same kind.
 pub(crate) fn pattern_cuts(feature: TopoId, target: &Body, sources: &[PatternProfile<'_>], layout: PatternLayout<'_>) -> Result<Body, BrepError> {
+    pattern_profiles(feature, target, sources, layout, &mut BendFinishes::default())
+}
+
+pub(crate) fn pattern_group(
+    feature: TopoId,
+    target: &Body,
+    sources: &[PatternProfile<'_>],
+    layout: PatternLayout<'_>,
+    finishes: &[crate::GroupFinish],
+) -> Result<Body, BrepError> {
+    let mut bend = BendFinishes { requested: finishes, applied: BTreeSet::new() };
+    let body = pattern_profiles(feature, target, sources, layout, &mut bend)?;
+    finish_copies(feature, body, &layout, finishes, &bend.applied)
+}
+
+#[derive(Default)]
+struct BendFinishes<'a> {
+    requested: &'a [crate::GroupFinish],
+    applied: BTreeSet<TopoId>,
+}
+
+fn pattern_profiles(
+    feature: TopoId,
+    target: &Body,
+    sources: &[PatternProfile<'_>],
+    layout: PatternLayout<'_>,
+    bend: &mut BendFinishes<'_>,
+) -> Result<Body, BrepError> {
     let valid_step = |n, d: f64| d.is_finite() && (n == 1 || d != 0.0);
     if let PatternLayout::Grid([nx, ny], step, _) = layout
         && (nx == 0 || ny == 0 || !valid_step(nx, step.x) || !valid_step(ny, step.y))
@@ -98,7 +126,7 @@ pub(crate) fn pattern_cuts(feature: TopoId, target: &Body, sources: &[PatternPro
             return Err(BrepError::Unsupported("adding sheet metal on a blank with oblique bend lines".into()));
         }
         let next = match layout {
-            PatternLayout::Grid(count, step, instances) => apply_grid(feature, body, &blank, &cell, (count, step, instances), grow)?,
+            PatternLayout::Grid(count, step, instances) => apply_grid(feature, body, &blank, &cell, (count, step, instances), grow, bend)?,
             PatternLayout::Reflected(plane) => reflect_profiles(feature, body, &blank, &cell, frame, &plane, grow)?,
             PatternLayout::Circular { axis, count, angle } => {
                 let center = blank.flat(blank.home, axis.origin);
@@ -249,22 +277,34 @@ fn reflected_id(id: TopoId) -> TopoId {
 }
 
 /// The vertices of the repeated edge already exist after laying out the profiles.
-pub(crate) fn finish_copies(feature: TopoId, mut body: Body, layout: &PatternLayout<'_>, finishes: &[crate::GroupFinish]) -> Result<Body, BrepError> {
+fn finish_copies(
+    feature: TopoId,
+    mut body: Body,
+    layout: &PatternLayout<'_>,
+    finishes: &[crate::GroupFinish],
+    laid: &BTreeSet<TopoId>,
+) -> Result<Body, BrepError> {
     if finishes.is_empty() {
         return Ok(body);
     }
-    let copy = |finish: &crate::GroupFinish, body: &Body, map: &dyn Fn(TopoId) -> TopoId, index: [u32; 2]| {
+    let copy = |finish: &crate::GroupFinish, body: Body, map: &dyn Fn(TopoId) -> TopoId, index: [u32; 2]| {
         let mut edges = Vec::with_capacity(finish.edges.len());
         for edge in &finish.edges {
             let [a, b] = edge.map(map);
             let id = TopoId::edge(a, b);
+            if laid.contains(&id) {
+                continue;
+            }
             if body.edges().binary_search_by_key(&id, |edge| edge.id).is_err() {
                 return Err(BrepError::LostReference(format!("sheet group: edge of finish {:?} is missing in copy {index:?}", finish.source)));
             }
             edges.push(id);
         }
+        if edges.is_empty() {
+            return Ok(body);
+        }
         let id = TopoId::derive("sheet_group.finish").id(feature).id(finish.source).index(u64::from(index[0])).index(u64::from(index[1])).finish();
-        crate::edge_finish::finish_many(id, body, &edges, finish.size, finish.mode)
+        crate::edge_finish::finish_many(id, &body, &edges, finish.size, finish.mode)
     };
     for finish in finishes {
         match *layout {
@@ -274,12 +314,12 @@ pub(crate) fn finish_copies(feature: TopoId, mut body: Body, layout: &PatternLay
                     for x in 0..nx {
                         let index = [x, y];
                         if index != [0, 0] && !suppressed.contains(&index) {
-                            body = copy(finish, &body, &|id| grid_copy_id(id, index), index)?;
+                            body = copy(finish, body, &|id| grid_copy_id(id, index), index)?;
                         }
                     }
                 }
             }
-            PatternLayout::Reflected(_) => body = copy(finish, &body, &reflected_id, [0, 1])?,
+            PatternLayout::Reflected(_) => body = copy(finish, body, &reflected_id, [0, 1])?,
             PatternLayout::Circular { .. } => return Err(BrepError::Unsupported("edge finishes in a circular sheet group come later".into())),
         }
     }
@@ -334,6 +374,7 @@ fn apply_grid(
     cell: &[ProfileLoop],
     ([nx, ny], step, instances): GridLayout<'_>,
     grow: bool,
+    bend: &mut BendFinishes<'_>,
 ) -> Result<Body, BrepError> {
     let end = Vec2::new(f64::from(nx - 1) * step.x, f64::from(ny - 1) * step.y);
     if !end.x.is_finite() || !end.y.is_finite() {
@@ -383,6 +424,9 @@ fn apply_grid(
             for source in cell {
                 let mut ring = source.clone();
                 translate_profile(&mut ring, delta);
+                if grow {
+                    bend.round(&mut ring, blank, id)?;
+                }
                 ring.sides.iter_mut().for_each(|side| *side = id(*side));
                 ring.vertices.iter_mut().flatten().for_each(|vertex| *vertex = id(*vertex));
                 profiles.push(ring);
@@ -393,6 +437,40 @@ fn apply_grid(
         return Ok(target.clone());
     }
     cut_with_outline(feature, target, blank, profiles, (loops, outer), grow, None)
+}
+
+impl BendFinishes<'_> {
+    /// On the bend, finish the convex corner in the neutral development before splitting it.
+    fn round(&mut self, ring: &mut ProfileLoop, blank: &Blank, copy: impl Fn(TopoId) -> TopoId) -> Result<(), BrepError> {
+        for finish in self.requested {
+            for &[a, b] in &finish.edges {
+                let edge = TopoId::edge(a, b);
+                let Some(k) = ring.vertices.iter().position(|&[u, v]| TopoId::edge(u, v) == edge) else { continue };
+                let at = ring.points[k];
+                let Some(strip) = blank.strips.get(blank.strip(at)) else { continue };
+                if !matches!(strip.lay, Lay::Bend { .. }) {
+                    continue;
+                }
+                let n = ring.points.len();
+                let prev = (k + n - 1) % n;
+                let next = (k + 1) % n;
+                let neighbors = [ring.points[prev], ring.points[next]];
+                if ring.arc(prev).is_some() || ring.arc(k).is_some() || orient2d(neighbors[0], at, neighbors[1]) != Sign::Positive {
+                    return Err(BrepError::Unsupported("sheet group: a bend finish needs a convex corner between straight profile segments".into()));
+                }
+                let (points, arc) = crate::edge_finish::corner(at, neighbors, finish.size, finish.mode)?;
+                let corner = |tag| TopoId::derive(tag).id(finish.source).id(edge);
+                let vertices = [0, 1].map(|end| [0, 1].map(|layer| corner("sheet_group.bend_vertex").index(end).index(layer).finish()));
+                ring.points.splice(k..=k, points);
+                ring.vertices.splice(k..=k, vertices);
+                ring.sides.insert(k, corner("sheet_group.bend_side").finish());
+                ring.arcs.resize(n, None);
+                ring.arcs.insert(k, arc);
+                self.applied.insert(TopoId::edge(copy(a), copy(b)));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

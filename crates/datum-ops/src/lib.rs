@@ -776,8 +776,7 @@ pub fn repeat_sheet_group(
             _ => return Err(BrepError::Unsupported("a sheet group repeats through profiles followed by edge finishes".into())),
         }
     }
-    let result = bent::pattern_cuts(feature, body, &profiles, layout)?;
-    let result = bent::finish_copies(feature, result, &layout, &finishes)?;
+    let result = bent::pattern_group(feature, body, &profiles, layout, &finishes)?;
     #[cfg(debug_assertions)]
     result.validate()?;
     Ok(Value::Body(result))
