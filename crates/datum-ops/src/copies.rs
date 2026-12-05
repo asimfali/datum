@@ -214,7 +214,7 @@ fn number(n: &datum_math::expr::Num, what: &str) -> Result<f64, String> {
 }
 
 /// How far copy `i` is from copy 0: `i` steps, each `grow` longer than the one before.
-fn reach(step: f64, grow: f64, i: f64) -> f64 {
+pub(crate) fn reach(step: f64, grow: f64, i: f64) -> f64 {
     step * i + grow * (i * (i - 1.0) / 2.0)
 }
 

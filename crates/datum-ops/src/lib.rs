@@ -118,6 +118,10 @@ pub enum Op {
         #[serde(default = "zero")]
         step_y: Num,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        grow_x: Option<Num>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grow_y: Option<Num>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         circular: Option<CircularPattern>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         instances: Vec<PatternInstance>,
@@ -559,6 +563,10 @@ impl Mode {
     }
 }
 
+fn optional_num(value: &Option<Num>) -> Result<f64, BrepError> {
+    value.as_ref().map_or(Ok(0.0), num)
+}
+
 fn zero() -> Num {
     Num::Value(0.0)
 }
@@ -735,9 +743,12 @@ pub fn repeat_sheet_group(
 ) -> Result<Value, BrepError> {
     let body = target.body().ok_or_else(|| BrepError::Sketch("a sheet group needs a body".into()))?;
     let layout = match op {
-        Op::PatternCuts { count_x, count_y, step_x, step_y, instances, circular: None, .. } => {
-            bent::PatternLayout::Grid([count(count_x)?, count(count_y)?], Vec2::new(num(step_x)?, num(step_y)?), instances)
-        }
+        Op::PatternCuts { count_x, count_y, step_x, step_y, grow_x, grow_y, instances, circular: None, .. } => bent::PatternLayout::Grid(
+            [count(count_x)?, count(count_y)?],
+            Vec2::new(num(step_x)?, num(step_y)?),
+            Vec2::new(optional_num(grow_x)?, optional_num(grow_y)?),
+            instances,
+        ),
         Op::MirrorCuts { base, face, .. } => bent::PatternLayout::Reflected(mirror_plane(body, *base, face.as_deref(), support)?),
         _ => return Err(BrepError::Unsupported("these sheet groups need a rectangular array or an explicit mirror plane".into())),
     };
@@ -776,8 +787,7 @@ pub fn repeat_sheet_group(
             _ => return Err(BrepError::Unsupported("a sheet group repeats through profiles followed by edge finishes".into())),
         }
     }
-    let result = bent::pattern_cuts(feature, body, &profiles, layout)?;
-    let result = bent::finish_copies(feature, result, &layout, &finishes)?;
+    let result = bent::pattern_group(feature, body, &profiles, layout, &finishes)?;
     #[cfg(debug_assertions)]
     result.validate()?;
     Ok(Value::Body(result))
@@ -1024,11 +1034,13 @@ impl Op {
         let r3 = |v: &[Num; 3], field: &str| -> Result<[Num; 3], String> { Ok([r(&v[0], field)?, r(&v[1], field)?, r(&v[2], field)?]) };
         Ok(Cow::Owned(match self {
             Self::Mirror { .. } | Self::MirrorCuts { .. } | Self::MirrorFlange { .. } => self.clone(),
-            Self::PatternCuts { count_x, count_y, step_x, step_y, circular, instances, profiles } => Self::PatternCuts {
+            Self::PatternCuts { count_x, count_y, step_x, step_y, grow_x, grow_y, circular, instances, profiles } => Self::PatternCuts {
                 count_x: r(count_x, "count_x")?,
                 count_y: r(count_y, "count_y")?,
                 step_x: r(step_x, "step_x")?,
                 step_y: r(step_y, "step_y")?,
+                grow_x: grow_x.as_ref().map(|v| r(v, "grow_x")).transpose()?,
+                grow_y: grow_y.as_ref().map(|v| r(v, "grow_y")).transpose()?,
                 circular: circular
                     .as_ref()
                     .map(|spec| {
@@ -1343,11 +1355,21 @@ impl Op {
 
     /// Folded display contours for each copy of a resolved rectangular sheet pattern.
     pub fn sheet_pattern_contours(&self, feature: TopoId, values: &[&Value]) -> Result<Vec<PatternContour>, BrepError> {
-        let Self::PatternCuts { count_x, count_y, step_x, step_y, circular: None, instances, profiles } = self else {
+        let Self::PatternCuts { count_x, count_y, step_x, step_y, grow_x, grow_y, circular: None, instances, profiles } = self else {
             return Ok(Vec::new());
         };
         let (target, sources) = Self::sheet_pattern_sources(feature, values, profiles)?;
-        bent::pattern_contours(feature, target, &sources, ([count(count_x)?, count(count_y)?], Vec2::new(num(step_x)?, num(step_y)?), instances))
+        bent::pattern_contours(
+            feature,
+            target,
+            &sources,
+            (
+                [count(count_x)?, count(count_y)?],
+                Vec2::new(num(step_x)?, num(step_y)?),
+                Vec2::new(optional_num(grow_x)?, optional_num(grow_y)?),
+                instances,
+            ),
+        )
     }
 
     /// Evaluates the operation for the feature with ID `feature`. In debug builds the result is
@@ -1528,11 +1550,11 @@ impl Op {
                 };
                 mirror_flange::mirror_flange(feature, &values[..end], flange, plane)?
             }
-            Self::PatternCuts { count_x, count_y, step_x, step_y, circular, instances, profiles } => {
+            Self::PatternCuts { count_x, count_y, step_x, step_y, grow_x, grow_y, circular, instances, profiles } => {
                 let (target, sources) = Self::sheet_pattern_sources(feature, values, profiles)?;
                 let layout = if let Some(spec) = circular {
-                    if !instances.is_empty() {
-                        return Err(BrepError::Invalid("instance adjustments require a rectangular sheet pattern".into()));
+                    if !instances.is_empty() || grow_x.is_some() || grow_y.is_some() {
+                        return Err(BrepError::Invalid("instance adjustments and step growth require a rectangular sheet pattern".into()));
                     }
                     let support =
                         values.get(1 + 2 * profiles.len()).ok_or_else(|| BrepError::Invalid("a circular pattern needs an axis input".into()))?;
@@ -1554,7 +1576,12 @@ impl Op {
                     })?;
                     bent::PatternLayout::Circular { axis, count: count(&spec.count)?, angle: num(&spec.angle)? }
                 } else {
-                    bent::PatternLayout::Grid([count(count_x)?, count(count_y)?], Vec2::new(num(step_x)?, num(step_y)?), instances)
+                    bent::PatternLayout::Grid(
+                        [count(count_x)?, count(count_y)?],
+                        Vec2::new(num(step_x)?, num(step_y)?),
+                        Vec2::new(optional_num(grow_x)?, optional_num(grow_y)?),
+                        instances,
+                    )
                 };
                 bent::pattern_cuts(feature, target, &sources, layout)?
             }

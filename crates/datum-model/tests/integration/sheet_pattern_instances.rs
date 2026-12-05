@@ -126,3 +126,35 @@ fn the_source_cell_cannot_be_overridden() {
     assert!(error.is_err(), "{error:?}");
     assert_eq!(grid_hash(&session), original_hash);
 }
+
+#[test]
+fn grid_growth_adds_to_each_successive_pitch_and_combines_with_cell_offsets() {
+    let mut grown = fixture();
+    let grid = json!({
+        "name": "grid", "editing": true, "sources": ["punched"],
+        "count_x": 3, "count_y": 2, "step_x": -14, "step_y": 13
+    });
+    let mut params = grid.clone();
+    params["grow_x"] = json!("1 + 1");
+    params["instances"] = json!([{"cell": [2, 1], "offset": [1, 0.5]}]);
+    run(&mut grown, "pattern_cuts", params);
+
+    let mut manual = fixture();
+    let mut params = grid;
+    params["instances"] = json!([
+        {"cell": [2, 0], "offset": [2, 0]},
+        {"cell": [2, 1], "offset": [3, 0.5]}
+    ]);
+    run(&mut manual, "pattern_cuts", params);
+    assert_eq!(grid_hash(&grown), grid_hash(&manual));
+
+    let contours = |s: &Session| {
+        s.evaluation()
+            .sheet_pattern_contours(s.graph(), "grid")
+            .unwrap()
+            .into_iter()
+            .map(|contour| (contour.cell, contour.segments))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(contours(&grown), contours(&manual));
+}

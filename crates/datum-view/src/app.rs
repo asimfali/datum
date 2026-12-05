@@ -2064,6 +2064,7 @@ struct CutPatternForm {
     name: String,
     counts: [String; 2],
     steps: [String; 2],
+    growth: [String; 2],
     circular: bool,
     angle: String,
     axis: Option<PatternAxis>,
@@ -2153,7 +2154,13 @@ impl CutPatternForm {
                 return None;
             }
             let [step_x, step_y] = self.steps.each_ref().map(|s| value_of(s));
-            json!({"name": self.name, "count_x": count_x, "count_y": count_y, "step_x": step_x, "step_y": step_y})
+            let mut p = json!({"name": self.name, "count_x": count_x, "count_y": count_y, "step_x": step_x, "step_y": step_y});
+            for (key, growth) in ["grow_x", "grow_y"].into_iter().zip(&self.growth) {
+                if !growth.trim().is_empty() {
+                    p[key] = value_of(growth);
+                }
+            }
+            p
         };
         let target = self.target.as_ref()?;
         if self.editing {
@@ -7704,6 +7711,7 @@ impl Viewer {
                     picking_axis: false,
                     instances: PatternInstances::from_feature(&f),
                     steps: ["step_x", "step_y"].map(|key| definition(&f[key])),
+                    growth: ["grow_x", "grow_y"].map(|key| f.get(key).map(definition).unwrap_or_default()),
                     input_body: Some(target.body.clone()),
                     target: Some(target),
                     picking: false,
@@ -8278,6 +8286,7 @@ impl Viewer {
             picking_axis: false,
             instances: PatternInstances::default(),
             steps: ["10".into(), "10".into()],
+            growth: Default::default(),
             target,
             picking: false,
             prior_selection: None,
@@ -8460,15 +8469,17 @@ impl Viewer {
                     }
                 } else {
                     f.picking_axis = false;
-                    egui::Grid::new("datum_cut_pattern_grid").num_columns(3).show(ui, |ui| {
+                    egui::Grid::new("datum_cut_pattern_grid").num_columns(4).show(ui, |ui| {
                         ui.label("");
                         ui.label(self.i18n.t("pattern-count", "Count"));
                         ui.label(self.i18n.t("pattern-step", "Step"));
+                        ui.label(self.i18n.t("pattern-grows", "Grows by"));
                         ui.end_row();
-                        for (axis, (count, step)) in ["X", "Y"].into_iter().zip(f.counts.iter_mut().zip(&mut f.steps)) {
+                        for (axis, ((count, step), growth)) in ["X", "Y"].into_iter().zip(f.counts.iter_mut().zip(&mut f.steps).zip(&mut f.growth)) {
                             ui.label(axis);
                             ui.add_sized([75.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(count));
                             ui.add_sized([75.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(step));
+                            ui.add_sized([75.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(growth).hint_text("0"));
                             ui.end_row();
                         }
                     });
