@@ -201,17 +201,20 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "feature_group",
-        description: "Group body features from one history for display. Members are stored in history order and can belong to one group. \
-                      With editing: true, replace the named group's members with features preceding it. Use remove to ungroup.",
+        description: "Group features from one body history, or group edges on one body. With editing: true, replace the named group's selection. Use remove to ungroup.",
         params: || {
             json!({
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
                     "members": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
+                    "body": {"type": "string"},
+                    "edges": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
                     "editing": {"type": "boolean"}
                 },
-                "required": ["name", "members"], "additionalProperties": false
+                "required": ["name"],
+                "oneOf": [{"required": ["members"]}, {"required": ["body", "edges"]}],
+                "additionalProperties": false
             })
         },
         run: |s, p| s.feature_group(p),
@@ -2332,20 +2335,61 @@ impl Session {
         let nodes = self.graph.nodes();
         let group = if editing {
             let ix = self.find(name)?;
-            if !matches!(nodes[ix as usize].op, Op::FeatureGroup {}) {
+            if !matches!(nodes[ix as usize].op, Op::FeatureGroup { .. }) {
                 return Err(format!("`{name}` is not a feature group"));
             }
             Some(ix)
         } else {
             None
         };
+        if p.contains_key("body") || p.contains_key("edges") {
+            if p.contains_key("members") {
+                return Err("choose either features or edges for the group".into());
+            }
+            let body = text(p, "body")?;
+            let input = self.find(body)?;
+            if let Some(ix) = group
+                && (!matches!(&nodes[ix as usize].op, Op::FeatureGroup { edges } if !edges.is_empty())
+                    || nodes[ix as usize].inputs.as_slice() != [input])
+            {
+                return Err("an edge group must keep its input body".into());
+            }
+            let edges = p.get("edges").and_then(Value::as_array).filter(|edges| !edges.is_empty()).ok_or("choose at least one edge")?;
+            let mut unique = BTreeSet::new();
+            for edge in edges {
+                let id = edge.as_str().and_then(TopoId::parse).ok_or("group edges must be topology IDs")?;
+                if !unique.insert(id) {
+                    return Err(format!("edge `{id:?}` is listed more than once"));
+                }
+            }
+            let edges: Vec<_> = unique.into_iter().map(|id| format!("{id:?}")).collect();
+            let op = Op::FeatureGroup { edges: edges.clone() };
+            op.eval(TopoId(0), &[self.value(body)?]).map_err(|e| e.to_string())?;
+            let ix = if let Some(ix) = group {
+                self.graph.set_op(ix, op).map_err(|e| e.to_string())?;
+                ix
+            } else {
+                let body = &nodes[input as usize].name;
+                let fields = Map::from_iter([
+                    ("name".into(), json!(name)),
+                    ("op".into(), json!("feature_group")),
+                    ("inputs".into(), json!([body])),
+                    ("edges".into(), json!(edges)),
+                ]);
+                add_feature(&mut self.graph, fields)?
+            };
+            return Ok(self.rebuild_recording(ix));
+        }
+        if group.is_some_and(|ix| matches!(&nodes[ix as usize].op, Op::FeatureGroup { edges } if !edges.is_empty())) {
+            return Err("an edge group needs edges".into());
+        }
         let members = p.get("members").and_then(Value::as_array).filter(|members| !members.is_empty()).ok_or("choose at least one body feature")?;
         let mut chosen = BTreeSet::new();
         for member in members {
             let member = member.as_str().ok_or("group members must be feature names")?;
             let ix = self.find(member)?;
             let op = &nodes[ix as usize].op;
-            if matches!(op, Op::FeatureGroup {}) || !crate::levels::makes_body(op) {
+            if matches!(op, Op::FeatureGroup { .. }) || !crate::levels::makes_body(op) {
                 return Err(format!("`{member}` must be a body feature"));
             }
             if group.is_some_and(|group| ix >= group) {
@@ -2362,7 +2406,7 @@ impl Session {
         }
         for (ix, node) in nodes.iter().enumerate() {
             if Some(ix as NodeIx) != group
-                && matches!(node.op, Op::FeatureGroup {})
+                && matches!(&node.op, Op::FeatureGroup { edges } if edges.is_empty())
                 && let Some(member) = node.inputs.iter().find(|&&member| chosen.contains(&member))
             {
                 return Err(format!("`{}` already belongs to group `{}`", nodes[*member as usize].name, node.name));
@@ -2430,7 +2474,10 @@ impl Session {
         let mut chosen = BTreeMap::new();
         for ix in selected {
             let node = &nodes[ix as usize];
-            let group = matches!(node.op, Op::FeatureGroup {}).then_some(ix);
+            if matches!(&node.op, Op::FeatureGroup { edges } if !edges.is_empty()) {
+                return Err(format!("`{}` contains edges, use a group of operations", node.name));
+            }
+            let group = matches!(node.op, Op::FeatureGroup { .. }).then_some(ix);
             let members = if group.is_some() { node.inputs.as_slice() } else { std::slice::from_ref(&ix) };
             for &member in members {
                 if chosen.insert(member, group).is_some() {
@@ -2866,7 +2913,7 @@ impl Session {
             if seen.insert(source) {
                 sources.push(name(source));
             }
-            at += if matches!(nodes[source as usize].op, Op::FeatureGroup {}) { 1 } else { stride };
+            at += if matches!(nodes[source as usize].op, Op::FeatureGroup { .. }) { 1 } else { stride };
         }
         fields.insert("sources".into(), json!(sources));
     }
@@ -2879,7 +2926,7 @@ impl Session {
             .map(|(i, r)| {
                 let mut f = feature_json(&self.graph, i);
                 self.inspect_transform_selection(i, &mut f);
-                if matches!(self.graph.nodes()[i as usize].op, Op::FeatureGroup {}) {
+                if matches!(&self.graph.nodes()[i as usize].op, Op::FeatureGroup { edges } if edges.is_empty()) {
                     f.insert("members".into(), f["inputs"].clone());
                 }
                 match r {

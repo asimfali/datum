@@ -485,6 +485,13 @@ impl EdgeBase {
 }
 
 impl Model {
+    fn edge_group(&self, name: &str) -> Option<(&str, impl Iterator<Item = datum_brep::TopoId> + '_)> {
+        let group = self.inspect["features"].as_array()?.iter().find(|f| f["name"] == name && f["op"] == "feature_group")?;
+        let body = group["inputs"][0].as_str()?;
+        let ids = group["edges"].as_array()?.iter().filter_map(|id| datum_brep::TopoId::parse(id.as_str()?));
+        Some((body, ids))
+    }
+
     fn edge_segments(&self, name: &str, id: datum_brep::TopoId) -> Option<&[[datum_math::Vec3; 2]]> {
         let body = self.bodies.iter().position(|body| body == name)?;
         let mesh = self.scene.bodies.get(body)?;
@@ -4881,7 +4888,7 @@ impl Viewer {
                     format!(
                         "{}\n{}",
                         self.keys.labelled(ui.ctx(), &self.i18n, act),
-                        self.i18n.t("feature-group-about", "Ctrl-click features in Elements selection mode, then group them.")
+                        self.i18n.t("feature-group-about", "Ctrl-click features or edges in their selection mode, then group them.")
                     )
                 } else if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
                     format!(
@@ -4976,6 +4983,13 @@ impl Viewer {
         });
         if d.selection_mode != before {
             d.model_selection.clear();
+            if d.selection_mode == SelectionMode::Edges
+                && let (Some(model), Some(group)) = (&d.model, &d.tree.selected)
+                && let Some((body, edges)) = model.edge_group(group)
+            {
+                d.model_selection
+                    .extend(edges.filter(|id| model.edge_segments(body, *id).is_some()).map(|id| ModelSelection::Edge(body.to_owned(), id)));
+            }
         }
     }
 
@@ -5831,12 +5845,41 @@ impl Viewer {
         let d = &self.docs[self.active];
         let model = d.model.as_ref()?;
         let features = model.inspect["features"].as_array()?;
+        if d.selection_mode == SelectionMode::Edges {
+            let mut selected = d.model_selection.iter();
+            if let Some(ModelSelection::Edge(body, first)) = selected.next() {
+                let mut edges = vec![format!("{first:?}")];
+                for selection in selected {
+                    let ModelSelection::Edge(owner, id) = selection else { return None };
+                    if body != owner {
+                        return None;
+                    }
+                    edges.push(format!("{id:?}"));
+                }
+                let editing = d.tree.selected.as_deref().filter(|name| {
+                    d.tree.additional.is_empty()
+                        && features
+                            .iter()
+                            .any(|f| f["name"] == *name && f["op"] == "feature_group" && f["inputs"][0] == *body && f["edges"].is_array())
+                });
+                if from_tree && editing.is_none() {
+                    return None;
+                }
+                return Some(json!({
+                    "name": editing.map(str::to_owned).unwrap_or_else(|| free_feature_name(&model.inspect, "group")),
+                    "body": body, "edges": edges, "editing": editing.is_some()
+                }));
+            }
+        }
         let params = |names: Vec<&str>| {
             let mut groups = Vec::new();
             let mut members = Vec::new();
             for name in names {
                 let feature = features.iter().find(|feature| feature["name"] == name)?;
                 if feature["op"] == "feature_group" {
+                    if feature["edges"].is_array() {
+                        return None;
+                    }
                     groups.push(name);
                 } else if feature["status"]["volume"].is_number() {
                     members.push(name);
@@ -5904,7 +5947,9 @@ impl Viewer {
         let owners: BTreeMap<_, _> = features
             .values()
             .filter(|feature| feature["op"] == "feature_group")
-            .flat_map(|group| group["inputs"].as_array().into_iter().flatten().filter_map(|member| Some((member.as_str()?, group["name"].as_str()?))))
+            .flat_map(|group| {
+                group["members"].as_array().into_iter().flatten().filter_map(|member| Some((member.as_str()?, group["name"].as_str()?)))
+            })
             .collect();
         let mut ordered = Vec::new();
         for feature in m.inspect["features"].as_array().into_iter().flatten() {
@@ -5915,7 +5960,7 @@ impl Viewer {
             ordered.push((None, feature));
             if feature["op"] == "feature_group" {
                 ordered.extend(
-                    feature["inputs"].as_array().into_iter().flatten().filter_map(|member| Some((Some(name), *features.get(member.as_str()?)?))),
+                    feature["members"].as_array().into_iter().flatten().filter_map(|member| Some((Some(name), *features.get(member.as_str()?)?))),
                 );
             }
         }
@@ -5947,8 +5992,20 @@ impl Viewer {
                             {
                                 ui.data_mut(|data| data.insert_temp(expansion_id, !open));
                             }
-                            tree.label(ui, &self.i18n, f, Icon::Done, self.i18n.t("feature-group-name", "Group"));
+                            let label = if f["edges"].is_array() {
+                                self.i18n.t("feature-group-edges", "Edge group")
+                            } else {
+                                self.i18n.t("feature-group-name", "Group")
+                            };
+                            tree.label(ui, &self.i18n, f, Icon::Done, label);
                         });
+                        if open {
+                            for id in f["edges"].as_array().into_iter().flatten().filter_map(Json::as_str) {
+                                ui.indent(expansion_id, |ui| {
+                                    ui.monospace(id);
+                                });
+                            }
+                        }
                     }
                     // A flat blank: its size, and its DXF for the turret press.
                     None if f["status"]["flat"].is_object() => {
@@ -6582,7 +6639,17 @@ impl Viewer {
                 _ => None,
             })
             .flat_map(|(segments, stroke)| segments.iter().copied().map(move |line| (line, stroke)));
-        for ([a, b], stroke) in edge_lines.chain(hover_lines).chain(model_edges) {
+        let selected_group_edges = document
+            .model_selection
+            .iter()
+            .filter(|_| !sketched)
+            .filter_map(|selection| {
+                let ModelSelection::Element(name) = selection else { return None };
+                m.edge_group(name)
+            })
+            .flat_map(|(body, edges)| edges.filter_map(move |id| m.edge_segments(body, id)).flatten().copied())
+            .map(|line| (line, egui::Stroke::new(3.0, egui::Color32::from_rgb(235, 110, 20))));
+        for ([a, b], stroke) in edge_lines.chain(hover_lines).chain(model_edges).chain(selected_group_edges) {
             if let (Some(a), Some(b)) = (on_screen(&view_projection, a - anchor, rect), on_screen(&view_projection, b - anchor, rect)) {
                 painter.line_segment([a, b], stroke);
             }
@@ -13915,7 +13982,7 @@ mod tests {
         use datum_math::Vec3;
 
         let file = "symmetric_plate.json";
-        let (mut v, _) = viewer(file);
+        let (mut v, inbox) = viewer(file);
         let mut session = Session::default();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models").join(file);
         session.execute("open", &json!({"path": path})).unwrap();
@@ -13923,6 +13990,7 @@ mod tests {
         let d = &mut v.docs[0];
         d.selection_mode = SelectionMode::Edges;
         let m = d.model.as_mut().unwrap();
+        m.inspect = pic.inspect;
         m.scene = pic.scene;
         m.bodies = pic.bodies;
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0));
@@ -13946,6 +14014,14 @@ mod tests {
         assert_eq!(v.docs[0].model_selection.len(), 2);
         v.select_model_object(v.model_selection_at(rect, targets[1].1), true);
         assert!(v.docs[0].model_selection == [ModelSelection::Edge("plate".into(), targets[0].0)]);
+        v.select_model_object(v.model_selection_at(rect, targets[1].1), true);
+        let expected = json!({
+            "name": "group1", "body": "plate", "edges": targets.map(|(id, _)| format!("{id:?}")), "editing": false
+        });
+        let mut h = egui_kittest::Harness::builder().build_ui_state(|ui, v: &mut Viewer| v.shortcuts(ui), v);
+        h.key_press(egui::Key::G);
+        h.run();
+        assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("feature_group", p) if p == expected)));
     }
 
     #[test]

@@ -110,7 +110,10 @@ impl Graph {
         let mut sources = std::collections::BTreeSet::new();
         while let Some((&index, rest)) = inputs.split_first() {
             let source = &self.nodes[index as usize];
-            if matches!(source.op, Op::FeatureGroup {}) {
+            if let Op::FeatureGroup { edges } = &source.op {
+                if !edges.is_empty() {
+                    return None;
+                }
                 for &member in &source.inputs {
                     let op = &self.nodes[member as usize].op;
                     advanced |= matches!(op, Op::EdgeFinish { .. }) || stride == 3 && matches!(op, Op::Extrude { mode: Mode::Join, .. });
@@ -138,7 +141,10 @@ impl Graph {
         let mut sources = Vec::new();
         while let Some((&index, tail)) = remaining.split_first() {
             let source = &self.nodes[index as usize];
-            if matches!(source.op, Op::FeatureGroup {}) {
+            if let Op::FeatureGroup { edges } = &source.op {
+                if !edges.is_empty() {
+                    return Err(BrepError::Unsupported(format!("group `{}` contains edges", source.name)));
+                }
                 let history = history.get_or_insert_with(|| {
                     std::iter::successors(Some(node.inputs[0]), |&ix| {
                         let feature = &self.nodes[ix as usize];
@@ -252,7 +258,7 @@ impl Graph {
     pub fn finals(&self) -> Vec<NodeIx> {
         let users = self.users();
         (0..self.nodes.len() as NodeIx)
-            .filter(|&i| users[i as usize].is_empty() && !matches!(self.nodes[i as usize].op, Op::FeatureGroup {}))
+            .filter(|&i| users[i as usize].is_empty() && !matches!(self.nodes[i as usize].op, Op::FeatureGroup { .. }))
             .collect()
     }
 
@@ -261,7 +267,7 @@ impl Graph {
     pub fn users(&self) -> Vec<Vec<NodeIx>> {
         let mut users = vec![Vec::new(); self.nodes.len()];
         for (k, n) in self.nodes.iter().enumerate().filter(|(_, n)| {
-            !matches!(n.op, Op::FeatureGroup {} | Op::Unfold { .. } | Op::Sketch { .. } | Op::Plane { .. } | Op::Axis { .. } | Op::Mirror { .. })
+            !matches!(n.op, Op::FeatureGroup { .. } | Op::Unfold { .. } | Op::Sketch { .. } | Op::Plane { .. } | Op::Axis { .. } | Op::Mirror { .. })
         }) {
             // The flange reads the face, it does not take the body apart (D305): that body, named in
             // `to_face`, stays what the model shows, as the body a work plane is on does. The first

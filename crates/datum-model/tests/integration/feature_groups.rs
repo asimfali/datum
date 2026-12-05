@@ -65,6 +65,41 @@ fn a_group_preserves_its_body_and_members_through_edits_and_reopening() {
 }
 
 #[test]
+fn an_edge_group_preserves_topology_references_and_the_final_body() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_pattern_cuts.json");
+    let mut session = Session::default();
+    run(&mut session, "open", json!({"path": fixture}));
+    run(&mut session, "remove", json!({"name": "blank"}));
+    run(&mut session, "remove", json!({"name": "grid"}));
+    let initial = final_body_hash(&session);
+    let body = session.value("punched").unwrap().body().unwrap();
+    let [first, second] = [0, 1].map(|i| format!("{:?}", body.edges()[i].id));
+    let absent = (0..).map(datum_brep::TopoId).find(|id| body.edges().iter().all(|edge| edge.id != *id)).unwrap();
+
+    run(&mut session, "feature_group", json!({"name": "rim", "body": "punched", "edges": [second, first]}));
+    let group = feature(&session, "rim");
+    assert_eq!(group["op"], "feature_group");
+    assert_eq!(group["inputs"], json!(["punched"]));
+    assert_eq!(group["edges"], json!([first, second]));
+    assert_eq!(final_body_hash(&session), initial);
+
+    let invalid = json!({"name": "rim", "body": "punched", "edges": [format!("{absent:?}")], "editing": true});
+    assert!(session.execute("feature_group", &invalid).is_err());
+    assert_eq!(feature(&session, "rim")["edges"], json!([first, second]));
+    run(&mut session, "feature_group", json!({"name": "rim", "body": "punched", "edges": [second], "editing": true}));
+    assert_eq!(final_body_hash(&session), initial);
+
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(tmp).unwrap();
+    let saved = tmp.join("feature_group_edges.json");
+    run(&mut session, "save", json!({"path": saved}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "open", json!({"path": saved}));
+    assert_eq!(feature(&reopened, "rim")["edges"], json!([second]));
+    assert_eq!(final_body_hash(&reopened), initial);
+}
+
+#[test]
 fn sheet_patterns_and_mirrors_follow_changes_to_their_source_group() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/mirror_sheet_cuts.json");
     for (command, fields) in
