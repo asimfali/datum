@@ -485,6 +485,12 @@ impl EdgeBase {
 }
 
 impl Model {
+    fn edge_segments(&self, name: &str, id: datum_brep::TopoId) -> Option<&[[datum_math::Vec3; 2]]> {
+        let body = self.bodies.iter().position(|body| body == name)?;
+        let mesh = self.scene.bodies.get(body)?;
+        Some(&mesh.edges[mesh.edge_ranges.get(&id)?.clone()])
+    }
+
     fn cylinder_axis(&self, body: &str, face: datum_brep::TopoId) -> Option<datum_ops::WorkAxis> {
         let body = self.feature_values.get(body)?.body()?;
         datum_ops::WorkAxis::from_face(body, &format!("{face:?}")).ok()
@@ -1439,6 +1445,7 @@ enum SelectionMode {
     Elements,
     #[default]
     Bodies,
+    Edges,
     Auxiliary,
 }
 
@@ -1446,6 +1453,7 @@ enum SelectionMode {
 enum ModelSelection {
     Element(String),
     Body(String),
+    Edge(String, datum_brep::TopoId),
     Origin(usize),
     Plane(String),
     Axis(String),
@@ -4951,6 +4959,7 @@ impl Viewer {
         let label = |mode| match mode {
             SelectionMode::Elements => self.i18n.t("selection-mode-elements", "Elements"),
             SelectionMode::Bodies => self.i18n.t("selection-mode-bodies", "Bodies"),
+            SelectionMode::Edges => self.i18n.t("selection-mode-edges", "Edges"),
             SelectionMode::Auxiliary => self.i18n.t("selection-mode-auxiliary", "Auxiliary geometry"),
         };
         let before = d.selection_mode;
@@ -4958,7 +4967,7 @@ impl Viewer {
             egui::ComboBox::from_id_salt("model-selection-mode")
                 .selected_text(label(before))
                 .show_ui(ui, |ui| {
-                    for mode in [SelectionMode::Elements, SelectionMode::Bodies, SelectionMode::Auxiliary] {
+                    for mode in [SelectionMode::Elements, SelectionMode::Bodies, SelectionMode::Edges, SelectionMode::Auxiliary] {
                         ui.selectable_value(&mut d.selection_mode, mode, label(mode));
                     }
                 })
@@ -5085,6 +5094,7 @@ impl Viewer {
                 d.model_selection.retain(|selection| match selection {
                     ModelSelection::Element(name) => m.feature_values.contains_key(name),
                     ModelSelection::Body(name) => m.bodies.contains(name),
+                    ModelSelection::Edge(name, id) => m.edge_segments(name, *id).is_some(),
                     ModelSelection::Origin(_) => true,
                     ModelSelection::CylinderFace(body, face) => m.cylinder_axis(body, *face).is_some(),
                     ModelSelection::Axis(name) => matches!(m.feature_values.get(name).map(AsRef::as_ref), Some(datum_ops::Value::Axis(_))),
@@ -6279,10 +6289,16 @@ impl Viewer {
         let x = f64::from(2.0 * offset.x / rect.width().max(1.0));
         let y = f64::from(-2.0 * offset.y / rect.height().max(1.0));
         let (origin, dir) = d.camera.ray(x, y, aspect, anchor, radius);
-        let hit = m.scene.pick(origin, dir);
         let pattern_picking = d.cut_pattern.as_ref().is_some_and(|f| f.picking);
         let mirror_picking = d.mirror.as_ref().is_some_and(|f| f.picking_sources);
         let mode = if pattern_picking || mirror_picking { SelectionMode::Elements } else { d.selection_mode };
+        if mode == SelectionMode::Edges {
+            let forms::EdgeHover::Edge { body, id, .. } = self.edge_target_at(rect, cursor, &m.scene.bodies, forms::EdgeTargets::Visible)? else {
+                return None;
+            };
+            return Some(ModelSelection::Edge(m.bodies.get(body)?.clone(), id));
+        }
+        let hit = m.scene.pick(origin, dir);
         match mode {
             SelectionMode::Bodies => return Some(ModelSelection::Body(m.bodies.get(hit?.body)?.clone())),
             SelectionMode::Auxiliary => {
@@ -6307,7 +6323,7 @@ impl Viewer {
                         Some(ModelSelection::CylinderFace(body.clone(), hit.face))
                     });
             }
-            SelectionMode::Elements => {}
+            SelectionMode::Elements | SelectionMode::Edges => {}
         }
         let (vp, _) = d.camera.matrices(anchor, aspect, radius);
         let project = |p| on_screen(&vp, p - anchor, rect);
@@ -6556,7 +6572,17 @@ impl Viewer {
         let edge_lines =
             self.edge_finish_selection().into_iter().flatten().map(|line| (line, egui::Stroke::new(2.0, egui::Color32::from_rgb(235, 110, 20))));
         let hover_lines = edge_hover.into_iter().flatten().map(|line| (line, egui::Stroke::new(3.0, crate::draw::DRAFT)));
-        for ([a, b], stroke) in edge_lines.chain(hover_lines) {
+        let model_edges = document
+            .model_selection
+            .iter()
+            .map(|s| (s, egui::Color32::from_rgb(235, 110, 20)))
+            .chain(selection_hover.iter().filter(|s| !document.model_selection.contains(s)).map(|s| (s, crate::draw::DRAFT)))
+            .filter_map(|(selection, color)| match selection {
+                ModelSelection::Edge(body, id) if !sketched => Some((m.edge_segments(body, *id)?, egui::Stroke::new(3.0, color))),
+                _ => None,
+            })
+            .flat_map(|(segments, stroke)| segments.iter().copied().map(move |line| (line, stroke)));
+        for ([a, b], stroke) in edge_lines.chain(hover_lines).chain(model_edges) {
             if let (Some(a), Some(b)) = (on_screen(&view_projection, a - anchor, rect), on_screen(&view_projection, b - anchor, rect)) {
                 painter.line_segment([a, b], stroke);
             }
@@ -8379,7 +8405,9 @@ impl Viewer {
             ));
         }
 
-        let forms::EdgeHover::Edge { body, id, ends } = self.edge_target_at(rect, cursor, &m.scene.bodies, false)? else { return None };
+        let forms::EdgeHover::Edge { body, id, ends } = self.edge_target_at(rect, cursor, &m.scene.bodies, forms::EdgeTargets::Straight)? else {
+            return None;
+        };
         Some((PatternAxis { feature: m.bodies.get(body)?.clone(), edge: Some(format!("{id:?}")), face: None }, ends))
     }
 
@@ -10712,7 +10740,7 @@ impl Viewer {
                 d.model.as_ref().is_some_and(|m| match d.selection_mode {
                     SelectionMode::Bodies => m.begun.iter().any(|b| !is_turned_copy(&m.inspect, b)),
                     SelectionMode::Elements => m.inspect["features"].as_array().into_iter().flatten().any(is_mirror_source),
-                    SelectionMode::Auxiliary => false,
+                    SelectionMode::Edges | SelectionMode::Auxiliary => false,
                 })
             }
             Act::Branch => self.docs[self.active].model.as_ref().is_some_and(|m| (0..m.bodies.len()).filter(|&k| rolled_part(m, k)).count() >= 2),
@@ -13880,6 +13908,44 @@ mod tests {
         assert_eq!(v.docs[0].model_selection.len(), 1);
         v.select_model_object(plane, true);
         assert!(v.docs[0].model_selection.is_empty());
+    }
+
+    #[test]
+    fn model_edge_selection_toggles_straight_and_curved_edges_by_topology_id() {
+        use datum_math::Vec3;
+
+        let file = "symmetric_plate.json";
+        let (mut v, _) = viewer(file);
+        let mut session = Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models").join(file);
+        session.execute("open", &json!({"path": path})).unwrap();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let d = &mut v.docs[0];
+        d.selection_mode = SelectionMode::Edges;
+        let m = d.model.as_mut().unwrap();
+        m.scene = pic.scene;
+        m.bodies = pic.bodies;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0));
+        d.camera.set(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        d.camera.fit(m.scene.bounds, 2.0);
+        let (anchor, radius) = sphere(&m.scene);
+        let (vp, _) = d.camera.matrices(anchor, 2.0, radius);
+        let mesh = &m.scene.bodies[0];
+        let targets = [false, true].map(|curved| {
+            let (&id, range) =
+                mesh.edge_ranges.iter().find(|(_, range)| (range.len() > 1) == curved && mesh.edges[range.start].iter().all(|p| p.z == 4.0)).unwrap();
+            let [a, b] = mesh.edges[range.start + range.len() / 2];
+            let cursor = on_screen(&vp, (a + b) * 0.5 - anchor, rect).unwrap();
+            (id, cursor)
+        });
+        for (i, (id, cursor)) in targets.into_iter().enumerate() {
+            let hit = v.model_selection_at(rect, cursor);
+            assert!(hit == Some(ModelSelection::Edge("plate".into(), id)), "edge {id:?}");
+            v.select_model_object(hit, i > 0);
+        }
+        assert_eq!(v.docs[0].model_selection.len(), 2);
+        v.select_model_object(v.model_selection_at(rect, targets[1].1), true);
+        assert!(v.docs[0].model_selection == [ModelSelection::Edge("plate".into(), targets[0].0)]);
     }
 
     #[test]

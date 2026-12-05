@@ -15,6 +15,12 @@ use crate::app::{Request, Viewer, definition, in_rect, sphere};
 use crate::dims::value_of;
 use crate::scene::{BodyMesh, Scene};
 
+pub(in crate::app) enum EdgeTargets {
+    CornersAndFaces,
+    Straight,
+    Visible,
+}
+
 /// What the cursor is over: a corner edge, or a flat cap with its corner edges.
 pub(in crate::app) enum EdgeHover {
     Edge { body: usize, id: TopoId, ends: [Vec3; 2] },
@@ -316,7 +322,7 @@ impl Viewer {
     /// Else the flat cap under the cursor, by its corners.
     fn edge_finish_at(&self, rect: egui::Rect, cursor: egui::Pos2) -> Option<EdgeHover> {
         // Pick on the bodies before the rounding preview.
-        self.edge_target_at(rect, cursor, self.edge_finish_meshes()?, true)
+        self.edge_target_at(rect, cursor, self.edge_finish_meshes()?, EdgeTargets::CornersAndFaces)
     }
 
     pub(in crate::app) fn edge_target_at(
@@ -324,7 +330,7 @@ impl Viewer {
         rect: egui::Rect,
         cursor: egui::Pos2,
         base: &[Arc<BodyMesh>],
-        include_faces: bool,
+        targets: EdgeTargets,
     ) -> Option<EdgeHover> {
         let m = self.docs[self.active].model.as_ref()?;
         let half = rect.size() * 0.5;
@@ -334,8 +340,8 @@ impl Viewer {
         let (anchor, radius) = sphere(&m.scene);
         let aspect = f64::from(half.x / half.y);
         let (vp, _) = self.docs[self.active].camera.matrices(anchor, aspect, radius);
-        let near = |edge: &crate::scene::FinishEdge| {
-            let clips = edge.ends.map(|p| crate::camera::clip(&vp, p - anchor));
+        let near = |ends: [Vec3; 2], normals: Option<[Vec3; 2]>| {
+            let clips = ends.map(|p| crate::camera::clip(&vp, p - anchor));
             if clips.iter().any(|p| p[3] <= 0.0) {
                 return None;
             }
@@ -353,13 +359,13 @@ impl Viewer {
             }
             let at = point - rect.center();
             let (origin, direction) = self.docs[self.active].camera.ray(f64::from(at.x / half.x), f64::from(-at.y / half.y), aspect, anchor, radius);
-            if edge.normals.iter().all(|n| n.dot(direction) >= 0.0) {
+            if normals.is_some_and(|normals| normals.iter().all(|n| n.dot(direction) >= 0.0)) {
                 return None;
             }
             // Recover the point on the world-space edge from its screen interpolation.
             let start = f64::from((1.0 - t) / clips[0][3]);
             let end = f64::from(t / clips[1][3]);
-            let p = edge.ends[0] + (edge.ends[1] - edge.ends[0]) * (end / (start + end));
+            let p = ends[0] + (ends[1] - ends[0]) * (end / (start + end));
             let depth = (p - origin).dot(direction);
             // The screen projection rounded its matrix to f32.
             let rounding = 32.0 * f64::from(f32::EPSILON) * radius.max(depth);
@@ -368,16 +374,32 @@ impl Viewer {
             }
             Some((distance, depth))
         };
+        let nearest = |a: &(usize, TopoId, [Vec3; 2], (f32, f64)), b: &(usize, TopoId, [Vec3; 2], (f32, f64))| {
+            a.3.0.total_cmp(&b.3.0).then_with(|| a.3.1.total_cmp(&b.3.1))
+        };
+        if matches!(targets, EdgeTargets::Visible) {
+            return base
+                .iter()
+                .enumerate()
+                .flat_map(|(body, mesh)| {
+                    mesh.edge_ranges.iter().flat_map(move |(&id, range)| {
+                        mesh.edges[range.clone()].iter().filter_map(move |&ends| Some((body, id, ends, near(ends, None)?)))
+                    })
+                })
+                .min_by(nearest)
+                .map(|(body, id, ends, _)| EdgeHover::Edge { body, id, ends });
+        }
+        let include_faces = matches!(targets, EdgeTargets::CornersAndFaces);
         let edge = base
             .iter()
             .enumerate()
             .flat_map(|(body, mesh)| {
                 let extra = if include_faces { &[][..] } else { &mesh.reference_edges };
-                mesh.finish_edges.iter().chain(extra).filter_map(move |&edge| Some((body, edge, near(&edge)?)))
+                mesh.finish_edges.iter().chain(extra).filter_map(move |edge| Some((body, edge.id, edge.ends, near(edge.ends, Some(edge.normals))?)))
             })
-            .min_by(|a, b| a.2.0.total_cmp(&b.2.0).then_with(|| a.2.1.total_cmp(&b.2.1)));
-        if let Some((body, edge, _)) = edge {
-            return Some(EdgeHover::Edge { body, id: edge.id, ends: edge.ends });
+            .min_by(nearest);
+        if let Some((body, id, ends, _)) = edge {
+            return Some(EdgeHover::Edge { body, id, ends });
         }
         if !include_faces {
             return None;

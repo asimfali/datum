@@ -768,6 +768,7 @@ toolbar-no-rules = Правил этого материала нет: добав
 selection-mode-label = Режим выбора
 selection-mode-elements = Элементы
 selection-mode-bodies = Тела
+selection-mode-edges = Рёбра
 selection-mode-auxiliary = Вспомогательная геометрия
 uses-inputs = Использует: { $names }
 uses-edges = рёбер: { $count }
