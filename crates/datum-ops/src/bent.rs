@@ -54,7 +54,7 @@ pub(crate) struct PatternProfile<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum PatternLayout<'a> {
-    Grid([u32; 2], Vec2, &'a [crate::PatternInstance]),
+    Grid([u32; 2], Vec2, Vec2, &'a [crate::PatternInstance]),
     Circular { axis: crate::WorkAxis, count: u32, angle: f64 },
     Reflected(crate::SketchPlane),
 }
@@ -90,12 +90,12 @@ fn pattern_profiles(
     bend: &mut BendFinishes<'_>,
 ) -> Result<Body, BrepError> {
     let valid_step = |n, d: f64| d.is_finite() && (n == 1 || d != 0.0);
-    if let PatternLayout::Grid([nx, ny], step, _) = layout
-        && (nx == 0 || ny == 0 || !valid_step(nx, step.x) || !valid_step(ny, step.y))
+    if let PatternLayout::Grid([nx, ny], step, growth, _) = layout
+        && (nx == 0 || ny == 0 || !valid_step(nx, step.x) || !valid_step(ny, step.y) || !growth.x.is_finite() || !growth.y.is_finite())
     {
         return Err(BrepError::Degenerate("a cut grid needs positive counts and a finite nonzero step on each repeated axis".into()));
     }
-    if let PatternLayout::Grid(_, _, instances) = layout {
+    if let PatternLayout::Grid(_, _, _, instances) = layout {
         crate::validate_pattern_instances(instances)?;
     }
     let (first, frame, blank, groups) = pattern_blank(target, sources)?;
@@ -109,7 +109,7 @@ fn pattern_profiles(
             return Err(BrepError::Unsupported("a circular sheet pattern needs a flat sheet and an axis normal to it".into()));
         }
     }
-    if matches!(layout, PatternLayout::Grid([1, 1], _, _) | PatternLayout::Circular { count: 1, .. }) {
+    if matches!(layout, PatternLayout::Grid([1, 1], _, _, _) | PatternLayout::Circular { count: 1, .. }) {
         return Ok(target.clone());
     }
     let mut result = None;
@@ -126,7 +126,9 @@ fn pattern_profiles(
             return Err(BrepError::Unsupported("adding sheet metal on a blank with oblique bend lines".into()));
         }
         let next = match layout {
-            PatternLayout::Grid(count, step, instances) => apply_grid(feature, body, &blank, &cell, (count, step, instances), grow, bend)?,
+            PatternLayout::Grid(count, step, growth, instances) => {
+                apply_grid(feature, body, &blank, &cell, (count, step, growth, instances), grow, bend)?
+            }
             PatternLayout::Reflected(plane) => reflect_profiles(feature, body, &blank, &cell, frame, &plane, grow)?,
             PatternLayout::Circular { axis, count, angle } => {
                 let center = blank.flat(blank.home, axis.origin);
@@ -156,7 +158,7 @@ fn pattern_profiles(
 }
 
 type LaidPattern<'a> = (&'a Placed, [Vec3; 4], Blank, Vec<(bool, Vec<ProfileLoop>)>);
-type GridLayout<'a> = ([u32; 2], Vec2, &'a [crate::PatternInstance]);
+type GridLayout<'a> = ([u32; 2], Vec2, Vec2, &'a [crate::PatternInstance]);
 
 fn pattern_blank<'a>(target: &Body, sources: &[PatternProfile<'a>]) -> Result<LaidPattern<'a>, BrepError> {
     let first = sources.first().ok_or_else(|| BrepError::Sketch("choose at least one sheet feature".into()))?.sketch;
@@ -196,8 +198,11 @@ fn pattern_blank<'a>(target: &Body, sources: &[PatternProfile<'a>]) -> Result<La
     Ok((first, frame, blank, groups))
 }
 
-fn cell_delta(cell: [u32; 2], step: Vec2, instance: Option<&crate::PatternInstance>) -> Vec2 {
-    let base = Vec2::new(step.x * f64::from(cell[0]), step.y * f64::from(cell[1]));
+fn cell_delta(cell: [u32; 2], step: Vec2, growth: Vec2, instance: Option<&crate::PatternInstance>) -> Vec2 {
+    let offset = |step, growth, index| {
+        if growth == 0.0 { step * f64::from(index) } else { crate::copies::reach(step, growth, f64::from(index)) }
+    };
+    let base = Vec2::new(offset(step.x, growth.x, cell[0]), offset(step.y, growth.y, cell[1]));
     instance.map_or(base, |i| Vec2::new(base.x + i.offset[0], base.y + i.offset[1]))
 }
 
@@ -205,7 +210,7 @@ pub(crate) fn pattern_contours(
     feature: TopoId,
     target: &Body,
     sources: &[PatternProfile<'_>],
-    ([nx, ny], step, instances): GridLayout<'_>,
+    ([nx, ny], step, growth, instances): GridLayout<'_>,
 ) -> Result<Vec<crate::PatternContour>, BrepError> {
     let (_, _, blank, groups) = pattern_blank(target, sources)?;
     let instances: BTreeMap<_, _> = instances.iter().map(|i| (i.cell, i)).collect();
@@ -217,7 +222,7 @@ pub(crate) fn pattern_contours(
                 continue;
             }
             let instance = instances.get(&cell).copied();
-            let delta = cell_delta(cell, step, instance);
+            let delta = cell_delta(cell, step, growth, instance);
             if !delta.x.is_finite() || !delta.y.is_finite() {
                 continue;
             }
@@ -308,7 +313,7 @@ fn finish_copies(
     };
     for finish in finishes {
         match *layout {
-            PatternLayout::Grid([nx, ny], _, instances) => {
+            PatternLayout::Grid([nx, ny], _, _, instances) => {
                 let suppressed: std::collections::BTreeSet<_> = instances.iter().filter(|i| i.suppressed).map(|i| i.cell).collect();
                 for y in 0..ny {
                     for x in 0..nx {
@@ -372,11 +377,11 @@ fn apply_grid(
     target: &Body,
     blank: &Blank,
     cell: &[ProfileLoop],
-    ([nx, ny], step, instances): GridLayout<'_>,
+    ([nx, ny], step, growth, instances): GridLayout<'_>,
     grow: bool,
     bend: &mut BendFinishes<'_>,
 ) -> Result<Body, BrepError> {
-    let end = Vec2::new(f64::from(nx - 1) * step.x, f64::from(ny - 1) * step.y);
+    let end = cell_delta([nx - 1, ny - 1], step, growth, None);
     if !end.x.is_finite() || !end.y.is_finite() {
         return Err(BrepError::Degenerate("cut grid extent is not finite".into()));
     }
@@ -384,7 +389,7 @@ fn apply_grid(
     let outer = outer_outline(&loops)?;
     let (min, max) = loops[outer].ring.bounds();
     let instances: BTreeMap<_, _> = instances.iter().filter(|i| i.cell[0] < nx && i.cell[1] < ny).map(|i| (i.cell, i)).collect();
-    for ring in cell.iter().filter(|_| instances.is_empty()) {
+    for ring in cell.iter().filter(|_| instances.is_empty() && growth == Vec2::default()) {
         let (lo, hi) = ring.bounds();
         if hi.x + end.x.min(0.0) < min.x || lo.x + end.x.max(0.0) > max.x || hi.y + end.y.min(0.0) < min.y || lo.y + end.y.max(0.0) > max.y {
             return Err(BrepError::Unsupported("cut grid: a copy lies off the sheet".into()));
@@ -416,7 +421,7 @@ fn apply_grid(
             if instance.is_some_and(|i| i.suppressed) {
                 continue;
             }
-            let delta = cell_delta([x, y], step, instance);
+            let delta = cell_delta([x, y], step, growth, instance);
             if !delta.x.is_finite() || !delta.y.is_finite() {
                 return Err(BrepError::Degenerate("cut grid offset is not finite".into()));
             }
@@ -2471,7 +2476,7 @@ mod tests {
         let sketch = sketch.sketch().unwrap();
         let rings = profile_loops(cut_id, sketch).unwrap().into_iter().map(|f| f.ring).collect();
         let sources = [PatternProfile { sketch, rings, grow: false }];
-        let grid = |nx, pitch| pattern_cuts(id("grid"), &target, &sources, PatternLayout::Grid([nx, 1], Vec2::new(pitch, 0.0), &[]));
+        let grid = |nx, pitch| pattern_cuts(id("grid"), &target, &sources, PatternLayout::Grid([nx, 1], Vec2::new(pitch, 0.0), Vec2::default(), &[]));
         assert!(matches!(grid(2, 1.0), Err(BrepError::Degenerate(_))));
         assert!(matches!(grid(u32::MAX, 6.0), Err(BrepError::Unsupported(_))));
         assert_eq!(grid(1, 0.0).unwrap(), target);

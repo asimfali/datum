@@ -259,6 +259,8 @@ const COMMANDS: &[Command] = &[
                     "count_y": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
                     "step_x": {"type": ["number", "string"]},
                     "step_y": {"type": ["number", "string"]},
+                    "grow_x": {"type": ["number", "string"], "description": "Signed increment added to each successive X pitch; defaults to zero."},
+                    "grow_y": {"type": ["number", "string"], "description": "Signed increment added to each successive Y pitch; defaults to zero."},
                     "instances": {
                         "type": "array",
                         "description": "At most one override per zero-based [x,y] grid cell. Out-of-range cells are kept for future edits.",
@@ -283,7 +285,7 @@ const COMMANDS: &[Command] = &[
                 },
                 "required": ["name", "sources"], "additionalProperties": false,
                 "if": {"required": ["axis"]},
-                "then": {"required": ["count", "angle"], "not": {"required": ["instances"]}},
+                "then": {"required": ["count", "angle"], "not": {"anyOf": [{"required": ["instances"]}, {"required": ["grow_x"]}, {"required": ["grow_y"]}]}},
                 "else": {"required": ["count_x", "count_y", "step_x", "step_y"]},
                 "dependentRequired": {"edge": ["axis"], "face": ["axis"], "count": ["axis"], "angle": ["axis"]},
                 "not": {"required": ["edge", "face"]}
@@ -2450,8 +2452,13 @@ impl Session {
             Some(Op::PatternCuts { instances, .. }) => instances,
             _ => &[],
         });
-        if p.contains_key("axis") && (supplied.is_some() || !instances.is_empty()) {
-            return Err("instance overrides require a grid pattern".into());
+        if p.contains_key("axis") {
+            if supplied.is_some() || !instances.is_empty() {
+                return Err("instance overrides require a grid pattern".into());
+            }
+            if p.contains_key("grow_x") || p.contains_key("grow_y") {
+                return Err("step growth requires a grid pattern".into());
+            }
         }
         datum_ops::validate_pattern_instances(instances).map_err(|e| format!("`instances`: {e}"))?;
         let chosen = self.sheet_transform_selection(p)?;
@@ -2566,6 +2573,11 @@ impl Session {
             }
             for key in ["step_x", "step_y"] {
                 fields.insert(key.into(), number(key)?.clone());
+            }
+            for key in ["grow_x", "grow_y"] {
+                if p.contains_key(key) {
+                    fields.insert(key.into(), number(key)?.clone());
+                }
             }
             if !instances.is_empty() {
                 fields.insert("instances".into(), json!(instances));
