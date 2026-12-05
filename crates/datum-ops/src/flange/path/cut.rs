@@ -773,8 +773,7 @@ fn build_seams(layout: &StripLayout) -> Vec<(SeamId, FlatCutEdge)> {
         seams.push((SeamId::PanelBend(i), FlatCutEdge { ends: [s.p0, s.p1], arc: arc_of }));
         seams.push((SeamId::BendWall(i), FlatCutEdge { ends: [pt_at(s.p0, s.out0, s.allowance), pt_at(s.p1, s.out1, s.allowance)], arc: arc_of }));
     }
-    for i in 1..layout.path_count {
-        let s = &layout.strips[i];
+    for (i, s) in layout.strips[..layout.path_count].iter().enumerate().skip(1) {
         seams.push((SeamId::StationBend(i), FlatCutEdge { ends: [s.p0, pt_at(s.p0, s.out0, s.allowance)], arc: None }));
         seams.push((SeamId::StationWall(i), FlatCutEdge { ends: [pt_at(s.p0, s.out0, s.allowance), pt_at(s.p0, s.out0, s.width)], arc: None }));
     }
