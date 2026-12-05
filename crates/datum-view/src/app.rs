@@ -4809,7 +4809,13 @@ impl Viewer {
                     .as_object()
                     .map(|p| p.iter().filter_map(|(n, v)| Some((n.clone(), v["value"].as_f64()?))).collect())
                     .unwrap_or_default();
-                (context.clone(), feature.clone(), params)
+                let mut fields = feature.clone();
+                if !fields["flat"].is_null()
+                    && let Some(k) = m.feature_values.get(&name).and_then(|v| v.sketch()).and_then(|s| s.k_factor)
+                {
+                    fields["k_factor"] = json!(k);
+                }
+                (context.clone(), fields, params)
             });
             (feature.is_some(), context)
         };
@@ -11641,7 +11647,6 @@ impl Viewer {
             let by_hand = m.inspect["features"].as_array().into_iter().flatten().any(|f| f["name"] == chosen.as_str() && f["op"] == "unfold");
             let back = m.inspect["flats"][&chosen]["back"].as_bool().unwrap_or(false);
             let flat = m.flats.iter().find(|(n, _)| *n == chosen).and_then(|(_, flat)| flat.as_ref().ok());
-            let path_flange = m.feature_values.get(&chosen).is_some_and(|v| matches!(v.as_ref(), datum_ops::Value::PathFlange(_)));
             let sketching = d.sketch.is_some();
             ui.horizontal(|ui| {
                 if m.flats.len() > 1 {
@@ -11671,7 +11676,7 @@ impl Viewer {
                     };
                     export = ui.button("DXF…").on_hover_text(hint).clicked();
                 }
-                if flat.is_some() && !by_hand && !path_flange {
+                if flat.is_some() && !by_hand {
                     let hint = self.i18n.t(
                         "flat-sketch-hint",
                         "A sketch on the blank: its outline and bend lines to dimension from; E cuts a closed profile through the sheet",

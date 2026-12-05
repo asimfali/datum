@@ -26,6 +26,26 @@ pub struct PathFlange {
     height: f64,
 }
 
+impl PathFlange {
+    pub(crate) fn cut_panel(&self, feature: TopoId, sketch: &Placed) -> Result<Self, BrepError> {
+        let face = sketch.face.ok_or_else(|| BrepError::Sketch("a path flange cut needs a sketch on its planar panel".into()))?;
+        if face != self.face && self.opposite != Some(face) {
+            return Err(BrepError::Unsupported("a cut on the flange or across its bend is not supported yet".into()));
+        }
+        let body = crate::cut::from_face(feature, &self.body, sketch, crate::cut::Reach::Through)?;
+        Ok(Self {
+            body,
+            feature: self.feature,
+            face: self.face,
+            opposite: self.opposite,
+            path: self.path.clone(),
+            radius: self.radius,
+            thickness: self.thickness,
+            height: self.height,
+        })
+    }
+}
+
 struct Station {
     base: Vec3,
     outward: Vec3,

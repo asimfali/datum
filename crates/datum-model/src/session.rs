@@ -137,7 +137,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "export_dxf",
-        description: "Write the flat blank of feature `name` as DXF (R2000: lines, arcs, circles on layer 0, mm; no bend lines) to `path`: \
+        description: "Write the flat blank of feature `name` as DXF (R2000: lines, arcs, circles on layer 0, mm; path flange guides on BEND) to `path`: \
                       an `unfold` feature's, or a sheet or plate body's, seen from the side `set_flat` chose (front by default). \
                       Curves DXF has no exact entity for (a trim's cut through a rolled sheet, a branch's hole or end) are refused; with `approximate: true` \
                       they are written as polylines within 0.001 mm and told of in `<path>.txt`. That is the engineer's decision: \
@@ -1929,7 +1929,13 @@ impl Session {
                 _ => None,
             })
         };
-        match (self.doc.flats.get(name), made()) {
+        let setting = self.doc.flats.get(name).or_else(|| {
+            crate::levels::body_chain(&self.graph, ix).find_map(|n| {
+                let node = &self.graph.nodes()[n as usize];
+                if matches!(node.op, Op::Flange { path: true, .. }) { self.doc.flats.get(&node.name) } else { None }
+            })
+        });
+        match (setting, made()) {
             (None, Some(k)) => Ok(k),
             (set, _) => set.cloned().unwrap_or_default().k_factor.resolve(lookup).map_err(|e| format!("k_factor: {e}")),
         }

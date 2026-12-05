@@ -467,28 +467,23 @@ impl SketchEdit {
     /// projected whole already.
     fn blank_projectable(&self, placed: &Placed) -> Vec<crate::draw::Projectable> {
         use crate::draw::{Flat, Projectable};
-        let Some((first, body)) = self.context.inputs.first().and_then(|(n, v)| Some((n, v.blank()?))) else { return Vec::new() };
-        let Some(Ok(blank)) = placed.k_factor.map(|k| datum_ops::unfold_side(body, self.json["flat"] == "back", k)) else { return Vec::new() };
+        let Some((first, body)) = self.context.inputs.first() else { return Vec::new() };
+        let Some(Ok(blank)) = placed.k_factor.map(|k| body.unfold_sheet(self.json["flat"] == "back", k)) else { return Vec::new() };
         let whole = |group: &str| self.json["project"].as_object().is_some_and(|m| m.values().any(|p| p["blank"] == group));
         let take =
             |id: TopoId, shape: Flat| Projectable { from: first.clone(), entry: ("blank", format!("{id:?}")), shape, height: 0.0, world: Vec::new() };
         let pieces = blank.pieces.iter().zip(&blank.ids).enumerate().filter(|(i, _)| !(whole("outline") && blank.outer.contains(i)));
-        let bends = blank.bends.iter().zip(&blank.bend_ids).filter(|_| !whole("bends"));
-        pieces
-            .map(|(_, (piece, &id))| {
-                let shape = match piece {
-                    datum_ops::FlatPiece::Line(a, b) => Flat::Line([a.x, a.y], [b.x, b.y]),
-                    datum_ops::FlatPiece::Arc { center, radius, start, end } => {
-                        let sweep = (end - start).rem_euclid(TAU);
-                        Flat::Arc { c: [center.x, center.y], r: *radius, start: *start, sweep: if sweep == 0.0 { TAU } else { sweep } }
-                    }
-                    datum_ops::FlatPiece::Circle { center, radius } => Flat::Arc { c: [center.x, center.y], r: *radius, start: 0.0, sweep: TAU },
-                    datum_ops::FlatPiece::Polyline(pts) => Flat::Polyline(pts.iter().map(|q| [q.x, q.y]).collect()),
-                };
-                take(id, shape)
-            })
-            .chain(bends.map(|(b, &id)| take(id, Flat::Line([b[0].x, b[0].y], [b[1].x, b[1].y]))))
-            .collect()
+        let bends = blank.bend_geometry().filter(|_| !whole("bends"));
+        let shape = |piece: &datum_ops::FlatPiece| match piece {
+            datum_ops::FlatPiece::Line(a, b) => Flat::Line([a.x, a.y], [b.x, b.y]),
+            datum_ops::FlatPiece::Arc { center, radius, start, end } => {
+                let sweep = (end - start).rem_euclid(TAU);
+                Flat::Arc { c: [center.x, center.y], r: *radius, start: *start, sweep: if sweep == 0.0 { TAU } else { sweep } }
+            }
+            datum_ops::FlatPiece::Circle { center, radius } => Flat::Arc { c: [center.x, center.y], r: *radius, start: 0.0, sweep: TAU },
+            datum_ops::FlatPiece::Polyline(pts) => Flat::Polyline(pts.iter().map(|q| [q.x, q.y]).collect()),
+        };
+        pieces.map(|(_, (piece, &id))| take(id, shape(piece))).chain(bends.map(|(id, piece, _)| take(id, shape(&piece)))).collect()
     }
 
     /// Looks at the blank of `size`, its corner at the origin, in a picture of width / height `aspect`.
@@ -507,7 +502,9 @@ impl SketchEdit {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0 == y.0 && x.1.hash() == y.1.hash())
         };
         // On the blank, what is projected already (the outline, the bend lines) is offered no more.
-        if !same(&self.context.sources, &context.sources) || (self.on_blank() && self.json["project"] != json["project"]) {
+        if !same(&self.context.sources, &context.sources)
+            || (self.on_blank() && (self.json["project"] != json["project"] || self.json["k_factor"] != json["k_factor"]))
+        {
             self.draft.projectable_on = None;
         }
         (self.context, self.json, self.params) = (context, json, params);

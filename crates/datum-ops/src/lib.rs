@@ -639,15 +639,12 @@ fn sketch_value(
     };
     // The sheet's blank, if the sketch lies on it.
     let blank = match (flat, host) {
-        (Some(side), Some(body)) => {
-            if matches!(values[0], Value::PathFlange(_)) {
-                return Err(BrepError::Unsupported("sketches on the blank of a path flange are not available yet".into()));
-            }
+        (Some(side), Some(_)) => {
             if plane.is_some() || face.is_some() {
                 return Err(BrepError::Sketch("a sketch on the blank takes no plane or face".into()));
             }
             let k = k_factor.ok_or_else(|| BrepError::Sketch("a sketch on the blank needs the sheet's k_factor".into()))?;
-            Some(values[0].with_stamp_cuts(unfold_side(body, side == FlatSide::Back, num(k)?)?)?)
+            Some(values[0].with_stamp_cuts(values[0].unfold_sheet(side == FlatSide::Back, num(k)?)?)?)
         }
         _ => None,
     };
@@ -671,6 +668,7 @@ fn sketch_value(
             }
             Some(Value::Body(b)) => Ok(Source::Body(b)),
             Some(Value::Formed(f)) => Ok(Source::Body(&f.body)),
+            Some(Value::PathFlange(f)) => Ok(Source::Body(&f.body)),
             Some(Value::Sketch(s)) => Ok(Source::Sketch(s)),
             Some(Value::Plane(_)) => {
                 Err(BrepError::Sketch("a projection names the input it takes geometry from (`from`), not the work plane".into()))
@@ -1509,6 +1507,23 @@ impl Op {
                 None => return Err(BrepError::Invalid("a path flange needs a height or a profile sketch".into())),
             };
             let flange = flange::flanges_on_path(feature, body, ids, profile, height, num(radius)?, *flip)?;
+            validated(&flange.body)?;
+            return Ok(Value::PathFlange(Box::new(flange)));
+        }
+        if let Some(Value::PathFlange(target)) = values.first()
+            && let Self::Extrude { wall: true, .. } = self
+        {
+            let Self::Extrude { mode: Mode::Cut, through: true, z0, z1: None, symmetric: false, profiles, blank_only: false, .. } = self else {
+                return Err(BrepError::Unsupported("a path flange supports closed cuts through its planar panel".into()));
+            };
+            let [_, input] = values else {
+                return Err(BrepError::Sketch("a path flange cut needs its body and sketch".into()));
+            };
+            if num(z0)? != 0.0 {
+                return Err(BrepError::Sketch("a through cut has no z0 offset".into()));
+            }
+            let sketch = input.sketch().ok_or_else(|| BrepError::Sketch("a path flange cut takes a sketch".into()))?;
+            let flange = target.cut_panel(feature, &*chosen(feature, sketch, profiles)?)?;
             validated(&flange.body)?;
             return Ok(Value::PathFlange(Box::new(flange)));
         }

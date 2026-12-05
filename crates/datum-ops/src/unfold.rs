@@ -74,6 +74,8 @@ pub struct Flat {
     pub bends: Vec<[Vec2; 2]>,
     /// The center guides of bends along a path, exported on the DXF's BEND layer.
     pub bend_curves: Vec<FlatPiece>,
+    /// Stable references and exact endpoints of bend curves made from a path.
+    pub(crate) bend_curve_refs: Vec<(TopoId, [Vec2; 2])>,
     /// The name of each bend line: from the two strips of the sheet it lies between, on the side
     /// the blank is seen from (the other side's are other faces).
     pub bend_ids: Vec<TopoId>,
@@ -250,6 +252,7 @@ impl Flat {
             overlaps: self.overlaps,
             planes: self.planes,
             plane_faces: self.plane_faces,
+            bend_curve_refs: self.bend_curve_refs,
             ..Self::new(self.pieces, self.ids, self.size, self.bends, self.bend_ids, (self.outer, self.ends), self.home.zip(self.frame))
         }
         .with_bend_curves(self.bend_curves))
@@ -372,6 +375,7 @@ impl Flat {
             overlaps: self.overlaps.clone(),
             planes: self.planes.clone(),
             plane_faces: self.plane_faces.clone(),
+            bend_curve_refs: self.bend_curve_refs.clone(),
             ..Self::new(pieces, ids, self.size, self.bends.clone(), self.bend_ids.clone(), (range, ends), home)
         }
         .with_bend_curves(self.bend_curves.clone())
@@ -1439,6 +1443,7 @@ impl Flat {
             size,
             bends,
             bend_curves: Vec::new(),
+            bend_curve_refs: Vec::new(),
             bend_ids,
             outer,
             ends,
@@ -1450,6 +1455,12 @@ impl Flat {
             planes: Vec::new(),
             plane_faces: Vec::new(),
         }
+    }
+
+    /// Bend guides by stable ID with their exact endpoints, as in the flat sketch.
+    pub fn bend_geometry(&self) -> impl Iterator<Item = (TopoId, FlatPiece, [Vec2; 2])> + '_ {
+        let lines = self.bends.iter().zip(&self.bend_ids).map(|(&ends, &id)| (id, FlatPiece::Line(ends[0], ends[1]), ends));
+        lines.chain(self.bend_curves.iter().zip(&self.bend_curve_refs).map(|(piece, &(id, ends))| (id, piece.clone(), ends)))
     }
 
     /// Replace the bend center guides, updating the hash of the exported geometry.

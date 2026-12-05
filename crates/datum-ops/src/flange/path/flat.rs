@@ -120,7 +120,7 @@ impl PathFlange {
         let mut guides = Vec::with_capacity(offsets.len());
         let mut rim = Vec::with_capacity(offsets.len());
         for (i, h) in offsets.into_iter().enumerate() {
-            guides.push(make(h, [at(i, mid), at(i + 1, mid)], mid)?.piece());
+            guides.push(make(h, [at(i, mid), at(i + 1, mid)], mid)?);
             rim.push(make(h, [at(i, width), at(i + 1, width)], width)?);
         }
         let mut rest = Vec::new();
@@ -184,10 +184,22 @@ impl PathFlange {
         let shift = |p: Vec2| Vec2::new(p.x - lo.x, p.y - lo.y);
         let ends = ends.into_iter().map(|p| p.map(shift)).collect();
         let pieces = pieces.into_iter().map(|p| p.shifted(lo)).collect();
-        let guides = guides.into_iter().map(|p| p.shifted(lo)).collect();
+        let refs = guides
+            .iter()
+            .map(|s| {
+                let id = TopoId::derive("path_flange.flat_bend").id(self.feature).id(s.id).finish();
+                let mut ends = s.ends.map(shift);
+                if s.arc.is_some_and(|(arc, _)| !arc.ccw) {
+                    ends.reverse();
+                }
+                (id, ends)
+            })
+            .collect();
+        let guides = guides.into_iter().map(|p| p.piece().shifted(lo)).collect();
         let home = Some((home, [origin + x * lo.x + y * lo.y, x, y, normal]));
         let mut flat =
             Flat::new(pieces, ids, Vec2::new(hi.x - lo.x, hi.y - lo.y), Vec::new(), Vec::new(), (outer, ends), home).with_bend_curves(guides);
+        flat.bend_curve_refs = refs;
         flat.k_factor = k;
         flat.planes.extend(flat.frame);
         Ok(flat)

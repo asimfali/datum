@@ -97,3 +97,77 @@ fn the_blank_preserves_the_neutral_mid_angle_and_transverse_allowance() {
     session.execute("add", &json!({"name": "blank", "op": "unfold", "inputs": ["flange1"], "face": face, "k_factor": 0.75})).unwrap();
     assert_eq!(session.value("blank").unwrap().flat().unwrap().hash, back.hash);
 }
+
+#[test]
+fn the_sketch_and_panel_cut_follow_the_flange_blank() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+    let flat = session.flat_of("flange1").unwrap();
+    let [o, x, y, _] = flat.frame.unwrap();
+    let at = datum_math::Vec3::new(130.0, 55.0, 2.0) - o;
+    let center = [at.dot(x), at.dot(y)];
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "flat_sketch", "op": "sketch", "inputs": ["flange1"], "flat": "front", "k_factor": 0.5,
+                "project": {"outline": {"blank": "outline"}, "bends": {"blank": "bends"}},
+                "sketch": {"points": {"center": center}, "circles": {"hole": {"center": "center", "diameter": 10.0}},
+                           "constraints": [{"type": "fix", "point": "center"}]}
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let sketch = session.value("flat_sketch").unwrap().sketch().unwrap();
+    let arc_name = sketch.arcs.keys().find(|name| name.starts_with("bends.")).unwrap().clone();
+    assert_eq!(sketch.arcs.keys().filter(|name| name.starts_with("bends.")).count(), 3);
+    assert!(sketch.lines.keys().any(|name| name.starts_with("bends.")));
+    assert!(sketch.lines.keys().any(|name| name.starts_with("outline.")));
+    let placed_radius = |sketch: &datum_ops::Placed| {
+        let a = &sketch.arcs[&arc_name];
+        let p = sketch.solved.points[&a.from];
+        let c = sketch.solved.points[&a.center];
+        libm::hypot(p.x - c.x, p.y - c.y)
+    };
+    let before = placed_radius(sketch);
+
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "cut1", "op": "extrude", "inputs": ["flange1", "flat_sketch"], "mode": "cut", "through": true, "wall": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let body = session.value("cut1").unwrap().body().unwrap();
+    assert_eq!(body.shape(), (1, 1));
+    let before_cut = session.flat_of("cut1").unwrap();
+    assert_eq!(before_cut.bend_curves, flat.bend_curves);
+    assert!(before_cut.pieces.len() > flat.pieces.len());
+
+    session.execute("set_flat", &json!({"feature": "flange1", "k_factor": 0.75})).unwrap();
+    let sketch = session.value("flat_sketch").unwrap().sketch().unwrap();
+    assert_eq!(sketch.k_factor, Some(0.75));
+    let change = 0.5 * std::f64::consts::FRAC_1_SQRT_2;
+    assert!((placed_radius(sketch) - before - change).abs() < 1e-9);
+    let final_blank = session.flat_of("cut1").unwrap();
+    assert_eq!(final_blank.k_factor, 0.75);
+    assert_eq!(session.value("cut1").unwrap().body().unwrap().shape(), (1, 1));
+    let right = |flat: &datum_ops::Flat| flat.frame.unwrap()[0].x + flat.size.x;
+    let before_edit = right(&final_blank);
+    session
+        .execute(
+            "edit_sketch",
+            &json!({
+                "name": "sketch3",
+                "remove_constraints": [{"type": "length", "line": "l1", "value": 20.0}],
+                "add_constraints": [{"type": "length", "line": "l1", "value": 21.0}]
+            }),
+        )
+        .unwrap();
+    assert!(session.value("flat_sketch").unwrap().sketch().unwrap().arcs.contains_key(&arc_name));
+    assert!((right(&session.flat_of("cut1").unwrap()) - before_edit - 1.0).abs() < 1e-9);
+    assert_eq!(session.value("cut1").unwrap().body().unwrap().shape(), (1, 1));
+}

@@ -19,6 +19,14 @@ use datum_ops::Op;
 
 use crate::{add_feature, feature_json};
 
+fn set_sketch_k(graph: &mut Graph, ix: NodeIx, k: Num) {
+    let mut op = graph.nodes()[ix as usize].op.clone();
+    if let Op::Sketch { k_factor, .. } = &mut op {
+        *k_factor = Some(k);
+        let _ = graph.set_op(ix, op);
+    }
+}
+
 /// A level, as the file has it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -419,11 +427,32 @@ impl Doc {
                 _ => None,
             })
             .collect();
-        if sheets.is_empty() {
+        let mut path_ks = BTreeMap::new();
+        for (ix, node) in g.nodes().iter().enumerate() {
+            let Op::Sketch { flat: Some(_), .. } = &node.op else { continue };
+            let Some(&host) = node.inputs.first() else { continue };
+            let Some(path) = body_chain(g, host).find_map(|i| {
+                let node = &g.nodes()[i as usize];
+                matches!(&node.op, Op::Flange { path: true, .. }).then_some(node)
+            }) else {
+                continue;
+            };
+            let Op::Flange { k_factor, .. } = &path.op else { continue };
+            let settings = self.flats.get(&g.nodes()[host as usize].name).or_else(|| self.flats.get(&path.name));
+            let k = settings.map(|s| s.k_factor.clone()).or_else(|| k_factor.clone()).unwrap_or_else(half);
+            path_ks.insert(ix as NodeIx, k);
+        }
+        if sheets.is_empty() && path_ks.is_empty() {
             return Cow::Borrowed(g);
         }
-        let rules = crate::library::load("rule", project);
         let mut out = g.clone();
+        if sheets.is_empty() {
+            for (ix, k) in path_ks {
+                set_sketch_k(&mut out, ix, k);
+            }
+            return Cow::Owned(out);
+        }
+        let rules = crate::library::load("rule", project);
         let mut ks = std::collections::BTreeMap::new();
         // Without one from the rule, the K the body's blank is laid at (its settings, 0.5 by
         // default, D164): the sheet's cuts, gaps and trims are laid as its blank is, never apart.
@@ -496,12 +525,16 @@ impl Doc {
                 continue;
             }
             let Some(&body) = n.inputs.first() else { continue };
-            let Some(begun) = body_chain(g, body).last().filter(|b| ruled.contains(b)) else { continue };
-            let mut op = n.op.clone();
-            if let Op::Sketch { k_factor, .. } = &mut op {
-                *k_factor = Some(k_of(&ks, begun));
-            }
-            let _ = out.set_op(ix as NodeIx, op);
+            let Some(begun) = body_chain(g, body).last() else { continue };
+            let path_k = path_ks.remove(&(ix as NodeIx));
+            let k = if let Some(path_k) = path_k {
+                ks.get(&begun).map_or(path_k, |&k| Num::Value(k))
+            } else if ruled.contains(&begun) {
+                k_of(&ks, begun)
+            } else {
+                continue;
+            };
+            set_sketch_k(&mut out, ix as NodeIx, k);
         }
         Cow::Owned(out)
     }
