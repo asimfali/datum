@@ -1509,3 +1509,341 @@ fn cuts_on_open_non_right_angle_path_flange_update_3d_and_blank() {
         assert!(session.flat_of("notch_cone").is_ok(), "angle={angle}");
     }
 }
+
+#[test]
+fn the_joggle_profile_builds_unfolds_and_preserves_step_across_radii() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+    let mut session = Session::default();
+    session.execute("open", &json!({"path": path})).unwrap();
+    session.execute("remove", &json!({"name": "blank1"})).unwrap();
+    session.execute("remove", &json!({"name": "flange1"})).unwrap();
+
+    // Add sketch2 matching test20.json: 3 mm drop, 30 mm clean shelf back to e1.start (x = 200.0).
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sketch2", "op": "sketch", "inputs": ["plate1"],
+                "face": "15328460b412043b68eb6f924ea83939",
+                "project": {"e1": {"at": [[200.0, 2.0], [0.0, 2.0]], "from": "plate1", "id": "bf814cb83a0c09f5e6955c6289311e3a"}},
+                "sketch": {
+                    "points": {
+                        "p1": [170.0, 2.0],
+                        "p2": [170.0, -1.0],
+                        "p3": [200.0, -1.0]
+                    },
+                    "lines": {
+                        "l1": {"from": "p1", "to": "p2"},
+                        "l2": {"from": "p2", "to": "p3"}
+                    },
+                    "constraints": [
+                        {"type": "on", "curve": "e1", "point": "p1"},
+                        {"type": "vertical", "line": "l1"},
+                        {"type": "vertical", "points": ["e1.start", "p3"]},
+                        {"type": "horizontal", "line": "l2"},
+                        {"type": "length", "line": "l1", "value": 3.0},
+                        {"type": "length", "line": "l2", "value": 30.0}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let reply = session
+        .execute("add", &json!({"name": "flange1", "op": "flange", "path": true, "inputs": ["plate1", "group1", "sketch2"], "radius": 2.0}))
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let body = session.value("flange1").unwrap().body().unwrap();
+    assert_eq!(body.shape(), (1, 0));
+    assert_eq!(body.faces().iter().filter(|f| matches!(f.surface, Surface::Torus(_))).count(), 12);
+    assert!(body.faces().iter().any(|f| matches!(f.surface, Surface::Cylinder(_))));
+    tessellate_ok(body);
+    let hash_r2 = body.hash();
+
+    // Verify 3.0 mm drop and 30.0 mm clean shelf width across radii:
+    // r=1.0 (Q inside Bend 1), r=2.0, r=3.0 (Q inside Bend 2), r=0.2 (d > 2R + t, 90° bends + web).
+    for r in [1.0_f64, 3.0, 0.2, 2.0] {
+        session.execute("edit", &json!({"name": "flange1", "radius": r})).unwrap();
+        let b = session.value("flange1").unwrap().body().unwrap();
+        assert_eq!(b.shape(), (1, 0), "radius={r}");
+        tessellate_ok(b);
+        // Clean shelf top plane at z = -1.0 (3.0 mm below top sheet face z = 2.0) and x in [170.0, 200.0].
+        let xs: Vec<f64> = b
+            .faces()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| matches!(f.surface, Surface::Plane(p) if (p.normal.z - 1.0).abs() < 1e-9 && (p.origin.z - (-1.0)).abs() < 1e-9))
+            .flat_map(|(ix, _)| b.face_loops(ix as datum_brep::Ix).flat_map(|l| b.loop_points(l)))
+            .filter(|p| p.y.abs() < 1e-6)
+            .map(|p| p.x)
+            .collect();
+        let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_x - 170.0).abs() < 1e-9, "radius={r} min_x={min_x}");
+        assert!((max_x - 200.0).abs() < 1e-9, "radius={r} max_x={max_x}");
+    }
+    assert_eq!(session.value("flange1").unwrap().body().unwrap().hash(), hash_r2);
+
+    // Unfold & DXF at R = 2.0, K = 0.5.
+    {
+        use datum_ops::FlatPiece;
+        use std::f64::consts::FRAC_PI_3;
+
+        let flat = session.flat_of("flange1").unwrap();
+        assert!(flat.overlaps.is_empty());
+        assert_eq!(flat.bend_curves.len(), 8);
+        assert_eq!(flat.dxf().matches("\n  8\nBEND\n").count(), 8);
+
+        // Two distinct radii on arc a1 for Bend 1 vs Bend 2.
+        let arc_radii: Vec<f64> = flat
+            .bend_curves
+            .iter()
+            .filter_map(|p| match p {
+                FlatPiece::Arc { radius, .. } => Some(*radius),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arc_radii.len(), 6);
+        assert!((arc_radii[0] - arc_radii[3]).abs() > 1.0);
+
+        let [origin, x, _, _] = flat.frame.unwrap();
+        let straight_rim = flat
+            .pieces
+            .iter()
+            .filter_map(|p| match p {
+                FlatPiece::Line(a, b) if (a.x - b.x).abs() < 1e-9 => Some((origin + x * a.x).x),
+                _ => None,
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
+        let expected_rim = 200.0 + (2.0 * FRAC_PI_3 * 3.0 - 6.0 * libm::sin(FRAC_PI_3));
+        assert!((straight_rim - expected_rim).abs() < 1e-9, "rim={straight_rim} expected={expected_rim}");
+
+        let hash_flat = flat.hash;
+        session.execute("set_flat", &json!({"feature": "flange1", "k_factor": 0.75})).unwrap();
+        let thicker = session.flat_of("flange1").unwrap();
+        assert_ne!(thicker.hash, hash_flat);
+
+        session.execute("set_flat", &json!({"feature": "flange1", "back": true})).unwrap();
+        let back = session.flat_of("flange1").unwrap();
+        assert!((back.size.x - thicker.size.x).abs() < 1e-9);
+        assert!((back.size.y - thicker.size.y).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn closed_contour_joggle_and_outward_multi_segment_flange() {
+    // 1. Closed circular contour with 3 mm drop / 15 mm inward joggle.
+    {
+        let mut session = Session::default();
+        session
+            .execute("add", &json!({"name": "sketch1", "op": "sketch", "sketch": {"circles": {"c1": {"center": "origin", "diameter": 100.0}}}}))
+            .unwrap();
+        session.execute("add", &json!({"name": "plate1", "op": "plate", "inputs": ["sketch1"], "thickness": 2.0})).unwrap();
+        let plate = session.value("plate1").unwrap().body().unwrap();
+        let top = plate.faces().iter().position(|f| f.surface.plane().is_some_and(|p| p.normal.z > 0.5)).unwrap() as datum_brep::Ix;
+        let edges: Vec<String> = plate
+            .face_loops(top)
+            .flat_map(|l| plate.loop_half_edges(l))
+            .map(|h| format!("{:?}", plate.edges()[plate.half_edges()[h as usize].edge as usize].id))
+            .collect();
+        let vertex = plate
+            .vertices()
+            .iter()
+            .find(|v| (v.point.x - 50.0).abs() < 1e-9 && v.point.y.abs() < 1e-9 && (v.point.z - 2.0).abs() < 1e-9)
+            .map(|v| format!("{:?}", v.id))
+            .unwrap();
+        session.execute("add", &json!({"name": "group1", "op": "feature_group", "inputs": ["plate1"], "edges": edges})).unwrap();
+        let reply = session
+            .execute(
+                "add",
+                &json!({
+                    "name": "sketch2", "op": "sketch", "inputs": ["plate1"],
+                    "plane": {"origin": [0.0, 0.0, 0.0], "x_axis": [1.0, 0.0, 0.0], "normal": [0.0, -1.0, 0.0]},
+                    "project": {"v1": {"from": "plate1", "id": vertex, "at": [[50.0, 2.0]]}},
+                    "sketch": {
+                        "points": {"p1": [35.0, 2.0], "p2": [35.0, -1.0], "p3": [50.0, -1.0]},
+                        "lines": {"l1": {"from": "p1", "to": "p2"}, "l2": {"from": "p2", "to": "p3"}},
+                        "constraints": [
+                            {"type": "fix", "point": "p1"},
+                            {"type": "fix", "point": "p2"},
+                            {"type": "fix", "point": "p3"}
+                        ]
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(reply["failed"], json!([]), "{reply}");
+        let reply = session
+            .execute("add", &json!({"name": "flange1", "op": "flange", "path": true, "inputs": ["plate1", "group1", "sketch2"], "radius": 2.0}))
+            .unwrap();
+        assert_eq!(reply["failed"], json!([]), "{reply}");
+        let body = session.value("flange1").unwrap().body().unwrap();
+        assert_eq!(body.shape(), (1, 0));
+        tessellate_ok(body);
+        let flat = session.flat_of("flange1").unwrap();
+        assert_eq!(flat.counts(), [0, 0, 1]);
+        assert_eq!(flat.bend_curves.len(), 2);
+        assert_eq!(flat.dxf().matches("\n  8\nBEND\n").count(), 2);
+    }
+
+    // 2. Outward 2-segment L-profile starting at (200, 0, 2) on path-flange.json.
+    {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/path-flange.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": path})).unwrap();
+        session.execute("remove", &json!({"name": "blank1"})).unwrap();
+        session.execute("remove", &json!({"name": "flange1"})).unwrap();
+        let reply = session
+            .execute(
+                "add",
+                &json!({
+                    "name": "sketch_l", "op": "sketch", "inputs": ["plate1"],
+                    "face": "15328460b412043b68eb6f924ea83939",
+                    "project": {"v1": {"at": [[200.0, 2.0]], "from": "plate1", "id": "0b1181f4b9e1cff3cb29ed7ecee17fda"}},
+                    "sketch": {
+                        "points": {"p1": [200.0, 14.0], "p2": [215.0, 14.0]},
+                        "lines": {"l1": {"from": "v1", "to": "p1"}, "l2": {"from": "p1", "to": "p2"}},
+                        "constraints": [{"type": "fix", "point": "p1"}, {"type": "fix", "point": "p2"}]
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(reply["failed"], json!([]), "{reply}");
+        let reply = session
+            .execute("add", &json!({"name": "flange1", "op": "flange", "path": true, "inputs": ["plate1", "group1", "sketch_l"], "radius": 2.0}))
+            .unwrap();
+        assert_eq!(reply["failed"], json!([]), "{reply}");
+        let body = session.value("flange1").unwrap().body().unwrap();
+        assert_eq!(body.shape(), (1, 0));
+        tessellate_ok(body);
+        let flat = session.flat_of("flange1").unwrap();
+        assert_eq!(flat.bend_curves.len(), 8);
+    }
+}
+
+#[test]
+fn stamped_circular_groove_builds_unfolds_and_preserves_dimensions() {
+    let mut session = Session::default();
+    session
+        .execute("add", &json!({"name": "sketch1", "op": "sketch", "sketch": {"circles": {"c1": {"center": "origin", "diameter": 100.0}}}}))
+        .unwrap();
+    session.execute("add", &json!({"name": "plate1", "op": "plate", "inputs": ["sketch1"], "thickness": 2.0})).unwrap();
+
+    let plate = session.value("plate1").unwrap().body().unwrap();
+    let top = plate.faces().iter().position(|f| f.surface.plane().is_some_and(|p| p.normal.z > 0.5)).unwrap() as datum_brep::Ix;
+    let edges: Vec<String> = plate
+        .face_loops(top)
+        .flat_map(|l| plate.loop_half_edges(l))
+        .map(|h| format!("{:?}", plate.edges()[plate.half_edges()[h as usize].edge as usize].id))
+        .collect();
+    let vertex = plate
+        .vertices()
+        .iter()
+        .find(|v| (v.point.x - 50.0).abs() < 1e-9 && v.point.y.abs() < 1e-9 && (v.point.z - 2.0).abs() < 1e-9)
+        .map(|v| format!("{:?}", v.id))
+        .unwrap();
+    session.execute("add", &json!({"name": "group1", "op": "feature_group", "inputs": ["plate1"], "edges": edges})).unwrap();
+
+    // Exact test22.json sketch2: v1(50,2) -> p1(40,2) -> p2(40,-1) -> p3(25,-1) -> p4(25,2).
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sketch2", "op": "sketch", "inputs": ["plate1"],
+                "plane": {"origin": [0.0, 0.0, 0.0], "x_axis": [1.0, 0.0, 0.0], "normal": [0.0, -1.0, 0.0]},
+                "project": {"v1": {"from": "plate1", "id": vertex, "at": [[50.0, 2.0]]}},
+                "sketch": {
+                    "points": {
+                        "p1": [40.0, 2.0],
+                        "p2": [40.0, -1.0],
+                        "p3": [25.0, -1.0],
+                        "p4": [25.0, 2.0]
+                    },
+                    "lines": {
+                        "l1": {"from": "v1", "to": "p1"},
+                        "l2": {"from": "p1", "to": "p2"},
+                        "l3": {"from": "p2", "to": "p3"},
+                        "l4": {"from": "p3", "to": "p4"}
+                    },
+                    "constraints": [
+                        {"type": "length", "line": "l1", "value": 10.0},
+                        {"type": "horizontal", "line": "l1"},
+                        {"type": "length", "line": "l2", "value": 3.0},
+                        {"type": "vertical", "line": "l2"},
+                        {"type": "length", "line": "l3", "value": 15.0},
+                        {"type": "horizontal", "line": "l3"},
+                        {"type": "horizontal", "points": ["p1", "p4"]},
+                        {"type": "vertical", "line": "l4"}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let reply = session
+        .execute("add", &json!({"name": "flange1", "op": "flange", "path": true, "inputs": ["plate1", "group1", "sketch2"], "radius": 2.0}))
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    for r in [2.0_f64, 0.2] {
+        session.execute("edit", &json!({"name": "flange1", "radius": r})).unwrap();
+        let body = session.value("flange1").unwrap().body().unwrap();
+        assert_eq!(body.shape(), (1, 0), "radius={r}");
+        tessellate_ok(body);
+
+        // Groove bottom at z = -1.0 has radial span [25.0, 40.0] (15 mm).
+        let groove_bot = body
+            .faces()
+            .iter()
+            .position(|f| matches!(f.surface, Surface::Plane(p) if (p.normal.z - 1.0).abs() < 1e-9 && (p.origin.z - (-1.0)).abs() < 1e-9))
+            .expect("groove bottom plane at z = -1.0");
+        let radii: Vec<f64> =
+            body.face_loops(groove_bot as datum_brep::Ix).flat_map(|l| body.loop_points(l)).map(|p| libm::hypot(p.x, p.y)).collect();
+        let min_r = radii.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_r = radii.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!((max_r - min_r - 15.0).abs() < 1e-9, "radius={r} min_r={min_r} max_r={max_r}");
+        assert!(max_r < 40.0, "radius={r} max_r={max_r}");
+    }
+
+    session.execute("edit", &json!({"name": "flange1", "radius": 2.0})).unwrap();
+    {
+        use datum_ops::FlatPiece;
+        use std::f64::consts::FRAC_PI_3;
+
+        let flat = session.flat_of("flange1").unwrap();
+        assert!(flat.overlaps.is_empty());
+        assert_eq!(flat.counts(), [0, 0, 1]);
+        assert_eq!(flat.bend_curves.len(), 4);
+        assert_eq!(flat.dxf().matches("\nCIRCLE\n").count(), 5);
+        assert_eq!(flat.dxf().matches("\n  8\nBEND\n").count(), 4);
+
+        let [FlatPiece::Circle { radius: rim_r, .. }] = flat.pieces.as_slice() else { panic!("expected single circle") };
+        let expected_rim = 50.0 + 4.0 * FRAC_PI_3 * 3.0 - 2.0 * 6.0 * libm::sin(FRAC_PI_3);
+        assert!((rim_r - expected_rim).abs() < 1e-9, "rim_r={rim_r} expected={expected_rim}");
+
+        let mut bend_radii: Vec<f64> = flat
+            .bend_curves
+            .iter()
+            .filter_map(|p| match p {
+                FlatPiece::Circle { radius, .. } => Some(*radius),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bend_radii.len(), 4);
+        bend_radii.sort_by(f64::total_cmp);
+        assert!(bend_radii.windows(2).all(|w| w[1] - w[0] > 1.0));
+
+        let hash_05 = flat.hash;
+        session.execute("set_flat", &json!({"feature": "flange1", "k_factor": 0.75})).unwrap();
+        let flat_075 = session.flat_of("flange1").unwrap();
+        assert_ne!(flat_075.hash, hash_05);
+
+        session.execute("set_flat", &json!({"feature": "flange1", "back": true})).unwrap();
+        let back = session.flat_of("flange1").unwrap();
+        assert!((back.size.x - flat_075.size.x).abs() < 1e-9);
+        assert!((back.size.y - flat_075.size.y).abs() < 1e-9);
+    }
+}

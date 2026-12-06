@@ -1,0 +1,829 @@
+//! Multi-segment profile construction (including joggles) for [`PathFlange`].
+
+use std::collections::BTreeSet;
+use std::f64::consts::{FRAC_PI_2, PI};
+use std::sync::Arc as StdArc;
+
+use datum_brep::{Arc, Body, BrepError, Cone, Curve, CurveSpec, Cylinder, FaceSpec, Ix, Plane, Surface, TopoId, Torus, Vertex, build_with_curves};
+use datum_math::{Vec2, Vec3};
+
+use super::super::{FlangePath, path_direction, unit};
+use super::PathFlange;
+use crate::Placed;
+use crate::sketch::{nearly_parallel, within_rounding};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ProfileSpan {
+    Bend { center: Vec2, r_top: f64, r_bot: f64, angle0: f64, angle1: f64 },
+    Flat { top: [Vec2; 2], bot: [Vec2; 2], angle: f64, len: f64 },
+}
+
+impl ProfileSpan {
+    fn bend_pt(center: Vec2, r: f64, angle: f64, curving_up: bool) -> Vec2 {
+        let (sa, ca) = libm::sincos(angle);
+        if curving_up { Vec2::new(center.x + r * sa, center.y - r * ca) } else { Vec2::new(center.x - r * sa, center.y + r * ca) }
+    }
+
+    pub(crate) fn ends(self) -> ([Vec2; 2], [Vec2; 2]) {
+        match self {
+            Self::Bend { center, r_top, r_bot, angle0, angle1 } => {
+                let up = angle1 > angle0;
+                (
+                    [Self::bend_pt(center, r_top, angle0, up), Self::bend_pt(center, r_top, angle1, up)],
+                    [Self::bend_pt(center, r_bot, angle0, up), Self::bend_pt(center, r_bot, angle1, up)],
+                )
+            }
+            Self::Flat { top, bot, .. } => (top, bot),
+        }
+    }
+}
+
+fn wrap_pi(mut a: f64) -> f64 {
+    while a <= -PI {
+        a += 2.0 * PI;
+    }
+    while a > PI {
+        a -= 2.0 * PI;
+    }
+    a
+}
+
+pub(crate) fn build_profile_spans(uv: &[Vec2], radius: f64, thickness: f64) -> Result<(f64, Vec<ProfileSpan>), BrepError> {
+    if uv.len() < 3 {
+        return Err(BrepError::Sketch("a multi-segment profile needs at least two segments".into()));
+    }
+    if uv[0].y.abs() > 1e-6 {
+        return Err(BrepError::Sketch("the flange profile must start on the sheet face".into()));
+    }
+
+    // Stepped / grooved profile: starts inside the sheet (`uv[0].x < 0`), with alternating
+    // vertical steps (connected by tangent S-bends) and outward horizontal shelves.
+    let segs: Vec<(f64, f64)> = uv.windows(2).map(|w| (w[1].x - w[0].x, w[1].y - w[0].y)).collect();
+    let is_vert = |du: f64, dv: f64| du.abs() < 1e-6 && dv.abs() > 1e-6;
+    let is_horiz_out = |du: f64, dv: f64| dv.abs() < 1e-6 && du > 1e-6;
+    let all_ortho = uv[0].x < -1e-6 && segs.iter().all(|&(du, dv)| is_vert(du, dv) || is_horiz_out(du, dv));
+    let any_vert = segs.iter().any(|&(du, dv)| is_vert(du, dv));
+    let no_adj_vert = segs.windows(2).all(|w| !(is_vert(w[0].0, w[0].1) && is_vert(w[1].0, w[1].1)));
+    if all_ortho && any_vert && no_adj_vert {
+        let sum_r = 2.0 * radius + thickness;
+        let step_geom = |d: f64| {
+            if d < sum_r {
+                let alpha = libm::acos((1.0 - d / sum_r).clamp(-1.0, 1.0));
+                (alpha, sum_r * libm::sin(alpha), 0.0)
+            } else {
+                (FRAC_PI_2, sum_r, d - sum_r)
+            }
+        };
+        let mut total_flat = 0.0;
+        let mut total_w_bends = 0.0;
+        for &(du, dv) in &segs {
+            if is_vert(du, dv) {
+                total_w_bends += step_geom(dv.abs()).1;
+            } else {
+                total_flat += du;
+            }
+        }
+        let mut u_start = uv[uv.len() - 1].x - total_flat - total_w_bends;
+        if u_start.abs() < 1e-9 {
+            u_start = 0.0;
+        }
+        if u_start > 1e-6 {
+            return Err(BrepError::Sketch("the joggle transitions extend past the sheet boundary".into()));
+        }
+        let mut cur_u = u_start;
+        let mut cur_v = 0.0;
+        let mut spans = Vec::with_capacity(segs.len() * 3);
+        for &(du, dv) in &segs {
+            if is_vert(du, dv) {
+                let d = dv.abs();
+                let sign = dv.signum();
+                let (alpha, w_bends, h_web) = step_geom(d);
+                let (r1_top, r1_bot, r2_top, r2_bot) = if sign > 0.0 {
+                    (radius, radius + thickness, radius + thickness, radius)
+                } else {
+                    (radius + thickness, radius, radius, radius + thickness)
+                };
+                let c1 = Vec2::new(cur_u, cur_v + sign * r1_top);
+                let c2 = Vec2::new(cur_u + w_bends, cur_v + dv - sign * r2_top);
+                let b1 = ProfileSpan::Bend { center: c1, r_top: r1_top, r_bot: r1_bot, angle0: 0.0, angle1: sign * alpha };
+                spans.push(b1);
+                if h_web > 1e-7 {
+                    let ([_, top1], [_, bot1]) = b1.ends();
+                    let top_end = Vec2::new(top1.x, top1.y + sign * h_web);
+                    let bot_end = Vec2::new(bot1.x, bot1.y + sign * h_web);
+                    spans.push(ProfileSpan::Flat { top: [top1, top_end], bot: [bot1, bot_end], angle: sign * FRAC_PI_2, len: h_web });
+                }
+                spans.push(ProfileSpan::Bend { center: c2, r_top: r2_top, r_bot: r2_bot, angle0: sign * alpha, angle1: 0.0 });
+                cur_u += w_bends;
+                cur_v += dv;
+            } else {
+                spans.push(ProfileSpan::Flat {
+                    top: [Vec2::new(cur_u, cur_v), Vec2::new(cur_u + du, cur_v)],
+                    bot: [Vec2::new(cur_u, cur_v - thickness), Vec2::new(cur_u + du, cur_v - thickness)],
+                    angle: 0.0,
+                    len: du,
+                });
+                cur_u += du;
+            }
+        }
+        return Ok((u_start, spans));
+    }
+
+    // General multi-segment polyline profile.
+    let mut u_start = uv[0].x;
+    if u_start.abs() < 1e-9 {
+        u_start = 0.0;
+    }
+    if u_start > 1e-6 {
+        return Err(BrepError::Sketch("the flange profile must start on or inside the sheet boundary".into()));
+    }
+    let m = uv.len() - 1;
+    let mut dirs = Vec::with_capacity(m);
+    let mut lens = Vec::with_capacity(m);
+    let mut angles = Vec::with_capacity(m);
+    for k in 0..m {
+        let d = Vec2::new(uv[k + 1].x - uv[k].x, uv[k + 1].y - uv[k].y);
+        let l = libm::hypot(d.x, d.y);
+        if l <= 1e-9 {
+            return Err(BrepError::Degenerate("zero-length segment in flange profile".into()));
+        }
+        dirs.push(Vec2::new(d.x / l, d.y / l));
+        lens.push(l);
+        angles.push(libm::atan2(d.y, d.x));
+    }
+
+    let mut turns = Vec::with_capacity(m);
+    let mut setbacks = Vec::with_capacity(m);
+    for k in 0..m {
+        let prev = if k == 0 { 0.0 } else { angles[k - 1] };
+        let dt = wrap_pi(angles[k] - prev);
+        if (dt.abs() - PI).abs() < 1e-6 {
+            return Err(BrepError::Degenerate("180-degree fold in flange profile is not supported".into()));
+        }
+        turns.push(dt);
+        let r_top = if dt > 0.0 { radius } else { radius + thickness };
+        setbacks.push(if k == 0 || dt.abs() < 1e-6 { 0.0 } else { r_top * libm::tan(0.5 * dt.abs()) });
+    }
+
+    let mut cur_top = Vec2::new(u_start, 0.0);
+    let mut cur_bot = Vec2::new(u_start, -thickness);
+    let mut spans = Vec::with_capacity(2 * m);
+    for k in 0..m {
+        let dt = turns[k];
+        if dt.abs() >= 1e-6 {
+            let prev = if k == 0 { 0.0 } else { angles[k - 1] };
+            let up = dt > 0.0;
+            let (r_top, r_bot) = if up { (radius, radius + thickness) } else { (radius + thickness, radius) };
+            let (sp, cp) = libm::sincos(prev);
+            let center = if up {
+                Vec2::new(cur_top.x - r_top * sp, cur_top.y + r_top * cp)
+            } else {
+                Vec2::new(cur_top.x + r_top * sp, cur_top.y - r_top * cp)
+            };
+            let span = ProfileSpan::Bend { center, r_top, r_bot, angle0: prev, angle1: prev + dt };
+            let ([_, t1], [_, b1]) = span.ends();
+            spans.push(span);
+            cur_top = t1;
+            cur_bot = b1;
+        }
+        let trim_start = setbacks[k];
+        let trim_end = if k + 1 < m { setbacks[k + 1] } else { 0.0 };
+        let flat_len = lens[k] - trim_start - trim_end;
+        if flat_len < -1e-7 {
+            return Err(BrepError::Degenerate("bend radius is too large for a profile segment".into()));
+        }
+        if flat_len > 1e-7 {
+            let next_top = Vec2::new(cur_top.x + dirs[k].x * flat_len, cur_top.y + dirs[k].y * flat_len);
+            let next_bot = Vec2::new(cur_bot.x + dirs[k].x * flat_len, cur_bot.y + dirs[k].y * flat_len);
+            spans.push(ProfileSpan::Flat { top: [cur_top, next_top], bot: [cur_bot, next_bot], angle: angles[k], len: flat_len });
+            cur_top = next_top;
+            cur_bot = next_bot;
+        }
+    }
+    if spans.is_empty() {
+        return Err(BrepError::Degenerate("flange profile produced no spans".into()));
+    }
+    Ok((u_start, spans))
+}
+
+struct MultiStation {
+    base: Vec3,
+    outward: Vec3,
+    tangent: Vec3,
+    chosen_vid: TopoId,
+    other_vid: TopoId,
+    top_ids: Vec<TopoId>,
+    bot_ids: Vec<TopoId>,
+}
+
+fn arc_spec(from: TopoId, to: TopoId, center: Vec3, axis: Vec3, radius: f64) -> CurveSpec {
+    CurveSpec { from, to, curve: Curve::Arc(Arc { center, axis, radius }) }
+}
+
+fn flat_surface_on_arc(turn_center: Vec3, turn_radius: f64, sense: f64, normal: Vec3, pt: Vec2, angle: f64, is_top: bool) -> Surface {
+    let (mut s, mut c) = libm::sincos(angle);
+    if s.abs() < 1e-9 {
+        s = 0.0;
+        c = c.signum();
+    } else if c.abs() < 1e-9 {
+        c = 0.0;
+        s = s.signum();
+    }
+    let sign = if is_top { 1.0 } else { -1.0 };
+    let origin = turn_center + normal * pt.y;
+    if s == 0.0 {
+        Surface::Plane(Plane { origin, normal: normal * (c.signum() * sign) })
+    } else if c == 0.0 {
+        Surface::Cylinder(Cylinder { origin, axis: normal, radius: turn_radius + sense * pt.x, convex: (sense * (-s) * sign) > 0.0 })
+    } else {
+        Surface::Cone(Cone { origin, axis: normal, radius: turn_radius + sense * pt.x, slope: sense * c / s, convex: (sense * (-s) * sign) > 0.0 })
+    }
+}
+
+fn tip_surface_on_arc(turn_center: Vec3, turn_radius: f64, sense: f64, normal: Vec3, pt: Vec2, angle: f64) -> Surface {
+    let (mut s, mut c) = libm::sincos(angle);
+    if s.abs() < 1e-9 {
+        s = 0.0;
+        c = c.signum();
+    } else if c.abs() < 1e-9 {
+        c = 0.0;
+        s = s.signum();
+    }
+    let origin = turn_center + normal * pt.y;
+    if c == 0.0 {
+        Surface::Plane(Plane { origin, normal: normal * s.signum() })
+    } else if s == 0.0 {
+        Surface::Cylinder(Cylinder { origin, axis: normal, radius: turn_radius + sense * pt.x, convex: (sense * c) > 0.0 })
+    } else {
+        Surface::Cone(Cone { origin, axis: normal, radius: turn_radius + sense * pt.x, slope: -sense * s / c, convex: (sense * c) > 0.0 })
+    }
+}
+
+pub(crate) fn build_multi_span_flange(
+    feature: TopoId,
+    body: &Body,
+    path: &FlangePath,
+    profile: &Placed,
+    points: &[Vec3],
+    radius: f64,
+    flip: bool,
+) -> Result<PathFlange, BrepError> {
+    if flip {
+        return Err(BrepError::Unsupported("flip is not supported for multi-segment profile flanges".into()));
+    }
+    let face = body.faces().binary_search_by_key(&path.face, |f| f.id).map_err(|_| BrepError::LostReference("flange path face".into()))?;
+    let normal = unit(body.faces()[face].surface.plane().ok_or_else(|| BrepError::Degenerate("flange path needs a planar sheet".into()))?.normal);
+
+    let (attach_h, attach_end, _) = super::super::path_profile_attachment(body, path, points, profile.frame[3])
+        .ok_or_else(|| BrepError::Sketch("the flange profile must start on the path and lie across it".into()))?;
+    let half = |h: Ix| body.half_edges()[h as usize];
+    let attach_v = half(if attach_end { body.next(attach_h) } else { attach_h }).origin;
+    let attach_pt = body.point(attach_v);
+    let attach_tangent = unit(path_direction(body, attach_h, attach_end));
+    let attach_outward = attach_tangent.cross(normal);
+
+    let uv: Vec<Vec2> = points.iter().map(|&p| Vec2::new((p - attach_pt).dot(attach_outward), (p - attach_pt).dot(normal))).collect();
+
+    let face_of = |h| body.loops()[half(h).loop_ix as usize].face;
+    let origin = |h| half(h).origin;
+    let mut gone = BTreeSet::new();
+    let mut across_sheet = BTreeSet::new();
+    let mut pairs = Vec::with_capacity(path.half_edges.len() + 1);
+    for &h in &path.half_edges {
+        let wall = half(h).twin;
+        let wall_face = face_of(wall);
+        let across = body.next(wall);
+        let opposite = body.next(across);
+        let back = body.next(opposite);
+        if body.next(back) != wall || !gone.insert(wall_face) {
+            return Err(BrepError::Unsupported("each path edge needs a four-sided sheet wall".into()));
+        }
+        let opposite_face = &body.faces()[face_of(half(opposite).twin) as usize];
+        if !opposite_face.surface.plane().is_some_and(|p| nearly_parallel(p.normal, normal) && p.normal.dot(normal) < 0.0) {
+            return Err(BrepError::Unsupported("a path flange needs opposite planar sheet faces".into()));
+        }
+        across_sheet.insert(opposite_face.id);
+        let start = [origin(h), origin(opposite)];
+        if let Some(previous) = pairs.last() {
+            if *previous != start {
+                return Err(BrepError::Degenerate("the opposite sheet edges do not meet".into()));
+            }
+        } else {
+            pairs.push(start);
+        }
+        pairs.push([origin(body.next(h)), origin(back)]);
+    }
+    if path.closed {
+        if pairs.last() != pairs.first() {
+            return Err(BrepError::Degenerate("the opposite sheet edges do not meet".into()));
+        }
+        pairs.pop();
+    }
+    let thickness = (body.point(pairs[0][0]) - body.point(pairs[0][1])).dot(normal);
+    if thickness <= 0.0 || !radius.is_finite() || radius <= 0.0 {
+        return Err(BrepError::Degenerate("the flange path needs positive thickness and radius".into()));
+    }
+
+    let (u_start, spans) = build_profile_spans(&uv, radius, thickness)?;
+    let num_spans = spans.len();
+    let span_pts: Vec<(Vec2, Vec2)> = std::iter::once((Vec2::new(u_start, 0.0), Vec2::new(u_start, -thickness)))
+        .chain(spans.iter().map(|s| {
+            let ([_, t1], [_, b1]) = s.ends();
+            (t1, b1)
+        }))
+        .collect();
+
+    let role = |tag, source, index| TopoId::derive(tag).id(feature).id(source).index(index).finish();
+    let mut vertices = body.vertices().to_vec();
+    let mut curves = body.curve_specs();
+    let mut stations = Vec::with_capacity(pairs.len());
+
+    for (i, [chosen, other]) in pairs.into_iter().enumerate() {
+        let a = body.point(chosen);
+        let b = body.point(other);
+        let error = a - b - normal * thickness;
+        let size = a.to_array().into_iter().chain(b.to_array()).map(f64::abs).fold(thickness, f64::max);
+        if !within_rounding(error.dot(error).sqrt(), size) {
+            return Err(BrepError::Unsupported("path flange needs constant thickness across its entire boundary".into()));
+        }
+        let before = if path.closed && i == 0 {
+            Some((path.half_edges[path.half_edges.len() - 1], true))
+        } else {
+            i.checked_sub(1).map(|j| (path.half_edges[j], true))
+        };
+        let after = path.half_edges.get(i).map(|&h| (h, false));
+        let (h, at_end) = before
+            .into_iter()
+            .chain(after)
+            .find(|&(h, _)| body.edge_arc(&body.edges()[half(h).edge as usize]).is_some())
+            .or(before)
+            .or(after)
+            .ok_or_else(|| BrepError::Degenerate("flange path has no direction".into()))?;
+        let tangent = unit(path_direction(body, h, at_end));
+        let outward = tangent.cross(normal);
+        let chosen_vid = body.vertices()[chosen as usize].id;
+        let other_vid = body.vertices()[other as usize].id;
+        let mut top_ids = Vec::with_capacity(num_spans + 1);
+        let mut bot_ids = Vec::with_capacity(num_spans + 1);
+        for (k, &(pt_top, pt_bot)) in span_pts.iter().enumerate() {
+            if k == 0 && u_start == 0.0 {
+                top_ids.push(chosen_vid);
+                bot_ids.push(other_vid);
+            } else {
+                let tid = role("path_flange.prof_top", chosen_vid, k as u64);
+                let bid = role("path_flange.prof_bot", chosen_vid, k as u64);
+                vertices.push(Vertex { id: tid, point: a + outward * pt_top.x + normal * pt_top.y });
+                vertices.push(Vertex { id: bid, point: a + outward * pt_bot.x + normal * pt_bot.y });
+                top_ids.push(tid);
+                bot_ids.push(bid);
+            }
+        }
+        for (k, span) in spans.iter().enumerate() {
+            if let ProfileSpan::Bend { center, r_top, r_bot, angle0, angle1 } = *span {
+                let c3 = a + outward * center.x + normal * center.y;
+                let axis = if angle1 > angle0 { outward.cross(normal) } else { -outward.cross(normal) };
+                curves.push(arc_spec(top_ids[k], top_ids[k + 1], c3, axis, r_top));
+                curves.push(arc_spec(bot_ids[k], bot_ids[k + 1], c3, axis, r_bot));
+            }
+        }
+        stations.push(MultiStation { base: a, outward, tangent, chosen_vid, other_vid, top_ids, bot_ids });
+    }
+
+    let mut faces: Vec<FaceSpec> = (0..body.faces().len() as Ix).filter(|f| !gone.contains(f)).map(|f| body.face_spec(f)).collect();
+
+    for i in 0..path.half_edges.len() {
+        let a = &stations[i];
+        let b = &stations[(i + 1) % stations.len()];
+        let h = path.half_edges[i];
+        let edge = &body.edges()[half(h).edge as usize];
+        let tangent = unit(path_direction(body, h, false));
+        let turn_opt = body.edge_arc(edge);
+        if let Some(turn) = turn_opt {
+            let axis = if h == edge.half { turn.axis } else { -turn.axis };
+            let radial = unit(body.point(origin(h)) - turn.center);
+            let sense = if a.outward.dot(radial) > 0.0 { 1.0 } else { -1.0 };
+            let at_u = |u| turn.radius + sense * u;
+            let k_start = usize::from(u_start == 0.0);
+            for (k, &(pt_top, pt_bot)) in span_pts.iter().enumerate().skip(k_start) {
+                let r_t = at_u(pt_top.x);
+                let r_b = at_u(pt_bot.x);
+                if r_t <= 0.0 || r_b <= 0.0 {
+                    return Err(BrepError::Degenerate("path flange crosses the axis of a turn".into()));
+                }
+                let base_z = (a.base - turn.center).dot(normal);
+                curves.push(arc_spec(a.top_ids[k], b.top_ids[k], turn.center + normal * (base_z + pt_top.y), axis, r_t));
+                curves.push(arc_spec(a.bot_ids[k], b.bot_ids[k], turn.center + normal * (base_z + pt_bot.y), axis, r_b));
+            }
+        }
+        let base_z = turn_opt.map_or(0.0, |turn| (a.base - turn.center).dot(normal));
+        let sense = turn_opt.map_or(1.0, |turn| {
+            let radial = unit(body.point(origin(h)) - turn.center);
+            if a.outward.dot(radial) > 0.0 { 1.0 } else { -1.0 }
+        });
+
+        for (k, span) in spans.iter().enumerate() {
+            let (top_surf, bot_surf) = match *span {
+                ProfileSpan::Bend { center, r_top, r_bot, angle0, angle1 } => {
+                    let c3 = a.base + a.outward * center.x + normal * center.y;
+                    let up = angle1 > angle0;
+                    if let Some(turn) = turn_opt {
+                        let major = turn.radius + sense * center.x;
+                        if major <= 0.0 {
+                            return Err(BrepError::Degenerate("path flange crosses the axis of a turn".into()));
+                        }
+                        let t_center = turn.center + normal * (base_z + center.y);
+                        (
+                            Surface::Torus(Torus { center: t_center, axis: normal, major, minor: r_top, convex: !up }),
+                            Surface::Torus(Torus { center: t_center, axis: normal, major, minor: r_bot, convex: up }),
+                        )
+                    } else {
+                        (
+                            Surface::Cylinder(Cylinder { origin: c3, axis: tangent, radius: r_top, convex: !up }),
+                            Surface::Cylinder(Cylinder { origin: c3, axis: tangent, radius: r_bot, convex: up }),
+                        )
+                    }
+                }
+                ProfileSpan::Flat { top, angle, .. } => {
+                    let (sa, ca) = libm::sincos(angle);
+                    if let Some(turn) = turn_opt {
+                        (
+                            flat_surface_on_arc(turn.center + normal * base_z, turn.radius, sense, normal, top[0], angle, true),
+                            flat_surface_on_arc(turn.center + normal * base_z, turn.radius, sense, normal, span.ends().1[0], angle, false),
+                        )
+                    } else {
+                        let n_top = -a.outward * sa + normal * ca;
+                        let pt_top = a.base + a.outward * top[0].x + normal * top[0].y;
+                        let pt_bot = a.base + a.outward * span.ends().1[0].x + normal * span.ends().1[0].y;
+                        (Surface::Plane(Plane { origin: pt_top, normal: n_top }), Surface::Plane(Plane { origin: pt_bot, normal: -n_top }))
+                    }
+                }
+            };
+            faces.push(FaceSpec {
+                id: role("path_flange.face", edge.id, (k as u64) * 2),
+                surface: top_surf,
+                loops: vec![vec![a.top_ids[k], a.top_ids[k + 1], b.top_ids[k + 1], b.top_ids[k]]],
+            });
+            faces.push(FaceSpec {
+                id: role("path_flange.face", edge.id, (k as u64) * 2 + 1),
+                surface: bot_surf,
+                loops: vec![vec![a.bot_ids[k + 1], a.bot_ids[k], b.bot_ids[k], b.bot_ids[k + 1]]],
+            });
+        }
+
+        let last_angle = match spans[num_spans - 1] {
+            ProfileSpan::Bend { angle1, .. } => angle1,
+            ProfileSpan::Flat { angle, .. } => angle,
+        };
+        let (sa, ca) = libm::sincos(last_angle);
+        let tip_surf = if let Some(turn) = turn_opt {
+            tip_surface_on_arc(turn.center + normal * base_z, turn.radius, sense, normal, span_pts[num_spans].0, last_angle)
+        } else {
+            let pt = a.base + a.outward * span_pts[num_spans].0.x + normal * span_pts[num_spans].0.y;
+            Surface::Plane(Plane { origin: pt, normal: a.outward * ca + normal * sa })
+        };
+        faces.push(FaceSpec {
+            id: role("path_flange.tip", edge.id, 0),
+            surface: tip_surf,
+            loops: vec![vec![a.top_ids[num_spans], a.bot_ids[num_spans], b.bot_ids[num_spans], b.top_ids[num_spans]]],
+        });
+    }
+
+    let opp_id = *across_sheet.first().ok_or_else(|| BrepError::Unsupported("a path flange needs an opposite sheet face".into()))?;
+    if u_start == 0.0 {
+        if !path.closed {
+            for (station, end) in [(&stations[0], false), (&stations[stations.len() - 1], true)] {
+                let mut ids: Vec<TopoId> = station.top_ids.iter().copied().chain(station.bot_ids.iter().copied().rev()).collect();
+                if !end {
+                    ids.reverse();
+                }
+                faces.push(FaceSpec {
+                    id: role("path_flange.cap", station.chosen_vid, u64::from(end)),
+                    surface: Surface::Plane(Plane { origin: station.base, normal: if end { station.tangent } else { -station.tangent } }),
+                    loops: vec![ids],
+                });
+            }
+        }
+    } else if path.closed {
+        let mut replace_loop = |fid: TopoId, pairs_old_new: &[(TopoId, TopoId)]| {
+            if let Some(f) = faces.iter_mut().find(|f| f.id == fid) {
+                for lp in &mut f.loops {
+                    for vid in lp.iter_mut() {
+                        if let Some(&(_, new_id)) = pairs_old_new.iter().find(|&&(old, _)| old == *vid) {
+                            *vid = new_id;
+                        }
+                    }
+                }
+            }
+        };
+        let top_map: Vec<(TopoId, TopoId)> = stations.iter().map(|s| (s.chosen_vid, s.top_ids[0])).collect();
+        let bot_map: Vec<(TopoId, TopoId)> = stations.iter().map(|s| (s.other_vid, s.bot_ids[0])).collect();
+        replace_loop(path.face, &top_map);
+        replace_loop(opp_id, &bot_map);
+    } else {
+        // Open path with inward step (`u_start < 0.0`): replace path vertices on top/bottom sheet faces,
+        // shortening collinear end edges or splitting non-collinear ends like a stamped die.
+        let mut top_insert_after: Vec<(TopoId, TopoId)> = Vec::new();
+        let mut top_insert_before: Vec<(TopoId, TopoId)> = Vec::new();
+        let mut bot_insert_after: Vec<(TopoId, TopoId)> = Vec::new();
+        let mut bot_insert_before: Vec<(TopoId, TopoId)> = Vec::new();
+        let replace_vert_in_all = |old_v: TopoId, new_v: TopoId, faces: &mut [FaceSpec]| {
+            for f in faces.iter_mut() {
+                for lp in &mut f.loops {
+                    for vid in lp.iter_mut() {
+                        if *vid == old_v {
+                            *vid = new_v;
+                        }
+                    }
+                }
+            }
+        };
+
+        let first_h = path.half_edges[0];
+        let last_h = path.half_edges[path.half_edges.len() - 1];
+        let first_loop = body.loops()[half(first_h).loop_ix as usize];
+        let prev_first = if first_h == first_loop.first { first_loop.first + first_loop.len - 1 } else { first_h - 1 };
+        let end_specs = [(0usize, false, prev_first), (stations.len() - 1, true, body.next(last_h))];
+        let mut replaced_path_top: Vec<(TopoId, TopoId)> = stations.iter().map(|s| (s.chosen_vid, s.top_ids[0])).collect();
+        let mut replaced_path_bot: Vec<(TopoId, TopoId)> = stations.iter().map(|s| (s.other_vid, s.bot_ids[0])).collect();
+
+        for (st_ix, end, adj_h) in end_specs {
+            let st_chosen = stations[st_ix].chosen_vid;
+            let st_other = stations[st_ix].other_vid;
+            let st_top0 = stations[st_ix].top_ids[0];
+            let st_bot0 = stations[st_ix].bot_ids[0];
+            let st_base = stations[st_ix].base;
+            let st_outward = stations[st_ix].outward;
+            let st_tangent = stations[st_ix].tangent;
+            let adj_e = &body.edges()[half(adj_h).edge as usize];
+            let p_adj0 = body.point(half(adj_h).origin);
+            let p_adj1 = body.point(half(body.next(adj_h)).origin);
+            let adj_dir = p_adj1 - p_adj0;
+            let adj_len = adj_dir.dot(adj_dir).sqrt();
+            let p_in = st_base + st_outward * u_start;
+            let collinear = body.edge_arc(adj_e).is_none()
+                && adj_len > 1e-9
+                && within_rounding(adj_dir.cross(st_outward).dot(adj_dir.cross(st_outward)).sqrt(), adj_len);
+            let along_t = if adj_len > 1e-9 { (p_in - p_adj0).dot(adj_dir) / (adj_len * adj_len) } else { -1.0 };
+
+            if collinear && along_t > 1e-6 && along_t < 1.0 - 1e-6 {
+                // Case B: collinear straight adjacent edge — shorten it.
+                let mut ids: Vec<TopoId> = stations[st_ix].top_ids.iter().copied().chain(stations[st_ix].bot_ids.iter().copied().rev()).collect();
+                if !end {
+                    ids.reverse();
+                }
+                faces.push(FaceSpec {
+                    id: role("path_flange.cap", st_chosen, u64::from(end)),
+                    surface: Surface::Plane(Plane { origin: st_base, normal: if end { st_tangent } else { -st_tangent } }),
+                    loops: vec![ids],
+                });
+                let adj_wall_fid = body.faces()[face_of(half(adj_h).twin) as usize].id;
+                if let Some(wf) = faces.iter_mut().find(|f| f.id == adj_wall_fid) {
+                    replace_vert_in_all(st_chosen, st_top0, std::slice::from_mut(wf));
+                    replace_vert_in_all(st_other, st_bot0, std::slice::from_mut(wf));
+                }
+            } else {
+                // Case C: non-collinear adjacent edge — stamped-die split.
+                replaced_path_top.retain(|&(o, _)| o != st_chosen);
+                replaced_path_bot.retain(|&(o, _)| o != st_other);
+                let down = match spans[0] {
+                    ProfileSpan::Bend { angle0, angle1, .. } => angle1 < angle0,
+                    ProfileSpan::Flat { .. } => false,
+                };
+                let target_v = if down { -thickness } else { 0.0 };
+                let (q_span_ix, q_uv) = find_v_crossing(&spans, down, target_v).ok_or_else(|| {
+                    BrepError::Unsupported("inward joggle at a non-collinear end requires step depth greater than sheet thickness".into())
+                })?;
+
+                let q_pt3 = st_base + st_outward * q_uv.x + normal * q_uv.y;
+                let (span_t0, span_t1) = if down {
+                    (stations[st_ix].top_ids[q_span_ix], stations[st_ix].top_ids[q_span_ix + 1])
+                } else {
+                    (stations[st_ix].bot_ids[q_span_ix], stations[st_ix].bot_ids[q_span_ix + 1])
+                };
+                let near = |a: Vec2, b: Vec2| libm::hypot(a.x - b.x, a.y - b.y) < 1e-7;
+                let q_id = if down && near(q_uv, span_pts[q_span_ix].0) {
+                    span_t0
+                } else if down && near(q_uv, span_pts[q_span_ix + 1].0) {
+                    span_t1
+                } else if !down && near(q_uv, span_pts[q_span_ix].1) {
+                    span_t0
+                } else if !down && near(q_uv, span_pts[q_span_ix + 1].1) {
+                    span_t1
+                } else {
+                    let qid = role("path_flange.die_split", st_chosen, u64::from(end));
+                    vertices.push(Vertex { id: qid, point: q_pt3 });
+                    // Split the station arc if this span is a Bend.
+                    if let ProfileSpan::Bend { center, r_top, r_bot, angle0, angle1 } = spans[q_span_ix] {
+                        let r = if down { r_top } else { r_bot };
+                        let c3 = st_base + st_outward * center.x + normal * center.y;
+                        let axis = if angle1 > angle0 { st_outward.cross(normal) } else { -st_outward.cross(normal) };
+                        curves.retain(|cs| !((cs.from == span_t0 && cs.to == span_t1) || (cs.from == span_t1 && cs.to == span_t0)));
+                        curves.push(arc_spec(span_t0, qid, c3, axis, r));
+                        curves.push(arc_spec(qid, span_t1, c3, axis, r));
+                    }
+                    // Insert `qid` into the adjacent span face loop on `end_edge`.
+                    let adj_path_edge = if end { body.edges()[half(last_h).edge as usize].id } else { body.edges()[half(first_h).edge as usize].id };
+                    let span_face_id = role("path_flange.face", adj_path_edge, (q_span_ix as u64) * 2 + u64::from(!down));
+                    if let Some(sf) = faces.iter_mut().find(|f| f.id == span_face_id) {
+                        for lp in &mut sf.loops {
+                            insert_between(lp, span_t0, span_t1, qid);
+                        }
+                    }
+                    qid
+                };
+
+                let cap_normal = if end { st_tangent } else { -st_tangent };
+                if down {
+                    if end {
+                        top_insert_before.push((st_chosen, st_top0));
+                        if q_id != st_bot0 {
+                            bot_insert_after.push((st_other, q_id));
+                            bot_insert_after.push((st_other, st_bot0));
+                        } else {
+                            bot_insert_after.push((st_other, st_bot0));
+                        }
+                    } else {
+                        top_insert_after.push((st_chosen, st_top0));
+                        bot_insert_before.push((st_other, st_bot0));
+                        if q_id != st_bot0 {
+                            bot_insert_before.push((st_other, q_id));
+                        }
+                    }
+                    let mut f1 = vec![st_chosen];
+                    f1.extend_from_slice(&stations[st_ix].top_ids[..=q_span_ix]);
+                    if f1.last().copied() != Some(q_id) {
+                        f1.push(q_id);
+                    }
+                    f1.push(st_other);
+
+                    let mut f2 = vec![st_bot0];
+                    if q_id != st_bot0 {
+                        f2.push(q_id);
+                    }
+                    f2.extend(stations[st_ix].top_ids[q_span_ix + 1..].iter().copied().filter(|&id| id != q_id));
+                    f2.extend(stations[st_ix].bot_ids[1..].iter().copied().rev());
+
+                    if !end {
+                        f1.reverse();
+                        f2.reverse();
+                    }
+                    faces.push(FaceSpec {
+                        id: role("path_flange.cap_panel", st_chosen, u64::from(end)),
+                        surface: Surface::Plane(Plane { origin: st_base, normal: -cap_normal }),
+                        loops: vec![f1],
+                    });
+                    faces.push(FaceSpec {
+                        id: role("path_flange.cap_joggle", st_chosen, u64::from(end)),
+                        surface: Surface::Plane(Plane { origin: st_base, normal: cap_normal }),
+                        loops: vec![f2],
+                    });
+                } else {
+                    if end {
+                        bot_insert_after.push((st_other, st_bot0));
+                        top_insert_before.push((st_chosen, st_top0));
+                        if q_id != st_top0 {
+                            top_insert_before.push((st_chosen, q_id));
+                        }
+                    } else {
+                        bot_insert_before.push((st_other, st_bot0));
+                        if q_id != st_top0 {
+                            top_insert_after.push((st_chosen, q_id));
+                            top_insert_after.push((st_chosen, st_top0));
+                        } else {
+                            top_insert_after.push((st_chosen, st_top0));
+                        }
+                    }
+                    let mut f1 = vec![st_other];
+                    f1.extend_from_slice(&stations[st_ix].bot_ids[..=q_span_ix]);
+                    if f1.last().copied() != Some(q_id) {
+                        f1.push(q_id);
+                    }
+                    f1.push(st_chosen);
+
+                    let mut f2 = vec![st_top0];
+                    if q_id != st_top0 {
+                        f2.push(q_id);
+                    }
+                    f2.extend(stations[st_ix].bot_ids[q_span_ix + 1..].iter().copied().filter(|&id| id != q_id));
+                    f2.extend(stations[st_ix].top_ids[1..].iter().copied().rev());
+
+                    if end {
+                        f1.reverse();
+                        f2.reverse();
+                    }
+                    faces.push(FaceSpec {
+                        id: role("path_flange.cap_panel", st_chosen, u64::from(end)),
+                        surface: Surface::Plane(Plane { origin: st_base, normal: -cap_normal }),
+                        loops: vec![f1],
+                    });
+                    faces.push(FaceSpec {
+                        id: role("path_flange.cap_joggle", st_chosen, u64::from(end)),
+                        surface: Surface::Plane(Plane { origin: st_base, normal: cap_normal }),
+                        loops: vec![f2],
+                    });
+                }
+            }
+        }
+
+        let mut update_sheet_face = |fid: TopoId, repls: &[(TopoId, TopoId)], ins_after: &[(TopoId, TopoId)], ins_before: &[(TopoId, TopoId)]| {
+            if let Some(f) = faces.iter_mut().find(|f| f.id == fid) {
+                for lp in &mut f.loops {
+                    let mut next = Vec::with_capacity(lp.len() + 2);
+                    for &v in lp.iter() {
+                        for &(_, extra) in ins_before.iter().filter(|&&(k, _)| k == v) {
+                            next.push(extra);
+                        }
+                        let mapped = repls.iter().find(|&&(o, _)| o == v).map_or(v, |&(_, n)| n);
+                        next.push(mapped);
+                        for &(_, extra) in ins_after.iter().filter(|&&(k, _)| k == v) {
+                            next.push(extra);
+                        }
+                    }
+                    *lp = next;
+                }
+            }
+        };
+        update_sheet_face(path.face, &replaced_path_top, &top_insert_after, &top_insert_before);
+        update_sheet_face(opp_id, &replaced_path_bot, &bot_insert_after, &bot_insert_before);
+    }
+
+    let mut active_edges: BTreeSet<(TopoId, TopoId)> = BTreeSet::new();
+    for f in &faces {
+        for lp in &f.loops {
+            for k in 0..lp.len() {
+                let a = lp[k];
+                let b = lp[(k + 1) % lp.len()];
+                active_edges.insert((a.min(b), a.max(b)));
+            }
+        }
+    }
+    curves.retain(|c| active_edges.contains(&(c.from.min(c.to), c.from.max(c.to))));
+    let used_verts: BTreeSet<TopoId> = faces.iter().flat_map(|f| f.loops.iter().flatten().copied()).collect();
+    vertices.retain(|v| used_verts.contains(&v.id));
+
+    let built = build_with_curves(vertices, faces, curves)?;
+    let edges = path.half_edges.iter().map(|&h| body.edges()[half(h).edge as usize].id).collect();
+    Ok(PathFlange {
+        base: StdArc::new(if u_start < 0.0 { body.clone() } else { built.clone() }),
+        body: built,
+        feature,
+        face: path.face,
+        opposite: (across_sheet.len() == 1).then(|| across_sheet.first().copied()).flatten(),
+        path: edges,
+        radius,
+        thickness,
+        height: 0.0,
+        angle: FRAC_PI_2,
+        closed: path.closed,
+        inner_is_selected: true,
+        straight: Vec::new(),
+        cuts: Vec::new(),
+        face_aliases: Vec::new(),
+        profile_spans: spans,
+        u_start,
+    })
+}
+
+fn find_v_crossing(spans: &[ProfileSpan], use_top: bool, target_v: f64) -> Option<(usize, Vec2)> {
+    for (ix, &span) in spans.iter().enumerate() {
+        let ([t0, t1], [b0, b1]) = span.ends();
+        let (p0, p1) = if use_top { (t0, t1) } else { (b0, b1) };
+        let d0 = p0.y - target_v;
+        let d1 = p1.y - target_v;
+        if d0.abs() < 1e-7 {
+            return Some((ix, p0));
+        }
+        if d1.abs() < 1e-7 {
+            return Some((ix, p1));
+        }
+        if (d0 > 0.0) != (d1 > 0.0) {
+            let pt = match span {
+                ProfileSpan::Flat { .. } => {
+                    let t = (target_v - p0.y) / (p1.y - p0.y);
+                    Vec2::new(p0.x + (p1.x - p0.x) * t, target_v)
+                }
+                ProfileSpan::Bend { center, r_top, r_bot, angle0, angle1 } => {
+                    let r = if use_top { r_top } else { r_bot };
+                    let up = angle1 > angle0;
+                    let cos_a = if up { (center.y - target_v) / r } else { (target_v - center.y) / r };
+                    let a_abs = libm::acos(cos_a.clamp(-1.0, 1.0));
+                    let a = if angle1 < 0.0 || angle0 < 0.0 { -a_abs } else { a_abs };
+                    ProfileSpan::bend_pt(center, r, a, up)
+                }
+            };
+            return Some((ix, pt));
+        }
+    }
+    None
+}
+
+fn insert_between(lp: &mut Vec<TopoId>, a: TopoId, b: TopoId, mid: TopoId) {
+    let n = lp.len();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        if (lp[i] == a && lp[j] == b) || (lp[i] == b && lp[j] == a) {
+            lp.insert(i + 1, mid);
+            return;
+        }
+    }
+}

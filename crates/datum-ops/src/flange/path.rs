@@ -2,6 +2,7 @@
 
 mod cut;
 mod flat;
+mod profile;
 
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_PI_2;
@@ -35,6 +36,8 @@ pub struct PathFlange {
     straight: Vec<PanelFlange>,
     cuts: Vec<PathCut>,
     pub(crate) face_aliases: Vec<(TopoId, TopoId)>,
+    pub(crate) profile_spans: Vec<profile::ProfileSpan>,
+    pub(crate) u_start: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,6 +140,8 @@ impl PathFlange {
             straight,
             cuts: self.cuts.clone(),
             face_aliases: self.face_aliases.clone(),
+            profile_spans: self.profile_spans.clone(),
+            u_start: self.u_start,
         }
     }
 
@@ -181,6 +186,9 @@ pub(crate) fn flanges_on_path(
     let normal = unit(body.faces()[face].surface.plane().ok_or_else(|| BrepError::Degenerate("flange path needs a planar sheet".into()))?.normal);
     let (height, angle, towards_face) = if let Some(profile) = profile {
         let points = flange_profile(body, &path, profile)?;
+        if points.len() > 2 {
+            return profile::build_multi_span_flange(feature, body, &path, profile, &points, radius, flip);
+        }
         let [from, to] = points.as_slice() else {
             return Err(BrepError::Unsupported("a path flange currently needs a one-segment profile".into()));
         };
@@ -437,6 +445,8 @@ pub(crate) fn flanges_on_path(
         straight: Vec::new(),
         cuts: Vec::new(),
         face_aliases: Vec::new(),
+        profile_spans: Vec::new(),
+        u_start: 0.0,
     })
 }
 

@@ -1927,6 +1927,50 @@ pub(crate) fn path_attachment(body: &Body, path: &FlangePath, point: Vec3, sketc
     }
 }
 
+pub(crate) fn path_profile_attachment(body: &Body, path: &FlangePath, points: &[Vec3], sketch_normal: Vec3) -> Option<(Ix, bool, bool)> {
+    let last = *points.last()?;
+    let face_ix = body.faces().binary_search_by_key(&path.face, |f| f.id).ok()?;
+    let face_normal = unit(body.faces()[face_ix].surface.plane()?.normal);
+    let half = |h: Ix| body.half_edges()[h as usize];
+    let on_face_at = |pt: Vec3, ref_pt: Vec3| {
+        let size = pt.to_array().into_iter().chain(ref_pt.to_array()).map(f64::abs).fold(1.0, f64::max);
+        within_rounding((pt - ref_pt).dot(face_normal).abs(), size)
+    };
+    if let Some((h, end)) = path_attachment(body, path, points[0], sketch_normal) {
+        let outward = unit(path_direction(body, h, end)).cross(face_normal);
+        let reverse = points.len() >= 3 && on_face_at(last, points[0]) && (last - points[0]).dot(outward) < -1e-6;
+        return Some((h, end, reverse));
+    }
+    if let Some((h, end)) = path_attachment(body, path, last, sketch_normal) {
+        let outward = unit(path_direction(body, h, end)).cross(face_normal);
+        let forward = points.len() >= 3 && on_face_at(points[0], last) && (points[0] - last).dot(outward) < -1e-6;
+        return Some((h, end, !forward));
+    }
+    let candidates: Vec<(Ix, bool)> = if path.closed {
+        path.half_edges.iter().map(|&h| (h, false)).collect()
+    } else {
+        let (&first, &last_h) = path.half_edges.first().zip(path.half_edges.last())?;
+        vec![(first, false), (last_h, true)]
+    };
+    let (h, end, end_pt) = candidates.into_iter().find_map(|(h, at_end)| {
+        let vertex = half(if at_end { body.next(h) } else { h }).origin;
+        let end_pt = body.point(vertex);
+        let tangent = path_direction(body, h, at_end);
+        let size = points[0].to_array().into_iter().chain(end_pt.to_array()).map(f64::abs).fold(1.0, f64::max);
+        (nearly_parallel(sketch_normal, tangent) && within_rounding((points[0] - end_pt).dot(sketch_normal).abs(), size))
+            .then_some((h, at_end, end_pt))
+    })?;
+    let on_face = |pt: Vec3| {
+        let size = pt.to_array().into_iter().chain(end_pt.to_array()).map(f64::abs).fold(1.0, f64::max);
+        within_rounding((pt - end_pt).dot(face_normal).abs(), size)
+    };
+    match (on_face(points[0]), on_face(last)) {
+        (true, _) => Some((h, end, false)),
+        (false, true) => Some((h, end, true)),
+        (false, false) => None,
+    }
+}
+
 /// A planar polyline profile, oriented from the selected sheet boundary towards the free end.
 pub fn flange_profile(body: &Body, path: &FlangePath, sketch: &crate::Placed) -> Result<Vec<Vec3>, BrepError> {
     let contours = sketch.contours(&|_, construction| !construction);
@@ -1950,15 +1994,15 @@ pub fn flange_profile(body: &Body, path: &FlangePath, sketch: &crate::Placed) ->
     if path.half_edges.is_empty() {
         return Err(BrepError::Degenerate("flange path is empty".into()));
     }
-    if path_attachment(body, path, points[0], normal).is_none() {
-        if path_attachment(body, path, points[points.len() - 1], normal).is_none() {
-            let msg = if path.closed {
-                "the flange profile must start on the path and lie across it"
-            } else {
-                "the flange profile must start at a path end and lie across it"
-            };
-            return Err(BrepError::Sketch(msg.into()));
-        }
+    let Some((_, _, needs_reverse)) = path_profile_attachment(body, path, &points, normal) else {
+        let msg = if path.closed {
+            "the flange profile must start on the path and lie across it"
+        } else {
+            "the flange profile must start at a path end and lie across it"
+        };
+        return Err(BrepError::Sketch(msg.into()));
+    };
+    if needs_reverse {
         points.reverse();
     }
     Ok(points)
