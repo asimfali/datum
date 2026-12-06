@@ -2148,7 +2148,60 @@ fn flange_on_rolled_cylinder_rim_builds_and_unfolds() {
     let b4 = session.value("cut_multi_circle").unwrap().body().unwrap();
     assert_eq!(b4.shape(), (1, 0));
     tessellate_ok(b4);
+    let lip_face = b4
+        .faces()
+        .iter()
+        .find(|f| matches!(f.surface, datum_brep::Surface::Plane(p) if p.origin.y > 110.0 && (p.normal.y - 1.0).abs() < 1e-4))
+        .unwrap();
+    let lip_id = format!("{:?}", lip_face.id);
     assert!(session.flat_of("cut_multi_circle").is_ok());
+    session
+        .execute(
+            "add",
+            &json!({
+                "name": "sk_3d_lip", "op": "sketch", "inputs": ["cut_multi_circle"], "face": lip_id,
+                "sketch": {
+                    "points": {"p1": [42.68, 75.15]},
+                    "circles": {"c1": {"center": "p1", "diameter": 8.0}}
+                }
+            }),
+        )
+        .unwrap();
+    session
+        .execute(
+            "add",
+            &json!({"name": "cut_3d_lip", "op": "extrude", "inputs": ["cut_multi_circle", "sk_3d_lip"], "mode": "cut", "through": true, "wall": true}),
+        )
+        .unwrap();
+    let b5 = session.value("cut_3d_lip").unwrap().body().unwrap();
+    assert_eq!(b5.shape(), (1, 1));
+    tessellate_ok(b5);
+    // 6. Cut from a 3D cylindrical body face (`Surface::Cylinder` with `k_factor`).
+    let cyl_body = session.value("flange1").unwrap().body().unwrap();
+    let cyl_face = cyl_body.faces().iter().find(|f| matches!(f.surface, datum_brep::Surface::Cylinder(c) if c.convex && c.radius < 65.0)).unwrap();
+    let cyl_id = format!("{:?}", cyl_face.id);
+    session
+        .execute(
+            "add",
+            &json!({
+                "name": "sk_3d_cyl", "op": "sketch", "inputs": ["flange1"], "face": cyl_id, "k_factor": 0.44,
+                "sketch": {
+                    "points": {"p1": [150.0, 50.0]},
+                    "circles": {"c1": {"center": "p1", "diameter": 12.0}}
+                }
+            }),
+        )
+        .unwrap();
+    session
+        .execute(
+            "add",
+            &json!({"name": "cut_3d_cyl", "op": "extrude", "inputs": ["flange1", "sk_3d_cyl"], "mode": "cut", "through": true, "wall": true}),
+        )
+        .unwrap();
+    let b6 = session.value("cut_3d_cyl").unwrap().body().unwrap();
+    assert_eq!(b6.shape(), (1, 1));
+    tessellate_ok(b6);
+    assert!(session.flat_of("cut_3d_cyl").is_ok());
 
     let test24 = "/mnt/c/develop/datum-test/Детали/test24.json";
     if std::path::Path::new(test24).exists() {
@@ -2158,17 +2211,18 @@ fn flange_on_rolled_cylinder_rim_builds_and_unfolds() {
         assert_eq!(b24.shape(), (1, 0));
         tessellate_ok(b24);
         assert!(s24.flat_of("flange1").is_ok());
-        // sketch3 and sketch4 from test24.json (flat: "front" with outline + bends projections).
+        // sketch3, sketch4, sketch6 from test24.json must evaluate cleanly.
         assert!(s24.value("sketch3").is_ok());
         assert!(s24.value("sketch4").is_ok());
+        assert!(s24.value("sketch6").is_ok());
         s24.execute(
             "add",
-            &json!({"name": "cut_s4", "op": "extrude", "inputs": ["flange1", "sketch4"], "mode": "cut", "through": true, "wall": true}),
+            &json!({"name": "cut_s6", "op": "extrude", "inputs": ["extrude2", "sketch6"], "mode": "cut", "through": true, "wall": true}),
         )
         .unwrap();
-        let b_s4 = s24.value("cut_s4").unwrap().body().unwrap();
-        assert_eq!(b_s4.shape(), (1, 0));
-        tessellate_ok(b_s4);
-        assert!(s24.flat_of("cut_s4").is_ok());
+        let b_s6 = s24.value("cut_s6").unwrap().body().unwrap();
+        assert_eq!(b_s6.shape(), (1, 2));
+        tessellate_ok(b_s6);
+        assert!(s24.flat_of("cut_s6").is_ok());
     }
 }

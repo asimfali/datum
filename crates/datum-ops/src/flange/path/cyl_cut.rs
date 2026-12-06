@@ -119,6 +119,43 @@ impl CylLayout {
         let dp_dy = cyl.rim_dir * du_dy + rad * (cyl.face_out_sign * dv_dy);
         (pos, dp_dx, dp_dy)
     }
+
+    fn to_param(&self, flange: &PathFlange, cyl: CylinderRimBase, band: usize, is_top: bool, p3: Vec3) -> Vec2 {
+        let circ_axis = -cyl.rim_dir * cyl.face_out_sign;
+        let dp = p3 - cyl.rim_origin;
+        let u = dp.dot(cyl.rim_dir);
+        let radial = dp - cyl.rim_dir * u;
+        let rad_len = radial.dot(radial).sqrt();
+        let rad = radial * (1.0 / rad_len.max(1e-12));
+        let mut theta = libm::atan2(cyl.rad_0.cross(rad).dot(circ_axis), cyl.rad_0.dot(rad));
+        if theta < -1e-7 {
+            theta += 2.0 * PI;
+        }
+        let x = theta * self.r_neutral;
+        let y = if band == 0 {
+            cyl.height + u
+        } else {
+            let (y0, y1) = (self.y_bounds[band], self.y_bounds[band + 1]);
+            let v = (rad_len - cyl.cyl_radius) * cyl.face_out_sign;
+            match flange.profile_spans[band - 1] {
+                ProfileSpan::Flat { top, bot, .. } => {
+                    let [p0, p1] = if is_top { top } else { bot };
+                    let du = p1.x - p0.x;
+                    let dv = p1.y - p0.y;
+                    let len2 = du * du + dv * dv;
+                    let t = if len2 > 1e-12 { ((u - p0.x) * du + (v - p0.y) * dv) / len2 } else { 0.0 };
+                    y0 + t * (y1 - y0)
+                }
+                ProfileSpan::Bend { center, angle0, angle1, .. } => {
+                    let up = angle1 > angle0;
+                    let phi = if up { libm::atan2(u - center.x, center.y - v) } else { libm::atan2(center.x - u, v - center.y) };
+                    let t = (phi - angle0) / (angle1 - angle0);
+                    y0 + t * (y1 - y0)
+                }
+            }
+        };
+        Vec2::new(x, y)
+    }
 }
 
 fn build_cyl_seams(flange: &PathFlange, layout: &CylLayout) -> Vec<(CylSeam, FlatCutEdge)> {
@@ -232,11 +269,56 @@ pub(super) fn cut_cyl_rim_flange(
     chains: &[(String, Vec<ChainPiece>)],
     kerf: f64,
 ) -> Result<PathFlange, BrepError> {
-    let face = sketch.face.ok_or_else(|| BrepError::Sketch("a cylindrical rim cut needs a sketch on its flat blank".into()))?;
-    if face != flange.face && flange.opposite != Some(face) {
-        return Err(BrepError::Unsupported("a cut on a cylindrical rim flange needs a sketch on its flat blank".into()));
+    let face = sketch.face.ok_or_else(|| BrepError::Sketch("a cylindrical rim cut needs a sketch on its flat blank or 3D face".into()))?;
+    let mut alias_to_orig: BTreeMap<TopoId, TopoId> = BTreeMap::new();
+    for &(alias, orig) in &flange.face_aliases {
+        alias_to_orig.insert(alias, orig);
     }
-    let k = sketch.k_factor.unwrap_or(0.5);
+    let orig_face = alias_to_orig.get(&face).copied().unwrap_or(face);
+
+    #[derive(Clone, Copy)]
+    enum SketchMode {
+        FlatBlank,
+        CylinderFace,
+        PlanarFlangeFace { band: usize, is_top: bool },
+    }
+
+    let mode = if sketch.developed.is_some() && (orig_face == flange.face || flange.opposite == Some(orig_face)) {
+        SketchMode::CylinderFace
+    } else if sketch.developed.is_none() && (face == flange.face || flange.opposite == Some(face)) {
+        SketchMode::FlatBlank
+    } else {
+        let m = flange.profile_spans.len();
+        let flange_role = |tag: &str, base: TopoId, index: u64| TopoId::derive(tag).id(flange.feature).id(base).index(index).finish();
+        let mut found = None;
+        for &edge_id in &flange.path {
+            for s_ix in 0..m {
+                if orig_face == flange_role("cyl_flange.top", edge_id, s_ix as u64) {
+                    found = Some((s_ix + 1, true));
+                    break;
+                }
+                if orig_face == flange_role("cyl_flange.bot", edge_id, s_ix as u64) {
+                    found = Some((s_ix + 1, false));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let Some((band, is_top)) = found else {
+            return Err(BrepError::Unsupported(
+                "a cut on a cylindrical rim flange needs a sketch on its flat blank, cylinder face, or planar flange face".into(),
+            ));
+        };
+        let face_ix = flange.body.faces().binary_search_by_key(&face, |f| f.id).map_err(|_| BrepError::LostReference("sketch face".into()))?;
+        if !matches!(flange.body.faces()[face_ix].surface, Surface::Plane(_)) {
+            return Err(BrepError::Unsupported("a 3D face cut on a cylindrical rim flange needs a planar flange face or cylinder face".into()));
+        }
+        SketchMode::PlanarFlangeFace { band, is_top }
+    };
+
+    let k = sketch.k_factor.unwrap_or_else(|| flange.cuts.last().map_or(0.5, |c| c.k_factor));
     if !(0.0..=1.0).contains(&k) {
         return Err(BrepError::Degenerate(format!("a K-factor lies between 0 and 1, got {k}")));
     }
@@ -244,61 +326,116 @@ pub(super) fn cut_cyl_rim_flange(
     let seams = build_cyl_seams(flange, &layout);
 
     // Map sketch 2D coordinates to canonical blank `(x, y)` coordinates.
-    let flip_ccw = sketch.frame[3].z < 0.0;
-    let to_canon = |p2: Vec2| {
-        let p3 = sketch.frame[0] + sketch.frame[1] * p2.x + sketch.frame[2] * p2.y;
-        Vec2::new(p3.x, p3.y)
-    };
     let mut raw_loops: Vec<Vec<FlatCutEdge>> = Vec::new();
-    let push_profile = |raw_loops: &mut Vec<Vec<FlatCutEdge>>, ring: &ProfileLoop| {
-        let n = ring.points.len();
-        let mut edges = Vec::with_capacity(n);
-        for i in 0..n {
-            let a = ring.points[i];
-            let b = ring.points[(i + 1) % n];
-            let arc = ring.arcs[i].map(|arc| (arc.center, arc.ccw));
-            edges.push(FlatCutEdge { ends: [a, b], arc });
-        }
+    let push_ccw = |raw_loops: &mut Vec<Vec<FlatCutEdge>>, mut edges: Vec<FlatCutEdge>| {
         if loop_to_profile(&edges).area() < 0.0 {
             edges = reverse_edges(&edges);
         }
         raw_loops.push(edges);
     };
-    if let Some(closed_sketch) = closed {
-        for f in &profile_loops(feature, closed_sketch)? {
-            let n = f.ring.points.len();
-            let mut edges = Vec::with_capacity(n);
-            for i in 0..n {
-                let a = to_canon(f.ring.points[i]);
-                let b = to_canon(f.ring.points[(i + 1) % n]);
-                let arc = f.ring.arcs[i].map(|arc| (to_canon(arc.center), if flip_ccw { !arc.ccw } else { arc.ccw }));
-                edges.push(FlatCutEdge { ends: [a, b], arc });
+
+    match mode {
+        SketchMode::FlatBlank => {
+            let flip_ccw = sketch.frame[3].z < 0.0;
+            let to_canon = |p2: Vec2| {
+                let p3 = sketch.frame[0] + sketch.frame[1] * p2.x + sketch.frame[2] * p2.y;
+                Vec2::new(p3.x, p3.y)
+            };
+            if let Some(closed_sketch) = closed {
+                for f in &profile_loops(feature, closed_sketch)? {
+                    let n = f.ring.points.len();
+                    let mut edges = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let a = to_canon(f.ring.points[i]);
+                        let b = to_canon(f.ring.points[(i + 1) % n]);
+                        let arc = f.ring.arcs[i].map(|arc| (to_canon(arc.center), if flip_ccw { !arc.ccw } else { arc.ccw }));
+                        edges.push(FlatCutEdge { ends: [a, b], arc });
+                    }
+                    push_ccw(&mut raw_loops, edges);
+                }
             }
-            if loop_to_profile(&edges).area() < 0.0 {
-                edges = reverse_edges(&edges);
-            }
-            raw_loops.push(edges);
-        }
-    }
-    if !chains.is_empty() {
-        let mapped_chains: Vec<(&str, Vec<ChainPiece>)> = chains
-            .iter()
-            .map(|(name, pieces)| {
-                let mapped = pieces
+            if !chains.is_empty() {
+                let mapped_chains: Vec<(&str, Vec<ChainPiece>)> = chains
                     .iter()
-                    .map(|c| ChainPiece {
-                        from: to_canon(c.from),
-                        to: to_canon(c.to),
-                        arc: c.arc.map(|a| ProfileArc { center: to_canon(a.center), ccw: if flip_ccw { !a.ccw } else { a.ccw } }),
+                    .map(|(name, pieces)| {
+                        let mapped = pieces
+                            .iter()
+                            .map(|c| ChainPiece {
+                                from: to_canon(c.from),
+                                to: to_canon(c.to),
+                                arc: c.arc.map(|a| ProfileArc { center: to_canon(a.center), ccw: if flip_ccw { !a.ccw } else { a.ccw } }),
+                            })
+                            .collect();
+                        (name.as_str(), mapped)
                     })
                     .collect();
-                (name.as_str(), mapped)
-            })
-            .collect();
-        let slot_edges: Vec<[Vec2; 2]> = seams.iter().map(|(_, e)| e.ends).collect();
-        for (name, pieces) in mapped_chains {
-            let ring = crate::bent::slot(feature, name, pieces, kerf, &slot_edges)?;
-            push_profile(&mut raw_loops, &ring);
+                let slot_edges: Vec<[Vec2; 2]> = seams.iter().map(|(_, e)| e.ends).collect();
+                for (name, pieces) in mapped_chains {
+                    let ring = crate::bent::slot(feature, name, pieces, kerf, &slot_edges)?;
+                    let n = ring.points.len();
+                    let edges = (0..n)
+                        .map(|i| FlatCutEdge { ends: [ring.points[i], ring.points[(i + 1) % n]], arc: ring.arcs[i].map(|a| (a.center, a.ccw)) })
+                        .collect();
+                    push_ccw(&mut raw_loops, edges);
+                }
+            }
+        }
+        SketchMode::CylinderFace | SketchMode::PlanarFlangeFace { .. } => {
+            let map_pt = |p2: Vec2| -> Vec2 {
+                match mode {
+                    SketchMode::CylinderFace => {
+                        let Some(dev) = sketch.developed.as_deref() else {
+                            return Vec2::new(0.0, 0.0);
+                        };
+                        let p3 = dev.point(p2, dev.radius);
+                        layout.to_param(flange, cyl, 0, true, p3)
+                    }
+                    SketchMode::PlanarFlangeFace { band, is_top } => {
+                        let p3 = sketch.frame[0] + sketch.frame[1] * p2.x + sketch.frame[2] * p2.y;
+                        layout.to_param(flange, cyl, band, is_top, p3)
+                    }
+                    SketchMode::FlatBlank => unreachable!(),
+                }
+            };
+            let append_ring = |raw_loops: &mut Vec<Vec<FlatCutEdge>>, ring: &ProfileLoop| {
+                let n = ring.points.len();
+                let mut edges = Vec::new();
+                for i in 0..n {
+                    let a = ring.points[i];
+                    let b = ring.points[(i + 1) % n];
+                    let src = FlatCutEdge { ends: [a, b], arc: ring.arcs[i].map(|arc| (arc.center, arc.ccw)) };
+                    let n_sub = if let Some((c, ccw)) = src.arc {
+                        let full = libm::hypot(b.x - a.x, b.y - a.y) < 1e-6;
+                        let sweep = arc_sweep(c, a, b, ccw).abs();
+                        (sweep / (PI / 12.0)).ceil().max(if full { 24.0 } else { 2.0 }) as usize
+                    } else {
+                        let len = libm::hypot(b.x - a.x, b.y - a.y);
+                        (len / 3.0).ceil().clamp(1.0, 24.0) as usize
+                    };
+                    let mut pts = Vec::with_capacity(n_sub + 1);
+                    for s_i in 0..=n_sub {
+                        pts.push(map_pt(eval_edge(src, s_i as f64 / n_sub as f64).0));
+                    }
+                    // Unwrap across the `0 / circ_len` seam only if needed? No, open cylinder doesn't wrap.
+                    for w in pts.windows(2) {
+                        if libm::hypot(w[1].x - w[0].x, w[1].y - w[0].y) > 1e-8 {
+                            edges.push(FlatCutEdge { ends: [w[0], w[1]], arc: None });
+                        }
+                    }
+                }
+                if !edges.is_empty() {
+                    push_ccw(raw_loops, edges);
+                }
+            };
+            if let Some(closed_sketch) = closed {
+                for f in &profile_loops(feature, closed_sketch)? {
+                    append_ring(&mut raw_loops, &f.ring);
+                }
+            }
+            for (name, pieces) in chains {
+                let ring = crate::bent::slot(feature, name, pieces.clone(), kerf, &[])?;
+                append_ring(&mut raw_loops, &ring);
+            }
         }
     }
 
@@ -776,45 +913,9 @@ fn build_cyl_cut_body(
             directed.extend(cuts.iter().copied());
         }
         let cycles = trace_cycles(&directed)?;
-        // Classify outer vs inner loops in cylindrical `(theta, u_or_v)` parameter space.
-        let circ_axis = -cyl.rim_dir * cyl.face_out_sign;
-        let to_param = |p3: Vec3| -> Vec2 {
-            let dp = p3 - cyl.rim_origin;
-            let u = dp.dot(cyl.rim_dir);
-            let radial = dp - cyl.rim_dir * u;
-            let rad_len = radial.dot(radial).sqrt();
-            let rad = radial * (1.0 / rad_len.max(1e-12));
-            let mut theta = libm::atan2(cyl.rad_0.cross(rad).dot(circ_axis), cyl.rad_0.dot(rad));
-            if theta < -1e-7 {
-                theta += 2.0 * PI;
-            }
-            let x = theta * layout.r_neutral;
-            let y = if band == 0 {
-                cyl.height + u
-            } else {
-                let (y0, y1) = (layout.y_bounds[band], layout.y_bounds[band + 1]);
-                let v = (rad_len - cyl.cyl_radius) * cyl.face_out_sign;
-                match flange.profile_spans[band - 1] {
-                    ProfileSpan::Flat { top, bot, .. } => {
-                        let [p0, p1] = if is_top { top } else { bot };
-                        let du = p1.x - p0.x;
-                        let dv = p1.y - p0.y;
-                        let len2 = du * du + dv * dv;
-                        let t = if len2 > 1e-12 { ((u - p0.x) * du + (v - p0.y) * dv) / len2 } else { 0.0 };
-                        y0 + t * (y1 - y0)
-                    }
-                    ProfileSpan::Bend { center, angle0, angle1, .. } => {
-                        let up = angle1 > angle0;
-                        let phi = if up { libm::atan2(u - center.x, center.y - v) } else { libm::atan2(center.x - u, v - center.y) };
-                        let t = (phi - angle0) / (angle1 - angle0);
-                        y0 + t * (y1 - y0)
-                    }
-                }
-            };
-            Vec2::new(x, y)
-        };
+        // Classify outer vs inner loops in cylindrical `(x, y)` parameter space.
         let cycle_area = |ring: &[TopoId]| -> f64 {
-            let pts: Vec<Vec2> = ring.iter().filter_map(|id| v_pos.get(id).map(|&p| to_param(p))).collect();
+            let pts: Vec<Vec2> = ring.iter().filter_map(|id| v_pos.get(id).map(|&p| layout.to_param(flange, cyl, band, is_top, p))).collect();
             let mut a = 0.0;
             for w in 0..pts.len() {
                 let p = pts[w];
@@ -846,7 +947,7 @@ fn build_cyl_cut_body(
             let outer_profs: Vec<ProfileLoop> = outers
                 .iter()
                 .map(|ring| ProfileLoop {
-                    points: ring.iter().filter_map(|id| v_pos.get(id).map(|&p| to_param(p))).collect(),
+                    points: ring.iter().filter_map(|id| v_pos.get(id).map(|&p| layout.to_param(flange, cyl, band, is_top, p))).collect(),
                     arcs: vec![None; ring.len()],
                     vertices: Vec::new(),
                     sides: Vec::new(),
@@ -854,7 +955,8 @@ fn build_cyl_cut_body(
                 .collect();
             let mut grouped: Vec<Vec<Vec<TopoId>>> = outers.into_iter().map(|o| vec![o]).collect();
             for inner in inners {
-                let pt = inner.first().and_then(|id| v_pos.get(id)).map(|&p| to_param(p)).unwrap_or(Vec2::new(0.0, 0.0));
+                let pt =
+                    inner.first().and_then(|id| v_pos.get(id)).map(|&p| layout.to_param(flange, cyl, band, is_top, p)).unwrap_or(Vec2::new(0.0, 0.0));
                 let host = outer_profs.iter().position(|op| op.winding(pt) != 0).unwrap_or(0);
                 grouped[host].push(inner);
             }
