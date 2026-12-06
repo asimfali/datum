@@ -1557,7 +1557,7 @@ fn the_joggle_profile_builds_unfolds_and_preserves_step_across_radii() {
 
     let body = session.value("flange1").unwrap().body().unwrap();
     assert_eq!(body.shape(), (1, 0));
-    assert_eq!(body.faces().iter().filter(|f| matches!(f.surface, Surface::Torus(_))).count(), 12);
+    assert_eq!(body.faces().iter().filter(|f| matches!(f.surface, Surface::Torus(_))).count(), 16);
     assert!(body.faces().iter().any(|f| matches!(f.surface, Surface::Cylinder(_))));
     tessellate_ok(body);
     let hash_r2 = body.hash();
@@ -1980,5 +1980,15 @@ fn cuts_on_stamped_groove_and_joggle_update_3d_and_blank() {
         assert_eq!(body.shape(), (1, 1));
         tessellate_ok(body);
         assert_eq!(session.flat_of("cut_joggle").unwrap().counts()[2], 1);
+
+        // 5. Cut across the joggle corner / arc a2-a3 (test23.json-style).
+        let (cx, cy, r_base) = (71.41011636407126_f64, 164.86084820556852_f64, 200.0 - 71.41011636407126_f64);
+        let mid_r = r_base - 32.0;
+        let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+        add_flat_circle_cut(&mut session, "front", "cut_joggle_arc", datum_math::Vec3::new(cx + mid_r * inv_s2, cy + mid_r * inv_s2, 2.0), 12.0);
+        let arc_body = session.value("cut_joggle_arc").unwrap().body().unwrap();
+        assert_eq!(arc_body.shape(), (1, 1));
+        tessellate_ok(arc_body);
+        assert_eq!(session.flat_of("cut_joggle_arc").unwrap().counts()[2], 1);
     }
 }

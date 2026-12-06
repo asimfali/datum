@@ -391,6 +391,133 @@ pub(crate) fn build_multi_span_flange(
 
     let mut faces: Vec<FaceSpec> = (0..body.faces().len() as Ix).filter(|f| !gone.contains(f)).map(|f| body.face_spec(f)).collect();
 
+    let last_h = path.half_edges[path.half_edges.len() - 1];
+    let corner_end = if !path.closed
+        && u_start < 0.0
+        && num_spans >= 3
+        && matches!(spans[num_spans - 1], ProfileSpan::Flat { angle, top, .. } if angle.abs() < 1e-9 && top[1].x.abs() < 1e-9)
+    {
+        let adj_h = body.next(last_h);
+        let adj_e = &body.edges()[half(adj_h).edge as usize];
+        let p_adj0 = body.point(half(adj_h).origin);
+        let p_adj1 = body.point(half(body.next(adj_h)).origin);
+        let adj_dir = p_adj1 - p_adj0;
+        let adj_len = adj_dir.dot(adj_dir).sqrt();
+        let st_last = &stations[stations.len() - 1];
+        let p_in = st_last.base + st_last.outward * u_start;
+        let collinear = body.edge_arc(adj_e).is_none()
+            && adj_len > 1e-9
+            && within_rounding(adj_dir.cross(st_last.outward).dot(adj_dir.cross(st_last.outward)).sqrt(), adj_len);
+        let along_t = if adj_len > 1e-9 { (p_in - p_adj0).dot(adj_dir) / (adj_len * adj_len) } else { -1.0 };
+        if collinear && along_t > 1e-6 && along_t < 1.0 - 1e-6 {
+            None
+        } else {
+            let u_shelf = span_pts[num_spans - 1].0.x;
+            let w_bends = u_shelf - u_start;
+            let last_edge = &body.edges()[half(last_h).edge as usize];
+            let turn_opt = body.edge_arc(last_edge);
+            let geom = if let Some(turn) = turn_opt {
+                let r_a3 = turn.radius;
+                let radial = unit(st_last.base - (turn.center + normal * (st_last.base - turn.center).dot(normal)));
+                let sense = if st_last.outward.dot(radial) > 0.0 { 1.0 } else { -1.0 };
+                let p8_on_face = turn.center + normal * (st_last.base - turn.center).dot(normal);
+                if w_bends < 2.0 * r_a3 {
+                    let beta = libm::asin(w_bends / (2.0 * r_a3));
+                    let (sb, cb) = libm::sincos(beta);
+                    let e_chord = unit(st_last.tangent * cb + st_last.outward * (sense * sb));
+                    let e_rad = unit(st_last.outward * cb - st_last.tangent * (sense * sb));
+                    let q_rim = st_last.base - e_chord * w_bends;
+                    let r_shelf = r_a3 + sense * u_shelf;
+                    let a_vec = (q_rim - p8_on_face) - e_chord * radius;
+                    let proj = a_vec.dot(e_rad);
+                    let perp = a_vec.dot(e_chord);
+                    let target_r = r_shelf + sense * radius;
+                    let disc = target_r * target_r - perp * perp;
+                    if disc > 0.0 {
+                        let s_c = proj - disc.sqrt();
+                        if s_c > 1e-4 {
+                            let c_corner = q_rim - e_chord * radius - e_rad * s_c;
+                            let dir_t = unit(c_corner - p8_on_face);
+                            let out_t = dir_t * sense;
+                            let base_t = p8_on_face + dir_t * r_a3;
+                            Some((e_chord, e_rad, q_rim, c_corner, base_t, out_t, s_c))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                let e_chord = st_last.tangent;
+                let e_rad = st_last.outward;
+                let q_rim = st_last.base - e_chord * w_bends;
+                let s_c = -u_shelf - radius;
+                if s_c > 1e-4 {
+                    let c_corner = q_rim - e_chord * radius - e_rad * s_c;
+                    let base_t = st_last.base - e_chord * (w_bends + radius);
+                    Some((e_chord, e_rad, q_rim, c_corner, base_t, st_last.outward, s_c))
+                } else {
+                    None
+                }
+            };
+            geom.map(|(e_chord, e_rad, q_rim, c_corner, base_t, out_t, s_c)| {
+                let out_l = -e_chord;
+                let base_l = q_rim - e_rad * s_c - out_l * u_shelf;
+                let base_e = st_last.base - out_l * u_start;
+                let make_corner_ids =
+                    |sub: u64| {
+                        let top: Vec<TopoId> = (0..num_spans)
+                            .map(|k| {
+                                if sub == 2 && k == 0 {
+                                    st_last.chosen_vid
+                                } else {
+                                    role("path_flange.ctop", st_last.chosen_vid, sub * 100 + k as u64)
+                                }
+                            })
+                            .collect();
+                        let bot: Vec<TopoId> = (0..num_spans)
+                            .map(|k| {
+                                if sub == 2 && k == 0 {
+                                    st_last.other_vid
+                                } else {
+                                    role("path_flange.cbot", st_last.chosen_vid, sub * 100 + k as u64)
+                                }
+                            })
+                            .collect();
+                        (top, bot)
+                    };
+                let (t_top, t_bot) = make_corner_ids(0);
+                let (l_top, l_bot) = make_corner_ids(1);
+                let (e_top, e_bot) = make_corner_ids(2);
+                for (sub_base, sub_out, top_ids, bot_ids) in
+                    [(base_t, out_t, &t_top, &t_bot), (base_l, out_l, &l_top, &l_bot), (base_e, out_l, &e_top, &e_bot)]
+                {
+                    for k in 0..num_spans {
+                        let (pt_top, pt_bot) = span_pts[k];
+                        if !(sub_base == base_e && k == 0) {
+                            vertices.push(Vertex { id: top_ids[k], point: sub_base + sub_out * pt_top.x + normal * pt_top.y });
+                            vertices.push(Vertex { id: bot_ids[k], point: sub_base + sub_out * pt_bot.x + normal * pt_bot.y });
+                        }
+                    }
+                    for (k, span) in spans[..num_spans - 1].iter().enumerate() {
+                        if let ProfileSpan::Bend { center, r_top, r_bot, angle0, angle1 } = *span {
+                            let c3 = sub_base + sub_out * center.x + normal * center.y;
+                            let axis = if angle1 > angle0 { sub_out.cross(normal) } else { -sub_out.cross(normal) };
+                            curves.push(arc_spec(top_ids[k], top_ids[k + 1], c3, axis, r_top));
+                            curves.push(arc_spec(bot_ids[k], bot_ids[k + 1], c3, axis, r_bot));
+                        }
+                    }
+                }
+                (e_rad, out_l, c_corner, base_l, t_top, t_bot, l_top, l_bot, e_top, e_bot, u_shelf)
+            })
+        }
+    } else {
+        None
+    };
+
     for i in 0..path.half_edges.len() {
         let a = &stations[i];
         let b = &stations[(i + 1) % stations.len()];
@@ -398,6 +525,166 @@ pub(crate) fn build_multi_span_flange(
         let edge = &body.edges()[half(h).edge as usize];
         let tangent = unit(path_direction(body, h, false));
         let turn_opt = body.edge_arc(edge);
+        if i + 1 == path.half_edges.len()
+            && let Some((e_rad, out_l, c_corner, base_l, ref t_top, ref t_bot, ref l_top, ref l_bot, ref e_top, ref e_bot, u_shelf)) = corner_end
+        {
+            let base_z = turn_opt.map_or(0.0, |turn| (a.base - turn.center).dot(normal));
+            let sense = turn_opt.map_or(1.0, |turn| {
+                let radial = unit(body.point(origin(h)) - turn.center);
+                if a.outward.dot(radial) > 0.0 { 1.0 } else { -1.0 }
+            });
+            // 1. Shortened path edge from `a` to `T` (spans 0..S-1) + tip arc `a -> E`.
+            if let Some(turn) = turn_opt {
+                let axis = if h == edge.half { turn.axis } else { -turn.axis };
+                let at_u = |u| turn.radius + sense * u;
+                for k in 0..num_spans {
+                    let (pt_top, pt_bot) = span_pts[k];
+                    curves.push(arc_spec(a.top_ids[k], t_top[k], turn.center + normal * (base_z + pt_top.y), axis, at_u(pt_top.x)));
+                    curves.push(arc_spec(a.bot_ids[k], t_bot[k], turn.center + normal * (base_z + pt_bot.y), axis, at_u(pt_bot.x)));
+                }
+                let (pt_top, pt_bot) = span_pts[num_spans];
+                curves.push(arc_spec(a.top_ids[num_spans], e_top[num_spans - 1], turn.center + normal * (base_z + pt_top.y), axis, at_u(pt_top.x)));
+                curves.push(arc_spec(a.bot_ids[num_spans], e_bot[num_spans - 1], turn.center + normal * (base_z + pt_bot.y), axis, at_u(pt_bot.x)));
+            }
+            for k in 0..num_spans {
+                let (pt_top, pt_bot) = span_pts[k];
+                let r_t = radius + (u_shelf - pt_top.x);
+                let r_b = radius + (u_shelf - pt_bot.x);
+                curves.push(arc_spec(t_top[k], l_top[k], c_corner + normal * pt_top.y, -normal, r_t));
+                curves.push(arc_spec(t_bot[k], l_bot[k], c_corner + normal * pt_bot.y, -normal, r_b));
+            }
+            for (k, span) in spans[..num_spans - 1].iter().enumerate() {
+                let (top_a, bot_a) = match *span {
+                    ProfileSpan::Bend { center, r_top, r_bot, angle0, angle1 } => {
+                        let up = angle1 > angle0;
+                        if let Some(turn) = turn_opt {
+                            let major = turn.radius + sense * center.x;
+                            let t_center = turn.center + normal * (base_z + center.y);
+                            (
+                                Surface::Torus(Torus { center: t_center, axis: normal, major, minor: r_top, convex: !up }),
+                                Surface::Torus(Torus { center: t_center, axis: normal, major, minor: r_bot, convex: up }),
+                            )
+                        } else {
+                            let c3 = a.base + a.outward * center.x + normal * center.y;
+                            (
+                                Surface::Cylinder(Cylinder { origin: c3, axis: tangent, radius: r_top, convex: !up }),
+                                Surface::Cylinder(Cylinder { origin: c3, axis: tangent, radius: r_bot, convex: up }),
+                            )
+                        }
+                    }
+                    ProfileSpan::Flat { top, angle, .. } => {
+                        let (sa, ca) = libm::sincos(angle);
+                        if let Some(turn) = turn_opt {
+                            (
+                                flat_surface_on_arc(turn.center + normal * base_z, turn.radius, sense, normal, top[0], angle, true),
+                                flat_surface_on_arc(turn.center + normal * base_z, turn.radius, sense, normal, span.ends().1[0], angle, false),
+                            )
+                        } else {
+                            let n_top = -a.outward * sa + normal * ca;
+                            (
+                                Surface::Plane(Plane { origin: a.base + a.outward * top[0].x + normal * top[0].y, normal: n_top }),
+                                Surface::Plane(Plane {
+                                    origin: a.base + a.outward * span.ends().1[0].x + normal * span.ends().1[0].y,
+                                    normal: -n_top,
+                                }),
+                            )
+                        }
+                    }
+                };
+                faces.push(FaceSpec {
+                    id: role("path_flange.face", edge.id, (k as u64) * 2),
+                    surface: top_a,
+                    loops: vec![vec![a.top_ids[k], a.top_ids[k + 1], t_top[k + 1], t_top[k]]],
+                });
+                faces.push(FaceSpec {
+                    id: role("path_flange.face", edge.id, (k as u64) * 2 + 1),
+                    surface: bot_a,
+                    loops: vec![vec![a.bot_ids[k + 1], a.bot_ids[k], t_bot[k], t_bot[k + 1]]],
+                });
+
+                // 2. Corner fillet `T -> L`.
+                let (top_c, bot_c) = match *span {
+                    ProfileSpan::Bend { center, r_top, r_bot, angle0, angle1 } => {
+                        let up = angle1 > angle0;
+                        let major = radius + (u_shelf - center.x);
+                        let t_center = c_corner + normal * center.y;
+                        (
+                            Surface::Torus(Torus { center: t_center, axis: normal, major, minor: r_top, convex: !up }),
+                            Surface::Torus(Torus { center: t_center, axis: normal, major, minor: r_bot, convex: up }),
+                        )
+                    }
+                    ProfileSpan::Flat { top, angle, .. } => (
+                        flat_surface_on_arc(c_corner, radius + u_shelf, -1.0, normal, top[0], angle, true),
+                        flat_surface_on_arc(c_corner, radius + u_shelf, -1.0, normal, span.ends().1[0], angle, false),
+                    ),
+                };
+                faces.push(FaceSpec {
+                    id: role("path_flange.corner_face", edge.id, (k as u64) * 2),
+                    surface: top_c,
+                    loops: vec![vec![t_top[k], t_top[k + 1], l_top[k + 1], l_top[k]]],
+                });
+                faces.push(FaceSpec {
+                    id: role("path_flange.corner_face", edge.id, (k as u64) * 2 + 1),
+                    surface: bot_c,
+                    loops: vec![vec![t_bot[k + 1], t_bot[k], l_bot[k], l_bot[k + 1]]],
+                });
+
+                // 3. Straight radial S-transition `L -> E`.
+                let (top_e, bot_e) = match *span {
+                    ProfileSpan::Bend { center, r_top, r_bot, angle0, angle1 } => {
+                        let up = angle1 > angle0;
+                        let c3 = base_l + out_l * center.x + normal * center.y;
+                        (
+                            Surface::Cylinder(Cylinder { origin: c3, axis: e_rad, radius: r_top, convex: !up }),
+                            Surface::Cylinder(Cylinder { origin: c3, axis: e_rad, radius: r_bot, convex: up }),
+                        )
+                    }
+                    ProfileSpan::Flat { top, angle, .. } => {
+                        let (sa, ca) = libm::sincos(angle);
+                        let n_top = -out_l * sa + normal * ca;
+                        (
+                            Surface::Plane(Plane { origin: base_l + out_l * top[0].x + normal * top[0].y, normal: n_top }),
+                            Surface::Plane(Plane { origin: base_l + out_l * span.ends().1[0].x + normal * span.ends().1[0].y, normal: -n_top }),
+                        )
+                    }
+                };
+                faces.push(FaceSpec {
+                    id: role("path_flange.end_face", edge.id, (k as u64) * 2),
+                    surface: top_e,
+                    loops: vec![vec![l_top[k], l_top[k + 1], e_top[k + 1], e_top[k]]],
+                });
+                faces.push(FaceSpec {
+                    id: role("path_flange.end_face", edge.id, (k as u64) * 2 + 1),
+                    surface: bot_e,
+                    loops: vec![vec![l_bot[k + 1], l_bot[k], e_bot[k], e_bot[k + 1]]],
+                });
+            }
+
+            // 4. Clean shelf face (S - 1) & tip face.
+            let shelf_k = num_spans - 1;
+            let (pt_top_s, pt_bot_s) = span_pts[shelf_k];
+            faces.push(FaceSpec {
+                id: role("path_flange.face", edge.id, (shelf_k as u64) * 2),
+                surface: Surface::Plane(Plane { origin: a.base + normal * pt_top_s.y, normal }),
+                loops: vec![vec![a.top_ids[shelf_k], a.top_ids[num_spans], e_top[shelf_k], l_top[shelf_k], t_top[shelf_k]]],
+            });
+            faces.push(FaceSpec {
+                id: role("path_flange.face", edge.id, (shelf_k as u64) * 2 + 1),
+                surface: Surface::Plane(Plane { origin: a.base + normal * pt_bot_s.y, normal: -normal }),
+                loops: vec![vec![a.bot_ids[num_spans], a.bot_ids[shelf_k], t_bot[shelf_k], l_bot[shelf_k], e_bot[shelf_k]]],
+            });
+            let tip_surf = if let Some(turn) = turn_opt {
+                tip_surface_on_arc(turn.center + normal * base_z, turn.radius, sense, normal, span_pts[num_spans].0, 0.0)
+            } else {
+                Surface::Plane(Plane { origin: a.base + a.outward * span_pts[num_spans].0.x + normal * span_pts[num_spans].0.y, normal: a.outward })
+            };
+            faces.push(FaceSpec {
+                id: role("path_flange.tip", edge.id, 0),
+                surface: tip_surf,
+                loops: vec![vec![a.top_ids[num_spans], a.bot_ids[num_spans], e_bot[shelf_k], e_top[shelf_k]]],
+            });
+            continue;
+        }
         if let Some(turn) = turn_opt {
             let axis = if h == edge.half { turn.axis } else { -turn.axis };
             let radial = unit(body.point(origin(h)) - turn.center);
@@ -581,6 +868,19 @@ pub(crate) fn build_multi_span_flange(
                     replace_vert_in_all(st_chosen, st_top0, std::slice::from_mut(wf));
                     replace_vert_in_all(st_other, st_bot0, std::slice::from_mut(wf));
                 }
+            } else if end && let Some((e_rad, _, _, _, ref t_top, ref t_bot, ref l_top, ref l_bot, ref e_top, ref e_bot, _)) = corner_end {
+                replaced_path_top.retain(|&(o, _)| o != st_chosen);
+                replaced_path_bot.retain(|&(o, _)| o != st_other);
+                top_insert_before.push((st_chosen, t_top[0]));
+                top_insert_before.push((st_chosen, l_top[0]));
+                bot_insert_after.push((st_other, l_bot[0]));
+                bot_insert_after.push((st_other, t_bot[0]));
+                let ids: Vec<TopoId> = e_top.iter().copied().chain(e_bot.iter().copied().rev()).collect();
+                faces.push(FaceSpec {
+                    id: role("path_flange.cap", st_chosen, u64::from(end)),
+                    surface: Surface::Plane(Plane { origin: st_base, normal: e_rad }),
+                    loops: vec![ids],
+                });
             } else {
                 // Case C: non-collinear adjacent edge — stamped-die split.
                 replaced_path_top.retain(|&(o, _)| o != st_chosen);
