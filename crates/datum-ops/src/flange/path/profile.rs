@@ -1577,6 +1577,17 @@ pub(crate) fn build_cylinder_rim_flange(
         face_aliases: Vec::new(),
         profile_spans: spans,
         u_start,
-        cyl_base: Some(CylinderRimBase { r_in, r_out, height: cyl_height, sweep: total_sweep }),
+        cyl_base: Some(CylinderRimBase {
+            r_in,
+            r_out,
+            height: cyl_height,
+            sweep: total_sweep,
+            rim_origin,
+            rim_dir,
+            rad_0: station_rads[0],
+            tang_0: circ_axis.cross(station_rads[0]),
+            cyl_radius: cyl.radius,
+            face_out_sign,
+        }),
     })
 }

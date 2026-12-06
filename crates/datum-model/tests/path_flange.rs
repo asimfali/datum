@@ -2087,15 +2087,57 @@ fn flange_on_rolled_cylinder_rim_builds_and_unfolds() {
     assert_eq!(flat.bend_curves.len(), 2);
     assert!(flat.size.x > 300.0 && flat.size.y > 120.0);
 
+    // 1. Interior circular hole on the cylindrical body (y < 100).
+    add_flat_circle_cut(&mut session, "front", "cut_cyl_body", datum_math::Vec3::new(120.0, 50.0, 0.0), 10.0);
+    let b1 = session.value("cut_cyl_body").unwrap().body().unwrap();
+    assert_eq!(b1.shape(), (1, 1));
+    tessellate_ok(b1);
+    assert_eq!(session.flat_of("cut_cyl_body").unwrap().counts()[2], 1);
+
+    // 2. Interior circular hole crossing the torus bend + conical flange (y around 100..120).
+    add_flat_circle_cut(&mut session, "front", "cut_cyl_bend", datum_math::Vec3::new(200.0, 108.0, 0.0), 10.0);
+    let b2 = session.value("cut_cyl_bend").unwrap().body().unwrap();
+    assert_eq!(b2.shape(), (1, 1));
+    tessellate_ok(b2);
+    assert_eq!(session.flat_of("cut_cyl_bend").unwrap().counts()[2], 1);
+
+    // 3. Outer-edge notch crossing the free flange tip (y = total_h).
+    let flat_h = session.flat_of("cut_cyl_bend").unwrap().size.y;
+    session
+        .execute(
+            "add",
+            &json!({
+                "name": "sk_tip_notch", "op": "sketch", "inputs": ["cut_cyl_bend"], "flat": "front", "k_factor": 0.44,
+                "sketch": {
+                    "points": {
+                        "p0": [260.0, flat_h - 8.0], "p1": [280.0, flat_h - 8.0],
+                        "p2": [280.0, flat_h + 5.0], "p3": [260.0, flat_h + 5.0]
+                    },
+                    "lines": {
+                        "l0": {"from": "p0", "to": "p1"}, "l1": {"from": "p1", "to": "p2"},
+                        "l2": {"from": "p2", "to": "p3"}, "l3": {"from": "p3", "to": "p0"}
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    session
+        .execute("add", &json!({"name": "cut_tip_notch", "op": "extrude", "inputs": ["cut_cyl_bend", "sk_tip_notch"], "mode": "cut", "through": true, "wall": true}))
+        .unwrap();
+    let b3 = session.value("cut_tip_notch").unwrap().body().unwrap();
+    assert_eq!(b3.shape(), (1, 1));
+    tessellate_ok(b3);
+    assert_eq!(session.flat_of("cut_tip_notch").unwrap().counts()[2], 1);
+
     let test24 = "/mnt/c/develop/datum-test/Детали/test24.json";
     if std::path::Path::new(test24).exists() {
         let mut s24 = Session::default();
         s24.execute("open", &json!({"path": test24})).unwrap();
-        s24.execute("add", &json!({"name": "flange1", "op": "flange", "path": true, "inputs": ["rolled1", "group1", "sketch2"], "radius": 2.0}))
-            .unwrap();
         let b24 = s24.value("flange1").unwrap().body().unwrap();
         assert_eq!(b24.shape(), (1, 0));
         tessellate_ok(b24);
         assert!(s24.flat_of("flange1").is_ok());
+        // sketch3 from test24.json (flat: "front" with outline + bends projections) must evaluate cleanly.
+        assert!(s24.value("sketch3").is_ok());
     }
 }

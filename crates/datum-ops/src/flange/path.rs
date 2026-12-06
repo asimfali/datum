@@ -1,6 +1,7 @@
 //! A right-angle flange along a planar sheet boundary.
 
 mod cut;
+mod cyl_cut;
 mod flat;
 mod profile;
 
@@ -25,6 +26,12 @@ pub(crate) struct CylinderRimBase {
     pub(crate) r_out: f64,
     pub(crate) height: f64,
     pub(crate) sweep: f64,
+    pub(crate) rim_origin: Vec3,
+    pub(crate) rim_dir: Vec3,
+    pub(crate) rad_0: Vec3,
+    pub(crate) tang_0: Vec3,
+    pub(crate) cyl_radius: f64,
+    pub(crate) face_out_sign: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]

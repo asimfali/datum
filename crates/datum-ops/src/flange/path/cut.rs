@@ -97,7 +97,7 @@ fn from_2d(canon: &[Vec3; 4], q: Vec2) -> Vec3 {
     canon[0] + canon[1] * q.x + canon[2] * q.y
 }
 
-fn unit2(v: Vec2) -> Vec2 {
+pub(super) fn unit2(v: Vec2) -> Vec2 {
     let l = libm::hypot(v.x, v.y);
     Vec2::new(v.x / l, v.y / l)
 }
@@ -553,7 +553,7 @@ impl StripLayout {
     }
 }
 
-fn eval_span_uv(span: super::profile::ProfileSpan, d: f64, d0: f64, d1: f64, is_face_side: bool) -> (f64, f64, f64, f64) {
+pub(super) fn eval_span_uv(span: super::profile::ProfileSpan, d: f64, d0: f64, d1: f64, is_face_side: bool) -> (f64, f64, f64, f64) {
     let span_len = (d1 - d0).max(1e-12);
     let t = ((d - d0) / span_len).clamp(0.0, 1.0);
     match span {
@@ -584,7 +584,7 @@ pub(crate) fn sample_edge_points(edge: FlatCutEdge, steps: usize) -> Vec<Vec2> {
     (0..=steps).map(|k| eval_edge(edge, k as f64 / steps as f64).0).collect()
 }
 
-fn eval_edge(edge: FlatCutEdge, t: f64) -> (Vec2, Vec2) {
+pub(super) fn eval_edge(edge: FlatCutEdge, t: f64) -> (Vec2, Vec2) {
     let [a, b] = edge.ends;
     let Some((center, ccw)) = edge.arc else {
         let d = Vec2::new(b.x - a.x, b.y - a.y);
@@ -599,7 +599,7 @@ fn eval_edge(edge: FlatCutEdge, t: f64) -> (Vec2, Vec2) {
     (Vec2::new(center.x + x, center.y + y), Vec2::new(-turn * y, turn * x))
 }
 
-fn arc_sweep(center: Vec2, a: Vec2, b: Vec2, ccw: bool) -> f64 {
+pub(super) fn arc_sweep(center: Vec2, a: Vec2, b: Vec2, ccw: bool) -> f64 {
     let da = Vec2::new(a.x - center.x, a.y - center.y);
     let db = Vec2::new(b.x - center.x, b.y - center.y);
     let mut ang = libm::atan2(da.x * db.y - da.y * db.x, da.x * db.x + da.y * db.y);
@@ -613,14 +613,14 @@ fn arc_sweep(center: Vec2, a: Vec2, b: Vec2, ccw: bool) -> f64 {
     ang
 }
 
-fn carrier_of(edge: FlatCutEdge) -> Carrier {
+pub(super) fn carrier_of(edge: FlatCutEdge) -> Carrier {
     match edge.arc {
         Some((center, _)) => Carrier::Circle(center, libm::hypot(edge.ends[0].x - center.x, edge.ends[0].y - center.y)),
         None => Carrier::Line(edge.ends[0], edge.ends[1]),
     }
 }
 
-fn edge_param(edge: FlatCutEdge, p: Vec2) -> Option<f64> {
+pub(super) fn edge_param(edge: FlatCutEdge, p: Vec2) -> Option<f64> {
     let [a, b] = edge.ends;
     if let Some((center, ccw)) = edge.arc {
         let r = libm::hypot(a.x - center.x, a.y - center.y);
@@ -656,7 +656,7 @@ fn edge_param(edge: FlatCutEdge, p: Vec2) -> Option<f64> {
     }
 }
 
-fn loop_to_profile(edges: &[FlatCutEdge]) -> ProfileLoop {
+pub(super) fn loop_to_profile(edges: &[FlatCutEdge]) -> ProfileLoop {
     ProfileLoop {
         points: edges.iter().map(|e| e.ends[0]).collect(),
         arcs: edges.iter().map(|e| e.arc.map(|(center, ccw)| ProfileArc { center, ccw })).collect(),
@@ -665,11 +665,11 @@ fn loop_to_profile(edges: &[FlatCutEdge]) -> ProfileLoop {
     }
 }
 
-fn reverse_edges(edges: &[FlatCutEdge]) -> Vec<FlatCutEdge> {
+pub(super) fn reverse_edges(edges: &[FlatCutEdge]) -> Vec<FlatCutEdge> {
     edges.iter().rev().map(|e| FlatCutEdge { ends: [e.ends[1], e.ends[0]], arc: e.arc.map(|(c, ccw)| (c, !ccw)) }).collect()
 }
 
-fn split_edge_at(edge: FlatCutEdge, ts: &[f64]) -> Vec<FlatCutEdge> {
+pub(super) fn split_edge_at(edge: FlatCutEdge, ts: &[f64]) -> Vec<FlatCutEdge> {
     let mut pts = Vec::with_capacity(ts.len() + 2);
     pts.push(edge.ends[0]);
     for &t in ts {
@@ -691,8 +691,8 @@ pub(crate) fn cut_path_flange_with_lines(
     chains: &[(String, Vec<ChainPiece>)],
     kerf: f64,
 ) -> Result<PathFlange, BrepError> {
-    if flange.cyl_base.is_some() {
-        return Err(BrepError::Unsupported("cuts on cylindrical rim path flanges are not supported yet".into()));
+    if let Some(cyl) = flange.cyl_base {
+        return super::cyl_cut::cut_cyl_rim_flange(flange, cyl, feature, sketch, closed, chains, kerf);
     }
     let face = sketch.face.ok_or_else(|| BrepError::Sketch("a path flange cut needs a sketch on its planar panel".into()))?;
     if face != flange.face && flange.opposite != Some(face) {
@@ -884,7 +884,7 @@ pub(crate) fn cut_path_flange_with_lines(
     Ok(out)
 }
 
-fn edges_touch(a: FlatCutEdge, b: FlatCutEdge) -> bool {
+pub(super) fn edges_touch(a: FlatCutEdge, b: FlatCutEdge) -> bool {
     let ca = carrier_of(a);
     let cb = carrier_of(b);
     for p in crossings(ca, cb) {
@@ -1677,7 +1677,7 @@ fn find_seam_edges(
     Ok(map)
 }
 
-fn trace_cycles(directed: &[[TopoId; 2]]) -> Result<Vec<Vec<TopoId>>, BrepError> {
+pub(super) fn trace_cycles(directed: &[[TopoId; 2]]) -> Result<Vec<Vec<TopoId>>, BrepError> {
     let mut adj: BTreeMap<TopoId, Vec<TopoId>> = BTreeMap::new();
     for &[a, b] in directed {
         adj.entry(a).or_default().push(b);
