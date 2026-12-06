@@ -165,8 +165,7 @@ fn build_cyl_seams(flange: &PathFlange, layout: &CylLayout) -> Vec<(CylSeam, Fla
     for i in 0..n_edges {
         let (x0, x1) = (layout.x_bounds[i], layout.x_bounds[i + 1]);
         seams.push((CylSeam::BottomRim(i), FlatCutEdge { ends: [Vec2::new(x0, 0.0), Vec2::new(x1, 0.0)], arc: None }));
-        for b in 1..n_bands {
-            let y = layout.y_bounds[b];
+        for (b, &y) in layout.y_bounds.iter().enumerate().take(n_bands).skip(1) {
             seams.push((CylSeam::Horizontal(i, b), FlatCutEdge { ends: [Vec2::new(x0, y), Vec2::new(x1, y)], arc: None }));
         }
         let yh = layout.total_h();
@@ -180,8 +179,7 @@ fn build_cyl_seams(flange: &PathFlange, layout: &CylLayout) -> Vec<(CylSeam, Fla
         }
     }
     let st_start = if flange.closed { 0 } else { 1 };
-    for i in st_start..n_edges {
-        let x = layout.x_bounds[i];
+    for (i, &x) in layout.x_bounds.iter().enumerate().take(n_edges).skip(st_start) {
         for b in 0..n_bands {
             let (y0, y1) = (layout.y_bounds[b], layout.y_bounds[b + 1]);
             seams.push((CylSeam::Station(i, b), FlatCutEdge { ends: [Vec2::new(x, y0), Vec2::new(x, y1)], arc: None }));
