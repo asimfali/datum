@@ -2129,6 +2129,27 @@ fn flange_on_rolled_cylinder_rim_builds_and_unfolds() {
     tessellate_ok(b3);
     assert_eq!(session.flat_of("cut_tip_notch").unwrap().counts()[2], 1);
 
+    // 4. Multi-seam circle cut (exact test24.json sketch4 geometry) crossing cylinder, bends, cone, lip, and tip rim.
+    session
+        .execute(
+            "add",
+            &json!({
+                "name": "sk_multi_circle", "op": "sketch", "inputs": ["flange1"], "flat": "front", "k_factor": 0.44,
+                "sketch": {
+                    "points": {"p1": [90.64966204671805, 116.15741039687336]},
+                    "circles": {"c1": {"center": "p1", "diameter": 63.316205}}
+                }
+            }),
+        )
+        .unwrap();
+    session
+        .execute("add", &json!({"name": "cut_multi_circle", "op": "extrude", "inputs": ["flange1", "sk_multi_circle"], "mode": "cut", "through": true, "wall": true}))
+        .unwrap();
+    let b4 = session.value("cut_multi_circle").unwrap().body().unwrap();
+    assert_eq!(b4.shape(), (1, 0));
+    tessellate_ok(b4);
+    assert!(session.flat_of("cut_multi_circle").is_ok());
+
     let test24 = "/mnt/c/develop/datum-test/Детали/test24.json";
     if std::path::Path::new(test24).exists() {
         let mut s24 = Session::default();

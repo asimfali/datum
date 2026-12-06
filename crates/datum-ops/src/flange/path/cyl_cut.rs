@@ -388,6 +388,7 @@ fn build_cyl_cut_body(
     let role = |tag: &str, base: TopoId, index: u64| TopoId::derive(tag).id(feature).id(base).index(index).finish();
 
     let mut vertices: Vec<Vertex> = body.vertices().iter().map(|v| Vertex { id: v.id, point: v.point }).collect();
+    let mut v_pos: BTreeMap<TopoId, Vec3> = vertices.iter().map(|v| (v.id, v.point)).collect();
     let mut new_curves: Vec<CurveSpec> = Vec::new();
     let mut alias_to_orig: BTreeMap<TopoId, TopoId> = BTreeMap::new();
     for &(alias, orig) in &flange.face_aliases {
@@ -524,6 +525,8 @@ fn build_cyl_cut_body(
             let id_bot = role("cyl_flange.cut_seam_v", feature, ((seam_ix as u64) << 20) | ((idx as u64) << 1) | 1);
             vertices.push(Vertex { id: id_top, point: p_top });
             vertices.push(Vertex { id: id_bot, point: p_bot });
+            v_pos.insert(id_top, p_top);
+            v_pos.insert(id_bot, p_bot);
             v_list.push((t, id_top, id_bot));
         }
         if !v_list.is_empty() {
@@ -614,12 +617,12 @@ fn build_cyl_cut_body(
         let n_arc = if edge.arc.is_some() { (arc_turn / (PI / 4.0)).ceil().max(8.0) as usize } else { 1 };
         let n_sub = n_theta.max(n_arc).max(1);
 
-        let mut get_or_make_vert = |pt: Vec2, sub_k: usize| -> (TopoId, TopoId) {
-            if let Some(pair) = find_seam_vert(pt) {
-                return pair;
+        let mut get_or_make_vert = |pt: Vec2, sub_k: usize| -> (TopoId, TopoId, Vec3, Vec3) {
+            if let Some((vt, vb)) = find_seam_vert(pt) {
+                return (vt, vb, v_pos[&vt], v_pos[&vb]);
             }
             if let Some(&(_, vt, vb)) = vert_cache.iter().find(|&&(p, _, _)| libm::hypot(p.x - pt.x, p.y - pt.y) < 1e-6) {
-                return (vt, vb);
+                return (vt, vb, v_pos[&vt], v_pos[&vb]);
             }
             let (p_top, _, _) = layout.eval_3d(flange, cyl, band, pt, true);
             let (p_bot, _, _) = layout.eval_3d(flange, cyl, band, pt, false);
@@ -627,8 +630,10 @@ fn build_cyl_cut_body(
             let vb = role("cyl_flange.cut_v", feature, ((edge_ix as u64) << 17) | ((sub_k as u64) << 1) | 1);
             vertices.push(Vertex { id: vt, point: p_top });
             vertices.push(Vertex { id: vb, point: p_bot });
+            v_pos.insert(vt, p_top);
+            v_pos.insert(vb, p_bot);
             vert_cache.push((pt, vt, vb));
-            (vt, vb)
+            (vt, vb, p_top, p_bot)
         };
 
         for k_sub in 0..n_sub {
@@ -637,16 +642,19 @@ fn build_cyl_cut_body(
             let dt = t1 - t0;
             let (q_a, dq_a_raw) = eval_edge(edge, t0);
             let (q_b, dq_b_raw) = eval_edge(edge, t1);
-            let (va_top, va_bot) = get_or_make_vert(q_a, k_sub);
-            let (vb_top, vb_bot) = get_or_make_vert(q_b, k_sub + 1);
+            let (va_top, va_bot, p_top_a, p_bot_a) = get_or_make_vert(q_a, k_sub);
+            let (vb_top, vb_bot, p_top_b, p_bot_b) = get_or_make_vert(q_b, k_sub + 1);
+            if va_top == vb_top {
+                continue;
+            }
 
             region_cut_edges.entry((station_ix, band, true)).or_default().push([va_top, vb_top]);
             region_cut_edges.entry((station_ix, band, false)).or_default().push([vb_bot, va_bot]);
 
-            let (p_top_a, dp_dx_ta, dp_dy_ta) = layout.eval_3d(flange, cyl, band, q_a, true);
-            let (p_top_b, dp_dx_tb, dp_dy_tb) = layout.eval_3d(flange, cyl, band, q_b, true);
-            let (p_bot_a, dp_dx_ba, dp_dy_ba) = layout.eval_3d(flange, cyl, band, q_a, false);
-            let (p_bot_b, dp_dx_bb, dp_dy_bb) = layout.eval_3d(flange, cyl, band, q_b, false);
+            let (_, dp_dx_ta, dp_dy_ta) = layout.eval_3d(flange, cyl, band, q_a, true);
+            let (_, dp_dx_tb, dp_dy_tb) = layout.eval_3d(flange, cyl, band, q_b, true);
+            let (_, dp_dx_ba, dp_dy_ba) = layout.eval_3d(flange, cyl, band, q_a, false);
+            let (_, dp_dx_bb, dp_dy_bb) = layout.eval_3d(flange, cyl, band, q_b, false);
 
             let d_top_a = dp_dx_ta * (dq_a_raw.x * dt) + dp_dy_ta * (dq_a_raw.y * dt);
             let d_top_b = dp_dx_tb * (dq_b_raw.x * dt) + dp_dy_tb * (dq_b_raw.y * dt);
@@ -674,7 +682,6 @@ fn build_cyl_cut_body(
     }
 
     // Reconstruct affected faces and keep unaffected ones.
-    let v_pos: BTreeMap<TopoId, Vec3> = vertices.iter().map(|v| (v.id, v.point)).collect();
     let mut new_aliases: Vec<(TopoId, TopoId)> = Vec::new();
     let mut faces: Vec<FaceSpec> = Vec::with_capacity(body.faces().len() + wall_faces.len());
     type CylRegionGroup = (TopoId, Surface, Vec<[TopoId; 2]>);
