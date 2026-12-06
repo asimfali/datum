@@ -1837,7 +1837,12 @@ pub fn flange_path(body: &Body, edges: &[TopoId]) -> Result<FlangePath, BrepErro
             _ => return Err(BrepError::Degenerate(format!("flange path edge `{id:?}` is not on the sheet boundary"))),
         };
         let lp = half(h).loop_ix;
-        if !matches!(body.faces()[face(h) as usize].surface, Surface::Plane(_)) || *boundary.get_or_insert(lp) != lp {
+        let on_valid_face = match body.faces()[face(h) as usize].surface {
+            Surface::Plane(_) => true,
+            Surface::Cylinder(cyl) => body.edge_curve(edge).is_some_and(|c| c.arc().is_some_and(|a| nearly_parallel(a.axis, cyl.axis))),
+            _ => false,
+        };
+        if !on_valid_face || *boundary.get_or_insert(lp) != lp {
             return Err(BrepError::Degenerate("flange path edges must lie on one planar sheet boundary".into()));
         }
         if !selected.insert(h) {
@@ -1930,22 +1935,27 @@ pub(crate) fn path_attachment(body: &Body, path: &FlangePath, point: Vec3, sketc
 pub(crate) fn path_profile_attachment(body: &Body, path: &FlangePath, points: &[Vec3], sketch_normal: Vec3) -> Option<(Ix, bool, bool)> {
     let last = *points.last()?;
     let face_ix = body.faces().binary_search_by_key(&path.face, |f| f.id).ok()?;
-    let face_normal = unit(body.faces()[face_ix].surface.plane()?.normal);
+    let plane_normal = body.faces()[face_ix].surface.plane().map(|p| unit(p.normal));
     let half = |h: Ix| body.half_edges()[h as usize];
-    let on_face_at = |pt: Vec3, ref_pt: Vec3| {
+    let on_face_at = |face_normal: Vec3, pt: Vec3, ref_pt: Vec3| {
         let size = pt.to_array().into_iter().chain(ref_pt.to_array()).map(f64::abs).fold(1.0, f64::max);
         within_rounding((pt - ref_pt).dot(face_normal).abs(), size)
     };
     if let Some((h, end)) = path_attachment(body, path, points[0], sketch_normal) {
-        let outward = unit(path_direction(body, h, end)).cross(face_normal);
-        let reverse = points.len() >= 3 && on_face_at(last, points[0]) && (last - points[0]).dot(outward) < -1e-6;
+        let reverse = plane_normal.is_some_and(|face_normal| {
+            let outward = unit(path_direction(body, h, end)).cross(face_normal);
+            points.len() >= 3 && on_face_at(face_normal, last, points[0]) && (last - points[0]).dot(outward) < -1e-6
+        });
         return Some((h, end, reverse));
     }
     if let Some((h, end)) = path_attachment(body, path, last, sketch_normal) {
-        let outward = unit(path_direction(body, h, end)).cross(face_normal);
-        let forward = points.len() >= 3 && on_face_at(points[0], last) && (points[0] - last).dot(outward) < -1e-6;
+        let forward = plane_normal.is_some_and(|face_normal| {
+            let outward = unit(path_direction(body, h, end)).cross(face_normal);
+            points.len() >= 3 && on_face_at(face_normal, points[0], last) && (points[0] - last).dot(outward) < -1e-6
+        });
         return Some((h, end, !forward));
     }
+    let face_normal = plane_normal?;
     let candidates: Vec<(Ix, bool)> = if path.closed {
         path.half_edges.iter().map(|&h| (h, false)).collect()
     } else {

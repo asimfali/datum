@@ -691,6 +691,9 @@ pub(crate) fn cut_path_flange_with_lines(
     chains: &[(String, Vec<ChainPiece>)],
     kerf: f64,
 ) -> Result<PathFlange, BrepError> {
+    if flange.cyl_base.is_some() {
+        return Err(BrepError::Unsupported("cuts on cylindrical rim path flanges are not supported yet".into()));
+    }
     let face = sketch.face.ok_or_else(|| BrepError::Sketch("a path flange cut needs a sketch on its planar panel".into()))?;
     if face != flange.face && flange.opposite != Some(face) {
         return Err(BrepError::Unsupported("a cut on a path flange needs a sketch on its planar panel or flat blank".into()));

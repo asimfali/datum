@@ -1992,3 +1992,110 @@ fn cuts_on_stamped_groove_and_joggle_update_3d_and_blank() {
         assert_eq!(session.flat_of("cut_joggle_arc").unwrap().counts()[2], 1);
     }
 }
+
+#[test]
+fn flange_on_rolled_cylinder_rim_builds_and_unfolds() {
+    let mut session = Session::default();
+    session
+        .execute(
+            "add",
+            &json!({
+                "name": "sketch1", "op": "sketch",
+                "plane": {"origin": [0.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "x_axis": [1.0, 0.0, 0.0]},
+                "sketch": {
+                    "points": {
+                        "a0": [0.0, -10.0], "a1": [0.0, 110.0],
+                        "p0": [-60.0, 0.0], "p1": [-60.0, 100.0]
+                    },
+                    "lines": {
+                        "l1": {"from": "a0", "to": "a1", "construction": true},
+                        "l2": {"from": "p0", "to": "p1"}
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    session
+        .execute("add", &json!({"name": "rolled1", "op": "rolled", "inputs": ["sketch1"], "axis": "l1", "angle": 360.0, "gap": 2.0, "side": "left", "thickness": 2.0, "k_factor": 0.44}))
+        .unwrap();
+
+    let rolled = session.value("rolled1").unwrap().body().unwrap().clone();
+    let half = |h: datum_brep::Ix| rolled.half_edges()[h as usize];
+    let face_of = |h: datum_brep::Ix| rolled.loops()[half(h).loop_ix as usize].face;
+    let rim_edge = rolled
+        .edges()
+        .iter()
+        .find(|e| {
+            let Some(datum_brep::Curve::Arc(_)) = rolled.edge_curve(e) else { return false };
+            let [a, b] = [e.half, half(e.half).twin];
+            let has_outer = [face_of(a), face_of(b)]
+                .into_iter()
+                .any(|f| matches!(rolled.faces()[f as usize].surface, datum_brep::Surface::Cylinder(c) if c.convex));
+            let p = rolled.point(half(a).origin);
+            has_outer && (p.y - 100.0).abs() < 1e-4
+        })
+        .unwrap();
+    let rim_id = format!("{:?}", rim_edge.id);
+
+    session.execute("add", &json!({"name": "group1", "op": "feature_group", "inputs": ["rolled1"], "edges": [rim_id]})).unwrap();
+
+    // Place sketch2 on the plane at the rim start endpoint perpendicular to the rim tangent.
+    let p_start = rolled.point(half(rim_edge.half).origin);
+    let p_end = rolled.point(half(rolled.next(rim_edge.half)).origin);
+    let curve = rolled.edge_curve(rim_edge).unwrap();
+    let arc = curve.arc().unwrap();
+    let r_vec = datum_math::Vec3::new(p_start.x - arc.center.x, 0.0, p_start.z - arc.center.z);
+    let rad_len = r_vec.dot(r_vec).sqrt();
+    let rad = r_vec * (1.0 / rad_len);
+    let _ = p_end;
+    let tang = arc.axis.cross(rad);
+    let tang_len = tang.dot(tang).sqrt();
+    let tang = tang * (1.0 / tang_len);
+    // Sketch plane: origin at (0,0,0), x-axis = (0,1,0), y-axis = rad, normal = tang.
+    let u0 = p_start.y;
+    let v0 = rad_len;
+    session
+        .execute(
+            "add",
+            &json!({
+                "name": "sketch2", "op": "sketch",
+                "plane": {"origin": [0.0, 0.0, 0.0], "normal": [tang.x, tang.y, tang.z], "x_axis": [0.0, 1.0, 0.0]},
+                "sketch": {
+                    "points": {
+                        "v1": [u0, v0],
+                        "p1": [u0 + 14.357, v0 + 13.924],
+                        "p2": [u0 + 14.357, v0 + 32.478]
+                    },
+                    "lines": {
+                        "l1": {"from": "v1", "to": "p1"},
+                        "l2": {"from": "p1", "to": "p2"}
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+    session
+        .execute("add", &json!({"name": "flange1", "op": "flange", "path": true, "inputs": ["rolled1", "group1", "sketch2"], "radius": 2.0}))
+        .unwrap();
+
+    let body = session.value("flange1").unwrap().body().unwrap();
+    assert_eq!(body.shape(), (1, 0));
+    tessellate_ok(body);
+
+    let flat = session.flat_of("flange1").unwrap();
+    assert_eq!(flat.bend_curves.len(), 2);
+    assert!(flat.size.x > 300.0 && flat.size.y > 120.0);
+
+    let test24 = "/mnt/c/develop/datum-test/Детали/test24.json";
+    if std::path::Path::new(test24).exists() {
+        let mut s24 = Session::default();
+        s24.execute("open", &json!({"path": test24})).unwrap();
+        s24.execute("add", &json!({"name": "flange1", "op": "flange", "path": true, "inputs": ["rolled1", "group1", "sketch2"], "radius": 2.0}))
+            .unwrap();
+        let b24 = s24.value("flange1").unwrap().body().unwrap();
+        assert_eq!(b24.shape(), (1, 0));
+        tessellate_ok(b24);
+        assert!(s24.flat_of("flange1").is_ok());
+    }
+}

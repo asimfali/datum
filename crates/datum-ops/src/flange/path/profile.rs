@@ -8,7 +8,7 @@ use datum_brep::{Arc, Body, BrepError, Cone, Curve, CurveSpec, Cylinder, FaceSpe
 use datum_math::{Vec2, Vec3};
 
 use super::super::{FlangePath, path_direction, unit};
-use super::PathFlange;
+use super::{CylinderRimBase, PathFlange};
 use crate::Placed;
 use crate::sketch::{nearly_parallel, within_rounding};
 
@@ -1081,6 +1081,7 @@ pub(crate) fn build_multi_span_flange(
         face_aliases: Vec::new(),
         profile_spans: spans,
         u_start,
+        cyl_base: None,
     })
 }
 
@@ -1126,4 +1127,456 @@ fn insert_between(lp: &mut Vec<TopoId>, a: TopoId, b: TopoId, mid: TopoId) {
             return;
         }
     }
+}
+
+fn flat_surface_on_cylinder(rim_origin: Vec3, rim_dir: Vec3, base_r: f64, face_out_sign: f64, pt: Vec2, angle: f64, is_top: bool) -> Surface {
+    let (mut s, mut c) = libm::sincos(angle);
+    if s.abs() < 1e-9 {
+        s = 0.0;
+        c = c.signum();
+    } else if c.abs() < 1e-9 {
+        c = 0.0;
+        s = s.signum();
+    }
+    let sign = if is_top { 1.0 } else { -1.0 };
+    let origin = rim_origin + rim_dir * pt.x;
+    if c == 0.0 {
+        Surface::Plane(Plane { origin, normal: rim_dir * (-s.signum() * sign) })
+    } else if s == 0.0 {
+        Surface::Cylinder(Cylinder {
+            origin,
+            axis: rim_dir,
+            radius: base_r + face_out_sign * pt.y,
+            convex: (face_out_sign * c.signum() * sign) > 0.0,
+        })
+    } else {
+        Surface::Cone(Cone {
+            origin,
+            axis: rim_dir,
+            radius: base_r + face_out_sign * pt.y,
+            slope: face_out_sign * s / c,
+            convex: (face_out_sign * c * sign) > 0.0,
+        })
+    }
+}
+
+fn tip_surface_on_cylinder(rim_origin: Vec3, rim_dir: Vec3, base_r: f64, face_out_sign: f64, pt: Vec2, angle: f64) -> Surface {
+    let (mut s, mut c) = libm::sincos(angle);
+    if s.abs() < 1e-9 {
+        s = 0.0;
+        c = c.signum();
+    } else if c.abs() < 1e-9 {
+        c = 0.0;
+        s = s.signum();
+    }
+    let origin = rim_origin + rim_dir * pt.x;
+    if s == 0.0 {
+        Surface::Plane(Plane { origin, normal: rim_dir * c.signum() })
+    } else if c == 0.0 {
+        Surface::Cylinder(Cylinder { origin, axis: rim_dir, radius: base_r + face_out_sign * pt.y, convex: (face_out_sign * s.signum()) > 0.0 })
+    } else {
+        Surface::Cone(Cone {
+            origin,
+            axis: rim_dir,
+            radius: base_r + face_out_sign * pt.y,
+            slope: -face_out_sign * c / s,
+            convex: (face_out_sign * s) > 0.0,
+        })
+    }
+}
+
+fn build_cylinder_spans(uv: &[Vec2], radius: f64, thickness: f64) -> Result<(f64, Vec<ProfileSpan>), BrepError> {
+    if uv.len() >= 3 {
+        return build_profile_spans(uv, radius, thickness);
+    }
+    if uv.len() != 2 {
+        return Err(BrepError::Sketch("flange profile needs at least two points".into()));
+    }
+    if uv[0].y.abs() > 1e-6 {
+        return Err(BrepError::Sketch("the flange profile must start on the sheet face".into()));
+    }
+    let d = Vec2::new(uv[1].x - uv[0].x, uv[1].y - uv[0].y);
+    let len = libm::hypot(d.x, d.y);
+    if len <= 1e-6 {
+        return Err(BrepError::Degenerate("flange profile segment has zero length".into()));
+    }
+    let angle = libm::atan2(d.y, d.x);
+    let mut spans = Vec::with_capacity(2);
+    let mut cur_top = Vec2::new(uv[0].x, 0.0);
+    let mut cur_bot = Vec2::new(uv[0].x, -thickness);
+    if angle.abs() >= 1e-6 {
+        let up = angle > 0.0;
+        let (r_top, r_bot) = if up { (radius, radius + thickness) } else { (radius + thickness, radius) };
+        let center = if up { Vec2::new(cur_top.x, cur_top.y + r_top) } else { Vec2::new(cur_top.x, cur_top.y - r_top) };
+        let span = ProfileSpan::Bend { center, r_top, r_bot, angle0: 0.0, angle1: angle };
+        let ([_, t1], [_, b1]) = span.ends();
+        spans.push(span);
+        cur_top = t1;
+        cur_bot = b1;
+    }
+    if len > 1e-7 {
+        let (sa, ca) = libm::sincos(angle);
+        let next_top = Vec2::new(cur_top.x + ca * len, cur_top.y + sa * len);
+        let next_bot = Vec2::new(cur_bot.x + ca * len, cur_bot.y + sa * len);
+        spans.push(ProfileSpan::Flat { top: [cur_top, next_top], bot: [cur_bot, next_bot], angle, len });
+    }
+    Ok((uv[0].x, spans))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_cylinder_rim_flange(
+    feature: TopoId,
+    body: &Body,
+    path: &FlangePath,
+    cyl: Cylinder,
+    profile: Option<&Placed>,
+    height: f64,
+    radius: f64,
+    flip: bool,
+) -> Result<PathFlange, BrepError> {
+    if radius <= 0.0 {
+        return Err(BrepError::Degenerate("flange bend radius must be positive".into()));
+    }
+    let half = |h: Ix| body.half_edges()[h as usize];
+    let face_of = |h: Ix| body.loops()[half(h).loop_ix as usize].face;
+    let axis = unit(cyl.axis);
+    let face_out_sign = if cyl.convex { 1.0 } else { -1.0 };
+
+    // Determine cylinder axial extent and which rim (`z_min` or `z_max`) is selected.
+    let face_ix = body.faces().binary_search_by_key(&path.face, |f| f.id).map_err(|_| BrepError::LostReference("flange path face".into()))?;
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for l in body.face_loops(face_ix as Ix) {
+        for h in body.loop_half_edges(l) {
+            let z = (body.point(half(h).origin) - cyl.origin).dot(axis);
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+    }
+    let cyl_height = z_max - z_min;
+    if cyl_height <= 1e-6 {
+        return Err(BrepError::Degenerate("cylindrical sheet has zero height".into()));
+    }
+    let h0 = *path.half_edges.first().ok_or_else(|| BrepError::Degenerate("empty flange path".into()))?;
+    let p0 = body.point(half(h0).origin);
+    let z_rim = (p0 - cyl.origin).dot(axis);
+    let rim_dir = if (z_rim - z_max).abs() <= (z_rim - z_min).abs() { axis } else { -axis };
+    let rim_origin = cyl.origin + axis * z_rim;
+    let rad_at = |pt: Vec3| unit(pt - (rim_origin + rim_dir * (pt - rim_origin).dot(rim_dir)));
+
+    // Collect the annular rim wall face(s) to remove and locate the concentric opposite cylinder.
+    let mut gone = BTreeSet::new();
+    let mut opp_face_ix: Option<Ix> = None;
+    let mut opp_cyl_opt: Option<Cylinder> = None;
+    for &h in &path.half_edges {
+        let wall_face = face_of(half(h).twin);
+        let Some(wall_plane) = body.faces()[wall_face as usize].surface.plane() else {
+            return Err(BrepError::Unsupported("cylindrical rim flange needs a planar annular rim face".into()));
+        };
+        if !nearly_parallel(wall_plane.normal, axis) {
+            return Err(BrepError::Unsupported("cylindrical rim flange needs an orthogonal rim face".into()));
+        }
+        gone.insert(wall_face);
+        for l in body.face_loops(wall_face) {
+            for wh in body.loop_half_edges(l) {
+                let adj = face_of(half(wh).twin);
+                if adj != face_ix as Ix
+                    && let Surface::Cylinder(c) = body.faces()[adj as usize].surface
+                    && nearly_parallel(c.axis, axis)
+                    && c.convex != cyl.convex
+                {
+                    opp_face_ix = Some(adj);
+                    opp_cyl_opt = Some(c);
+                }
+            }
+        }
+    }
+    let opp_face_ix = opp_face_ix.ok_or_else(|| BrepError::Unsupported("cylindrical rim flange needs a concentric opposite cylinder face".into()))?;
+    let opp_cyl = opp_cyl_opt.ok_or_else(|| BrepError::Unsupported("cylindrical rim flange needs a concentric opposite cylinder face".into()))?;
+    let r_in = cyl.radius.min(opp_cyl.radius);
+    let r_out = cyl.radius.max(opp_cyl.radius);
+    let thickness = r_out - r_in;
+    if thickness <= 1e-6 {
+        return Err(BrepError::Degenerate("cylindrical sheet has zero thickness".into()));
+    }
+
+    // Build profile spans in `(u, v)` where `u` is along `rim_dir` and `v` is along `face_out_sign * radial`.
+    let uv: Vec<Vec2> = if let Some(sketch) = profile {
+        if flip {
+            return Err(BrepError::Unsupported("flip is not supported for profile flanges".into()));
+        }
+        let pts = super::super::flange_profile(body, path, sketch)?;
+        let (attach_h, attach_end, _) = super::super::path_profile_attachment(body, path, &pts, sketch.frame[3])
+            .ok_or_else(|| BrepError::Sketch("the flange profile must start on the path and lie across it".into()))?;
+        let attach_v = half(if attach_end { body.next(attach_h) } else { attach_h }).origin;
+        let attach_rad = rad_at(body.point(attach_v));
+        let face_out = attach_rad * face_out_sign;
+        pts.iter().map(|&p| Vec2::new((p - rim_origin).dot(rim_dir), (p - rim_origin).dot(face_out) - cyl.radius * face_out_sign)).collect()
+    } else {
+        let dir_v = if flip { -1.0 } else { 1.0 };
+        vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, dir_v * height)]
+    };
+    let (u_start, spans) = build_cylinder_spans(&uv, radius, thickness)?;
+    if u_start < -1e-6 {
+        return Err(BrepError::Unsupported("stepped joggle profile on cylindrical rim is not supported".into()));
+    }
+
+    // Collect ordered station vertices `(sel_vid, opp_vid)` along `path.half_edges`.
+    let mut opp_rim_verts = Vec::new();
+    for l in body.face_loops(opp_face_ix) {
+        for h in body.loop_half_edges(l) {
+            let vid = half(h).origin;
+            if (body.point(vid) - rim_origin).dot(rim_dir).abs() < 1e-5 {
+                opp_rim_verts.push(vid);
+            }
+        }
+    }
+    let find_opp_vid = |rad: Vec3| -> Result<TopoId, BrepError> {
+        let target = rim_origin + rad * opp_cyl.radius;
+        opp_rim_verts
+            .iter()
+            .copied()
+            .min_by(|&a, &b| {
+                let da = body.point(a) - target;
+                let db = body.point(b) - target;
+                da.dot(da).total_cmp(&db.dot(db))
+            })
+            .filter(|&v| {
+                let d = body.point(v) - target;
+                d.dot(d) < 1e-8
+            })
+            .map(|v| body.vertices()[v as usize].id)
+            .ok_or_else(|| BrepError::Degenerate("missing opposite cylinder rim vertex".into()))
+    };
+
+    let mut station_rads = Vec::with_capacity(path.half_edges.len() + 1);
+    let mut station_tangents = Vec::with_capacity(path.half_edges.len() + 1);
+    let mut station_sel = Vec::with_capacity(path.half_edges.len() + 1);
+    let mut station_opp = Vec::with_capacity(path.half_edges.len() + 1);
+    for &h in &path.half_edges {
+        let vid = half(h).origin;
+        let rad = rad_at(body.point(vid));
+        station_rads.push(rad);
+        station_tangents.push(unit(path_direction(body, h, false)));
+        station_sel.push(body.vertices()[vid as usize].id);
+        station_opp.push(find_opp_vid(rad)?);
+    }
+    if !path.closed
+        && let Some(&last_h) = path.half_edges.last()
+    {
+        let vid = half(body.next(last_h)).origin;
+        let rad = rad_at(body.point(vid));
+        station_rads.push(rad);
+        station_tangents.push(unit(path_direction(body, last_h, true)));
+        station_sel.push(body.vertices()[vid as usize].id);
+        station_opp.push(find_opp_vid(rad)?);
+    }
+
+    let circ_axis = -rim_dir * face_out_sign;
+    let mut total_sweep = 0.0;
+    let n_edges = path.half_edges.len();
+    for i in 0..n_edges {
+        let r0 = station_rads[i];
+        let r1 = station_rads[(i + 1) % station_rads.len()];
+        let mut delta = libm::atan2(r0.cross(r1).dot(circ_axis), r0.dot(r1));
+        if delta <= 1e-9 {
+            delta += 2.0 * PI;
+        }
+        total_sweep += delta;
+    }
+
+    // Collect profile sample points `top_pts[0..=m]` and `bot_pts[0..=m]`.
+    let m = spans.len();
+    let mut top_pts = Vec::with_capacity(m + 1);
+    let mut bot_pts = Vec::with_capacity(m + 1);
+    for (k, &span) in spans.iter().enumerate() {
+        let ([t0, t1], [b0, b1]) = span.ends();
+        if k == 0 {
+            top_pts.push(t0);
+            bot_pts.push(b0);
+        }
+        top_pts.push(t1);
+        bot_pts.push(b1);
+    }
+
+    // Seed vertices, faces (excluding `gone`), and curves from `body`.
+    let mut vertices: Vec<Vertex> = body.vertices().iter().map(|v| Vertex { id: v.id, point: v.point }).collect();
+    let mut faces: Vec<FaceSpec> = body
+        .faces()
+        .iter()
+        .enumerate()
+        .filter(|&(ix, _)| !gone.contains(&(ix as Ix)))
+        .map(|(ix, f)| FaceSpec {
+            id: f.id,
+            surface: f.surface,
+            loops: body
+                .face_loops(ix as Ix)
+                .map(|l| body.loop_half_edges(l).map(|h| body.vertices()[half(h).origin as usize].id).collect())
+                .collect(),
+        })
+        .collect();
+    let mut curves: Vec<CurveSpec> = body
+        .edges()
+        .iter()
+        .filter_map(|e| {
+            let c = body.edge_curve(e)?;
+            let from = body.vertices()[half(e.half).origin as usize].id;
+            let to = body.vertices()[half(body.next(e.half)).origin as usize].id;
+            Some(CurveSpec { from, to, curve: c })
+        })
+        .collect();
+
+    // Build station vertices `st_top[i][k]` and `st_bot[i][k]`.
+    let role = |tag: &str, base: TopoId, index: u64| TopoId::derive(tag).id(feature).id(base).index(index).finish();
+    let n_st = station_rads.len();
+    let mut st_top = Vec::with_capacity(n_st);
+    let mut st_bot = Vec::with_capacity(n_st);
+    for i in 0..n_st {
+        let rad = station_rads[i];
+        let mut t_row = Vec::with_capacity(m + 1);
+        let mut b_row = Vec::with_capacity(m + 1);
+        t_row.push(station_sel[i]);
+        b_row.push(station_opp[i]);
+        for k in 1..=m {
+            let tp = top_pts[k];
+            let bp = bot_pts[k];
+            let tid = role("cyl_flange.tv", feature, ((i as u64) << 16) | (k as u64));
+            let bid = role("cyl_flange.bv", feature, ((i as u64) << 16) | (k as u64));
+            vertices.push(Vertex { id: tid, point: rim_origin + rim_dir * tp.x + rad * (cyl.radius + face_out_sign * tp.y) });
+            vertices.push(Vertex { id: bid, point: rim_origin + rim_dir * bp.x + rad * (cyl.radius + face_out_sign * bp.y) });
+            t_row.push(tid);
+            b_row.push(bid);
+        }
+        st_top.push(t_row);
+        st_bot.push(b_row);
+    }
+
+    // Emit circumferential arc curves (`k >= 1`) and top/bot/tip faces for each edge segment.
+    for i in 0..n_edges {
+        let j = (i + 1) % n_st;
+        let edge_id = body.edges()[half(path.half_edges[i]).edge as usize].id;
+        for k in 1..=m {
+            let tp = top_pts[k];
+            let bp = bot_pts[k];
+            curves.push(arc_spec(st_top[i][k], st_top[j][k], rim_origin + rim_dir * tp.x, circ_axis, cyl.radius + face_out_sign * tp.y));
+            curves.push(arc_spec(st_bot[i][k], st_bot[j][k], rim_origin + rim_dir * bp.x, circ_axis, cyl.radius + face_out_sign * bp.y));
+        }
+        for (k, &span) in spans.iter().enumerate() {
+            let (surf_top, surf_bot) = match span {
+                ProfileSpan::Bend { center, r_top, r_bot, angle0, angle1 } => {
+                    let up = angle1 > angle0;
+                    let major = cyl.radius + face_out_sign * center.y;
+                    if major <= 1e-6 {
+                        return Err(BrepError::Degenerate("bend torus major radius is non-positive".into()));
+                    }
+                    let t_center = rim_origin + rim_dir * center.x;
+                    (
+                        Surface::Torus(Torus { center: t_center, axis: rim_dir, major, minor: r_top, convex: !up }),
+                        Surface::Torus(Torus { center: t_center, axis: rim_dir, major, minor: r_bot, convex: up }),
+                    )
+                }
+                ProfileSpan::Flat { top, bot, angle, .. } => (
+                    flat_surface_on_cylinder(rim_origin, rim_dir, cyl.radius, face_out_sign, top[0], angle, true),
+                    flat_surface_on_cylinder(rim_origin, rim_dir, cyl.radius, face_out_sign, bot[0], angle, false),
+                ),
+            };
+            faces.push(FaceSpec {
+                id: role("cyl_flange.top", edge_id, k as u64),
+                surface: surf_top,
+                loops: vec![vec![st_top[j][k], st_top[i][k], st_top[i][k + 1], st_top[j][k + 1]]],
+            });
+            faces.push(FaceSpec {
+                id: role("cyl_flange.bot", edge_id, k as u64),
+                surface: surf_bot,
+                loops: vec![vec![st_bot[i][k], st_bot[j][k], st_bot[j][k + 1], st_bot[i][k + 1]]],
+            });
+        }
+
+        // Tip face at free end (`k = m`).
+        let last_angle = match spans[m - 1] {
+            ProfileSpan::Bend { angle1, .. } => angle1,
+            ProfileSpan::Flat { angle, .. } => angle,
+        };
+        faces.push(FaceSpec {
+            id: role("cyl_flange.tip", edge_id, 0),
+            surface: tip_surface_on_cylinder(rim_origin, rim_dir, cyl.radius, face_out_sign, top_pts[m], last_angle),
+            loops: vec![vec![st_top[j][m], st_top[i][m], st_bot[i][m], st_bot[j][m]]],
+        });
+    }
+
+    // End caps and meridional bend arc curves when `!path.closed`.
+    if !path.closed {
+        let mut emit_bend_arcs = |st_idx: usize| {
+            let rad = station_rads[st_idx];
+            let base_axis = rim_dir.cross(rad * face_out_sign);
+            for (k, &span) in spans.iter().enumerate() {
+                if let ProfileSpan::Bend { center, r_top, r_bot, angle0, angle1 } = span {
+                    let up = angle1 > angle0;
+                    let arc_axis = if up { base_axis } else { -base_axis };
+                    let c3 = rim_origin + rim_dir * center.x + rad * (cyl.radius + face_out_sign * center.y);
+                    curves.push(arc_spec(st_top[st_idx][k], st_top[st_idx][k + 1], c3, arc_axis, r_top));
+                    curves.push(arc_spec(st_bot[st_idx][k], st_bot[st_idx][k + 1], c3, arc_axis, r_bot));
+                }
+            }
+        };
+        emit_bend_arcs(0);
+        emit_bend_arcs(n_st - 1);
+
+        let mut start_loop = Vec::with_capacity(2 * (m + 1));
+        start_loop.extend(st_top[0].iter().rev().copied());
+        start_loop.extend(st_bot[0].iter().copied());
+        faces.push(FaceSpec {
+            id: role("cyl_flange.cap", feature, 0),
+            surface: Surface::Plane(Plane { origin: rim_origin + station_rads[0] * cyl.radius, normal: -station_tangents[0] }),
+            loops: vec![start_loop],
+        });
+
+        let last_i = n_st - 1;
+        let mut end_loop = Vec::with_capacity(2 * (m + 1));
+        end_loop.extend(st_top[last_i].iter().copied());
+        end_loop.extend(st_bot[last_i].iter().rev().copied());
+        faces.push(FaceSpec {
+            id: role("cyl_flange.cap", feature, 1),
+            surface: Surface::Plane(Plane { origin: rim_origin + station_rads[last_i] * cyl.radius, normal: station_tangents[last_i] }),
+            loops: vec![end_loop],
+        });
+    }
+
+    // Prune curves and vertices no longer referenced by any remaining face.
+    let mut active_edges: BTreeSet<(TopoId, TopoId)> = BTreeSet::new();
+    for f in &faces {
+        for lp in &f.loops {
+            for k in 0..lp.len() {
+                let a = lp[k];
+                let b = lp[(k + 1) % lp.len()];
+                active_edges.insert((a.min(b), a.max(b)));
+            }
+        }
+    }
+    curves.retain(|c| active_edges.contains(&(c.from.min(c.to), c.from.max(c.to))));
+    let used_verts: BTreeSet<TopoId> = faces.iter().flat_map(|f| f.loops.iter().flatten().copied()).collect();
+    vertices.retain(|v| used_verts.contains(&v.id));
+
+    let built = build_with_curves(vertices, faces, curves)?;
+    let edges = path.half_edges.iter().map(|&h| body.edges()[half(h).edge as usize].id).collect();
+    Ok(PathFlange {
+        base: StdArc::new(built.clone()),
+        body: built,
+        feature,
+        face: path.face,
+        opposite: Some(body.faces()[opp_face_ix as usize].id),
+        path: edges,
+        radius,
+        thickness,
+        height: 0.0,
+        angle: FRAC_PI_2,
+        closed: path.closed,
+        inner_is_selected: !cyl.convex,
+        straight: Vec::new(),
+        cuts: Vec::new(),
+        face_aliases: Vec::new(),
+        profile_spans: spans,
+        u_start,
+        cyl_base: Some(CylinderRimBase { r_in, r_out, height: cyl_height, sweep: total_sweep }),
+    })
 }

@@ -37,6 +37,44 @@ impl PathFlange {
         if !(0.0..=1.0).contains(&k) {
             return Err(BrepError::Degenerate(format!("a K-factor lies between 0 and 1, got {k}")));
         }
+        if let Some(cyl) = self.cyl_base {
+            let r_neutral = neutral(cyl.r_in, cyl.r_out, k);
+            let circ_len = r_neutral * cyl.sweep;
+            let mut w = 0.0;
+            let mut bend_offsets = Vec::new();
+            for span in &self.profile_spans {
+                match *span {
+                    super::profile::ProfileSpan::Bend { r_top, r_bot, angle0, angle1, .. } => {
+                        let r_n = neutral(r_top.min(r_bot), r_top.max(r_bot), k);
+                        let ba = (angle1 - angle0).abs() * r_n;
+                        bend_offsets.push(w + 0.5 * ba);
+                        w += ba;
+                    }
+                    super::profile::ProfileSpan::Flat { len, .. } => {
+                        w += len;
+                    }
+                }
+            }
+            let total_h = cyl.height + w;
+            let p = [Vec2::new(0.0, 0.0), Vec2::new(circ_len, 0.0), Vec2::new(circ_len, total_h), Vec2::new(0.0, total_h)];
+            let pieces = vec![FlatPiece::Line(p[0], p[1]), FlatPiece::Line(p[1], p[2]), FlatPiece::Line(p[2], p[3]), FlatPiece::Line(p[3], p[0])];
+            let ids: Vec<TopoId> = (0..4u64).map(|i| TopoId::derive("cyl_flange.flat").id(self.feature).index(i).finish()).collect();
+            let ends = vec![[p[0], p[1]], [p[1], p[2]], [p[2], p[3]], [p[3], p[0]]];
+            let mut guide_pieces = Vec::with_capacity(bend_offsets.len());
+            let mut refs = Vec::with_capacity(bend_offsets.len());
+            for (ix, &off) in bend_offsets.iter().enumerate() {
+                let y = cyl.height + off;
+                let a = Vec2::new(0.0, y);
+                let b = Vec2::new(circ_len, y);
+                guide_pieces.push(FlatPiece::Line(a, b));
+                refs.push((TopoId::derive("cyl_flange.flat_bend").id(self.feature).index(ix as u64).finish(), [a, b]));
+            }
+            let mut flat =
+                Flat::new(pieces, ids, Vec2::new(circ_len, total_h), Vec::new(), Vec::new(), (0..4, ends), None).with_bend_curves(guide_pieces);
+            flat.bend_curve_refs = refs;
+            flat.k_factor = k;
+            return Ok(flat);
+        }
         let body = &*self.base;
         let opposite = self.opposite.ok_or_else(|| BrepError::Unsupported("unfold: a path flange needs two continuous planar sides".into()))?;
         let faces = [self.face, opposite];
