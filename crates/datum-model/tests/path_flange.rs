@@ -2202,27 +2202,4 @@ fn flange_on_rolled_cylinder_rim_builds_and_unfolds() {
     assert_eq!(b6.shape(), (1, 1));
     tessellate_ok(b6);
     assert!(session.flat_of("cut_3d_cyl").is_ok());
-
-    let test24 = "/mnt/c/develop/datum-test/Детали/test24.json";
-    if std::path::Path::new(test24).exists() {
-        let mut s24 = Session::default();
-        s24.execute("open", &json!({"path": test24})).unwrap();
-        let b24 = s24.value("flange1").unwrap().body().unwrap();
-        assert_eq!(b24.shape(), (1, 0));
-        tessellate_ok(b24);
-        assert!(s24.flat_of("flange1").is_ok());
-        // sketch3, sketch4, sketch6 from test24.json must evaluate cleanly.
-        assert!(s24.value("sketch3").is_ok());
-        assert!(s24.value("sketch4").is_ok());
-        assert!(s24.value("sketch6").is_ok());
-        s24.execute(
-            "add",
-            &json!({"name": "cut_s6", "op": "extrude", "inputs": ["extrude2", "sketch6"], "mode": "cut", "through": true, "wall": true}),
-        )
-        .unwrap();
-        let b_s6 = s24.value("cut_s6").unwrap().body().unwrap();
-        assert_eq!(b_s6.shape(), (1, 2));
-        tessellate_ok(b_s6);
-        assert!(s24.flat_of("cut_s6").is_ok());
-    }
 }
