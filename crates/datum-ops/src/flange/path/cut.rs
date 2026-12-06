@@ -61,6 +61,7 @@ struct StripInfo {
 
 pub(crate) struct StripLayout {
     path_count: usize,
+    closed: bool,
     strips: Vec<StripInfo>,
 }
 
@@ -118,7 +119,7 @@ impl StripLayout {
             .iter()
             .enumerate()
             .map(|(i, &hx)| {
-                let prev = i.checked_sub(1).map(|j| path_hes[j]);
+                let prev = if flange.closed && i == 0 { Some(path_hes[path_hes.len() - 1]) } else { i.checked_sub(1).map(|j| path_hes[j]) };
                 let outward = prev
                     .filter(|&before| body.edge_arc(edge(before)).is_some())
                     .map_or_else(|| end_normal(hx, false), |before| end_normal(before, true));
@@ -131,7 +132,9 @@ impl StripLayout {
             .collect();
 
         let path_rn = neutral(flange.radius, flange.radius + flange.thickness, k);
-        let path_allowance = FRAC_PI_2 * path_rn;
+        let right_angle = crate::sketch::within_rounding((flange.angle - FRAC_PI_2).abs(), 1.0);
+        let path_angle = if right_angle { FRAC_PI_2 } else { flange.angle };
+        let path_allowance = path_angle * path_rn;
         let path_width = path_allowance + flange.height;
 
         let mut strips = Vec::with_capacity(path_hes.len() + flange.straight.len());
@@ -172,7 +175,7 @@ impl StripLayout {
                 out1: stations[i + 1].1,
                 edge_id: e.id,
                 radius: flange.radius,
-                angle: FRAC_PI_2,
+                angle: path_angle,
                 r_n: path_rn,
                 allowance: path_allowance,
                 width: path_width,
@@ -216,7 +219,7 @@ impl StripLayout {
             });
         }
 
-        Ok(Self { path_count: path_hes.len(), strips })
+        Ok(Self { path_count: path_hes.len(), closed: flange.closed, strips })
     }
 
     /// Classify a canonical 2D point into `(RegionId, (u, d))` if it lies in a bend or wall strip,
@@ -359,9 +362,10 @@ impl StripLayout {
                         let dist = libm::hypot(rel.x, rel.y);
                         let d = sense * (dist - r_base);
                         let h = d - s_info.allowance;
+                        let (sa, ca) = libm::sincos(s_info.angle);
                         let radial2 = Vec2::new(rel.x / dist, rel.y / dist);
                         let radial3 = canon[1] * radial2.x + canon[2] * radial2.y;
-                        base_pt(center) + radial3 * (r_base + sense * r) + up * (s_info.radius + h)
+                        base_pt(center) + radial3 * (r_base + sense * (r * sa + h * ca)) + up * (s_info.radius - r * ca + h * sa)
                     }
                 }
             }
@@ -430,8 +434,13 @@ impl StripLayout {
                         let d_dist = dq.x * radial2.x + dq.y * radial2.y;
                         let d_theta = (dq.x * tangent2.x + dq.y * tangent2.y) / dist;
                         let dd = sense * d_dist;
+                        let d = sense * (dist - r_base);
+                        let h = d - s_info.allowance;
+                        let (sa, ca) = libm::sincos(s_info.angle);
+                        let rad_3d = r_base + sense * (r * sa + h * ca);
+                        let radial3 = canon[1] * radial2.x + canon[2] * radial2.y;
                         let tangent3 = canon[1] * tangent2.x + canon[2] * tangent2.y;
-                        tangent3 * (d_theta * (r_base + sense * r)) + up * dd
+                        tangent3 * (d_theta * rad_3d) + (radial3 * (sense * ca) + up * sa) * dd
                     }
                 }
             }
@@ -550,12 +559,6 @@ pub(crate) fn cut_path_flange_with_lines(
     chains: &[(String, Vec<ChainPiece>)],
     kerf: f64,
 ) -> Result<PathFlange, BrepError> {
-    if flange.closed {
-        return Err(BrepError::Unsupported("cuts on closed path flanges are not supported yet".into()));
-    }
-    if !crate::sketch::within_rounding((flange.angle - std::f64::consts::FRAC_PI_2).abs(), 1.0) {
-        return Err(BrepError::Unsupported("cuts on non-right-angle path flanges are not supported yet".into()));
-    }
     let face = sketch.face.ok_or_else(|| BrepError::Sketch("a path flange cut needs a sketch on its planar panel".into()))?;
     if face != flange.face && flange.opposite != Some(face) {
         return Err(BrepError::Unsupported("a cut on a path flange needs a sketch on its planar panel or flat blank".into()));
@@ -676,7 +679,7 @@ pub(crate) fn cut_path_flange_with_lines(
         }
     }
 
-    if all_in_panel && !touches_any_seam && chains.is_empty() {
+    if all_in_panel && !touches_any_seam && chains.is_empty() && !flange.closed {
         let panel_prof = loop_to_profile(&panel_edges);
         for lp in &raw_loops {
             let p = eval_edge(lp[0], 0.5).0;
@@ -773,7 +776,8 @@ fn build_seams(layout: &StripLayout) -> Vec<(SeamId, FlatCutEdge)> {
         seams.push((SeamId::PanelBend(i), FlatCutEdge { ends: [s.p0, s.p1], arc: arc_of }));
         seams.push((SeamId::BendWall(i), FlatCutEdge { ends: [pt_at(s.p0, s.out0, s.allowance), pt_at(s.p1, s.out1, s.allowance)], arc: arc_of }));
     }
-    for (i, s) in layout.strips[..layout.path_count].iter().enumerate().skip(1) {
+    let start_ix = usize::from(!layout.closed);
+    for (i, s) in layout.strips[..layout.path_count].iter().enumerate().skip(start_ix) {
         seams.push((SeamId::StationBend(i), FlatCutEdge { ends: [s.p0, pt_at(s.p0, s.out0, s.allowance)], arc: None }));
         seams.push((SeamId::StationWall(i), FlatCutEdge { ends: [pt_at(s.p0, s.out0, s.allowance), pt_at(s.p0, s.out0, s.width)], arc: None }));
     }
@@ -843,14 +847,16 @@ fn build_panel_and_outer(flange: &PathFlange, canon: &[Vec3; 4], layout: &StripL
         }
         TopoId(0)
     };
-    let cap0 = cap_face_at(0, from_2d(canon, first.p0));
-    outer.push(FlatCutEdge { ends: [first.p0, pt_at(first.p0, first.out0, first.width)], arc: None });
-    if cap0 != TopoId(0) {
-        outer_seams.push((SeamId::EndCap(0, cap0), FlatCutEdge { ends: [first.p0, pt_at(first.p0, first.out0, first.allowance)], arc: None }));
-        outer_seams.push((
-            SeamId::EndCap(1, cap0),
-            FlatCutEdge { ends: [pt_at(first.p0, first.out0, first.allowance), pt_at(first.p0, first.out0, first.width)], arc: None },
-        ));
+    if !flange.closed {
+        let cap0 = cap_face_at(0, from_2d(canon, first.p0));
+        outer.push(FlatCutEdge { ends: [first.p0, pt_at(first.p0, first.out0, first.width)], arc: None });
+        if cap0 != TopoId(0) {
+            outer_seams.push((SeamId::EndCap(0, cap0), FlatCutEdge { ends: [first.p0, pt_at(first.p0, first.out0, first.allowance)], arc: None }));
+            outer_seams.push((
+                SeamId::EndCap(1, cap0),
+                FlatCutEdge { ends: [pt_at(first.p0, first.out0, first.allowance), pt_at(first.p0, first.out0, first.width)], arc: None },
+            ));
+        }
     }
     for (i, s) in layout.strips[..layout.path_count].iter().enumerate() {
         let arc = match s.geom {
@@ -862,17 +868,19 @@ fn build_panel_and_outer(flange: &PathFlange, canon: &[Vec3; 4], layout: &StripL
         outer.push(rim);
         outer_seams.push((SeamId::Rim(i, tip_id), rim));
     }
-    let last = &layout.strips[layout.path_count - 1];
-    let cap1 = cap_face_at(layout.path_count - 1, from_2d(canon, last.p1));
-    outer.push(FlatCutEdge { ends: [pt_at(last.p1, last.out1, last.width), last.p1], arc: None });
-    if cap1 != TopoId(0) {
-        let last_ix = layout.path_count - 1;
-        outer_seams
-            .push((SeamId::EndCap(2 * last_ix + 2, cap1), FlatCutEdge { ends: [last.p1, pt_at(last.p1, last.out1, last.allowance)], arc: None }));
-        outer_seams.push((
-            SeamId::EndCap(2 * last_ix + 3, cap1),
-            FlatCutEdge { ends: [pt_at(last.p1, last.out1, last.allowance), pt_at(last.p1, last.out1, last.width)], arc: None },
-        ));
+    if !flange.closed {
+        let last = &layout.strips[layout.path_count - 1];
+        let cap1 = cap_face_at(layout.path_count - 1, from_2d(canon, last.p1));
+        outer.push(FlatCutEdge { ends: [pt_at(last.p1, last.out1, last.width), last.p1], arc: None });
+        if cap1 != TopoId(0) {
+            let last_ix = layout.path_count - 1;
+            outer_seams
+                .push((SeamId::EndCap(2 * last_ix + 2, cap1), FlatCutEdge { ends: [last.p1, pt_at(last.p1, last.out1, last.allowance)], arc: None }));
+            outer_seams.push((
+                SeamId::EndCap(2 * last_ix + 3, cap1),
+                FlatCutEdge { ends: [pt_at(last.p1, last.out1, last.allowance), pt_at(last.p1, last.out1, last.width)], arc: None },
+            ));
+        }
     }
     for (eid, fe, wall_fid) in rest {
         if let Some((offset, s)) = layout.strips[layout.path_count..].iter().enumerate().find(|(_, s)| s.edge_id == eid) {
@@ -949,7 +957,7 @@ fn build_cut_body(
         }
     }
     for &(seam_id, _) in seams {
-        let (_, reg_b) = seam_regions(seam_id);
+        let (_, reg_b) = seam_regions(seam_id, layout.path_count);
         if let RegionId::Thickness(wf_id) = reg_b {
             face_to_region.insert(wf_id, (reg_b, true));
             base_to_orig.insert(wf_id, wf_id);
@@ -1029,6 +1037,8 @@ fn build_cut_body(
             let mut kept_top = Vec::new();
             let mut kept_bot = Vec::new();
             let mut sub_curves = Vec::new();
+            let mut first_dropped = false;
+            let mut last_dropped = false;
             for w in 0..ts.len() - 1 {
                 let mid_t = 0.5 * (ts[w] + ts[w + 1]);
                 let mid_pt = eval_edge(seam_edge, mid_t).0;
@@ -1041,6 +1051,13 @@ fn build_cut_body(
                     if let Some(c) = sub.curve_bot {
                         sub_curves.push(CurveSpec { from: chain_bot[w], to: chain_bot[w + 1], curve: c });
                     }
+                } else {
+                    if w == 0 {
+                        first_dropped = true;
+                    }
+                    if w == ts.len() - 2 {
+                        last_dropped = true;
+                    }
                 }
             }
             if !inside_crossings.is_empty() || kept_top.len() != 1 {
@@ -1049,12 +1066,20 @@ fn build_cut_body(
                 split_edge_replacements.insert((sub.top_b, sub.top_a), kept_top.iter().rev().map(|&[a, b]| [b, a]).collect());
                 split_edge_replacements.insert((sub.bot_a, sub.bot_b), kept_bot.clone());
                 split_edge_replacements.insert((sub.bot_b, sub.bot_a), kept_bot.iter().rev().map(|&[a, b]| [b, a]).collect());
-                let (reg_a, reg_b) = seam_regions(seam_id);
+                let (reg_a, reg_b) = seam_regions(seam_id, layout.path_count);
                 affected_faces.extend(region_faces(reg_a, true));
                 affected_faces.extend(region_faces(reg_a, false));
                 affected_faces.extend(region_faces(reg_b, true));
                 affected_faces.extend(region_faces(reg_b, false));
                 if let RegionId::Thickness(wf_id) = reg_b {
+                    if first_dropped && point_inside_any_cut(eval_edge(seam_edge, sub.t0).0) {
+                        split_edge_replacements.insert((sub.top_a, sub.bot_a), Vec::new());
+                        split_edge_replacements.insert((sub.bot_a, sub.top_a), Vec::new());
+                    }
+                    if last_dropped && point_inside_any_cut(eval_edge(seam_edge, sub.t1).0) {
+                        split_edge_replacements.insert((sub.top_b, sub.bot_b), Vec::new());
+                        split_edge_replacements.insert((sub.bot_b, sub.top_b), Vec::new());
+                    }
                     let entry = thickness_bridges.entry(wf_id).or_default();
                     for &(_, vt, vb) in &inside_crossings {
                         entry.push((vt, vb));
@@ -1281,12 +1306,12 @@ fn build_cut_body(
     Ok((build_with_curves(vertices, faces, curves)?, new_aliases))
 }
 
-fn seam_regions(seam_id: SeamId) -> (RegionId, RegionId) {
+fn seam_regions(seam_id: SeamId, path_count: usize) -> (RegionId, RegionId) {
     match seam_id {
         SeamId::PanelBend(i) => (RegionId::Panel, RegionId::Bend(i)),
         SeamId::BendWall(i) => (RegionId::Bend(i), RegionId::Wall(i)),
-        SeamId::StationBend(i) => (RegionId::Bend(i - 1), RegionId::Bend(i)),
-        SeamId::StationWall(i) => (RegionId::Wall(i - 1), RegionId::Wall(i)),
+        SeamId::StationBend(i) => (RegionId::Bend(if i == 0 { path_count - 1 } else { i - 1 }), RegionId::Bend(i)),
+        SeamId::StationWall(i) => (RegionId::Wall(if i == 0 { path_count - 1 } else { i - 1 }), RegionId::Wall(i)),
         SeamId::Rim(i, wf_id) => (RegionId::Wall(i), RegionId::Thickness(wf_id)),
         SeamId::PanelEdge(_, wf_id) => (RegionId::Panel, RegionId::Thickness(wf_id)),
         SeamId::EndCap(k, wf_id) => {
@@ -1323,8 +1348,14 @@ fn seam_param_3d(flange: &PathFlange, canon: &[Vec3; 4], layout: &StripLayout, s
                     let mut da = ang - angle0;
                     if ccw {
                         da = da.rem_euclid(TAU);
+                        if da > TAU - 1e-6 {
+                            da = 0.0;
+                        }
                     } else {
                         da = -((-da).rem_euclid(TAU));
+                        if da < -TAU + 1e-6 {
+                            da = 0.0;
+                        }
                     }
                     (da / sweep).clamp(0.0, 1.0)
                 }
@@ -1381,7 +1412,7 @@ fn find_seam_edges(
     seams: &[(SeamId, FlatCutEdge)],
     region_faces: &dyn Fn(RegionId, bool) -> Vec<TopoId>,
 ) -> Result<BTreeMap<SeamId, Vec<SeamSubEdge>>, BrepError> {
-    let collect_shared = |fa_ids: &[TopoId], fb_ids: &[TopoId], seam_id: SeamId, seam_edge: FlatCutEdge| {
+    let collect_shared = |fa_ids: &[TopoId], fb_ids: &[TopoId], seam_id: SeamId, seam_edge: FlatCutEdge, is_face_side: bool| {
         let fb_set: BTreeSet<Ix> = fb_ids.iter().filter_map(|id| body.faces().binary_search_by_key(id, |f| f.id).ok().map(|i| i as Ix)).collect();
         let mut out: Vec<(f64, f64, TopoId, TopoId, Option<Curve>)> = Vec::new();
         for fa_id in fa_ids {
@@ -1404,6 +1435,18 @@ fn find_seam_edges(
                     let c_fwd = if e.half == h { c } else { c.map(|cv| cv.reversed()) };
                     let t0 = seam_param_3d(flange, canon, layout, seam_id, seam_edge, p0);
                     let t1 = seam_param_3d(flange, canon, layout, seam_id, seam_edge, p1);
+                    if matches!(seam_id, SeamId::StationBend(_) | SeamId::StationWall(_)) {
+                        let reg_eval = match seam_id {
+                            SeamId::StationBend(i) => RegionId::Bend(i),
+                            SeamId::StationWall(i) => RegionId::Wall(i),
+                            _ => unreachable!(),
+                        };
+                        let p_exp0 = layout.map_point_3d(flange, canon, reg_eval, eval_edge(seam_edge, t0).0, is_face_side);
+                        let p_exp1 = layout.map_point_3d(flange, canon, reg_eval, eval_edge(seam_edge, t1).0, is_face_side);
+                        if (p0 - p_exp0).dot(p0 - p_exp0) > 1e-4 || (p1 - p_exp1).dot(p1 - p_exp1) > 1e-4 {
+                            continue;
+                        }
+                    }
                     if t0 <= t1 {
                         out.push((t0, t1, v0, v1, c_fwd));
                     } else {
@@ -1418,9 +1461,9 @@ fn find_seam_edges(
 
     let mut map: BTreeMap<SeamId, Vec<SeamSubEdge>> = BTreeMap::new();
     for &(seam_id, seam_edge) in seams {
-        let (reg_a, reg_b) = seam_regions(seam_id);
-        let tops = collect_shared(&region_faces(reg_a, true), &region_faces(reg_b, true), seam_id, seam_edge);
-        let mut bots = collect_shared(&region_faces(reg_a, false), &region_faces(reg_b, false), seam_id, seam_edge);
+        let (reg_a, reg_b) = seam_regions(seam_id, layout.path_count);
+        let tops = collect_shared(&region_faces(reg_a, true), &region_faces(reg_b, true), seam_id, seam_edge, true);
+        let mut bots = collect_shared(&region_faces(reg_a, false), &region_faces(reg_b, false), seam_id, seam_edge, false);
         if tops.is_empty() || bots.is_empty() {
             continue;
         }
@@ -1516,7 +1559,8 @@ fn group_cycles_into_faces(
                             let phi = libm::atan2(z - s_info.radius, sense * (dist - r_base));
                             Vec2::new(da, phi)
                         } else {
-                            Vec2::new(da, z)
+                            let (sa, ca) = libm::sincos(s_info.angle);
+                            Vec2::new(da, sense * (dist - r_base) * ca + z * sa)
                         }
                     }
                 }
