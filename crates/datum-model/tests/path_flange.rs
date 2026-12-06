@@ -2137,7 +2137,17 @@ fn flange_on_rolled_cylinder_rim_builds_and_unfolds() {
         assert_eq!(b24.shape(), (1, 0));
         tessellate_ok(b24);
         assert!(s24.flat_of("flange1").is_ok());
-        // sketch3 from test24.json (flat: "front" with outline + bends projections) must evaluate cleanly.
+        // sketch3 and sketch4 from test24.json (flat: "front" with outline + bends projections).
         assert!(s24.value("sketch3").is_ok());
+        assert!(s24.value("sketch4").is_ok());
+        s24.execute(
+            "add",
+            &json!({"name": "cut_s4", "op": "extrude", "inputs": ["flange1", "sketch4"], "mode": "cut", "through": true, "wall": true}),
+        )
+        .unwrap();
+        let b_s4 = s24.value("cut_s4").unwrap().body().unwrap();
+        assert_eq!(b_s4.shape(), (1, 0));
+        tessellate_ok(b_s4);
+        assert!(s24.flat_of("cut_s4").is_ok());
     }
 }
