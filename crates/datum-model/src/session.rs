@@ -2565,6 +2565,12 @@ impl Session {
                     }
                     *before
                 }
+                (Op::Component { part, .. }, [before, sketch]) if part.forming.is_some() => {
+                    if group.is_none() {
+                        inputs.extend([ix, *sketch]);
+                    }
+                    *before
+                }
                 (Op::EdgeFinish { .. }, [before]) if group.is_some() => *before,
                 (Op::MirrorCuts { .. }, [before, ..]) if group.is_none() => {
                     for [_, _, sketch] in self.mirror_cut_sources(ix)? {
@@ -2734,8 +2740,9 @@ impl Session {
                         node.op,
                         Op::Extrude { mode: datum_ops::Mode::Cut | datum_ops::Mode::Join, through: true, wall: true, blank_only: false, .. }
                             | Op::EdgeFinish { .. }
-                    ) {
-                        return Err(format!("group member `{}` must be a through cut, addition of sheet metal or edge finish", node.name));
+                    ) && !matches!(&node.op, Op::Component { part, .. } if part.forming.is_some())
+                    {
+                        return Err(format!("group member `{}` must be a through cut, addition of sheet metal, stamp or edge finish", node.name));
                     }
                     if groups.insert(group) {
                         inputs.push(group);
@@ -2766,6 +2773,7 @@ impl Session {
             (Op::Extrude { mode: datum_ops::Mode::Cut, through: true, wall: true, blank_only: false, .. }, &[before, sketch]) => {
                 Ok(vec![[ix, before, sketch]])
             }
+            (Op::Component { part, .. }, &[before, sketch]) if part.forming.is_some() => Ok(vec![[ix, before, sketch]]),
             (Op::MirrorCuts { external_plane, .. }, [before, ..]) => {
                 let expanded = self.graph.sheet_transform_inputs(node).map_err(|e| e.to_string())?;
                 let end = expanded.len() - usize::from(*external_plane);

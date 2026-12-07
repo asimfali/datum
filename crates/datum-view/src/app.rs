@@ -2059,8 +2059,12 @@ fn is_sheet_wall_extrusion(f: &Json) -> bool {
     f["op"] == "extrude" && f["through"] == true && f["wall"] == true && f["blank_only"] != true
 }
 
+fn is_formed_stamp(f: &Json) -> bool {
+    f["op"] == "component" && f["part"]["forming"].is_object()
+}
+
 fn is_mirror_cut(f: &Json) -> bool {
-    f["op"] == "mirror_cuts" || (f["mode"] == "cut" && is_sheet_wall_extrusion(f))
+    f["op"] == "mirror_cuts" || is_formed_stamp(f) || (f["mode"] == "cut" && is_sheet_wall_extrusion(f))
 }
 
 fn is_mirror_source(f: &Json) -> bool {
@@ -2072,7 +2076,7 @@ fn is_pattern_source(f: &Json) -> bool {
 }
 
 fn is_grouped_sheet_source(f: &Json) -> bool {
-    f["op"] == "edge_finish" || (matches!(f["mode"].as_str(), Some("cut" | "join")) && is_sheet_wall_extrusion(f))
+    f["op"] == "edge_finish" || is_formed_stamp(f) || (matches!(f["mode"].as_str(), Some("cut" | "join")) && is_sheet_wall_extrusion(f))
 }
 
 fn is_grouped_mirror_source(f: &Json) -> bool {
@@ -14870,6 +14874,19 @@ mod tests {
         assert_eq!(target.body, "pattern1");
         assert_eq!(target.sources, ["group1"]);
         assert!(automatic);
+    }
+
+    #[test]
+    fn a_formed_stamp_selects_for_pattern_and_mirror() {
+        let (mut v, _) = viewer("stamp-dimple-sphere.json");
+        let d = &mut v.docs[0];
+        d.model.as_mut().unwrap().bodies = vec!["stamp".into()];
+        d.selection_mode = SelectionMode::Elements;
+        d.model_selection = vec![ModelSelection::Element("stamp".into())];
+        assert_eq!(v.cut_target(is_pattern_source).unwrap().sources, ["stamp"]);
+        let (target, automatic) = v.mirror_target().unwrap();
+        assert_eq!(target.sources, ["stamp"]);
+        assert!(!automatic);
     }
 
     /// Delete on the selected row removes that feature, and the selection goes with it.

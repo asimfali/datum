@@ -198,7 +198,14 @@ fn pattern_blank<'a>(target: &Body, sources: &[PatternProfile<'a>]) -> Result<La
     Ok((first, frame, blank, groups))
 }
 
-fn cell_delta(cell: [u32; 2], step: Vec2, growth: Vec2, instance: Option<&crate::PatternInstance>) -> Vec2 {
+pub(crate) fn grid_axes(target: &Body, face: TopoId, z: Vec3) -> Result<[Vec3; 2], BrepError> {
+    let home = target.faces().binary_search_by_key(&face, |f| f.id).map_err(|_| BrepError::LostReference(format!("face {face:?} is missing")))? as Ix;
+    let chain = chain_through(target, home, &crate::unfold::branches(target)).ok();
+    let (y, _) = crate::unfold::axes(target, home, chain)?;
+    Ok([unit(y.cross(z)), y])
+}
+
+pub(crate) fn cell_delta(cell: [u32; 2], step: Vec2, growth: Vec2, instance: Option<&crate::PatternInstance>) -> Vec2 {
     let offset = |step, growth, index| {
         if growth == 0.0 { step * f64::from(index) } else { crate::copies::reach(step, growth, f64::from(index)) }
     };

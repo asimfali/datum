@@ -116,11 +116,14 @@ impl Graph {
                 }
                 for &member in &source.inputs {
                     let op = &self.nodes[member as usize].op;
-                    advanced |= matches!(op, Op::EdgeFinish { .. }) || stride == 3 && matches!(op, Op::Extrude { mode: Mode::Join, .. });
+                    advanced |= matches!(op, Op::EdgeFinish { .. })
+                        || matches!(op, Op::Component { part, .. } if part.forming.is_some())
+                        || stride == 3 && matches!(op, Op::Extrude { mode: Mode::Join, .. });
                     sources.insert(member);
                 }
                 inputs = rest;
             } else {
+                advanced |= matches!(&source.op, Op::Component { part, .. } if part.forming.is_some());
                 sources.insert(index);
                 inputs = inputs.get(stride..)?;
             }
@@ -684,6 +687,7 @@ impl<'a> Run<'a> {
             result(ix)?;
             let (before, sketch) = match (&member.op, member.inputs.as_slice()) {
                 (Op::Extrude { .. }, &[before, sketch]) => (result(before)?, Some(result(sketch)?)),
+                (Op::Component { part, .. }, &[before, sketch]) if part.forming.is_some() => (result(before)?, Some(result(sketch)?)),
                 (Op::EdgeFinish { .. }, &[before]) => (result(before)?, None),
                 _ => {
                     return Err(EvalError::Op(BrepError::Unsupported(format!(

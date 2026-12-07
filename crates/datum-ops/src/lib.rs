@@ -741,6 +741,142 @@ struct GroupFinish {
     mode: EdgeMode,
 }
 
+fn resolve_circular_axis(spec: &CircularPattern, support: &Value) -> Result<WorkAxis, BrepError> {
+    match (&spec.edge, &spec.face, support) {
+        (None, None, Value::Axis(axis)) => Some(*axis),
+        (None, Some(face), support) => {
+            let body = support.body().ok_or_else(|| BrepError::Invalid("a face axis needs a body".into()))?;
+            Some(WorkAxis::from_face(body, face)?)
+        }
+        (Some(edge), None, support) => support.body().and_then(|body| {
+            let id = TopoId::parse(edge)?;
+            let index = body.edges().binary_search_by_key(&id, |edge| edge.id).ok()?;
+            WorkAxis::from_edge(body, &body.edges()[index])
+        }),
+        _ => None,
+    }
+    .ok_or_else(|| BrepError::LostReference("choose a work axis, straight edge or cylindrical face for the circular pattern".into()))
+}
+
+fn repeat_stamps(feature: TopoId, op: &Op, target: &Value, support: Option<&Value>, sources: &[SheetGroupSource<'_>]) -> Result<Value, BrepError> {
+    let body = target.body().ok_or_else(|| BrepError::Sketch("a sheet pattern needs a body".into()))?;
+    let blank = target.blank().ok_or_else(|| BrepError::Sketch("a sheet pattern needs a sheet body".into()))?;
+    let layout = match op {
+        Op::PatternCuts { count_x, count_y, step_x, step_y, grow_x, grow_y, instances, circular: None, .. } => {
+            let [nx, ny] = [count(count_x)?, count(count_y)?];
+            let step = Vec2::new(num(step_x)?, num(step_y)?);
+            let growth = Vec2::new(optional_num(grow_x)?, optional_num(grow_y)?);
+            let valid_step = |n, d: f64| d.is_finite() && (n == 1 || d != 0.0);
+            if nx == 0 || ny == 0 || !valid_step(nx, step.x) || !valid_step(ny, step.y) || !growth.x.is_finite() || !growth.y.is_finite() {
+                return Err(BrepError::Invalid("a sheet pattern needs positive counts and finite non-zero steps".into()));
+            }
+            validate_pattern_instances(instances)?;
+            bent::PatternLayout::Grid([nx, ny], step, growth, instances)
+        }
+        Op::PatternCuts { circular: Some(spec), instances, grow_x, grow_y, .. } => {
+            if !instances.is_empty() || grow_x.is_some() || grow_y.is_some() {
+                return Err(BrepError::Invalid("instance adjustments and step growth require a rectangular sheet pattern".into()));
+            }
+            let support = support.ok_or_else(|| BrepError::Invalid("a circular pattern needs an axis input".into()))?;
+            let axis = resolve_circular_axis(spec, support)?;
+            let count = count(&spec.count)?;
+            let angle = num(&spec.angle)?;
+            if count == 0 || !angle.is_finite() || (count > 1 && angle == 0.0) {
+                return Err(BrepError::Invalid("a circular pattern needs a positive count and a non-zero angle".into()));
+            }
+            bent::PatternLayout::Circular { axis, count, angle }
+        }
+        Op::MirrorCuts { base, face, .. } => bent::PatternLayout::Reflected(mirror_plane(body, *base, face.as_deref(), support)?),
+        _ => return Err(BrepError::Unsupported("stamps can be repeated by a sheet pattern or mirror".into())),
+    };
+    let mut current = target.clone();
+    for source in sources {
+        let Op::Component { part, params, placements, thickness, radius, k_factor, .. } = source.op else {
+            return Err(BrepError::Unsupported("repeat stamps separately from cuts and edge finishes".into()));
+        };
+        let Some(forming) = &part.forming else {
+            return Err(BrepError::Unsupported("only formed stamps can be repeated".into()));
+        };
+        let sketch = source.sketch.ok_or_else(|| BrepError::Sketch("a stamp source needs a placement sketch".into()))?;
+        let base = component::stamp_placement(part, placements, &[source.before, sketch])?;
+        let rule = [thickness.as_ref(), radius.as_ref(), k_factor.as_ref()];
+        match layout {
+            bent::PatternLayout::Grid([nx, ny], step, growth, instances) => {
+                let [gx, gy] = bent::grid_axes(blank, base.face, base.normal)?;
+                for ix in 0..nx {
+                    for iy in 0..ny {
+                        if ix == 0 && iy == 0 {
+                            continue;
+                        }
+                        let instance = instances.iter().find(|entry| entry.cell == [ix, iy]);
+                        if instance.is_some_and(|entry| entry.suppressed) {
+                            continue;
+                        }
+                        let delta = bent::cell_delta([ix, iy], step, growth, instance);
+                        let placement = component::StampPlacement {
+                            face: base.face,
+                            origin: base.origin + gx * delta.x + gy * delta.y,
+                            x: base.x,
+                            y: base.y,
+                            normal: base.normal,
+                            mirrored: base.mirrored,
+                        };
+                        let copy = TopoId::derive("pattern_stamp").id(feature).id(source.id).index(u64::from(ix)).index(u64::from(iy)).finish();
+                        current = component::form_stamp_at(copy, part, forming, params, rule, &current, &placement)?;
+                    }
+                }
+            }
+            bent::PatternLayout::Circular { axis, count, angle } => {
+                if !self::sketch::nearly_parallel(axis.direction, base.normal) {
+                    return Err(BrepError::Unsupported("circular stamp pattern requires an axis perpendicular to the stamp face".into()));
+                }
+                if count <= 1 {
+                    continue;
+                }
+                let intervals = if angle.abs() == 360.0 { count } else { count - 1 };
+                let pitch = angle.to_radians() * axis.direction.dot(base.normal).signum() / f64::from(intervals);
+                let center = axis.origin + base.normal * (base.origin - axis.origin).dot(base.normal);
+                let z = base.normal;
+                for k in 1..count {
+                    let theta = pitch * f64::from(k);
+                    let (s, c) = (libm::sin(theta), libm::cos(theta));
+                    let rot = |v: Vec3| v * c + z.cross(v) * s + z * z.dot(v) * (1.0 - c);
+                    let placement = component::StampPlacement {
+                        face: base.face,
+                        origin: center + rot(base.origin - center),
+                        x: rot(base.x),
+                        y: rot(base.y),
+                        normal: base.normal,
+                        mirrored: base.mirrored,
+                    };
+                    let copy = TopoId::derive("pattern_stamp.circular").id(feature).id(source.id).index(u64::from(k)).finish();
+                    current = component::form_stamp_at(copy, part, forming, params, rule, &current, &placement)?;
+                }
+            }
+            bent::PatternLayout::Reflected(plane) => {
+                let pn = plane.normal;
+                let pn_len2 = pn.dot(pn);
+                if pn_len2 == 0.0 || pn.dot(base.normal).abs() > 1e-6 * libm::sqrt(pn_len2) {
+                    return Err(BrepError::Unsupported("mirror plane must be perpendicular to the stamp face".into()));
+                }
+                let reflect_dir = |v: Vec3| v - pn * (2.0 * v.dot(pn) / pn_len2);
+                let reflect_pt = |p: Vec3| plane.origin + reflect_dir(p - plane.origin);
+                let placement = component::StampPlacement {
+                    face: base.face,
+                    origin: reflect_pt(base.origin),
+                    x: reflect_dir(base.x),
+                    y: -reflect_dir(base.y),
+                    normal: base.normal,
+                    mirrored: !base.mirrored,
+                };
+                let copy = TopoId::derive("mirror_stamp").id(feature).id(source.id).finish();
+                current = component::form_stamp_at(copy, part, forming, params, rule, &current, &placement)?;
+            }
+        }
+    }
+    Ok(current)
+}
+
 /// Repeat a group's profile effects, then resolve its edge finishes on each copy.
 pub fn repeat_sheet_group(
     feature: TopoId,
@@ -749,6 +885,9 @@ pub fn repeat_sheet_group(
     support: Option<&Value>,
     sources: &[SheetGroupSource<'_>],
 ) -> Result<Value, BrepError> {
+    if sources.iter().any(|s| matches!(s.op, Op::Component { .. })) {
+        return repeat_stamps(feature, op, target, support, sources);
+    }
     let body = target.body().ok_or_else(|| BrepError::Sketch("a sheet group needs a body".into()))?;
     let layout = match op {
         Op::PatternCuts { count_x, count_y, step_x, step_y, grow_x, grow_y, instances, circular: None, .. } => bent::PatternLayout::Grid(
@@ -1689,22 +1828,7 @@ impl Op {
                     }
                     let support =
                         values.get(1 + 2 * profiles.len()).ok_or_else(|| BrepError::Invalid("a circular pattern needs an axis input".into()))?;
-                    let axis = match (&spec.edge, &spec.face, *support) {
-                        (None, None, Value::Axis(axis)) => Some(*axis),
-                        (None, Some(face), support) => {
-                            let body = support.body().ok_or_else(|| BrepError::Invalid("a face axis needs a body".into()))?;
-                            Some(WorkAxis::from_face(body, face)?)
-                        }
-                        (Some(edge), None, support) => support.body().and_then(|body| {
-                            let id = TopoId::parse(edge)?;
-                            let index = body.edges().binary_search_by_key(&id, |edge| edge.id).ok()?;
-                            WorkAxis::from_edge(body, &body.edges()[index])
-                        }),
-                        _ => None,
-                    }
-                    .ok_or_else(|| {
-                        BrepError::LostReference("choose a work axis, straight edge or cylindrical face for the circular pattern".into())
-                    })?;
+                    let axis = resolve_circular_axis(spec, support)?;
                     bent::PatternLayout::Circular { axis, count: count(&spec.count)?, angle: num(&spec.angle)? }
                 } else {
                     bent::PatternLayout::Grid(
@@ -1766,11 +1890,7 @@ impl Op {
             Self::Component { part, params, placements, thickness, radius, k_factor, .. } => {
                 return if let Some(forming) = &part.forming {
                     let rule = [thickness.as_ref(), radius.as_ref(), k_factor.as_ref()];
-                    let mut result = component::form_from_sketches(feature, part, forming, params, placements, rule, values)?;
-                    if let (Value::Formed(previous), Value::Formed(next)) = (values[0], &mut result) {
-                        next.stamp_cuts.splice(..0, previous.stamp_cuts.iter().cloned());
-                    }
-                    Ok(result)
+                    component::form_from_sketches(feature, part, forming, params, placements, rule, values)
                 } else if part.roles.form.is_some() {
                     component::form(feature, part, params, placements, thickness.clone(), radius.clone(), values)
                 } else {
