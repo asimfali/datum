@@ -238,3 +238,136 @@ fn grouped_array_finishes_corners_on_the_bend() {
         assert_eq!(flat + rolled, 2 * count + seam_splits, "unexpected number of finish faces at step {step} with {count} instances");
     }
 }
+
+#[test]
+fn a_flange_mirror_follows_its_feature_group_through_edits_and_reopening() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_mirror_flange_group.json");
+    let mut reference = Session::default();
+    run(&mut reference, "open", json!({"path": fixture}));
+    let direct_hash = reference.value("mirror1").unwrap().body().unwrap().hash();
+
+    let mut session = Session::default();
+    run(&mut session, "open", json!({"path": fixture}));
+    run(&mut session, "remove", json!({"name": "blank"}));
+    run(&mut session, "remove", json!({"name": "mirror1"}));
+    run(&mut session, "feature_group", json!({"name": "group1", "members": ["flange1", "extrude1", "pattern1"]}));
+    run(&mut session, "add", json!({"name": "midplane", "op": "plane", "base": "xz", "offset": -50}));
+    run(&mut session, "mirror_cuts", json!({"name": "mirror1", "body": "pattern1", "sources": ["group1"], "auto": true}));
+
+    let mirrored = feature(&session, "mirror1");
+    assert_eq!(mirrored["op"], "mirror_flange");
+    assert_eq!(mirrored["sources"], json!(["group1"]));
+    assert_eq!(mirrored["auto"], json!(true));
+    let full_body = session.value("mirror1").unwrap().body().unwrap();
+    full_body.validate().unwrap();
+    assert_eq!(full_body.hash(), direct_hash);
+    let full_volume = full_body.volume();
+
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(tmp).unwrap();
+    let saved = tmp.join("feature_group_mirror_flange.json");
+    run(&mut session, "save", json!({"path": saved}));
+
+    let mut reopened = Session::default();
+    run(&mut reopened, "open", json!({"path": saved}));
+    assert_eq!(feature(&reopened, "mirror1")["sources"], json!(["group1"]));
+    assert_eq!(feature(&reopened, "mirror1")["auto"], json!(true));
+    assert_eq!(reopened.value("mirror1").unwrap().body().unwrap().hash(), direct_hash);
+
+    run(&mut reopened, "feature_group", json!({"name": "group1", "members": ["flange1"], "editing": true}));
+    let flange_only = reopened.value("mirror1").unwrap().body().unwrap();
+    flange_only.validate().unwrap();
+    assert!(flange_only.volume() > full_volume, "removing cuts from group1 should fill the mirrored flange holes");
+
+    run(&mut reopened, "feature_group", json!({"name": "group1", "members": ["flange1", "extrude1", "pattern1"], "editing": true}));
+    assert_eq!(reopened.value("mirror1").unwrap().body().unwrap().hash(), direct_hash);
+
+    run(&mut reopened, "mirror_cuts", json!({"name": "mirror1", "body": "pattern1", "sources": ["group1"], "support": "midplane", "editing": true}));
+    assert_eq!(feature(&reopened, "mirror1")["sources"], json!(["group1"]));
+    assert_eq!(feature(&reopened, "mirror1")["support"], json!("midplane"));
+    let manual_body = reopened.value("mirror1").unwrap().body().unwrap();
+    manual_body.validate().unwrap();
+    assert!((manual_body.volume() - full_volume).abs() < 1e-7);
+}
+
+#[test]
+fn a_stamp_can_be_patterned_and_mirrored_standalone_and_in_a_group() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/stamp-dimple-sphere.json");
+    let mut session = Session::default();
+    run(&mut session, "open", json!({"path": fixture}));
+    run(&mut session, "remove", json!({"name": "blank"}));
+
+    let plate_vol = session.value("plate").unwrap().body().unwrap().volume();
+    let single_vol = session.value("stamp").unwrap().body().unwrap().volume();
+    let delta = single_vol - plate_vol;
+
+    // 1. Rectangular pattern with suppression
+    run(
+        &mut session,
+        "pattern_cuts",
+        json!({
+            "name": "grid1", "body": "stamp", "sources": ["stamp"],
+            "count_x": 2, "count_y": 2, "step_x": 35, "step_y": 35,
+            "instances": [{"cell": [1, 0], "suppressed": true}]
+        }),
+    );
+    let grid_body = session.value("grid1").unwrap().body().unwrap();
+    grid_body.validate().unwrap();
+    assert!((grid_body.volume() - (plate_vol + 3.0 * delta)).abs() < 1e-5);
+    assert_eq!(feature(&session, "grid1")["sources"], json!(["stamp"]));
+
+    // 2. Mirror standalone stamp across a work plane
+    run(&mut session, "remove", json!({"name": "grid1"}));
+    run(&mut session, "add", json!({"name": "midplane", "op": "plane", "base": "yz", "offset": 100}));
+    run(&mut session, "mirror_cuts", json!({"name": "mirror1", "body": "stamp", "sources": ["stamp"], "support": "midplane"}));
+    let mirror_body = session.value("mirror1").unwrap().body().unwrap();
+    mirror_body.validate().unwrap();
+    assert!((mirror_body.volume() - (plate_vol + 2.0 * delta)).abs() < 1e-5);
+    assert_eq!(feature(&session, "mirror1")["sources"], json!(["stamp"]));
+
+    // 3. Circular pattern around a sketch-point axis
+    run(&mut session, "remove", json!({"name": "mirror1"}));
+    let face = feature(&session, "places")["face"].as_str().unwrap().to_owned();
+    run(
+        &mut session,
+        "add",
+        json!({
+            "name": "axis_sketch", "op": "sketch", "inputs": ["plate"], "face": face,
+            "sketch": {"points": {"c": [65, 50]}}
+        }),
+    );
+    run(&mut session, "add", json!({"name": "axis1", "op": "axis", "inputs": ["axis_sketch"], "support": {"point": "c"}}));
+    run(&mut session, "pattern_cuts", json!({"name": "circ1", "body": "stamp", "sources": ["stamp"], "axis": "axis1", "count": 4, "angle": 360}));
+    let circ_body = session.value("circ1").unwrap().body().unwrap();
+    circ_body.validate().unwrap();
+    assert!((circ_body.volume() - (plate_vol + 4.0 * delta)).abs() < 1e-5);
+
+    // 4. Feature group containing a stamp: save & reopen preserves group source
+    run(&mut session, "remove", json!({"name": "circ1"}));
+    run(&mut session, "feature_group", json!({"name": "group1", "members": ["stamp"]}));
+    run(&mut session, "mirror_cuts", json!({"name": "mirror1", "body": "stamp", "sources": ["group1"], "support": "midplane"}));
+    let grouped_hash = session.value("mirror1").unwrap().body().unwrap().hash();
+    assert_eq!(feature(&session, "mirror1")["sources"], json!(["group1"]));
+
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(tmp).unwrap();
+    let saved = tmp.join("stamp_group_mirror.json");
+    run(&mut session, "save", json!({"path": saved}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "open", json!({"path": saved}));
+    assert_eq!(feature(&reopened, "mirror1")["sources"], json!(["group1"]));
+    assert_eq!(reopened.value("mirror1").unwrap().body().unwrap().hash(), grouped_hash);
+
+    // 5. Asymmetric stamp with blank pre-cuts (tongue): mirror keeps stamp_cuts in unfold
+    let tongue = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/stamp-tongue-straight.json");
+    let mut ts = Session::default();
+    run(&mut ts, "open", json!({"path": tongue}));
+    let orig_cuts = ts.value("blank").unwrap().flat().unwrap().pieces.len();
+    run(&mut ts, "remove", json!({"name": "blank"}));
+    run(&mut ts, "add", json!({"name": "midplane", "op": "plane", "base": "yz", "offset": 100}));
+    run(&mut ts, "mirror_cuts", json!({"name": "mirror1", "body": "stamp", "sources": ["stamp"], "support": "midplane"}));
+    ts.value("mirror1").unwrap().body().unwrap().validate().unwrap();
+    let tface = feature(&ts, "places")["face"].as_str().unwrap().to_owned();
+    run(&mut ts, "add", json!({"name": "blank", "op": "unfold", "inputs": ["mirror1"], "face": tface, "k_factor": 0.44}));
+    assert!(ts.value("blank").unwrap().flat().unwrap().pieces.len() > orig_cuts);
+}

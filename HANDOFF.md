@@ -2,7 +2,7 @@
 
 > Решения — `architecture/decisions.md`, планы — `status/`.
 
-**Массив листа (D346–D351).** В Windows принят `test19` с подавлением, смещением и скруглением на гибе (15 мм × 8). Рост шага X/Y собран в `b7ffb668`, осталась ручная приёмка. Круговой массив с осью по стенке выреза ожидает проверки в `11bff6f`. [Группы и гиб](status/sheet-feature-groups.md), [массивы](status/part-feature-pattern.md).
+**Массив листа и зеркало (D346–D351, D370–D371).** В Windows приняты `test19`, зеркало группы с отбортовкой и вырезами (`D370`, `test25.json`), а также массив и зеркало сформированных штампов (`D371`, `test25.json`, прямоугольный/круговой массив и зеркало отдельно и в `feature_group`). Открыт PR из `feat/mirror-feature-group`. [Группы и гиб](status/sheet-feature-groups.md), [массивы](status/part-feature-pattern.md).
 
 ## Задача
 

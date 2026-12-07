@@ -25,7 +25,7 @@ mod section;
 mod stitch;
 mod tongue;
 
-pub(crate) use tongue::form as form_from_sketches;
+pub(crate) use tongue::{StampPlacement, form as form_from_sketches, form_at as form_stamp_at, stamp_placement};
 pub(crate) const STAMP_ROLE: &str = "stamp.role";
 
 /// A part of the library (D256, D260), written into the model: its `kind` (`stamp` so far), the

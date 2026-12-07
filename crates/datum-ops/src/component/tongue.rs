@@ -175,36 +175,22 @@ fn section_chain<'a>(name: &str, sketch: &'a Placed) -> Result<[Step<'a>; 3], Br
     Ok(path)
 }
 
-/// Evaluate and place a two-sketch stamp on a plane wall.
-pub(crate) fn form(
-    feature: TopoId,
-    def: &PartDef,
-    forming: &Forming,
-    params: &BTreeMap<String, Num>,
-    placements: &[Placement],
-    [thickness, radius, k_factor]: [Option<&Num>; 3],
-    values: &[&Value],
-) -> Result<Value, BrepError> {
+/// Base placement of a two-sketch stamp on its planar wall.
+pub(crate) struct StampPlacement {
+    pub(crate) face: TopoId,
+    pub(crate) origin: Vec3,
+    pub(crate) x: Vec3,
+    pub(crate) y: Vec3,
+    pub(crate) normal: Vec3,
+    pub(crate) mirrored: bool,
+}
+
+/// Resolve the base placement frame of a two-sketch stamp from its placements and inputs.
+pub(crate) fn stamp_placement(def: &PartDef, placements: &[Placement], values: &[&Value]) -> Result<StampPlacement, BrepError> {
     let [Placement::Point(placement)] = placements else {
         return Err(unsupported(format!("a formed stamp needs one point placement: part `{}`", def.name)));
     };
-    let [sheet, _] = values else { return Err(invalid("a formed stamp needs a sheet and a placement sketch")) };
-    let (wall, blank) = match sheet {
-        Value::Body(body) => (body, body),
-        Value::Formed(formed) if formed.imprints.is_empty() => (&formed.body, &formed.blank),
-        _ => return Err(unsupported("a formed stamp needs a sheet without ribs")),
-    };
     let on = input_sketch(values, placement.input, "formed stamp placement")?;
-    on_wall(def, wall, on, "formed stamp")?;
-    let t = num(thickness.ok_or_else(|| invalid("a formed stamp needs a thickness from the sheet rule"))?)?;
-    if t <= 0.0 || !t.is_finite() {
-        return Err(invalid("a formed stamp needs positive sheet thickness"));
-    }
-    if let Some(range) = &def.thickness
-        && !(num(&range[0])?..=num(&range[1])?).contains(&t)
-    {
-        return Err(invalid(format!("part `{}`: sheet thickness {t} mm is outside its thickness range", def.name)));
-    }
     let origin = at(def, placement, values)?;
     let [_, wx, wy, wz] = on.frame;
     let [x, y] = match placement.quarter_turn {
@@ -215,33 +201,90 @@ pub(crate) fn form(
         _ => return Err(invalid("a point placement's quarter_turn must be from 0 to 3")),
     };
     let face = on.face.ok_or_else(|| invalid("a form needs a placement face"))?;
-    let frame = Rigid::frame(origin, x, y, wz);
-    if !placement.mirrored {
-        return form_on_sheet(feature, def, forming, params, [wall, blank], face, frame, (t, radius, k_factor));
-    }
+    Ok(StampPlacement { face, origin, x, y, normal: wz, mirrored: placement.mirrored })
+}
 
-    // Keep the builders' right-handed frames. Reflect the work into them and reflect the
-    // finished form and its new cuts back. The original blank keeps its exact coordinates
-    // when the operation only adds open cuts.
-    let working_wall = wall.reflected(origin, y)?;
-    let working_blank = if std::ptr::eq(wall, blank) { None } else { Some(blank.reflected(origin, y)?) };
-    let working_blank = working_blank.as_ref().unwrap_or(&working_wall);
-    let result = form_on_sheet(feature, def, forming, params, [&working_wall, working_blank], face, frame, (t, radius, k_factor))?;
-    let Value::Formed(mut formed) = result else { return Err(invalid("a mirrored stamp needs a formed sheet")) };
-    formed.body = formed.body.reflected(origin, y)?;
-    formed.blank = if formed.blank.hash() == working_blank.hash() { blank.clone() } else { formed.blank.reflected(origin, y)? };
-    let normal = y * (2.0 / y.dot(y));
-    let point = |p: Vec3| p - normal * y.dot(p - origin);
-    for cut in &mut formed.stamp_cuts {
-        cut.points.iter_mut().for_each(|p| *p = point(*p));
-        cut.normal = cut.normal - normal * y.dot(cut.normal);
-        for (center, ccw) in cut.arcs.iter_mut().flatten() {
-            *center = point(*center);
-            *ccw = !*ccw;
-        }
+/// Apply one copy of a two-sketch stamp at the given frame on a sheet (plain or already stamped).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn form_at(
+    feature: TopoId,
+    def: &PartDef,
+    forming: &Forming,
+    params: &BTreeMap<String, Num>,
+    [thickness, radius, k_factor]: [Option<&Num>; 3],
+    sheet: &Value,
+    placement: &StampPlacement,
+) -> Result<Value, BrepError> {
+    let (wall, blank) = match sheet {
+        Value::Body(body) => (body, body),
+        Value::Formed(formed) if formed.imprints.is_empty() => (&formed.body, &formed.blank),
+        _ => return Err(unsupported("a formed stamp needs a sheet without ribs")),
+    };
+    let t = num(thickness.ok_or_else(|| invalid("a formed stamp needs a thickness from the sheet rule"))?)?;
+    if t <= 0.0 || !t.is_finite() {
+        return Err(invalid("a formed stamp needs positive sheet thickness"));
     }
-    validated(&formed.body)?;
-    Ok(Value::Formed(formed))
+    if let Some(range) = &def.thickness
+        && !(num(&range[0])?..=num(&range[1])?).contains(&t)
+    {
+        return Err(invalid(format!("part `{}`: sheet thickness {t} mm is outside its thickness range", def.name)));
+    }
+    let frame = Rigid::frame(placement.origin, placement.x, placement.y, placement.normal);
+    let mut result = if !placement.mirrored {
+        form_on_sheet(feature, def, forming, params, [wall, blank], placement.face, frame, (t, radius, k_factor))?
+    } else {
+        // Keep the builders' right-handed frames. Reflect the work into them and reflect the
+        // finished form and its new cuts back. The original blank keeps its exact coordinates
+        // when the operation only adds open cuts.
+        let origin = placement.origin;
+        let y = placement.y;
+        let working_wall = wall.reflected(origin, y)?;
+        let working_blank = if std::ptr::eq(wall, blank) { None } else { Some(blank.reflected(origin, y)?) };
+        let working_blank = working_blank.as_ref().unwrap_or(&working_wall);
+        let result = form_on_sheet(feature, def, forming, params, [&working_wall, working_blank], placement.face, frame, (t, radius, k_factor))?;
+        let Value::Formed(mut formed) = result else { return Err(invalid("a mirrored stamp needs a formed sheet")) };
+        formed.body = formed.body.reflected(origin, y)?;
+        formed.blank = if formed.blank.hash() == working_blank.hash() { blank.clone() } else { formed.blank.reflected(origin, y)? };
+        let normal = y * (2.0 / y.dot(y));
+        let point = |p: Vec3| p - normal * y.dot(p - origin);
+        for cut in &mut formed.stamp_cuts {
+            cut.points.iter_mut().for_each(|p| *p = point(*p));
+            cut.normal = cut.normal - normal * y.dot(cut.normal);
+            for (center, ccw) in cut.arcs.iter_mut().flatten() {
+                *center = point(*center);
+                *ccw = !*ccw;
+            }
+        }
+        validated(&formed.body)?;
+        Value::Formed(formed)
+    };
+    if let (Value::Formed(previous), Value::Formed(next)) = (sheet, &mut result) {
+        next.stamp_cuts.splice(..0, previous.stamp_cuts.iter().cloned());
+    }
+    Ok(result)
+}
+
+/// Evaluate and place a two-sketch stamp on a plane wall.
+pub(crate) fn form(
+    feature: TopoId,
+    def: &PartDef,
+    forming: &Forming,
+    params: &BTreeMap<String, Num>,
+    placements: &[Placement],
+    rule: [Option<&Num>; 3],
+    values: &[&Value],
+) -> Result<Value, BrepError> {
+    let [sheet, _] = values else { return Err(invalid("a formed stamp needs a sheet and a placement sketch")) };
+    let wall = match sheet {
+        Value::Body(body) => body,
+        Value::Formed(formed) if formed.imprints.is_empty() => &formed.body,
+        _ => return Err(unsupported("a formed stamp needs a sheet without ribs")),
+    };
+    let placement = stamp_placement(def, placements, values)?;
+    let [Placement::Point(point)] = placements else { unreachable!() };
+    let on = input_sketch(values, point.input, "formed stamp placement")?;
+    on_wall(def, wall, on, "formed stamp")?;
+    form_at(feature, def, forming, params, rule, sheet, &placement)
 }
 
 #[allow(clippy::too_many_arguments)]
