@@ -8,7 +8,12 @@ use crate::mirror_cuts::added_holes_on;
 use crate::sketch::{SketchPlane, nearly_parallel, within_rounding};
 use crate::{Op, Value, face_plane, flange_edges, flange_loops};
 
-pub(crate) fn mirror_flange(feature: TopoId, values: &[&Value], flange: &Op, plane: Option<SketchPlane>) -> Result<Body, BrepError> {
+pub(crate) fn mirror_flange(feature: TopoId, values: &[&Value], flange: &Op, plane: Option<SketchPlane>) -> Result<Value, BrepError> {
+    if let Value::PathFlange(pf) = values[2]
+        && pf.rim_base.is_some()
+    {
+        return Ok(Value::PathFlange(Box::new(crate::flange::path::mirror_rim_flange(feature, values, pf, plane)?)));
+    }
     let body = |i: usize| values[i].body().ok_or_else(|| BrepError::Sketch("a flange mirror takes sheet bodies".into()));
     let (target, attachment, original) = (body(0)?, body(1)?, body(2)?);
     let mut replay = flange.clone();
@@ -67,7 +72,7 @@ pub(crate) fn mirror_flange(feature: TopoId, values: &[&Value], flange: &Op, pla
     let value = replay.eval(feature, &[values[0]])?;
     let grown = value.body().ok_or_else(|| BrepError::Invalid("the mirrored flange did not produce a sheet body".into()))?;
     if values.len() == 3 {
-        return Ok(grown.clone());
+        return Ok(Value::Body(grown.clone()));
     }
     let drilled = body(values.len() - 1)?;
     let find_face = |body: &Body, id: TopoId| body.faces().binary_search_by_key(&id, |f| f.id).ok();
@@ -117,5 +122,5 @@ pub(crate) fn mirror_flange(feature: TopoId, values: &[&Value], flange: &Op, pla
             *ring = ring.reversed();
         }
     }
-    cut_profiles_in_frame(grown, i, Frame::Plane { o: at, x: ex, y: ey, z: ez }, Reach::Sheet, &holes, &[])
+    Ok(Value::Body(cut_profiles_in_frame(grown, i, Frame::Plane { o: at, x: ex, y: ey, z: ez }, Reach::Sheet, &holes, &[])?))
 }

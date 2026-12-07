@@ -51,31 +51,53 @@ impl PathFlange {
                 }
                 (acc, bx)
             };
-            let y_bounds_for = |kf: f64| -> (f64, Vec<f64>, Vec<f64>) {
-                let mut w = 0.0;
-                let mut bounds_y = Vec::with_capacity(self.profile_spans.len() + 2);
+            let y_bounds_for = |kf: f64| -> (f64, f64, Vec<f64>, Vec<f64>, Vec<f64>) {
+                let n_bot = rim.bottom.as_ref().map_or(0, |b| b.spans.len());
+                let mut bounds_y = Vec::with_capacity(n_bot + self.profile_spans.len() + 2);
                 bounds_y.push(0.0);
-                bounds_y.push(rim.height);
-                let mut bend_offsets = Vec::new();
+                let mut bot_bend_y = Vec::new();
+                let mut y_sheet_0 = 0.0;
+                if let Some(bot) = &rim.bottom {
+                    let mut span_lens = Vec::with_capacity(bot.spans.len());
+                    for &span in &bot.spans {
+                        let len = match span {
+                            super::profile::ProfileSpan::Bend { r_top, r_bot, angle0, angle1, .. } => {
+                                (angle1 - angle0).abs() * neutral(r_top.min(r_bot), r_top.max(r_bot), kf)
+                            }
+                            super::profile::ProfileSpan::Flat { len, .. } => len,
+                        };
+                        span_lens.push(len);
+                    }
+                    for (&span, &len) in bot.spans.iter().rev().zip(span_lens.iter().rev()) {
+                        if matches!(span, super::profile::ProfileSpan::Bend { .. }) {
+                            bot_bend_y.push(y_sheet_0 + 0.5 * len);
+                        }
+                        y_sheet_0 += len;
+                        bounds_y.push(y_sheet_0);
+                    }
+                }
+                let mut y_cur = y_sheet_0 + rim.height;
+                bounds_y.push(y_cur);
+                let mut top_bend_y = Vec::new();
                 for span in &self.profile_spans {
                     match *span {
                         super::profile::ProfileSpan::Bend { r_top, r_bot, angle0, angle1, .. } => {
                             let r_n = neutral(r_top.min(r_bot), r_top.max(r_bot), kf);
                             let ba = (angle1 - angle0).abs() * r_n;
-                            bend_offsets.push(w + 0.5 * ba);
-                            w += ba;
+                            top_bend_y.push(y_cur + 0.5 * ba);
+                            y_cur += ba;
                         }
                         super::profile::ProfileSpan::Flat { len, .. } => {
-                            w += len;
+                            y_cur += len;
                         }
                     }
-                    bounds_y.push(rim.height + w);
+                    bounds_y.push(y_cur);
                 }
-                (rim.height + w, bounds_y, bend_offsets)
+                (y_sheet_0, y_cur, bounds_y, top_bend_y, bot_bend_y)
             };
 
             let (total_x, x_bounds_k) = x_bounds_for(k);
-            let (total_h, y_bounds_k, bend_offsets) = y_bounds_for(k);
+            let (y_sheet_0, total_h, y_bounds_k, top_bend_y, bot_bend_y) = y_bounds_for(k);
             let p = [Vec2::new(0.0, 0.0), Vec2::new(total_x, 0.0), Vec2::new(total_x, total_h), Vec2::new(0.0, total_h)];
             let mut segments: Vec<Segment> = (0..4)
                 .map(|i| Segment {
@@ -100,7 +122,7 @@ impl PathFlange {
             let mut inner_loops: Vec<Vec<Segment>> = Vec::new();
             for cut in &self.cuts {
                 let (_, x_bounds_c) = x_bounds_for(cut.k_factor);
-                let (_, y_bounds_c, _) = y_bounds_for(cut.k_factor);
+                let (_, _, y_bounds_c, _, _) = y_bounds_for(cut.k_factor);
                 let k_changed = (k - cut.k_factor).abs() > 1e-12;
                 let remap_pt = |pt: Vec2| -> Vec2 {
                     let x = if k_changed { remap_1d(pt.x, &x_bounds_c, &x_bounds_k) } else { pt.x };
@@ -175,22 +197,29 @@ impl PathFlange {
                 }
             }
 
-            let mut guide_pieces = Vec::with_capacity(bend_offsets.len() + rim.segments.len());
-            let mut refs = Vec::with_capacity(bend_offsets.len() + rim.segments.len());
-            for (ix, &off) in bend_offsets.iter().enumerate() {
-                let y = rim.height + off;
+            let mut guide_pieces = Vec::with_capacity(top_bend_y.len() + bot_bend_y.len() + rim.segments.len());
+            let mut refs = Vec::with_capacity(top_bend_y.len() + bot_bend_y.len() + rim.segments.len());
+            for (ix, &y) in top_bend_y.iter().enumerate() {
                 let a = Vec2::new(0.0, y);
                 let b = Vec2::new(total_x, y);
                 guide_pieces.push(FlatPiece::Line(a, b));
                 refs.push((TopoId::derive("cyl_flange.flat_bend").id(self.feature).index(ix as u64).finish(), [a, b]));
+            }
+            if let Some(bot) = &rim.bottom {
+                for (ix, &y) in bot_bend_y.iter().enumerate() {
+                    let a = Vec2::new(0.0, y);
+                    let b = Vec2::new(total_x, y);
+                    guide_pieces.push(FlatPiece::Line(a, b));
+                    refs.push((TopoId::derive("cyl_flange.flat_bot_bend").id(bot.feature).index(ix as u64).finish(), [a, b]));
+                }
             }
             if rim.has_lines() {
                 for (seg_ix, seg) in rim.segments.iter().enumerate() {
                     if matches!(seg.kind, super::RimSegKind::Arc { .. }) {
                         let x_mid = 0.5 * (x_bounds_k[seg_ix] + x_bounds_k[seg_ix + 1]);
                         let x = if back { total_x - x_mid } else { x_mid };
-                        let a = Vec2::new(x, 0.0);
-                        let b = Vec2::new(x, rim.height);
+                        let a = Vec2::new(x, y_sheet_0);
+                        let b = Vec2::new(x, y_sheet_0 + rim.height);
                         guide_pieces.push(FlatPiece::Line(a, b));
                         refs.push((TopoId::derive("cyl_flange.flat_main_bend").id(self.feature).index(seg_ix as u64).finish(), [a, b]));
                     }

@@ -33,6 +33,14 @@ pub(crate) struct RimSegment {
     pub(crate) kind: RimSegKind,
 }
 
+/// A mirrored path flange on the opposite rim (`y = 0`) of a [`RimBase`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BottomFlange {
+    pub(crate) feature: TopoId,
+    pub(crate) path: Vec<TopoId>,
+    pub(crate) spans: Vec<profile::ProfileSpan>,
+}
+
 /// A path flange on a cylindrical or bent-sheet rim and the geometry needed for its neutral blank.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RimBase {
@@ -40,11 +48,27 @@ pub(crate) struct RimBase {
     pub(crate) rim_dir: Vec3,
     pub(crate) height: f64,
     pub(crate) segments: Vec<RimSegment>,
+    pub(crate) bottom: Option<BottomFlange>,
 }
 
 impl RimBase {
     pub(crate) fn has_lines(&self) -> bool {
         self.segments.iter().any(|s| matches!(s.kind, RimSegKind::Line { .. }))
+    }
+
+    pub(crate) fn bottom_width(&self, k: f64) -> f64 {
+        let Some(bot) = &self.bottom else {
+            return 0.0;
+        };
+        bot.spans
+            .iter()
+            .map(|&span| match span {
+                profile::ProfileSpan::Bend { r_top, r_bot, angle0, angle1, .. } => {
+                    (angle1 - angle0).abs() * crate::unfold::neutral(r_top.min(r_bot), r_top.max(r_bot), k)
+                }
+                profile::ProfileSpan::Flat { len, .. } => len,
+            })
+            .sum()
     }
 
     pub(crate) fn start_p0(&self) -> Vec3 {
@@ -224,6 +248,158 @@ impl PathFlange {
     ) -> Result<Self, BrepError> {
         cut::cut_path_flange_with_lines(self, feature, sketch, closed, chains, kerf)
     }
+}
+
+/// Mirror a bent-sheet or cylindrical rim [`PathFlange`] onto the opposite rim of the same sheet.
+pub(crate) fn mirror_rim_flange(
+    feature: TopoId,
+    values: &[&crate::Value],
+    original: &PathFlange,
+    plane: Option<crate::sketch::SketchPlane>,
+) -> Result<PathFlange, BrepError> {
+    if values.len() > 3 {
+        return Err(BrepError::Unsupported("mirroring a path flange together with cuts is not supported yet".into()));
+    }
+    let target_body = values[0].body().ok_or_else(|| BrepError::Sketch("a flange mirror takes sheet bodies".into()))?;
+    let attachment = values[1].body().ok_or_else(|| BrepError::Sketch("a flange mirror takes sheet bodies".into()))?;
+    let rim = original.rim_base.as_ref().ok_or_else(|| BrepError::Unsupported("mirroring this path flange is not supported".into()))?;
+    if rim.bottom.is_some() {
+        return Err(BrepError::Unsupported("this path flange is already mirrored on both rims".into()));
+    }
+
+    let plane = if let Some(p) = plane {
+        if !nearly_parallel(p.normal, rim.rim_dir) {
+            return Err(BrepError::Sketch("no sheet edge coincides with the reflected attachment".into()));
+        }
+        p
+    } else {
+        crate::sketch::SketchPlane { origin: rim.rim_origin - rim.rim_dir * (0.5 * rim.height), x_axis: rim.start_tangent(), normal: rim.rim_dir }
+    };
+    let reflect_dir = |v: Vec3| v - plane.normal * (2.0 * v.dot(plane.normal) / plane.normal.dot(plane.normal));
+    let reflect = |v: Vec3| plane.origin + reflect_dir(v - plane.origin);
+
+    // Verify that the reflected rim lies on the opposite sheet rim (`rim_origin - rim_dir * height`).
+    let reflected_origin = reflect(rim.rim_origin);
+    let expected_origin = rim.rim_origin - rim.rim_dir * rim.height;
+    let rim_err = (reflected_origin - expected_origin).dot(rim.rim_dir).abs();
+    if rim_err > 1e-3 {
+        return Err(BrepError::Sketch("no sheet edge coincides with the reflected attachment".into()));
+    }
+
+    let half_a = |h: Ix| attachment.half_edges()[h as usize];
+    let half_t = |h: Ix| target_body.half_edges()[h as usize];
+    let close_pt = |a: Vec3, b: Vec3| {
+        let d = a - b;
+        d.dot(d) < 1e-6
+    };
+    let mut reflected_in_seg_order = Vec::with_capacity(original.path.len());
+    for &eid in &original.path {
+        let e_ix =
+            attachment.edges().binary_search_by_key(&eid, |e| e.id).map_err(|_| BrepError::LostReference(format!("flange path edge `{eid:?}`")))?;
+        let e = &attachment.edges()[e_ix];
+        let pa = attachment.point(half_a(e.half).origin);
+        let pb = attachment.point(half_a(attachment.next(e.half)).origin);
+        let (ra, rb) = (reflect(pa), reflect(pb));
+        let mut found = target_body.edges().iter().filter(|te| {
+            let ta = target_body.point(half_t(te.half).origin);
+            let tb = target_body.point(half_t(target_body.next(te.half)).origin);
+            (close_pt(ta, ra) && close_pt(tb, rb)) || (close_pt(ta, rb) && close_pt(tb, ra))
+        });
+        let Some(te) = found.next() else {
+            return Err(BrepError::Sketch("no sheet edge coincides with the reflected attachment".into()));
+        };
+        if found.next().is_some() {
+            return Err(BrepError::Sketch("several sheet edges coincide with the reflected attachment".into()));
+        }
+        reflected_in_seg_order.push(te.id);
+    }
+
+    let base_pf = match values[0] {
+        crate::Value::PathFlange(pf) if pf.rim_base.is_some() => pf.as_ref(),
+        _ => original,
+    };
+    let mut alias_to_orig = std::collections::BTreeMap::new();
+    for &(alias, orig) in &base_pf.face_aliases {
+        alias_to_orig.insert(alias, orig);
+    }
+    let face_of_t = |h: Ix| target_body.loops()[half_t(h).loop_ix as usize].face;
+    let orig_face_id = |f_ix: Ix| {
+        let fid = target_body.faces()[f_ix as usize].id;
+        alias_to_orig.get(&fid).copied().unwrap_or(fid)
+    };
+
+    // Orient the reflected half-edges on `target_body` directly from `rim.segments` (without
+    // running `unfold::side_faces` on a body that already carries torus/cone path-flange faces).
+    let mut reflected_hes = Vec::with_capacity(reflected_in_seg_order.len());
+    for (i, &eid) in reflected_in_seg_order.iter().enumerate() {
+        let e_ix = target_body
+            .edges()
+            .binary_search_by_key(&eid, |e| e.id)
+            .map_err(|_| BrepError::LostReference(format!("reflected flange path edge `{eid:?}`")))?;
+        let e = &target_body.edges()[e_ix];
+        let [a, b] = [e.half, half_t(e.half).twin];
+        let want = rim.segments[i].sel_face;
+        let h = if orig_face_id(face_of_t(a)) == want {
+            a
+        } else if orig_face_id(face_of_t(b)) == want {
+            b
+        } else {
+            return Err(BrepError::Sketch("no sheet edge coincides with the reflected attachment".into()));
+        };
+        reflected_hes.push(h);
+    }
+    if reflected_hes.len() >= 2 && half_t(target_body.next(reflected_hes[0])).origin != half_t(reflected_hes[1]).origin {
+        reflected_hes.reverse();
+    }
+    let reflected_first_face = target_body.faces()[face_of_t(reflected_hes[0]) as usize].id;
+    let reflected_path = super::FlangePath { face: reflected_first_face, half_edges: reflected_hes, closed: original.closed };
+    let path_faces: BTreeSet<Ix> = reflected_path.half_edges.iter().map(|&h| face_of_t(h)).collect();
+    let built_pf = if path_faces.len() > 1 {
+        profile::build_bent_rim_flange_core(feature, target_body, &reflected_path, Some(&original.profile_spans), None, 0.0, original.radius, false)?
+    } else {
+        let f_ix = target_body
+            .faces()
+            .binary_search_by_key(&reflected_path.face, |f| f.id)
+            .map_err(|_| BrepError::LostReference("flange path face".into()))?;
+        let Surface::Cylinder(cyl) = target_body.faces()[f_ix].surface else {
+            return Err(BrepError::Unsupported("mirroring this path flange is not supported".into()));
+        };
+        profile::build_cylinder_rim_flange_core(
+            feature,
+            target_body,
+            &reflected_path,
+            cyl,
+            Some(&original.profile_spans),
+            None,
+            0.0,
+            original.radius,
+            false,
+        )?
+    };
+
+    // Merge into the target's `PathFlange` metadata so unfold and bidirectional cuts cover both rims.
+    let mut new_rim = base_pf.rim_base.clone().unwrap_or_else(|| rim.clone());
+    new_rim.bottom = Some(BottomFlange { feature, path: reflected_in_seg_order, spans: original.profile_spans.clone() });
+
+    // Shift any pre-existing cuts upward by the new bottom flange's width so their blank coordinates stay aligned.
+    let mut shifted_cuts = base_pf.cuts.clone();
+    for cut in &mut shifted_cuts {
+        let dy = new_rim.bottom_width(cut.k_factor);
+        for lp in &mut cut.loops {
+            for e in &mut lp.edges {
+                e.ends[0].y += dy;
+                e.ends[1].y += dy;
+                if let Some((c, _)) = &mut e.arc {
+                    c.y += dy;
+                }
+            }
+        }
+    }
+
+    let mut out = base_pf.with_body(built_pf.body, base_pf.straight.clone());
+    out.cuts = shifted_cuts;
+    out.rim_base = Some(new_rim);
+    Ok(out)
 }
 
 struct Station {

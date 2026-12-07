@@ -1777,6 +1777,24 @@ impl Op {
                 .map(|(k, v)| v.body().ok_or_else(|| BrepError::Sketch(format!("{} takes bodies, input {} is a sketch", self.kind(), k + 1))))
                 .collect::<Result<_, _>>()?,
         };
+        if let Self::MirrorFlange { base, face, external_plane, flange } = self {
+            let flange = flange.as_deref().ok_or_else(|| BrepError::Invalid("a flange mirror needs its live source operation".into()))?;
+            let end = values.len() - usize::from(*external_plane);
+            if end < 3 {
+                return Err(BrepError::Invalid("a flange mirror needs the sheet before and after the source flange".into()));
+            }
+            let plane = if base.is_some() || face.is_some() || *external_plane {
+                let body = values[0].body().ok_or_else(|| BrepError::Sketch("a flange mirror takes a sheet".into()))?;
+                Some(mirror_plane(body, *base, face.as_deref(), values.get(end).copied())?)
+            } else {
+                None
+            };
+            let value = mirror_flange::mirror_flange(feature, &values[..end], flange, plane)?;
+            if let Some(body) = value.body() {
+                validated(body)?;
+            }
+            return Ok(value);
+        }
         let body = match self {
             Self::Prism { polygon, z0, z1 } => prism(feature, polygon, num(z0)?, num(z1)?)?,
             Self::EdgeFinish { edge, edges, faces, face, exclude_edges, size, mode } => {
@@ -1806,20 +1824,7 @@ impl Op {
                 let plane = mirror_plane(body, *base, face.as_deref(), values.get(end).copied())?;
                 mirror_cuts::mirror_cuts(feature, body, sources, &plane)?
             }
-            Self::MirrorFlange { base, face, external_plane, flange } => {
-                let flange = flange.as_deref().ok_or_else(|| BrepError::Invalid("a flange mirror needs its live source operation".into()))?;
-                let end = values.len() - usize::from(*external_plane);
-                if end < 3 {
-                    return Err(BrepError::Invalid("a flange mirror needs the sheet before and after the source flange".into()));
-                }
-                let plane = if base.is_some() || face.is_some() || *external_plane {
-                    let body = values[0].body().ok_or_else(|| BrepError::Sketch("a flange mirror takes a sheet".into()))?;
-                    Some(mirror_plane(body, *base, face.as_deref(), values.get(end).copied())?)
-                } else {
-                    None
-                };
-                mirror_flange::mirror_flange(feature, &values[..end], flange, plane)?
-            }
+            Self::MirrorFlange { .. } => unreachable!(),
             Self::PatternCuts { count_x, count_y, step_x, step_y, grow_x, grow_y, circular, instances, profiles } => {
                 let (target, sources) = Self::sheet_pattern_sources(feature, values, profiles)?;
                 let layout = if let Some(spec) = circular {

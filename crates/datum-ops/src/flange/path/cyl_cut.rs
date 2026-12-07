@@ -17,11 +17,12 @@ use crate::unfold::neutral;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum CylRegion {
-    Panel(usize, usize), // (station_ix, band_ix: 0 = cylinder body, 1..=m = profile span)
+    Panel(usize, usize), // (station_ix, band_ix: 0..sheet_band = bottom flange, sheet_band = sheet body, >sheet_band = top flange)
     BottomRim(usize),
     TopTip(usize),
-    GapCap(usize), // 0 = start gap face, 1 = end gap face (y <= cyl.height)
-    EndCap(usize), // 0 = start flange cap, 1 = end flange cap (y >= cyl.height)
+    BottomCap(usize), // 0 = start bottom flange cap, 1 = end bottom flange cap
+    GapCap(usize),    // 0 = start gap face, 1 = end gap face (sheet body)
+    EndCap(usize),    // 0 = start top flange cap, 1 = end top flange cap
     CutWall,
 }
 
@@ -39,6 +40,8 @@ struct CylLayout {
     x_bounds: Vec<f64>,
     y_bounds: Vec<f64>,
     r_neutrals: Vec<f64>,
+    sheet_band: usize,
+    y_sheet_0: f64,
 }
 
 impl CylLayout {
@@ -63,23 +66,50 @@ impl CylLayout {
             x_bounds.push(acc);
         }
 
-        let mut y_bounds = Vec::with_capacity(flange.profile_spans.len() + 2);
+        let sheet_band = rim.bottom.as_ref().map_or(0, |b| b.spans.len());
+        let mut y_bounds = Vec::with_capacity(sheet_band + flange.profile_spans.len() + 2);
         y_bounds.push(0.0);
-        y_bounds.push(rim.height);
-        let mut w = 0.0;
+        let mut y_sheet_0 = 0.0;
+        if let Some(bot) = &rim.bottom {
+            for &span in bot.spans.iter().rev() {
+                y_sheet_0 += match span {
+                    ProfileSpan::Bend { r_top, r_bot, angle0, angle1, .. } => {
+                        (angle1 - angle0).abs() * neutral(r_top.min(r_bot), r_top.max(r_bot), k)
+                    }
+                    ProfileSpan::Flat { len, .. } => len,
+                };
+                y_bounds.push(y_sheet_0);
+            }
+        }
+        let mut y_cur = y_sheet_0 + rim.height;
+        y_bounds.push(y_cur);
         for &span in &flange.profile_spans {
-            w += match span {
+            y_cur += match span {
                 ProfileSpan::Bend { r_top, r_bot, angle0, angle1, .. } => (angle1 - angle0).abs() * neutral(r_top.min(r_bot), r_top.max(r_bot), k),
                 ProfileSpan::Flat { len, .. } => len,
             };
-            y_bounds.push(rim.height + w);
+            y_bounds.push(y_cur);
         }
 
-        Ok(Self { circ_len: acc, x_bounds, y_bounds, r_neutrals })
+        Ok(Self { circ_len: acc, x_bounds, y_bounds, r_neutrals, sheet_band, y_sheet_0 })
     }
 
     fn total_h(&self) -> f64 {
         *self.y_bounds.last().unwrap_or(&0.0)
+    }
+
+    fn n_bands(&self) -> usize {
+        self.y_bounds.len() - 1
+    }
+
+    fn span_for_band(&self, flange: &PathFlange, rim: &RimBase, band: usize) -> Option<ProfileSpan> {
+        if band < self.sheet_band {
+            rim.bottom.as_ref().map(|b| b.spans[self.sheet_band - 1 - band])
+        } else if band > self.sheet_band {
+            Some(flange.profile_spans[band - self.sheet_band - 1])
+        } else {
+            None
+        }
     }
 
     fn classify(&self, pt: Vec2) -> (usize, usize) {
@@ -95,10 +125,18 @@ impl CylLayout {
     }
 
     fn eval_3d(&self, flange: &PathFlange, rim: &RimBase, seg_ix: usize, band: usize, pt: Vec2, is_top: bool) -> (Vec3, Vec3, Vec3) {
-        let (u, v, du_dy, dv_dy) = if band == 0 {
-            (pt.y - rim.height, if is_top { 0.0 } else { -flange.thickness }, 1.0, 0.0)
+        let (u, v, du_dy, dv_dy) = if band == self.sheet_band {
+            ((pt.y - self.y_sheet_0) - rim.height, if is_top { 0.0 } else { -flange.thickness }, 1.0, 0.0)
+        } else if band < self.sheet_band
+            && let Some(bot) = &rim.bottom
+        {
+            let span = bot.spans[self.sheet_band - 1 - band];
+            let (y0, y1) = (self.y_bounds[band], self.y_bounds[band + 1]);
+            let y_rev = y0 + y1 - pt.y;
+            let (u_s, v_s, du_s, dv_s) = eval_span_uv(span, y_rev, y0, y1, is_top);
+            (-rim.height - u_s, v_s, du_s, -dv_s)
         } else {
-            eval_span_uv(flange.profile_spans[band - 1], pt.y, self.y_bounds[band], self.y_bounds[band + 1], is_top)
+            eval_span_uv(flange.profile_spans[band - self.sheet_band - 1], pt.y, self.y_bounds[band], self.y_bounds[band + 1], is_top)
         };
         let dx_local = pt.x - self.x_bounds[seg_ix];
         match rim.segments[seg_ix].kind {
@@ -145,26 +183,36 @@ impl CylLayout {
                 (x, u, v)
             }
         };
-        let y = if band == 0 {
-            rim.height + u
-        } else {
-            let (y0, y1) = (self.y_bounds[band], self.y_bounds[band + 1]);
-            match flange.profile_spans[band - 1] {
+        let span_t = |span: ProfileSpan, u_val: f64, v_val: f64| -> f64 {
+            match span {
                 ProfileSpan::Flat { top, bot, .. } => {
                     let [p0, p1] = if is_top { top } else { bot };
                     let du = p1.x - p0.x;
                     let dv = p1.y - p0.y;
                     let len2 = du * du + dv * dv;
-                    let t = if len2 > 1e-12 { ((u - p0.x) * du + (v - p0.y) * dv) / len2 } else { 0.0 };
-                    y0 + t * (y1 - y0)
+                    if len2 > 1e-12 { ((u_val - p0.x) * du + (v_val - p0.y) * dv) / len2 } else { 0.0 }
                 }
                 ProfileSpan::Bend { center, angle0, angle1, .. } => {
                     let up = angle1 > angle0;
-                    let phi = if up { libm::atan2(u - center.x, center.y - v) } else { libm::atan2(center.x - u, v - center.y) };
-                    let t = (phi - angle0) / (angle1 - angle0);
-                    y0 + t * (y1 - y0)
+                    let phi = if up { libm::atan2(u_val - center.x, center.y - v_val) } else { libm::atan2(center.x - u_val, v_val - center.y) };
+                    (phi - angle0) / (angle1 - angle0)
                 }
             }
+        };
+        let y = if band == self.sheet_band {
+            self.y_sheet_0 + rim.height + u
+        } else if band < self.sheet_band
+            && let Some(bot) = &rim.bottom
+        {
+            let (y0, y1) = (self.y_bounds[band], self.y_bounds[band + 1]);
+            let span = bot.spans[self.sheet_band - 1 - band];
+            let t = span_t(span, -rim.height - u, v);
+            y1 - t * (y1 - y0)
+        } else {
+            let (y0, y1) = (self.y_bounds[band], self.y_bounds[band + 1]);
+            let span = flange.profile_spans[band - self.sheet_band - 1];
+            let t = span_t(span, u, v);
+            y0 + t * (y1 - y0)
         };
         Vec2::new(x, y)
     }
@@ -215,7 +263,7 @@ fn seam_param_3d(flange: &PathFlange, rim: &RimBase, layout: &CylLayout, seam_id
         }
         CylSeam::TopTip(i) => {
             let (x0, x1) = (layout.x_bounds[i], layout.x_bounds[i + 1]);
-            let x = layout.to_param(flange, rim, i, flange.profile_spans.len(), is_top, p3).x;
+            let x = layout.to_param(flange, rim, i, layout.n_bands() - 1, is_top, p3).x;
             ((x - x0) / (x1 - x0)).clamp(0.0, 1.0)
         }
         CylSeam::Station(i, b) => {
@@ -232,18 +280,21 @@ fn seam_param_3d(flange: &PathFlange, rim: &RimBase, layout: &CylLayout, seam_id
     }
 }
 
-fn seam_regions(seam_id: CylSeam, n_edges: usize) -> (CylRegion, CylRegion) {
+fn seam_regions(seam_id: CylSeam, n_edges: usize, sheet_band: usize, n_bands: usize, has_bottom: bool) -> (CylRegion, CylRegion) {
     match seam_id {
-        CylSeam::BottomRim(i) => (CylRegion::Panel(i, 0), CylRegion::BottomRim(0)),
+        CylSeam::BottomRim(i) => (CylRegion::Panel(i, 0), CylRegion::BottomRim(if has_bottom { i } else { 0 })),
         CylSeam::Horizontal(i, b) => (CylRegion::Panel(i, b - 1), CylRegion::Panel(i, b)),
-        CylSeam::TopTip(i) => (CylRegion::Panel(i, usize::MAX), CylRegion::TopTip(i)),
-        CylSeam::EndCap(end_ix, 0) => {
-            let seg = if end_ix == 0 { 0 } else { n_edges - 1 };
-            (CylRegion::Panel(seg, 0), CylRegion::GapCap(end_ix))
-        }
+        CylSeam::TopTip(i) => (CylRegion::Panel(i, n_bands - 1), CylRegion::TopTip(i)),
         CylSeam::EndCap(end_ix, b) => {
             let seg = if end_ix == 0 { 0 } else { n_edges - 1 };
-            (CylRegion::Panel(seg, b), CylRegion::EndCap(end_ix))
+            let cap = if b < sheet_band {
+                CylRegion::BottomCap(end_ix)
+            } else if b == sheet_band {
+                CylRegion::GapCap(end_ix)
+            } else {
+                CylRegion::EndCap(end_ix)
+            };
+            (CylRegion::Panel(seg, b), cap)
         }
         CylSeam::Station(i, b) => (CylRegion::Panel((i + n_edges - 1) % n_edges, b), CylRegion::Panel(i, b)),
     }
@@ -285,6 +336,7 @@ pub(super) fn cut_cyl_rim_flange(
         PlanarFace { seg_ix: usize, band: usize, is_top: bool, exact_2d: bool },
     }
 
+    let sheet_band = rim.bottom.as_ref().map_or(0, |b| b.spans.len());
     let mode = if sketch.on_blank {
         SketchMode::FlatBlank
     } else if sketch.developed.is_some() {
@@ -303,9 +355,9 @@ pub(super) fn cut_cyl_rim_flange(
     } else {
         let mut found: Option<(usize, usize, bool)> = rim.segments.iter().enumerate().find_map(|(i, seg)| {
             if seg.sel_face == orig_face {
-                Some((i, 0, true))
+                Some((i, sheet_band, true))
             } else if seg.opp_face == orig_face {
-                Some((i, 0, false))
+                Some((i, sheet_band, false))
             } else {
                 None
             }
@@ -316,11 +368,31 @@ pub(super) fn cut_cyl_rim_flange(
             for (seg_ix, &edge_id) in flange.path.iter().enumerate() {
                 for s_ix in 0..m {
                     if orig_face == flange_role("cyl_flange.top", edge_id, s_ix as u64) {
-                        found = Some((seg_ix, s_ix + 1, true));
+                        found = Some((seg_ix, sheet_band + 1 + s_ix, true));
                         break;
                     }
                     if orig_face == flange_role("cyl_flange.bot", edge_id, s_ix as u64) {
-                        found = Some((seg_ix, s_ix + 1, false));
+                        found = Some((seg_ix, sheet_band + 1 + s_ix, false));
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+        }
+        if found.is_none()
+            && let Some(bot) = &rim.bottom
+        {
+            let bot_role = |tag: &str, base: TopoId, index: u64| TopoId::derive(tag).id(bot.feature).id(base).index(index).finish();
+            for (seg_ix, &edge_id) in bot.path.iter().enumerate() {
+                for s_ix in 0..bot.spans.len() {
+                    if orig_face == bot_role("cyl_flange.top", edge_id, s_ix as u64) {
+                        found = Some((seg_ix, sheet_band - 1 - s_ix, true));
+                        break;
+                    }
+                    if orig_face == bot_role("cyl_flange.bot", edge_id, s_ix as u64) {
+                        found = Some((seg_ix, sheet_band - 1 - s_ix, false));
                         break;
                     }
                 }
@@ -459,7 +531,7 @@ pub(super) fn cut_cyl_rim_flange(
                             return Vec2::new(0.0, 0.0);
                         };
                         let p3 = dev.point(p2, dev.radius);
-                        layout.to_param(flange, rim, seg_ix, 0, is_top, p3)
+                        layout.to_param(flange, rim, seg_ix, layout.sheet_band, is_top, p3)
                     }
                     SketchMode::PlanarFace { seg_ix, band, is_top, .. } => {
                         let p3 = sketch.frame[0] + sketch.frame[1] * p2.x + sketch.frame[2] * p2.y;
@@ -563,7 +635,7 @@ pub(super) fn cut_cyl_rim_flange(
                 if outer_prof.winding(mid) != 0 {
                     any_inside = true;
                     let reg = layout.classify(mid);
-                    if reg.1 > 0 {
+                    if reg.1 != layout.sheet_band {
                         touches_bw = true;
                     }
                     cut_sub_edges.push((reg, sub));
@@ -606,21 +678,34 @@ fn build_cyl_cut_body(
     // Identify every face in `body` by its region and side (`is_top`).
     let m = flange.profile_spans.len();
     let n_edges = layout.x_bounds.len() - 1;
+    let sheet_band = layout.sheet_band;
+    let n_bands = layout.n_bands();
+    let has_bottom = rim.bottom.is_some();
     let mut expected: BTreeMap<TopoId, (CylRegion, bool)> = BTreeMap::new();
     for (i, seg) in rim.segments.iter().enumerate() {
-        expected.entry(seg.sel_face).or_insert((CylRegion::Panel(i, 0), true));
-        expected.entry(seg.opp_face).or_insert((CylRegion::Panel(i, 0), false));
+        expected.entry(seg.sel_face).or_insert((CylRegion::Panel(i, sheet_band), true));
+        expected.entry(seg.opp_face).or_insert((CylRegion::Panel(i, sheet_band), false));
     }
     let flange_role = |tag: &str, base: TopoId, index: u64| TopoId::derive(tag).id(flange.feature).id(base).index(index).finish();
     for (i, &edge_id) in flange.path.iter().enumerate() {
         for s_ix in 0..m {
-            expected.insert(flange_role("cyl_flange.top", edge_id, s_ix as u64), (CylRegion::Panel(i, s_ix + 1), true));
-            expected.insert(flange_role("cyl_flange.bot", edge_id, s_ix as u64), (CylRegion::Panel(i, s_ix + 1), false));
+            expected.insert(flange_role("cyl_flange.top", edge_id, s_ix as u64), (CylRegion::Panel(i, sheet_band + 1 + s_ix), true));
+            expected.insert(flange_role("cyl_flange.bot", edge_id, s_ix as u64), (CylRegion::Panel(i, sheet_band + 1 + s_ix), false));
         }
         expected.insert(flange_role("cyl_flange.tip", edge_id, 0), (CylRegion::TopTip(i), true));
     }
     expected.insert(flange_role("cyl_flange.cap", flange.feature, 0), (CylRegion::EndCap(0), true));
     expected.insert(flange_role("cyl_flange.cap", flange.feature, 1), (CylRegion::EndCap(1), true));
+    if let Some(bot) = &rim.bottom {
+        let bot_role = |tag: &str, base: TopoId, index: u64| TopoId::derive(tag).id(bot.feature).id(base).index(index).finish();
+        for (i, &edge_id) in bot.path.iter().enumerate() {
+            for s_ix in 0..bot.spans.len() {
+                expected.insert(bot_role("cyl_flange.top", edge_id, s_ix as u64), (CylRegion::Panel(i, sheet_band - 1 - s_ix), true));
+                expected.insert(bot_role("cyl_flange.bot", edge_id, s_ix as u64), (CylRegion::Panel(i, sheet_band - 1 - s_ix), false));
+            }
+            expected.insert(bot_role("cyl_flange.tip", edge_id, 0), (CylRegion::BottomRim(i), true));
+        }
+    }
 
     let start_p0 = rim.start_p0();
     let start_t = rim.start_tangent();
@@ -635,7 +720,7 @@ fn build_cyl_cut_body(
             continue;
         }
         if let Surface::Plane(pl) = f.surface {
-            if nearly_parallel(pl.normal, rim.rim_dir) {
+            if !has_bottom && nearly_parallel(pl.normal, rim.rim_dir) {
                 face_to_region.insert(f.id, (CylRegion::BottomRim(0), true));
                 continue;
             }
@@ -645,13 +730,18 @@ fn build_cyl_cut_body(
                 let matches_end = nearly_parallel(pl.normal, end_t) && pl.normal.dot(end_t) > 0.0 && (pl.origin - end_p).dot(end_t).abs() < 1e-3;
                 if matches_start || matches_end {
                     let end_ix = usize::from(matches_end && !matches_start);
+                    let mut u_min = f64::INFINITY;
                     let mut u_max = f64::NEG_INFINITY;
                     for l in body.face_loops(f_ix as Ix) {
                         for h in body.loop_half_edges(l) {
-                            u_max = u_max.max((body.point(half(h).origin) - rim.rim_origin).dot(rim.rim_dir));
+                            let u = (body.point(half(h).origin) - rim.rim_origin).dot(rim.rim_dir);
+                            u_min = u_min.min(u);
+                            u_max = u_max.max(u);
                         }
                     }
-                    if u_max <= 1e-4 {
+                    if has_bottom && u_min < -rim.height - 1e-4 {
+                        face_to_region.insert(f.id, (CylRegion::BottomCap(end_ix), true));
+                    } else if u_max <= 1e-4 {
                         face_to_region.insert(f.id, (CylRegion::GapCap(end_ix), true));
                     } else {
                         face_to_region.insert(f.id, (CylRegion::EndCap(end_ix), true));
@@ -671,9 +761,7 @@ fn build_cyl_cut_body(
     // Match each seam to its edges in `body`.
     let mut seam_edge_map: BTreeMap<CylSeam, Vec<SeamSub>> = BTreeMap::new();
     for &(seam_id, seam_edge) in seams {
-        let (reg_a_raw, reg_b_raw) = seam_regions(seam_id, n_edges);
-        let reg_a = if let CylRegion::Panel(i, usize::MAX) = reg_a_raw { CylRegion::Panel(i, m) } else { reg_a_raw };
-        let reg_b = if let CylRegion::Panel(i, usize::MAX) = reg_b_raw { CylRegion::Panel(i, m) } else { reg_b_raw };
+        let (reg_a, reg_b) = seam_regions(seam_id, n_edges, sheet_band, n_bands, has_bottom);
         let top_a_faces: BTreeSet<TopoId> = region_faces(reg_a, true).into_iter().collect();
         let top_b_faces: BTreeSet<TopoId> = region_faces(reg_b, true).into_iter().collect();
         let bot_a_faces: BTreeSet<TopoId> = region_faces(reg_a, false).into_iter().collect();
@@ -731,7 +819,7 @@ fn build_cyl_cut_body(
         let (seg_for_eval, band_for_eval) = match seam_id {
             CylSeam::BottomRim(i) => (i, 0),
             CylSeam::Horizontal(i, b) => (i, b),
-            CylSeam::TopTip(i) => (i, m),
+            CylSeam::TopTip(i) => (i, n_bands - 1),
             CylSeam::Station(i, b) => (i, b),
             CylSeam::EndCap(end_ix, b) => (if end_ix == 0 { 0 } else { n_edges - 1 }, b),
         };
@@ -792,9 +880,7 @@ fn build_cyl_cut_body(
                 new_curves.extend(sub_curves);
                 split_edge_replacements.insert((sub.top_a, sub.top_b), kept_top);
                 split_edge_replacements.insert((sub.bot_a, sub.bot_b), kept_bot);
-                let (ra, rb) = seam_regions(seam_id, n_edges);
-                let ra = if let CylRegion::Panel(i, usize::MAX) = ra { CylRegion::Panel(i, m) } else { ra };
-                let rb = if let CylRegion::Panel(i, usize::MAX) = rb { CylRegion::Panel(i, m) } else { rb };
+                let (ra, rb) = seam_regions(seam_id, n_edges, sheet_band, n_bands, has_bottom);
                 for reg in [ra, rb] {
                     affected_faces.extend(region_faces(reg, true));
                     affected_faces.extend(region_faces(reg, false));
@@ -833,7 +919,7 @@ fn build_cyl_cut_body(
         let dx_span = (edge.ends[1].x - edge.ends[0].x).abs();
         let r_n = layout.r_neutrals[station_ix];
         let n_theta = if r_n > 1e-9 { (dx_span / (r_n * (PI / 6.0))).ceil() as usize } else { 1 };
-        let n_bend = if band > 0 && matches!(flange.profile_spans[band - 1], ProfileSpan::Bend { .. }) {
+        let n_bend = if matches!(layout.span_for_band(flange, rim, band), Some(ProfileSpan::Bend { .. })) {
             let dy_span = (edge.ends[1].y - edge.ends[0].y).abs();
             let band_h = (layout.y_bounds[band + 1] - layout.y_bounds[band]).max(1e-9);
             ((dy_span / band_h) * 4.0).ceil() as usize
@@ -948,7 +1034,7 @@ fn build_cyl_cut_body(
                     .or_insert_with(|| (alias_to_orig.get(&f.id).copied().unwrap_or(f.id), f.surface, Vec::new()));
                 entry.2.extend(directed);
             }
-            CylRegion::BottomRim(_) | CylRegion::TopTip(_) | CylRegion::GapCap(_) | CylRegion::EndCap(_) => {
+            CylRegion::BottomRim(_) | CylRegion::TopTip(_) | CylRegion::BottomCap(_) | CylRegion::GapCap(_) | CylRegion::EndCap(_) => {
                 let mut directed: Vec<[TopoId; 2]> = Vec::new();
                 for l in body.face_loops(f_ix as Ix) {
                     let vs: Vec<TopoId> = body.loop_half_edges(l).map(|h| body.vertices()[half(h).origin as usize].id).collect();

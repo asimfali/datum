@@ -1234,6 +1234,21 @@ pub(crate) fn build_cylinder_rim_flange(
     radius: f64,
     flip: bool,
 ) -> Result<PathFlange, BrepError> {
+    build_cylinder_rim_flange_core(feature, body, path, cyl, None, profile, height, radius, flip)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_cylinder_rim_flange_core(
+    feature: TopoId,
+    body: &Body,
+    path: &FlangePath,
+    cyl: Cylinder,
+    preset_spans: Option<&[ProfileSpan]>,
+    profile: Option<&Placed>,
+    height: f64,
+    radius: f64,
+    flip: bool,
+) -> Result<PathFlange, BrepError> {
     if radius <= 0.0 {
         return Err(BrepError::Degenerate("flange bend radius must be positive".into()));
     }
@@ -1301,22 +1316,26 @@ pub(crate) fn build_cylinder_rim_flange(
     }
 
     // Build profile spans in `(u, v)` where `u` is along `rim_dir` and `v` is along `face_out_sign * radial`.
-    let uv: Vec<Vec2> = if let Some(sketch) = profile {
-        if flip {
-            return Err(BrepError::Unsupported("flip is not supported for profile flanges".into()));
-        }
-        let pts = super::super::flange_profile(body, path, sketch)?;
-        let (attach_h, attach_end, _) = super::super::path_profile_attachment(body, path, &pts, sketch.frame[3])
-            .ok_or_else(|| BrepError::Sketch("the flange profile must start on the path and lie across it".into()))?;
-        let attach_v = half(if attach_end { body.next(attach_h) } else { attach_h }).origin;
-        let attach_rad = rad_at(body.point(attach_v));
-        let face_out = attach_rad * face_out_sign;
-        pts.iter().map(|&p| Vec2::new((p - rim_origin).dot(rim_dir), (p - rim_origin).dot(face_out) - cyl.radius * face_out_sign)).collect()
+    let (u_start, spans) = if let Some(preset) = preset_spans {
+        (0.0, preset.to_vec())
     } else {
-        let dir_v = if flip { -1.0 } else { 1.0 };
-        vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, dir_v * height)]
+        let uv: Vec<Vec2> = if let Some(sketch) = profile {
+            if flip {
+                return Err(BrepError::Unsupported("flip is not supported for profile flanges".into()));
+            }
+            let pts = super::super::flange_profile(body, path, sketch)?;
+            let (attach_h, attach_end, _) = super::super::path_profile_attachment(body, path, &pts, sketch.frame[3])
+                .ok_or_else(|| BrepError::Sketch("the flange profile must start on the path and lie across it".into()))?;
+            let attach_v = half(if attach_end { body.next(attach_h) } else { attach_h }).origin;
+            let attach_rad = rad_at(body.point(attach_v));
+            let face_out = attach_rad * face_out_sign;
+            pts.iter().map(|&p| Vec2::new((p - rim_origin).dot(rim_dir), (p - rim_origin).dot(face_out) - cyl.radius * face_out_sign)).collect()
+        } else {
+            let dir_v = if flip { -1.0 } else { 1.0 };
+            vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, dir_v * height)]
+        };
+        build_cylinder_spans(&uv, radius, thickness)?
     };
-    let (u_start, spans) = build_cylinder_spans(&uv, radius, thickness)?;
     if u_start < -1e-6 {
         return Err(BrepError::Unsupported("stepped joggle profile on cylindrical rim is not supported".into()));
     }
@@ -1592,7 +1611,7 @@ pub(crate) fn build_cylinder_rim_flange(
         face_aliases: Vec::new(),
         profile_spans: spans,
         u_start,
-        rim_base: Some(RimBase { rim_origin, rim_dir, height: cyl_height, segments: rim_segments }),
+        rim_base: Some(RimBase { rim_origin, rim_dir, height: cyl_height, segments: rim_segments, bottom: None }),
     })
 }
 
@@ -1603,6 +1622,20 @@ pub(crate) fn build_bent_rim_flange(
     feature: TopoId,
     body: &Body,
     path: &FlangePath,
+    profile: Option<&Placed>,
+    height: f64,
+    radius: f64,
+    flip: bool,
+) -> Result<PathFlange, BrepError> {
+    build_bent_rim_flange_core(feature, body, path, None, profile, height, radius, flip)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_bent_rim_flange_core(
+    feature: TopoId,
+    body: &Body,
+    path: &FlangePath,
+    preset_spans: Option<&[ProfileSpan]>,
     profile: Option<&Placed>,
     height: f64,
     radius: f64,
@@ -1836,22 +1869,26 @@ pub(crate) fn build_bent_rim_flange(
 
     // Build profile spans in `(u, v)` where `u` is along `rim_dir` and `v` is along the selected
     // side's outward normal at the attachment station.
-    let uv: Vec<Vec2> = if let Some(sketch) = profile {
-        if flip {
-            return Err(BrepError::Unsupported("flip is not supported for profile flanges".into()));
-        }
-        let pts = super::super::flange_profile(body, path, sketch)?;
-        let (attach_h, attach_end, _) = super::super::path_profile_attachment(body, path, &pts, sketch.frame[3])
-            .ok_or_else(|| BrepError::Sketch("the flange profile must start on the path and lie across it".into()))?;
-        let attach_v = half(if attach_end { body.next(attach_h) } else { attach_h }).origin;
-        let attach_pt = body.point(attach_v);
-        let attach_normal = face_normal_at(face_of(attach_h), attach_pt)?;
-        pts.iter().map(|&p| Vec2::new((p - attach_pt).dot(rim_dir), (p - attach_pt).dot(attach_normal))).collect()
+    let (u_start, spans) = if let Some(preset) = preset_spans {
+        (0.0, preset.to_vec())
     } else {
-        let dir_v = if flip { -1.0 } else { 1.0 };
-        vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, dir_v * height)]
+        let uv: Vec<Vec2> = if let Some(sketch) = profile {
+            if flip {
+                return Err(BrepError::Unsupported("flip is not supported for profile flanges".into()));
+            }
+            let pts = super::super::flange_profile(body, path, sketch)?;
+            let (attach_h, attach_end, _) = super::super::path_profile_attachment(body, path, &pts, sketch.frame[3])
+                .ok_or_else(|| BrepError::Sketch("the flange profile must start on the path and lie across it".into()))?;
+            let attach_v = half(if attach_end { body.next(attach_h) } else { attach_h }).origin;
+            let attach_pt = body.point(attach_v);
+            let attach_normal = face_normal_at(face_of(attach_h), attach_pt)?;
+            pts.iter().map(|&p| Vec2::new((p - attach_pt).dot(rim_dir), (p - attach_pt).dot(attach_normal))).collect()
+        } else {
+            let dir_v = if flip { -1.0 } else { 1.0 };
+            vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, dir_v * height)]
+        };
+        build_cylinder_spans(&uv, radius, thickness)?
     };
-    let (u_start, spans) = build_cylinder_spans(&uv, radius, thickness)?;
     if u_start < -1e-6 {
         return Err(BrepError::Unsupported("stepped joggle profile on a bent sheet rim is not supported".into()));
     }
@@ -2151,6 +2188,6 @@ pub(crate) fn build_bent_rim_flange(
         face_aliases: Vec::new(),
         profile_spans: spans,
         u_start,
-        rim_base: Some(RimBase { rim_origin, rim_dir, height: sheet_width, segments: rim_segments }),
+        rim_base: Some(RimBase { rim_origin, rim_dir, height: sheet_width, segments: rim_segments, bottom: None }),
     })
 }
