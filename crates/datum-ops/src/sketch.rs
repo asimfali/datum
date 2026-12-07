@@ -220,6 +220,8 @@ pub struct Placed {
     pub tangent: BTreeSet<[String; 2]>,
     /// The face the sketch lies on, if it was placed on one.
     pub face: Option<TopoId>,
+    /// True when the sketch was placed directly on a sheet's flat blank (`flat: front|back`).
+    pub on_blank: bool,
     /// Where each projection's points stand now, in the order of [`Projection::at`].
     pub projected: BTreeMap<String, Vec<Vec2>>,
     /// The groups of the sketch, by name: the elements each holds. A group's name is no element's
@@ -946,6 +948,7 @@ pub fn place<'a>(
     if k_factor.is_some() && face.is_none() && blank.is_none() {
         return Err(BrepError::Sketch("`k_factor` is for a sketch on a face of sheet metal".into()));
     }
+    let on_blank = plane.is_none() && face.is_none() && blank.is_some();
     let (frame, on) = match (plane, face) {
         (Some(_), Some(_)) => return Err(BrepError::Sketch("give a plane or a face, not both".into())),
         (Some(p), None) => {
@@ -1027,6 +1030,7 @@ pub fn place<'a>(
     }
     let mut placed = Placed {
         face: on,
+        on_blank,
         projected: now,
         k_factor: if developed.is_some() { None } else { k_factor },
         developed: developed.map(Box::new),

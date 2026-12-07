@@ -1821,8 +1821,9 @@ pub struct FlangePath {
 pub fn flange_path(body: &Body, edges: &[TopoId]) -> Result<FlangePath, BrepError> {
     let sides = crate::unfold::side_faces(body)?;
     let half = |h: Ix| body.half_edges()[h as usize];
-    let mut boundary = None;
+    let face = |h: Ix| body.loops()[half(h).loop_ix as usize].face;
     let mut selected = BTreeSet::new();
+    let mut loops = BTreeSet::new();
     for &id in edges {
         let index = body.edges().binary_search_by_key(&id, |e| e.id).map_err(|_| BrepError::LostReference(format!("flange path edge `{id:?}`")))?;
         let edge = &body.edges()[index];
@@ -1830,54 +1831,147 @@ pub fn flange_path(body: &Body, edges: &[TopoId]) -> Result<FlangePath, BrepErro
             return Err(BrepError::Unsupported(format!("flange path edge `{id:?}` is neither straight nor circular")));
         }
         let [a, b] = [edge.half, half(edge.half).twin];
-        let face = |h| body.loops()[half(h).loop_ix as usize].face;
         let h = match (sides.contains(&face(a)), sides.contains(&face(b))) {
             (true, false) => a,
             (false, true) => b,
             _ => return Err(BrepError::Degenerate(format!("flange path edge `{id:?}` is not on the sheet boundary"))),
         };
-        let lp = half(h).loop_ix;
         let on_valid_face = match body.faces()[face(h) as usize].surface {
             Surface::Plane(_) => true,
             Surface::Cylinder(cyl) => body.edge_curve(edge).is_some_and(|c| c.arc().is_some_and(|a| nearly_parallel(a.axis, cyl.axis))),
             _ => false,
         };
-        if !on_valid_face || *boundary.get_or_insert(lp) != lp {
+        if !on_valid_face {
             return Err(BrepError::Degenerate("flange path edges must lie on one planar sheet boundary".into()));
         }
         if !selected.insert(h) {
             return Err(BrepError::Degenerate(format!("flange path edge `{id:?}` is repeated")));
         }
+        loops.insert(half(h).loop_ix);
     }
-    let lp = boundary.ok_or_else(|| BrepError::Degenerate("flange path is empty".into()))?;
-    let mut starts = body.loop_half_edges(lp).filter_map(|h| {
-        let next = body.next(h);
-        (!selected.contains(&h) && selected.contains(&next)).then_some(next)
-    });
-    let (half_edges, closed) = if let Some(mut h) = starts.next() {
-        if starts.next().is_some() {
-            return Err(BrepError::Degenerate("flange path has gaps".into()));
+    let Some(&lp) = loops.first() else {
+        return Err(BrepError::Degenerate("flange path is empty".into()));
+    };
+    let single_loop = loops.len() == 1;
+    let (half_edges, closed) = if single_loop {
+        let mut starts = body.loop_half_edges(lp).filter_map(|h| {
+            let next = body.next(h);
+            (!selected.contains(&h) && selected.contains(&next)).then_some(next)
+        });
+        if let Some(mut h) = starts.next() {
+            if starts.next().is_some() {
+                return Err(BrepError::Degenerate("flange path has gaps".into()));
+            }
+            let mut half_edges = Vec::with_capacity(selected.len());
+            while selected.contains(&h) {
+                half_edges.push(h);
+                h = body.next(h);
+            }
+            (half_edges, false)
+        } else {
+            if selected.len() != body.loop_half_edges(lp).count() {
+                return Err(BrepError::Degenerate("flange path has gaps".into()));
+            }
+            let mut h = body
+                .loop_half_edges(lp)
+                .min_by_key(|&h| body.edges()[half(h).edge as usize].id)
+                .ok_or_else(|| BrepError::Degenerate("flange path is empty".into()))?;
+            let mut half_edges = Vec::with_capacity(selected.len());
+            for _ in 0..selected.len() {
+                half_edges.push(h);
+                h = body.next(h);
+            }
+            (half_edges, true)
         }
-        let mut half_edges = Vec::with_capacity(selected.len());
-        while selected.contains(&h) {
-            half_edges.push(h);
-            h = body.next(h);
-        }
-        (half_edges, false)
     } else {
-        if selected.len() != body.loop_half_edges(lp).count() {
-            return Err(BrepError::Degenerate("flange path has gaps".into()));
+        // Multi-face path along one planar rim of a bent sheet (`Plane` walls and `Cylinder` bends
+        // on the same connected sheet side).
+        let first_h = *selected.first().ok_or_else(|| BrepError::Degenerate("flange path is empty".into()))?;
+        let side = crate::unfold::side_of(body, face(first_h)).unwrap_or_default();
+        let mut rim_plane: Option<(Vec3, Vec3)> = None;
+        let mut outgoing: std::collections::BTreeMap<Ix, Ix> = std::collections::BTreeMap::new();
+        let mut incoming: std::collections::BTreeMap<Ix, Ix> = std::collections::BTreeMap::new();
+        for &h in &selected {
+            if !side.contains(&face(h)) {
+                return Err(BrepError::Degenerate("flange path edges must lie on one sheet side".into()));
+            }
+            let wall = face(half(h).twin);
+            let Some(wp) = body.faces()[wall as usize].surface.plane() else {
+                return Err(BrepError::Degenerate("flange path edges must lie on one planar sheet boundary".into()));
+            };
+            let wn = unit(wp.normal);
+            let p0 = body.point(half(h).origin);
+            let (rim_origin, rim_dir) = match rim_plane {
+                None => {
+                    rim_plane = Some((p0, wn));
+                    (p0, wn)
+                }
+                Some((ro, rd)) => {
+                    let size = p0.to_array().into_iter().chain(ro.to_array()).map(f64::abs).fold(1.0, f64::max);
+                    if !nearly_parallel(wn, rd) || wn.dot(rd) <= 0.0 || !within_rounding((p0 - ro).dot(rd).abs(), size) {
+                        return Err(BrepError::Degenerate("flange path edges must lie on one planar sheet boundary".into()));
+                    }
+                    (ro, rd)
+                }
+            };
+            let _ = rim_origin;
+            let edge = &body.edges()[half(h).edge as usize];
+            let valid_multi = match body.faces()[face(h) as usize].surface {
+                Surface::Plane(p) => body.edge_curve(edge).is_none() && unit(p.normal).dot(rim_dir).abs() <= 1e-6,
+                Surface::Cylinder(cyl) => {
+                    nearly_parallel(cyl.axis, rim_dir)
+                        && body.edge_curve(edge).is_some_and(|c| c.arc().is_some_and(|a| nearly_parallel(a.axis, cyl.axis)))
+                }
+                _ => false,
+            };
+            if !valid_multi {
+                return Err(BrepError::Degenerate("flange path edges must lie on one planar sheet boundary".into()));
+            }
+            let from_v = half(h).origin;
+            let to_v = half(body.next(h)).origin;
+            if outgoing.insert(from_v, h).is_some() || incoming.insert(to_v, h).is_some() {
+                return Err(BrepError::Degenerate("flange path branches".into()));
+            }
         }
-        let mut h = body
-            .loop_half_edges(lp)
-            .min_by_key(|&h| body.edges()[half(h).edge as usize].id)
-            .ok_or_else(|| BrepError::Degenerate("flange path is empty".into()))?;
-        let mut half_edges = Vec::with_capacity(selected.len());
-        for _ in 0..selected.len() {
-            half_edges.push(h);
-            h = body.next(h);
+        let mut starts = outgoing.keys().copied().filter(|v| !incoming.contains_key(v));
+        if let Some(start_v) = starts.next() {
+            if starts.next().is_some() {
+                return Err(BrepError::Degenerate("flange path has gaps".into()));
+            }
+            let mut half_edges = Vec::with_capacity(selected.len());
+            let mut cur_v = start_v;
+            while let Some(&h) = outgoing.get(&cur_v) {
+                half_edges.push(h);
+                cur_v = half(body.next(h)).origin;
+                if half_edges.len() > selected.len() {
+                    return Err(BrepError::Degenerate("flange path has a cycle".into()));
+                }
+            }
+            if half_edges.len() != selected.len() {
+                return Err(BrepError::Degenerate("flange path has gaps".into()));
+            }
+            (half_edges, false)
+        } else {
+            let start_h = selected
+                .iter()
+                .copied()
+                .min_by_key(|&h| body.edges()[half(h).edge as usize].id)
+                .ok_or_else(|| BrepError::Degenerate("flange path is empty".into()))?;
+            let mut half_edges = Vec::with_capacity(selected.len());
+            let mut cur_h = start_h;
+            for _ in 0..selected.len() {
+                half_edges.push(cur_h);
+                let next_v = half(body.next(cur_h)).origin;
+                let Some(&next_h) = outgoing.get(&next_v) else {
+                    return Err(BrepError::Degenerate("flange path has gaps".into()));
+                };
+                cur_h = next_h;
+            }
+            if cur_h != start_h {
+                return Err(BrepError::Degenerate("flange path has gaps".into()));
+            }
+            (half_edges, true)
         }
-        (half_edges, true)
     };
     let check_tangent = |first_h, second_h| {
         let a = path_direction(body, first_h, true);
@@ -1895,8 +1989,8 @@ pub fn flange_path(body: &Body, edges: &[TopoId]) -> Result<FlangePath, BrepErro
     if closed {
         check_tangent(half_edges[half_edges.len() - 1], half_edges[0])?;
     }
-    let face = body.loops()[lp as usize].face;
-    Ok(FlangePath { face: body.faces()[face as usize].id, half_edges, closed })
+    let first_face = face(half_edges[0]);
+    Ok(FlangePath { face: body.faces()[first_face as usize].id, half_edges, closed })
 }
 
 fn path_direction(body: &Body, h: Ix, at_end: bool) -> Vec3 {
@@ -1934,28 +2028,39 @@ pub(crate) fn path_attachment(body: &Body, path: &FlangePath, point: Vec3, sketc
 
 pub(crate) fn path_profile_attachment(body: &Body, path: &FlangePath, points: &[Vec3], sketch_normal: Vec3) -> Option<(Ix, bool, bool)> {
     let last = *points.last()?;
-    let face_ix = body.faces().binary_search_by_key(&path.face, |f| f.id).ok()?;
-    let plane_normal = body.faces()[face_ix].surface.plane().map(|p| unit(p.normal));
     let half = |h: Ix| body.half_edges()[h as usize];
+    let face_normal_at = |h: Ix, at_end: bool| -> Option<Vec3> {
+        let f_ix = body.loops()[half(h).loop_ix as usize].face as usize;
+        match body.faces()[f_ix].surface {
+            Surface::Plane(p) => Some(unit(p.normal)),
+            Surface::Cylinder(c) => {
+                let v = half(if at_end { body.next(h) } else { h }).origin;
+                let pt = body.point(v);
+                let ax = unit(c.axis);
+                let rad = unit(pt - (c.origin + ax * (pt - c.origin).dot(ax)));
+                Some(if c.convex { rad } else { -rad })
+            }
+            _ => None,
+        }
+    };
     let on_face_at = |face_normal: Vec3, pt: Vec3, ref_pt: Vec3| {
         let size = pt.to_array().into_iter().chain(ref_pt.to_array()).map(f64::abs).fold(1.0, f64::max);
         within_rounding((pt - ref_pt).dot(face_normal).abs(), size)
     };
     if let Some((h, end)) = path_attachment(body, path, points[0], sketch_normal) {
-        let reverse = plane_normal.is_some_and(|face_normal| {
+        let reverse = face_normal_at(h, end).is_some_and(|face_normal| {
             let outward = unit(path_direction(body, h, end)).cross(face_normal);
             points.len() >= 3 && on_face_at(face_normal, last, points[0]) && (last - points[0]).dot(outward) < -1e-6
         });
         return Some((h, end, reverse));
     }
     if let Some((h, end)) = path_attachment(body, path, last, sketch_normal) {
-        let forward = plane_normal.is_some_and(|face_normal| {
+        let forward = face_normal_at(h, end).is_some_and(|face_normal| {
             let outward = unit(path_direction(body, h, end)).cross(face_normal);
             points.len() >= 3 && on_face_at(face_normal, points[0], last) && (points[0] - last).dot(outward) < -1e-6
         });
         return Some((h, end, !forward));
     }
-    let face_normal = plane_normal?;
     let candidates: Vec<(Ix, bool)> = if path.closed {
         path.half_edges.iter().map(|&h| (h, false)).collect()
     } else {
@@ -1970,6 +2075,7 @@ pub(crate) fn path_profile_attachment(body: &Body, path: &FlangePath, points: &[
         (nearly_parallel(sketch_normal, tangent) && within_rounding((points[0] - end_pt).dot(sketch_normal).abs(), size))
             .then_some((h, at_end, end_pt))
     })?;
+    let face_normal = face_normal_at(h, end)?;
     let on_face = |pt: Vec3| {
         let size = pt.to_array().into_iter().chain(end_pt.to_array()).map(f64::abs).fold(1.0, f64::max);
         within_rounding((pt - end_pt).dot(face_normal).abs(), size)

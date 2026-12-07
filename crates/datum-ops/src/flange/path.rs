@@ -19,19 +19,67 @@ use super::{flange_path, flange_profile, path_attachment, path_direction, unit};
 use crate::Placed;
 use crate::sketch::{nearly_parallel, within_rounding};
 
-/// A path flange and the dimensions needed for its neutral blank.
+/// One segment along a cylindrical or bent-sheet rim path.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct CylinderRimBase {
-    pub(crate) r_in: f64,
-    pub(crate) r_out: f64,
-    pub(crate) height: f64,
-    pub(crate) sweep: f64,
+pub(crate) enum RimSegKind {
+    Line { p0: Vec3, tangent: Vec3, normal: Vec3, len: f64 },
+    Arc { center: Vec3, r_sel: f64, r_in: f64, r_out: f64, rad_0: Vec3, tang_0: Vec3, sweep: f64, face_out_sign: f64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RimSegment {
+    pub(crate) sel_face: TopoId,
+    pub(crate) opp_face: TopoId,
+    pub(crate) kind: RimSegKind,
+}
+
+/// A path flange on a cylindrical or bent-sheet rim and the geometry needed for its neutral blank.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RimBase {
     pub(crate) rim_origin: Vec3,
     pub(crate) rim_dir: Vec3,
-    pub(crate) rad_0: Vec3,
-    pub(crate) tang_0: Vec3,
-    pub(crate) cyl_radius: f64,
-    pub(crate) face_out_sign: f64,
+    pub(crate) height: f64,
+    pub(crate) segments: Vec<RimSegment>,
+}
+
+impl RimBase {
+    pub(crate) fn has_lines(&self) -> bool {
+        self.segments.iter().any(|s| matches!(s.kind, RimSegKind::Line { .. }))
+    }
+
+    pub(crate) fn start_p0(&self) -> Vec3 {
+        match self.segments[0].kind {
+            RimSegKind::Line { p0, .. } => p0,
+            RimSegKind::Arc { center, r_sel, rad_0, .. } => center + rad_0 * r_sel,
+        }
+    }
+
+    pub(crate) fn start_tangent(&self) -> Vec3 {
+        match self.segments[0].kind {
+            RimSegKind::Line { tangent, .. } => tangent,
+            RimSegKind::Arc { tang_0, .. } => tang_0,
+        }
+    }
+
+    pub(crate) fn end_p(&self) -> Vec3 {
+        match self.segments[self.segments.len() - 1].kind {
+            RimSegKind::Line { p0, tangent, len, .. } => p0 + tangent * len,
+            RimSegKind::Arc { center, r_sel, rad_0, tang_0, sweep, .. } => {
+                let (s, c) = libm::sincos(sweep);
+                center + (rad_0 * c + tang_0 * s) * r_sel
+            }
+        }
+    }
+
+    pub(crate) fn end_tangent(&self) -> Vec3 {
+        match self.segments[self.segments.len() - 1].kind {
+            RimSegKind::Line { tangent, .. } => tangent,
+            RimSegKind::Arc { rad_0, tang_0, sweep, .. } => {
+                let (s, c) = libm::sincos(sweep);
+                tang_0 * c - rad_0 * s
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,7 +101,7 @@ pub struct PathFlange {
     pub(crate) face_aliases: Vec<(TopoId, TopoId)>,
     pub(crate) profile_spans: Vec<profile::ProfileSpan>,
     pub(crate) u_start: f64,
-    pub(crate) cyl_base: Option<CylinderRimBase>,
+    pub(crate) rim_base: Option<RimBase>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -158,7 +206,7 @@ impl PathFlange {
             face_aliases: self.face_aliases.clone(),
             profile_spans: self.profile_spans.clone(),
             u_start: self.u_start,
-            cyl_base: self.cyl_base,
+            rim_base: self.rim_base.clone(),
         }
     }
 
@@ -199,6 +247,10 @@ pub(crate) fn flanges_on_path(
     flip: bool,
 ) -> Result<PathFlange, BrepError> {
     let path = flange_path(body, ids)?;
+    let path_faces: BTreeSet<Ix> = path.half_edges.iter().map(|&h| body.loops()[body.half_edges()[h as usize].loop_ix as usize].face).collect();
+    if path_faces.len() > 1 {
+        return profile::build_bent_rim_flange(feature, body, &path, profile, height, radius, flip);
+    }
     let face = body.faces().binary_search_by_key(&path.face, |f| f.id).map_err(|_| BrepError::LostReference("flange path face".into()))?;
     if let Surface::Cylinder(cyl) = body.faces()[face].surface {
         return profile::build_cylinder_rim_flange(feature, body, &path, cyl, profile, height, radius, flip);
@@ -467,7 +519,7 @@ pub(crate) fn flanges_on_path(
         face_aliases: Vec::new(),
         profile_spans: Vec::new(),
         u_start: 0.0,
-        cyl_base: None,
+        rim_base: None,
     })
 }
 

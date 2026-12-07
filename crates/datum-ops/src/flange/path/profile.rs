@@ -8,7 +8,7 @@ use datum_brep::{Arc, Body, BrepError, Cone, Curve, CurveSpec, Cylinder, FaceSpe
 use datum_math::{Vec2, Vec3};
 
 use super::super::{FlangePath, path_direction, unit};
-use super::{CylinderRimBase, PathFlange};
+use super::{PathFlange, RimBase, RimSegKind, RimSegment};
 use crate::Placed;
 use crate::sketch::{nearly_parallel, within_rounding};
 
@@ -1081,7 +1081,7 @@ pub(crate) fn build_multi_span_flange(
         face_aliases: Vec::new(),
         profile_spans: spans,
         u_start,
-        cyl_base: None,
+        rim_base: None,
     })
 }
 
@@ -1373,8 +1373,10 @@ pub(crate) fn build_cylinder_rim_flange(
     }
 
     let circ_axis = -rim_dir * face_out_sign;
-    let mut total_sweep = 0.0;
     let n_edges = path.half_edges.len();
+    let sel_face_id = path.face;
+    let opp_face_id = body.faces()[opp_face_ix as usize].id;
+    let mut rim_segments = Vec::with_capacity(n_edges);
     for i in 0..n_edges {
         let r0 = station_rads[i];
         let r1 = station_rads[(i + 1) % station_rads.len()];
@@ -1382,7 +1384,20 @@ pub(crate) fn build_cylinder_rim_flange(
         if delta <= 1e-9 {
             delta += 2.0 * PI;
         }
-        total_sweep += delta;
+        rim_segments.push(RimSegment {
+            sel_face: sel_face_id,
+            opp_face: opp_face_id,
+            kind: RimSegKind::Arc {
+                center: rim_origin,
+                r_sel: cyl.radius,
+                r_in,
+                r_out,
+                rad_0: r0,
+                tang_0: circ_axis.cross(r0),
+                sweep: delta,
+                face_out_sign,
+            },
+        });
     }
 
     // Collect profile sample points `top_pts[0..=m]` and `bot_pts[0..=m]`.
@@ -1577,17 +1592,565 @@ pub(crate) fn build_cylinder_rim_flange(
         face_aliases: Vec::new(),
         profile_spans: spans,
         u_start,
-        cyl_base: Some(CylinderRimBase {
-            r_in,
-            r_out,
-            height: cyl_height,
-            sweep: total_sweep,
-            rim_origin,
-            rim_dir,
-            rad_0: station_rads[0],
-            tang_0: circ_axis.cross(station_rads[0]),
-            cyl_radius: cyl.radius,
-            face_out_sign,
-        }),
+        rim_base: Some(RimBase { rim_origin, rim_dir, height: cyl_height, segments: rim_segments }),
+    })
+}
+
+/// Build a continuous path flange along a planar rim of a bent sheet (`Plane` walls and `Cylinder`
+/// bends on one connected sheet side).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_bent_rim_flange(
+    feature: TopoId,
+    body: &Body,
+    path: &FlangePath,
+    profile: Option<&Placed>,
+    height: f64,
+    radius: f64,
+    flip: bool,
+) -> Result<PathFlange, BrepError> {
+    if radius <= 0.0 {
+        return Err(BrepError::Degenerate("flange bend radius must be positive".into()));
+    }
+    let half = |h: Ix| body.half_edges()[h as usize];
+    let face_of = |h: Ix| body.loops()[half(h).loop_ix as usize].face;
+    let h0 = *path.half_edges.first().ok_or_else(|| BrepError::Degenerate("empty flange path".into()))?;
+    let wall0 = face_of(half(h0).twin);
+    let wall0_plane =
+        body.faces()[wall0 as usize].surface.plane().ok_or_else(|| BrepError::Unsupported("bent rim flange needs a planar rim face".into()))?;
+    let rim_dir = unit(wall0_plane.normal);
+    let rim_origin = body.point(half(h0).origin);
+
+    let face_normal_at = |f_ix: Ix, pt: Vec3| -> Result<Vec3, BrepError> {
+        match body.faces()[f_ix as usize].surface {
+            Surface::Plane(p) => Ok(unit(p.normal)),
+            Surface::Cylinder(c) => {
+                let ax = unit(c.axis);
+                let proj = c.origin + ax * (pt - c.origin).dot(ax);
+                let rad = unit(pt - proj);
+                Ok(if c.convex { rad } else { -rad })
+            }
+            _ => Err(BrepError::Unsupported("bent rim flange needs planar walls and cylindrical bends".into())),
+        }
+    };
+
+    // Inspect each path edge to determine its opposite face, sheet thickness, sheet width, and
+    // geometric segment (`Line` or `Arc`).
+    let n_edges = path.half_edges.len();
+    let mut wall_faces_set = BTreeSet::new();
+    let mut sheet_width: Option<f64> = None;
+    let mut thickness: Option<f64> = None;
+    let mut seg_opp_faces = Vec::with_capacity(n_edges);
+    let mut rim_segments = Vec::with_capacity(n_edges);
+    let mut station_sel = Vec::with_capacity(n_edges + 1);
+    let mut station_opp = Vec::with_capacity(n_edges + 1);
+    let mut station_base = Vec::with_capacity(n_edges + 1);
+    let mut station_normal = Vec::with_capacity(n_edges + 1);
+    let mut station_tangent = Vec::with_capacity(n_edges + 1);
+
+    let find_opp_vertex = |opp_f: Ix, target: Vec3| -> Result<TopoId, BrepError> {
+        let mut best: Option<(f64, Ix)> = None;
+        for l in body.face_loops(opp_f) {
+            for h in body.loop_half_edges(l) {
+                let v = half(h).origin;
+                let d = body.point(v) - target;
+                let d2 = d.dot(d);
+                if best.is_none_or(|(bd2, _)| d2 < bd2) {
+                    best = Some((d2, v));
+                }
+            }
+        }
+        best.filter(|&(d2, _)| d2 < 1e-6)
+            .map(|(_, v)| body.vertices()[v as usize].id)
+            .ok_or_else(|| BrepError::Degenerate("missing opposite bent sheet rim vertex".into()))
+    };
+
+    for &h in &path.half_edges {
+        let sel_f = face_of(h);
+        let wall_f = face_of(half(h).twin);
+        wall_faces_set.insert(wall_f);
+        let p_a = body.point(half(h).origin);
+        let p_b = body.point(half(body.next(h)).origin);
+
+        // Axial sheet width on `sel_f`.
+        let mut z_min = f64::INFINITY;
+        let mut z_max = f64::NEG_INFINITY;
+        for l in body.face_loops(sel_f) {
+            for fh in body.loop_half_edges(l) {
+                let z = (body.point(half(fh).origin) - rim_origin).dot(rim_dir);
+                z_min = z_min.min(z);
+                z_max = z_max.max(z);
+            }
+        }
+        let w = z_max - z_min;
+        if w <= 1e-6 {
+            return Err(BrepError::Degenerate("bent sheet has zero width".into()));
+        }
+        match sheet_width {
+            None => sheet_width = Some(w),
+            Some(prev) if (prev - w).abs() > 1e-3 => {
+                return Err(BrepError::Unsupported("bent rim flange currently requires constant sheet width along the path".into()));
+            }
+            _ => {}
+        }
+
+        match body.faces()[sel_f as usize].surface {
+            Surface::Plane(p) => {
+                let n = unit(p.normal);
+                // Locate the opposite parallel plane face sharing an edge with `wall_f` directly
+                // across the thickness from `[p_a, p_b]`.
+                let mut found_opp: Option<(f64, Ix)> = None;
+                for l in body.face_loops(wall_f) {
+                    for wh in body.loop_half_edges(l) {
+                        let adj = face_of(half(wh).twin);
+                        if adj == sel_f {
+                            continue;
+                        }
+                        if let Surface::Plane(op) = body.faces()[adj as usize].surface
+                            && nearly_parallel(op.normal, n)
+                            && op.normal.dot(n) < 0.0
+                        {
+                            let wa = body.point(half(wh).origin);
+                            let wb = body.point(half(body.next(wh)).origin);
+                            let dist_a = (p_a - wa).dot(n);
+                            let dist_b = (p_b - wb).dot(n);
+                            let match_ab = (p_a - wa - n * dist_a).dot(p_a - wa - n * dist_a) < 1e-6
+                                && (p_b - wb - n * dist_b).dot(p_b - wb - n * dist_b) < 1e-6;
+                            let dist_a2 = (p_a - wb).dot(n);
+                            let dist_b2 = (p_b - wa).dot(n);
+                            let match_ba = (p_a - wb - n * dist_a2).dot(p_a - wb - n * dist_a2) < 1e-6
+                                && (p_b - wa - n * dist_b2).dot(p_b - wa - n * dist_b2) < 1e-6;
+                            if match_ab && dist_a > 1e-6 && (dist_a - dist_b).abs() < 1e-5 && found_opp.is_none_or(|(bd, _)| dist_a < bd) {
+                                found_opp = Some((dist_a, adj));
+                            } else if match_ba && dist_a2 > 1e-6 && (dist_a2 - dist_b2).abs() < 1e-5 && found_opp.is_none_or(|(bd, _)| dist_a2 < bd) {
+                                found_opp = Some((dist_a2, adj));
+                            }
+                        }
+                    }
+                }
+                let (t, opp_f) =
+                    found_opp.ok_or_else(|| BrepError::Unsupported("bent rim flange needs a matching opposite planar sheet face".into()))?;
+                match thickness {
+                    None => thickness = Some(t),
+                    Some(prev) if (prev - t).abs() > 1e-4 => {
+                        return Err(BrepError::Degenerate("bent sheet has non-uniform thickness".into()));
+                    }
+                    _ => {}
+                }
+                let delta = p_b - p_a;
+                let len = delta.dot(delta).sqrt();
+                if len <= 1e-6 {
+                    return Err(BrepError::Degenerate("bent rim path edge has zero length".into()));
+                }
+                let tangent = delta * (1.0 / len);
+                seg_opp_faces.push(opp_f);
+                rim_segments.push(RimSegment {
+                    sel_face: body.faces()[sel_f as usize].id,
+                    opp_face: body.faces()[opp_f as usize].id,
+                    kind: RimSegKind::Line { p0: p_a, tangent, normal: n, len },
+                });
+                station_sel.push(body.vertices()[half(h).origin as usize].id);
+                station_opp.push(find_opp_vertex(opp_f, p_a - n * t)?);
+                station_base.push(p_a);
+                station_normal.push(n);
+                station_tangent.push(tangent);
+            }
+            Surface::Cylinder(cyl) => {
+                let face_out_sign = if cyl.convex { 1.0 } else { -1.0 };
+                let center = cyl.origin + rim_dir * (p_a - cyl.origin).dot(rim_dir);
+                let mut found_opp: Option<(Cylinder, Ix)> = None;
+                for l in body.face_loops(wall_f) {
+                    for wh in body.loop_half_edges(l) {
+                        let adj = face_of(half(wh).twin);
+                        if adj != sel_f
+                            && let Surface::Cylinder(oc) = body.faces()[adj as usize].surface
+                            && nearly_parallel(oc.axis, rim_dir)
+                            && oc.convex != cyl.convex
+                        {
+                            let oc_center = oc.origin + rim_dir * (p_a - oc.origin).dot(rim_dir);
+                            let dc = oc_center - center;
+                            if dc.dot(dc) < 1e-6 {
+                                found_opp = Some((oc, adj));
+                                break;
+                            }
+                        }
+                    }
+                    if found_opp.is_some() {
+                        break;
+                    }
+                }
+                let (opp_cyl, opp_f) =
+                    found_opp.ok_or_else(|| BrepError::Unsupported("bent rim flange needs a concentric opposite bend cylinder".into()))?;
+                let r_in = cyl.radius.min(opp_cyl.radius);
+                let r_out = cyl.radius.max(opp_cyl.radius);
+                let t = r_out - r_in;
+                if t <= 1e-6 {
+                    return Err(BrepError::Degenerate("bent sheet bend has zero thickness".into()));
+                }
+                match thickness {
+                    None => thickness = Some(t),
+                    Some(prev) if (prev - t).abs() > 1e-4 => {
+                        return Err(BrepError::Degenerate("bent sheet has non-uniform thickness".into()));
+                    }
+                    _ => {}
+                }
+                let rad_0 = unit(p_a - center);
+                let rad_1 = unit(p_b - center);
+                let circ_axis = -rim_dir * face_out_sign;
+                let mut sweep = libm::atan2(rad_0.cross(rad_1).dot(circ_axis), rad_0.dot(rad_1));
+                if sweep <= 1e-9 {
+                    sweep += 2.0 * PI;
+                }
+                let tang_0 = circ_axis.cross(rad_0);
+                let n0 = rad_0 * face_out_sign;
+                seg_opp_faces.push(opp_f);
+                rim_segments.push(RimSegment {
+                    sel_face: body.faces()[sel_f as usize].id,
+                    opp_face: body.faces()[opp_f as usize].id,
+                    kind: RimSegKind::Arc { center, r_sel: cyl.radius, r_in, r_out, rad_0, tang_0, sweep, face_out_sign },
+                });
+                station_sel.push(body.vertices()[half(h).origin as usize].id);
+                station_opp.push(find_opp_vertex(opp_f, p_a - n0 * t)?);
+                station_base.push(p_a);
+                station_normal.push(n0);
+                station_tangent.push(tang_0);
+            }
+            _ => return Err(BrepError::Unsupported("bent rim flange needs planar walls and cylindrical bends".into())),
+        }
+    }
+
+    let thickness = thickness.ok_or_else(|| BrepError::Degenerate("bent rim path is empty".into()))?;
+    let sheet_width = sheet_width.ok_or_else(|| BrepError::Degenerate("bent rim path is empty".into()))?;
+
+    if !path.closed
+        && let Some((&last_h, &opp_f)) = path.half_edges.last().zip(seg_opp_faces.last())
+    {
+        let last_v = half(body.next(last_h)).origin;
+        let p_end = body.point(last_v);
+        let n_end = face_normal_at(face_of(last_h), p_end)?;
+        station_sel.push(body.vertices()[last_v as usize].id);
+        station_opp.push(find_opp_vertex(opp_f, p_end - n_end * thickness)?);
+        station_base.push(p_end);
+        station_normal.push(n_end);
+        station_tangent.push(unit(path_direction(body, last_h, true)));
+    }
+
+    // Build profile spans in `(u, v)` where `u` is along `rim_dir` and `v` is along the selected
+    // side's outward normal at the attachment station.
+    let uv: Vec<Vec2> = if let Some(sketch) = profile {
+        if flip {
+            return Err(BrepError::Unsupported("flip is not supported for profile flanges".into()));
+        }
+        let pts = super::super::flange_profile(body, path, sketch)?;
+        let (attach_h, attach_end, _) = super::super::path_profile_attachment(body, path, &pts, sketch.frame[3])
+            .ok_or_else(|| BrepError::Sketch("the flange profile must start on the path and lie across it".into()))?;
+        let attach_v = half(if attach_end { body.next(attach_h) } else { attach_h }).origin;
+        let attach_pt = body.point(attach_v);
+        let attach_normal = face_normal_at(face_of(attach_h), attach_pt)?;
+        pts.iter().map(|&p| Vec2::new((p - attach_pt).dot(rim_dir), (p - attach_pt).dot(attach_normal))).collect()
+    } else {
+        let dir_v = if flip { -1.0 } else { 1.0 };
+        vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, dir_v * height)]
+    };
+    let (u_start, spans) = build_cylinder_spans(&uv, radius, thickness)?;
+    if u_start < -1e-6 {
+        return Err(BrepError::Unsupported("stepped joggle profile on a bent sheet rim is not supported".into()));
+    }
+
+    // Collect profile sample points `top_pts[0..=m]` and `bot_pts[0..=m]`.
+    let m = spans.len();
+    let mut top_pts = Vec::with_capacity(m + 1);
+    let mut bot_pts = Vec::with_capacity(m + 1);
+    for (k, &span) in spans.iter().enumerate() {
+        let ([t0, t1], [b0, b1]) = span.ends();
+        if k == 0 {
+            top_pts.push(t0);
+            bot_pts.push(b0);
+        }
+        top_pts.push(t1);
+        bot_pts.push(b1);
+    }
+
+    // Prepare removed/trimmed rim wall faces.
+    let n_st = station_base.len();
+    let mut covered_undirected: BTreeSet<(TopoId, TopoId)> = BTreeSet::new();
+    for i in 0..n_edges {
+        let j = (i + 1) % n_st;
+        let (sa, sb) = (station_sel[i], station_sel[j]);
+        covered_undirected.insert((sa.min(sb), sa.max(sb)));
+        let (oa, ob) = (station_opp[i], station_opp[j]);
+        covered_undirected.insert((oa.min(ob), oa.max(ob)));
+    }
+    if !path.closed {
+        let (s0, o0) = (station_sel[0], station_opp[0]);
+        covered_undirected.insert((s0.min(o0), s0.max(o0)));
+        let (s1, o1) = (station_sel[n_st - 1], station_opp[n_st - 1]);
+        covered_undirected.insert((s1.min(o1), s1.max(o1)));
+    }
+
+    let role = |tag: &str, base: TopoId, index: u64| TopoId::derive(tag).id(feature).id(base).index(index).finish();
+    let mut vertices: Vec<Vertex> = body.vertices().iter().map(|v| Vertex { id: v.id, point: v.point }).collect();
+    let mut faces: Vec<FaceSpec> = Vec::with_capacity(body.faces().len() + n_edges * (2 * m + 1) + 2);
+    for (ix, f) in body.faces().iter().enumerate() {
+        if !wall_faces_set.contains(&(ix as Ix)) {
+            faces.push(FaceSpec {
+                id: f.id,
+                surface: f.surface,
+                loops: body
+                    .face_loops(ix as Ix)
+                    .map(|l| body.loop_half_edges(l).map(|h| body.vertices()[half(h).origin as usize].id).collect())
+                    .collect(),
+            });
+            continue;
+        }
+        // Keep any uncovered portion of the rim wall face (for partial-rim selections).
+        let mut kept_directed: Vec<[TopoId; 2]> = Vec::new();
+        for l in body.face_loops(ix as Ix) {
+            let vs: Vec<TopoId> = body.loop_half_edges(l).map(|h| body.vertices()[half(h).origin as usize].id).collect();
+            for w in 0..vs.len() {
+                let a = vs[w];
+                let b = vs[(w + 1) % vs.len()];
+                if !covered_undirected.contains(&(a.min(b), a.max(b))) {
+                    kept_directed.push([a, b]);
+                }
+            }
+        }
+        if kept_directed.is_empty() {
+            continue;
+        }
+        if !path.closed {
+            let mut in_deg: std::collections::BTreeMap<TopoId, usize> = std::collections::BTreeMap::new();
+            let mut out_deg: std::collections::BTreeMap<TopoId, usize> = std::collections::BTreeMap::new();
+            for &[a, b] in &kept_directed {
+                *out_deg.entry(a).or_default() += 1;
+                *in_deg.entry(b).or_default() += 1;
+            }
+            for &(s, o) in &[(station_sel[0], station_opp[0]), (station_sel[n_st - 1], station_opp[n_st - 1])] {
+                let s_in = in_deg.get(&s).copied().unwrap_or(0);
+                let s_out = out_deg.get(&s).copied().unwrap_or(0);
+                let o_in = in_deg.get(&o).copied().unwrap_or(0);
+                let o_out = out_deg.get(&o).copied().unwrap_or(0);
+                if s_in > s_out && o_out > o_in {
+                    kept_directed.push([s, o]);
+                } else if o_in > o_out && s_out > s_in {
+                    kept_directed.push([o, s]);
+                }
+            }
+        }
+        let rem_loops = super::cut::trace_cycles(&kept_directed)?;
+        for (split_ix, lp) in rem_loops.into_iter().enumerate() {
+            let fid = if split_ix == 0 { f.id } else { role("cyl_flange.rim_rem", f.id, split_ix as u64) };
+            faces.push(FaceSpec { id: fid, surface: f.surface, loops: vec![lp] });
+        }
+    }
+
+    let mut curves: Vec<CurveSpec> = body
+        .edges()
+        .iter()
+        .filter_map(|e| {
+            let c = body.edge_curve(e)?;
+            let from = body.vertices()[half(e.half).origin as usize].id;
+            let to = body.vertices()[half(body.next(e.half)).origin as usize].id;
+            Some(CurveSpec { from, to, curve: c })
+        })
+        .collect();
+
+    // Build station vertices `st_top[i][k]` and `st_bot[i][k]`.
+    let mut st_top = Vec::with_capacity(n_st);
+    let mut st_bot = Vec::with_capacity(n_st);
+    for i in 0..n_st {
+        let base = station_base[i];
+        let n = station_normal[i];
+        let mut t_row = Vec::with_capacity(m + 1);
+        let mut b_row = Vec::with_capacity(m + 1);
+        t_row.push(station_sel[i]);
+        b_row.push(station_opp[i]);
+        for k in 1..=m {
+            let tp = top_pts[k];
+            let bp = bot_pts[k];
+            let tid = role("cyl_flange.tv", feature, ((i as u64) << 16) | (k as u64));
+            let bid = role("cyl_flange.bv", feature, ((i as u64) << 16) | (k as u64));
+            vertices.push(Vertex { id: tid, point: base + rim_dir * tp.x + n * tp.y });
+            vertices.push(Vertex { id: bid, point: base + rim_dir * bp.x + n * bp.y });
+            t_row.push(tid);
+            b_row.push(bid);
+        }
+        st_top.push(t_row);
+        st_bot.push(b_row);
+    }
+
+    // Emit transverse profile bend arcs at every station (`0..n_st`).
+    for st_idx in 0..n_st {
+        let base = station_base[st_idx];
+        let n = station_normal[st_idx];
+        let base_axis = rim_dir.cross(n);
+        for (k, &span) in spans.iter().enumerate() {
+            if let ProfileSpan::Bend { center, r_top, r_bot, angle0, angle1 } = span {
+                let up = angle1 > angle0;
+                let arc_axis = if up { base_axis } else { -base_axis };
+                let c3 = base + rim_dir * center.x + n * center.y;
+                curves.push(arc_spec(st_top[st_idx][k], st_top[st_idx][k + 1], c3, arc_axis, r_top));
+                curves.push(arc_spec(st_bot[st_idx][k], st_bot[st_idx][k + 1], c3, arc_axis, r_bot));
+            }
+        }
+    }
+
+    // Emit longitudinal curves and top/bot/tip faces for each segment (`Line` or `Arc`).
+    for i in 0..n_edges {
+        let j = (i + 1) % n_st;
+        let edge_id = body.edges()[half(path.half_edges[i]).edge as usize].id;
+        match rim_segments[i].kind {
+            RimSegKind::Arc { center, r_sel, face_out_sign, .. } => {
+                let circ_axis = -rim_dir * face_out_sign;
+                for k in 1..=m {
+                    let tp = top_pts[k];
+                    let bp = bot_pts[k];
+                    curves.push(arc_spec(st_top[i][k], st_top[j][k], center + rim_dir * tp.x, circ_axis, r_sel + face_out_sign * tp.y));
+                    curves.push(arc_spec(st_bot[i][k], st_bot[j][k], center + rim_dir * bp.x, circ_axis, r_sel + face_out_sign * bp.y));
+                }
+                for (k, &span) in spans.iter().enumerate() {
+                    let (surf_top, surf_bot) = match span {
+                        ProfileSpan::Bend { center: bc, r_top, r_bot, angle0, angle1 } => {
+                            let up = angle1 > angle0;
+                            let major = r_sel + face_out_sign * bc.y;
+                            if major <= 1e-6 {
+                                return Err(BrepError::Degenerate("bend torus major radius is non-positive".into()));
+                            }
+                            let t_center = center + rim_dir * bc.x;
+                            (
+                                Surface::Torus(Torus { center: t_center, axis: rim_dir, major, minor: r_top, convex: !up }),
+                                Surface::Torus(Torus { center: t_center, axis: rim_dir, major, minor: r_bot, convex: up }),
+                            )
+                        }
+                        ProfileSpan::Flat { top, bot, angle, .. } => (
+                            flat_surface_on_cylinder(center, rim_dir, r_sel, face_out_sign, top[0], angle, true),
+                            flat_surface_on_cylinder(center, rim_dir, r_sel, face_out_sign, bot[0], angle, false),
+                        ),
+                    };
+                    faces.push(FaceSpec {
+                        id: role("cyl_flange.top", edge_id, k as u64),
+                        surface: surf_top,
+                        loops: vec![vec![st_top[j][k], st_top[i][k], st_top[i][k + 1], st_top[j][k + 1]]],
+                    });
+                    faces.push(FaceSpec {
+                        id: role("cyl_flange.bot", edge_id, k as u64),
+                        surface: surf_bot,
+                        loops: vec![vec![st_bot[i][k], st_bot[j][k], st_bot[j][k + 1], st_bot[i][k + 1]]],
+                    });
+                }
+                let last_angle = match spans[m - 1] {
+                    ProfileSpan::Bend { angle1, .. } => angle1,
+                    ProfileSpan::Flat { angle, .. } => angle,
+                };
+                faces.push(FaceSpec {
+                    id: role("cyl_flange.tip", edge_id, 0),
+                    surface: tip_surface_on_cylinder(center, rim_dir, r_sel, face_out_sign, top_pts[m], last_angle),
+                    loops: vec![vec![st_top[j][m], st_top[i][m], st_bot[i][m], st_bot[j][m]]],
+                });
+            }
+            RimSegKind::Line { p0, tangent, normal, .. } => {
+                for (k, &span) in spans.iter().enumerate() {
+                    let (surf_top, surf_bot) = match span {
+                        ProfileSpan::Bend { center: bc, r_top, r_bot, angle0, angle1 } => {
+                            let up = angle1 > angle0;
+                            let c_orig = p0 + rim_dir * bc.x + normal * bc.y;
+                            (
+                                Surface::Cylinder(Cylinder { origin: c_orig, axis: tangent, radius: r_top, convex: !up }),
+                                Surface::Cylinder(Cylinder { origin: c_orig, axis: tangent, radius: r_bot, convex: up }),
+                            )
+                        }
+                        ProfileSpan::Flat { top, bot, angle, .. } => {
+                            let (s, c) = libm::sincos(angle);
+                            let n_top = unit(normal * c - rim_dir * s);
+                            (
+                                Surface::Plane(Plane { origin: p0 + rim_dir * top[0].x + normal * top[0].y, normal: n_top }),
+                                Surface::Plane(Plane { origin: p0 + rim_dir * bot[0].x + normal * bot[0].y, normal: -n_top }),
+                            )
+                        }
+                    };
+                    faces.push(FaceSpec {
+                        id: role("cyl_flange.top", edge_id, k as u64),
+                        surface: surf_top,
+                        loops: vec![vec![st_top[j][k], st_top[i][k], st_top[i][k + 1], st_top[j][k + 1]]],
+                    });
+                    faces.push(FaceSpec {
+                        id: role("cyl_flange.bot", edge_id, k as u64),
+                        surface: surf_bot,
+                        loops: vec![vec![st_bot[i][k], st_bot[j][k], st_bot[j][k + 1], st_bot[i][k + 1]]],
+                    });
+                }
+                let last_angle = match spans[m - 1] {
+                    ProfileSpan::Bend { angle1, .. } => angle1,
+                    ProfileSpan::Flat { angle, .. } => angle,
+                };
+                let (s, c) = libm::sincos(last_angle);
+                let tip_n = unit(rim_dir * c + normal * s);
+                faces.push(FaceSpec {
+                    id: role("cyl_flange.tip", edge_id, 0),
+                    surface: Surface::Plane(Plane { origin: p0 + rim_dir * top_pts[m].x + normal * top_pts[m].y, normal: tip_n }),
+                    loops: vec![vec![st_top[j][m], st_top[i][m], st_bot[i][m], st_bot[j][m]]],
+                });
+            }
+        }
+    }
+
+    // End caps when `!path.closed`.
+    if !path.closed {
+        let mut start_loop = Vec::with_capacity(2 * (m + 1));
+        start_loop.extend(st_top[0].iter().rev().copied());
+        start_loop.extend(st_bot[0].iter().copied());
+        faces.push(FaceSpec {
+            id: role("cyl_flange.cap", feature, 0),
+            surface: Surface::Plane(Plane { origin: station_base[0], normal: -station_tangent[0] }),
+            loops: vec![start_loop],
+        });
+
+        let last_i = n_st - 1;
+        let mut end_loop = Vec::with_capacity(2 * (m + 1));
+        end_loop.extend(st_top[last_i].iter().copied());
+        end_loop.extend(st_bot[last_i].iter().rev().copied());
+        faces.push(FaceSpec {
+            id: role("cyl_flange.cap", feature, 1),
+            surface: Surface::Plane(Plane { origin: station_base[last_i], normal: station_tangent[last_i] }),
+            loops: vec![end_loop],
+        });
+    }
+
+    // Prune curves and vertices no longer referenced by any remaining face.
+    let mut active_edges: BTreeSet<(TopoId, TopoId)> = BTreeSet::new();
+    for f in &faces {
+        for lp in &f.loops {
+            for k in 0..lp.len() {
+                let a = lp[k];
+                let b = lp[(k + 1) % lp.len()];
+                active_edges.insert((a.min(b), a.max(b)));
+            }
+        }
+    }
+    curves.retain(|c| active_edges.contains(&(c.from.min(c.to), c.from.max(c.to))));
+    let used_verts: BTreeSet<TopoId> = faces.iter().flat_map(|f| f.loops.iter().flatten().copied()).collect();
+    vertices.retain(|v| used_verts.contains(&v.id));
+
+    let built = build_with_curves(vertices, faces, curves)?;
+    let edges = path.half_edges.iter().map(|&h| body.edges()[half(h).edge as usize].id).collect();
+    let opp_first = rim_segments[0].opp_face;
+    Ok(PathFlange {
+        base: StdArc::new(built.clone()),
+        body: built,
+        feature,
+        face: path.face,
+        opposite: Some(opp_first),
+        path: edges,
+        radius,
+        thickness,
+        height: 0.0,
+        angle: FRAC_PI_2,
+        closed: path.closed,
+        inner_is_selected: true,
+        straight: Vec::new(),
+        cuts: Vec::new(),
+        face_aliases: Vec::new(),
+        profile_spans: spans,
+        u_start,
+        rim_base: Some(RimBase { rim_origin, rim_dir, height: sheet_width, segments: rim_segments }),
     })
 }

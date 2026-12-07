@@ -691,8 +691,8 @@ pub(crate) fn cut_path_flange_with_lines(
     chains: &[(String, Vec<ChainPiece>)],
     kerf: f64,
 ) -> Result<PathFlange, BrepError> {
-    if let Some(cyl) = flange.cyl_base {
-        return super::cyl_cut::cut_cyl_rim_flange(flange, cyl, feature, sketch, closed, chains, kerf);
+    if let Some(rim) = &flange.rim_base {
+        return super::cyl_cut::cut_cyl_rim_flange(flange, rim, feature, sketch, closed, chains, kerf);
     }
     let face = sketch.face.ok_or_else(|| BrepError::Sketch("a path flange cut needs a sketch on its planar panel".into()))?;
     if face != flange.face && flange.opposite != Some(face) {
