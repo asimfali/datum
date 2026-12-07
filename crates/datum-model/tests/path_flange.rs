@@ -2203,3 +2203,474 @@ fn flange_on_rolled_cylinder_rim_builds_and_unfolds() {
     tessellate_ok(b6);
     assert!(session.flat_of("cut_3d_cyl").is_ok());
 }
+
+#[test]
+fn flange_on_bent_sheet_rim_builds_unfolds_and_cuts_both_ways() {
+    // Exact geometry of `test26.json`: L-shaped bent sheet (`sheet1`) with a 3-edge rim group
+    // (`Plane -> Cylinder bend -> Plane`) and an angled profile sketch (`sketch2`).
+    let mut session = Session::default();
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sketch1", "op": "sketch",
+                "plane": {"origin": [0.0, 0.0, 0.0], "x_axis": [0.0, 1.0, 0.0], "normal": [1.0, 0.0, 0.0]},
+                "sketch": {
+                    "points": {"p1": [100.0, 0.0], "p2": [100.0, 100.0]},
+                    "lines": {"l1": {"from": "origin", "to": "p1"}, "l2": {"from": "p1", "to": "p2"}},
+                    "constraints": [
+                        {"type": "length", "line": "l1", "value": 100.0},
+                        {"type": "horizontal", "line": "l1"},
+                        {"type": "length", "line": "l2", "value": 100.0},
+                        {"type": "vertical", "line": "l2"}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sheet1", "op": "sheet", "inputs": ["sketch1"],
+                "path": "l1", "side": "left", "start": "p2", "z0": 0.0, "z1": 30.0,
+                "thickness": 2.0, "radius": 2.0
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    // Pick the 3 edges on the outer/lower side along the `x = 30` rim (wall 1 -> bend -> wall 2).
+    let sheet = session.value("sheet1").unwrap().body().unwrap();
+    let half = |h: datum_brep::Ix| sheet.half_edges()[h as usize];
+    let face_of = |h: datum_brep::Ix| sheet.loops()[half(h).loop_ix as usize].face;
+    let is_outer_side = |f: datum_brep::Ix| match sheet.faces()[f as usize].surface {
+        Surface::Plane(p) => {
+            let l = p.normal.dot(p.normal).sqrt();
+            let n = p.normal * (1.0 / l);
+            (n.z + 1.0).abs() < 1e-6 || (n.y - 1.0).abs() < 1e-6
+        }
+        Surface::Cylinder(c) => c.convex,
+        _ => false,
+    };
+    let on_rim = |f: datum_brep::Ix| matches!(sheet.faces()[f as usize].surface, Surface::Plane(p) if p.normal.x > 0.0 && p.normal.y.abs() < 1e-6 && p.normal.z.abs() < 1e-6);
+    let rim_edges: Vec<String> = sheet
+        .edges()
+        .iter()
+        .filter(|e| {
+            let [a, b] = [e.half, half(e.half).twin];
+            let (fa, fb) = (face_of(a), face_of(b));
+            (is_outer_side(fa) && on_rim(fb)) || (is_outer_side(fb) && on_rim(fa))
+        })
+        .map(|e| format!("{:?}", e.id))
+        .collect();
+    assert_eq!(rim_edges.len(), 3, "expected 3 rim edges (wall + bend + wall)");
+
+    // Attach vertex at `(30, 0, -2)` for `sketch2`.
+    let v1_id = sheet
+        .vertices()
+        .iter()
+        .find(|v| (v.point.x - 30.0).abs() < 1e-5 && v.point.y.abs() < 1e-5 && (v.point.z + 2.0).abs() < 1e-5)
+        .map(|v| format!("{:?}", v.id))
+        .unwrap();
+
+    let reply = session.execute("add", &json!({"name": "group1", "op": "feature_group", "inputs": ["sheet1"], "edges": rim_edges})).unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sketch2", "op": "sketch", "inputs": ["sheet1"],
+                "plane": {"origin": [0.0, 0.0, 0.0], "x_axis": [1.0, 0.0, 0.0], "normal": [0.0, -1.0, 0.0]},
+                "project": {"v1": {"from": "sheet1", "id": v1_id, "at": [[30.0, -2.0]]}},
+                "sketch": {
+                    "points": {"p1": [42.830638340331895, -17.34192686006569]},
+                    "lines": {"l1": {"from": "v1", "to": "p1"}},
+                    "constraints": [{"type": "length", "line": "l1", "value": 20.0}]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let reply = session
+        .execute("add", &json!({"name": "flange1", "op": "flange", "path": true, "inputs": ["sheet1", "group1", "sketch2"], "radius": 2.0}))
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    let b0 = session.value("flange1").unwrap().body().unwrap();
+    assert_eq!(b0.shape(), (1, 0));
+    assert!(b0.faces().iter().any(|f| matches!(f.surface, Surface::Torus(_))), "bend transition needs Torus faces");
+    assert!(b0.faces().iter().any(|f| matches!(f.surface, Surface::Cone(_))), "angled flange over bend needs Cone faces");
+    tessellate_ok(b0);
+
+    // Unfold: check dimensions and bend lines (1 longitudinal flange bend + 1 transverse main bend).
+    let flat0 = session.flat_of("flange1").unwrap();
+    assert!(flat0.overlaps.is_empty());
+    assert_eq!(flat0.bend_curves.len(), 2, "expected 1 flange bend + 1 main sheet bend");
+    let flat0_back = session.value("flange1").unwrap().unfold_sheet(true, 0.5).unwrap();
+    assert_eq!(flat0_back.bend_curves.len(), 2);
+
+    // 1. Cut from flat blank crossing the main bend (`Station` seam) and the flange bend (`Horizontal` seam).
+    let mid_x = flat0.size.x * 0.5;
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sk_flat_cross", "op": "sketch", "inputs": ["flange1"], "flat": "front", "k_factor": 0.5,
+                "sketch": {
+                    "points": {
+                        "a": [mid_x - 10.0, 22.0], "b": [mid_x + 10.0, 22.0],
+                        "c": [mid_x + 10.0, 42.0], "d": [mid_x - 10.0, 42.0]
+                    },
+                    "lines": {
+                        "l1": {"from": "a", "to": "b"}, "l2": {"from": "b", "to": "c"},
+                        "l3": {"from": "c", "to": "d"}, "l4": {"from": "d", "to": "a"}
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let reply = session
+        .execute(
+            "add",
+            &json!({"name": "cut_flat", "op": "extrude", "inputs": ["flange1", "sk_flat_cross"], "mode": "cut", "through": true, "wall": true}),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let b1 = session.value("cut_flat").unwrap().body().unwrap();
+    assert_eq!(b1.shape(), (1, 1));
+    tessellate_ok(b1);
+    let wall1_id = b1
+        .faces()
+        .iter()
+        .find(|f| {
+            matches!(f.surface, Surface::Plane(p) if p.normal.z < 0.0 && p.normal.x.abs() < 1e-5 && p.normal.y.abs() < 1e-5 && (p.origin.z + 2.0).abs() < 1e-4)
+        })
+        .map(|f| format!("{:?}", f.id))
+        .unwrap();
+    let flat1 = session.flat_of("cut_flat").unwrap();
+    assert!(flat1.pieces.len() > flat0.pieces.len());
+
+    // 2. Cut from a 3D planar sheet wall face (exact circle -> exact Circle in unfold!).
+    let pl_wall = datum_ops::face_plane(session.value("cut_flat").unwrap().body().unwrap(), &wall1_id).unwrap();
+    let target_w = datum_math::Vec3::new(15.0, 30.0, -2.0) - pl_wall.origin;
+    let y_wall = pl_wall.normal.cross(pl_wall.x_axis);
+    let c_wall = [target_w.dot(pl_wall.x_axis), target_w.dot(y_wall)];
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sk_3d_wall", "op": "sketch", "inputs": ["cut_flat"], "face": wall1_id,
+                "sketch": {
+                    "points": {"c": c_wall},
+                    "circles": {"h1": {"center": "c", "diameter": 8.0}}
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let reply = session
+        .execute(
+            "add",
+            &json!({"name": "cut_3d_wall", "op": "extrude", "inputs": ["cut_flat", "sk_3d_wall"], "mode": "cut", "through": true, "wall": true}),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let b2 = session.value("cut_3d_wall").unwrap().body().unwrap();
+    assert_eq!(b2.shape(), (1, 2));
+    tessellate_ok(b2);
+    let fw_id = b2
+        .faces()
+        .iter()
+        .find(|f| {
+            matches!(f.surface, Surface::Plane(p) if p.normal.y.abs() < 1e-5 && p.normal.x.abs() > 0.2 && p.normal.z.abs() > 0.2 && p.normal.z < 0.0)
+        })
+        .map(|f| format!("{:?}", f.id))
+        .unwrap();
+    let flat2 = session.flat_of("cut_3d_wall").unwrap();
+    assert!(
+        flat2.pieces.iter().any(|p| matches!(p, datum_ops::FlatPiece::Circle { radius, .. } if (*radius - 4.0).abs() < 1e-4)),
+        "3D circular hole on planar sheet wall must appear as an exact Circle in the blank"
+    );
+
+    // 3. Cut from a 3D planar flange face (`band = 2`, on the straight leg of the flange).
+    let b2_ref = session.value("cut_3d_wall").unwrap().body().unwrap();
+    let pl_fw = datum_ops::face_plane(b2_ref, &fw_id).unwrap();
+    let fw_ix = b2_ref.faces().iter().position(|f| format!("{:?}", f.id) == fw_id).unwrap() as datum_brep::Ix;
+    let fw_pts: Vec<datum_math::Vec3> =
+        b2_ref.face_loops(fw_ix).flat_map(|l| b2_ref.loop_half_edges(l)).map(|h| b2_ref.point(b2_ref.half_edges()[h as usize].origin)).collect();
+    let fw_center = fw_pts.iter().copied().fold(datum_math::Vec3::ZERO, |a, b| a + b) * (1.0 / fw_pts.len() as f64);
+    let y_fw = pl_fw.normal.cross(pl_fw.x_axis);
+    let c_fw = [(fw_center - pl_fw.origin).dot(pl_fw.x_axis), (fw_center - pl_fw.origin).dot(y_fw)];
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sk_3d_flange", "op": "sketch", "inputs": ["cut_3d_wall"], "face": fw_id,
+                "sketch": {
+                    "points": {"c": c_fw},
+                    "circles": {"h2": {"center": "c", "diameter": 6.0}}
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let reply = session
+        .execute(
+            "add",
+            &json!({"name": "cut_3d_flange", "op": "extrude", "inputs": ["cut_3d_wall", "sk_3d_flange"], "mode": "cut", "through": true, "wall": true}),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let b3 = session.value("cut_3d_flange").unwrap().body().unwrap();
+    assert_eq!(b3.shape(), (1, 3));
+    tessellate_ok(b3);
+
+    // 4. Open-line kerf cut from flat blank + K-factor change on blank.
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sk_line", "op": "sketch", "inputs": ["cut_3d_flange"], "flat": "front", "k_factor": 0.5,
+                "sketch": {
+                    "points": {"p0": [20.0, 10.0], "p1": [40.0, 10.0]},
+                    "lines": {"l1": {"from": "p0", "to": "p1"}}
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let reply = session
+        .execute(
+            "add",
+            &json!({"name": "cut_line", "op": "extrude", "inputs": ["cut_3d_flange", "sk_line"], "mode": "cut", "through": true, "wall": true, "kerf": 2.0}),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let b4 = session.value("cut_line").unwrap().body().unwrap();
+    assert_eq!(b4.shape(), (1, 4));
+    tessellate_ok(b4);
+    let flat4_k = session.value("cut_line").unwrap().unfold_sheet(false, 0.35).unwrap();
+    assert!(flat4_k.overlaps.is_empty());
+    let flat4_back = session.value("cut_line").unwrap().unfold_sheet(true, 0.35).unwrap();
+    assert!(flat4_back.overlaps.is_empty());
+
+    // 5. Multi-segment profile (flat + bend + flat) along the same 3-edge bent rim.
+    for name in ["cut_line", "sk_line", "cut_3d_flange", "sk_3d_flange", "cut_3d_wall", "sk_3d_wall", "cut_flat", "sk_flat_cross"] {
+        session.execute("remove", &json!({"name": name})).unwrap();
+    }
+    let reply = session
+        .execute(
+            "edit",
+            &json!({
+                "name": "sketch2",
+                "sketch": {
+                    "points": {"p1": [45.0, -2.0], "p2": [45.0, -18.0]},
+                    "lines": {"l1": {"from": "v1", "to": "p1"}, "l2": {"from": "p1", "to": "p2"}},
+                    "constraints": [{"type": "fix", "point": "p1"}, {"type": "fix", "point": "p2"}]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let b_multi = session.value("flange1").unwrap().body().unwrap();
+    assert_eq!(b_multi.shape(), (1, 0));
+    tessellate_ok(b_multi);
+    let flat_multi = session.flat_of("flange1").unwrap();
+    assert!(flat_multi.overlaps.is_empty());
+    assert_eq!(flat_multi.bend_curves.len(), 2);
+}
+
+#[test]
+fn mirror_flange_on_bent_sheet_rim_auto_and_manual_with_unfold_and_cuts() {
+    // Geometry of updated `test26.json`: mirror `flange1` onto the opposite rim (`x = 0`) using
+    // both automatic midplane and explicit work plane, then verify unfold and bidirectional cuts.
+    let mut session = Session::default();
+    session
+        .execute(
+            "add",
+            &json!({
+                "name": "sketch1", "op": "sketch",
+                "plane": {"origin": [0.0, 0.0, 0.0], "x_axis": [0.0, 1.0, 0.0], "normal": [1.0, 0.0, 0.0]},
+                "sketch": {
+                    "points": {"p1": [100.0, 0.0], "p2": [100.0, 100.0]},
+                    "lines": {"l1": {"from": "origin", "to": "p1"}, "l2": {"from": "p1", "to": "p2"}},
+                    "constraints": [
+                        {"type": "length", "line": "l1", "value": 100.0},
+                        {"type": "horizontal", "line": "l1"},
+                        {"type": "length", "line": "l2", "value": 100.0},
+                        {"type": "vertical", "line": "l2"}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+    session
+        .execute(
+            "add",
+            &json!({
+                "name": "sheet1", "op": "sheet", "inputs": ["sketch1"],
+                "path": "l1", "side": "left", "start": "p2", "z0": 0.0, "z1": 30.0,
+                "thickness": 2.0, "radius": 2.0
+            }),
+        )
+        .unwrap();
+
+    let sheet = session.value("sheet1").unwrap().body().unwrap();
+    let half = |h: datum_brep::Ix| sheet.half_edges()[h as usize];
+    let face_of = |h: datum_brep::Ix| sheet.loops()[half(h).loop_ix as usize].face;
+    let is_outer_side = |f: datum_brep::Ix| match sheet.faces()[f as usize].surface {
+        Surface::Plane(p) => {
+            let l = p.normal.dot(p.normal).sqrt();
+            let n = p.normal * (1.0 / l);
+            (n.z + 1.0).abs() < 1e-6 || (n.y - 1.0).abs() < 1e-6
+        }
+        Surface::Cylinder(c) => c.convex,
+        _ => false,
+    };
+    let on_rim = |f: datum_brep::Ix| matches!(sheet.faces()[f as usize].surface, Surface::Plane(p) if p.normal.x > 0.0 && p.normal.y.abs() < 1e-6 && p.normal.z.abs() < 1e-6);
+    let rim_edges: Vec<String> = sheet
+        .edges()
+        .iter()
+        .filter(|e| {
+            let [a, b] = [e.half, half(e.half).twin];
+            let (fa, fb) = (face_of(a), face_of(b));
+            (is_outer_side(fa) && on_rim(fb)) || (is_outer_side(fb) && on_rim(fa))
+        })
+        .map(|e| format!("{:?}", e.id))
+        .collect();
+    let v1_id = sheet
+        .vertices()
+        .iter()
+        .find(|v| (v.point.x - 30.0).abs() < 1e-5 && v.point.y.abs() < 1e-5 && (v.point.z + 2.0).abs() < 1e-5)
+        .map(|v| format!("{:?}", v.id))
+        .unwrap();
+
+    session.execute("add", &json!({"name": "group1", "op": "feature_group", "inputs": ["sheet1"], "edges": rim_edges})).unwrap();
+    session
+        .execute(
+            "add",
+            &json!({
+                "name": "sketch2", "op": "sketch", "inputs": ["sheet1"],
+                "plane": {"origin": [0.0, 0.0, 0.0], "x_axis": [1.0, 0.0, 0.0], "normal": [0.0, -1.0, 0.0]},
+                "project": {"v1": {"from": "sheet1", "id": v1_id, "at": [[30.0, -2.0]]}},
+                "sketch": {
+                    "points": {"p1": [42.830638340331895, -17.34192686006569]},
+                    "lines": {"l1": {"from": "v1", "to": "p1"}},
+                    "constraints": [{"type": "length", "line": "l1", "value": 20.0}]
+                }
+            }),
+        )
+        .unwrap();
+    session
+        .execute("add", &json!({"name": "flange1", "op": "flange", "path": true, "inputs": ["sheet1", "group1", "sketch2"], "radius": 2.0}))
+        .unwrap();
+    let vol_single = session.value("flange1").unwrap().body().unwrap().volume();
+    let flat_single = session.flat_of("flange1").unwrap();
+
+    // Work plane at midplane `x = 15` (before mirror1 so we can switch between auto and manual).
+    let reply = session.execute("add", &json!({"name": "mid", "op": "plane", "base": "yz", "offset": 15.0})).unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+
+    // 1. Automatic midplane mirror of `flange1`.
+    let reply = session.execute("mirror_cuts", &json!({"name": "mirror1", "body": "flange1", "sources": ["flange1"], "auto": true})).unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let mirrored = session.value("mirror1").unwrap().body().unwrap();
+    assert_eq!(mirrored.shape(), (1, 0));
+    assert!(mirrored.volume() > vol_single);
+    assert_eq!(mirrored.faces().iter().filter(|f| matches!(f.surface, Surface::Torus(_))).count(), 4);
+    assert_eq!(mirrored.faces().iter().filter(|f| matches!(f.surface, Surface::Cone(_))).count(), 6);
+    tessellate_ok(mirrored);
+    let vol_auto = mirrored.volume();
+
+    // 2. Unfold has both flanges symmetrically + 3 bend curves (top flange, bottom flange, main bend).
+    let flat_dual = session.flat_of("mirror1").unwrap();
+    assert!(flat_dual.overlaps.is_empty());
+    assert_eq!(flat_dual.bend_curves.len(), 3, "expected top flange + bottom flange + main sheet bend");
+    let flange_w = flat_single.size.y - 30.0;
+    assert!((flat_dual.size.y - (30.0 + 2.0 * flange_w)).abs() < 1e-6);
+    assert!((flat_dual.size.x - flat_single.size.x).abs() < 1e-6);
+
+    // 3. Explicit midplane (`support: "mid"`) produces the same volume.
+    session.execute("remove", &json!({"name": "mirror1"})).unwrap();
+    let reply = session.execute("mirror_cuts", &json!({"name": "mirror1", "body": "flange1", "sources": ["flange1"], "support": "mid"})).unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let mirrored_manual = session.value("mirror1").unwrap().body().unwrap();
+    assert!((mirrored_manual.volume() - vol_auto).abs() < 1e-6);
+    tessellate_ok(mirrored_manual);
+
+    // 4. Cut from flat blank crossing the mirrored (bottom) flange bend and the sheet wall.
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sk_flat_bot", "op": "sketch", "inputs": ["mirror1"], "flat": "front", "k_factor": 0.5,
+                "sketch": {
+                    "points": {
+                        "a": [30.0, flange_w - 8.0], "b": [50.0, flange_w - 8.0],
+                        "c": [50.0, flange_w + 8.0], "d": [30.0, flange_w + 8.0]
+                    },
+                    "lines": {
+                        "l1": {"from": "a", "to": "b"}, "l2": {"from": "b", "to": "c"},
+                        "l3": {"from": "c", "to": "d"}, "l4": {"from": "d", "to": "a"}
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let reply = session
+        .execute(
+            "add",
+            &json!({"name": "cut_bot", "op": "extrude", "inputs": ["mirror1", "sk_flat_bot"], "mode": "cut", "through": true, "wall": true}),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let b_cut = session.value("cut_bot").unwrap().body().unwrap();
+    assert_eq!(b_cut.shape(), (1, 1));
+    tessellate_ok(b_cut);
+
+    // 5. Cut from a 3D planar face of the mirrored (bottom) flange (`x < 0`).
+    let bot_flange_face_id = b_cut
+        .faces()
+        .iter()
+        .find(|f| matches!(f.surface, Surface::Plane(p) if p.origin.x < -1.0 && p.normal.y.abs() < 1e-5 && p.normal.x > 0.2 && p.normal.z < -0.2))
+        .map(|f| format!("{:?}", f.id))
+        .unwrap();
+    let pl_bf = datum_ops::face_plane(b_cut, &bot_flange_face_id).unwrap();
+    let bf_ix = b_cut.faces().iter().position(|f| format!("{:?}", f.id) == bot_flange_face_id).unwrap() as datum_brep::Ix;
+    let bf_pts: Vec<datum_math::Vec3> =
+        b_cut.face_loops(bf_ix).flat_map(|l| b_cut.loop_half_edges(l)).map(|h| b_cut.point(b_cut.half_edges()[h as usize].origin)).collect();
+    let bf_center = bf_pts.iter().copied().fold(datum_math::Vec3::ZERO, |a, b| a + b) * (1.0 / bf_pts.len() as f64);
+    let y_bf = pl_bf.normal.cross(pl_bf.x_axis);
+    let c_bf = [(bf_center - pl_bf.origin).dot(pl_bf.x_axis), (bf_center - pl_bf.origin).dot(y_bf)];
+    let reply = session
+        .execute(
+            "add",
+            &json!({
+                "name": "sk_3d_bot", "op": "sketch", "inputs": ["cut_bot"], "face": bot_flange_face_id,
+                "sketch": {
+                    "points": {"c": c_bf},
+                    "circles": {"h1": {"center": "c", "diameter": 6.0}}
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let reply = session
+        .execute(
+            "add",
+            &json!({"name": "cut_3d_bot", "op": "extrude", "inputs": ["cut_bot", "sk_3d_bot"], "mode": "cut", "through": true, "wall": true}),
+        )
+        .unwrap();
+    assert_eq!(reply["failed"], json!([]), "{reply}");
+    let b_cut2 = session.value("cut_3d_bot").unwrap().body().unwrap();
+    assert_eq!(b_cut2.shape(), (1, 2));
+    tessellate_ok(b_cut2);
+    let flat_cut2 = session.flat_of("cut_3d_bot").unwrap();
+    assert!(flat_cut2.pieces.iter().any(|p| matches!(p, datum_ops::FlatPiece::Circle { radius, .. } if (*radius - 3.0).abs() < 1e-4)));
+}

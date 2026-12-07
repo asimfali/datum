@@ -774,7 +774,12 @@ impl<'a> Run<'a> {
         {
             let source = &self.graph.nodes[indices[2] as usize];
             let enabled = source.enabled.resolve(&lookup).map_err(|err| EvalError::Parameter(format!("enabled: {err}")))?;
-            if enabled == 0.0 || !matches!(&source.op, Op::Flange { .. }) || !matches!(source.inputs.as_slice(), [before] if *before == indices[1]) {
+            let is_path_flange = matches!(&source.op, Op::Flange { path: true, .. });
+            if enabled == 0.0
+                || !matches!(&source.op, Op::Flange { .. })
+                || source.inputs.first() != Some(&indices[1])
+                || (!is_path_flange && source.inputs.len() != 1)
+            {
                 return Err(EvalError::Op(BrepError::LostReference(format!("`{}` is no longer an applicable flange", source.name))));
             }
             let end = indices.len() - usize::from(*external_plane);
