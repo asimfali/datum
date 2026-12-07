@@ -1023,7 +1023,7 @@ impl Op {
             Self::Extrude { .. } => 1..=3,
             Self::Mirror { .. } => 1..=2,
             Self::MirrorCuts { external_plane, .. } => (2 + usize::from(*external_plane))..=usize::MAX,
-            Self::MirrorFlange { .. } => 3..=usize::MAX,
+            Self::MirrorFlange { external_plane, .. } => (2 + usize::from(*external_plane))..=usize::MAX,
             Self::PatternCuts { circular, .. } => (2 + usize::from(circular.is_some()))..=usize::MAX,
             Self::Transform { .. }
             | Self::Axis { .. }

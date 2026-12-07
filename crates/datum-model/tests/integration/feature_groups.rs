@@ -238,3 +238,54 @@ fn grouped_array_finishes_corners_on_the_bend() {
         assert_eq!(flat + rolled, 2 * count + seam_splits, "unexpected number of finish faces at step {step} with {count} instances");
     }
 }
+
+#[test]
+fn a_flange_mirror_follows_its_feature_group_through_edits_and_reopening() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_mirror_flange_group.json");
+    let mut reference = Session::default();
+    run(&mut reference, "open", json!({"path": fixture}));
+    let direct_hash = reference.value("mirror1").unwrap().body().unwrap().hash();
+
+    let mut session = Session::default();
+    run(&mut session, "open", json!({"path": fixture}));
+    run(&mut session, "remove", json!({"name": "blank"}));
+    run(&mut session, "remove", json!({"name": "mirror1"}));
+    run(&mut session, "feature_group", json!({"name": "group1", "members": ["flange1", "extrude1", "pattern1"]}));
+    run(&mut session, "add", json!({"name": "midplane", "op": "plane", "base": "xz", "offset": -50}));
+    run(&mut session, "mirror_cuts", json!({"name": "mirror1", "body": "pattern1", "sources": ["group1"], "auto": true}));
+
+    let mirrored = feature(&session, "mirror1");
+    assert_eq!(mirrored["op"], "mirror_flange");
+    assert_eq!(mirrored["sources"], json!(["group1"]));
+    assert_eq!(mirrored["auto"], json!(true));
+    let full_body = session.value("mirror1").unwrap().body().unwrap();
+    full_body.validate().unwrap();
+    assert_eq!(full_body.hash(), direct_hash);
+    let full_volume = full_body.volume();
+
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(tmp).unwrap();
+    let saved = tmp.join("feature_group_mirror_flange.json");
+    run(&mut session, "save", json!({"path": saved}));
+
+    let mut reopened = Session::default();
+    run(&mut reopened, "open", json!({"path": saved}));
+    assert_eq!(feature(&reopened, "mirror1")["sources"], json!(["group1"]));
+    assert_eq!(feature(&reopened, "mirror1")["auto"], json!(true));
+    assert_eq!(reopened.value("mirror1").unwrap().body().unwrap().hash(), direct_hash);
+
+    run(&mut reopened, "feature_group", json!({"name": "group1", "members": ["flange1"], "editing": true}));
+    let flange_only = reopened.value("mirror1").unwrap().body().unwrap();
+    flange_only.validate().unwrap();
+    assert!(flange_only.volume() > full_volume, "removing cuts from group1 should fill the mirrored flange holes");
+
+    run(&mut reopened, "feature_group", json!({"name": "group1", "members": ["flange1", "extrude1", "pattern1"], "editing": true}));
+    assert_eq!(reopened.value("mirror1").unwrap().body().unwrap().hash(), direct_hash);
+
+    run(&mut reopened, "mirror_cuts", json!({"name": "mirror1", "body": "pattern1", "sources": ["group1"], "support": "midplane", "editing": true}));
+    assert_eq!(feature(&reopened, "mirror1")["sources"], json!(["group1"]));
+    assert_eq!(feature(&reopened, "mirror1")["support"], json!("midplane"));
+    let manual_body = reopened.value("mirror1").unwrap().body().unwrap();
+    manual_body.validate().unwrap();
+    assert!((manual_body.volume() - full_volume).abs() < 1e-7);
+}

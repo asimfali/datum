@@ -2681,9 +2681,6 @@ impl Session {
         if auto && flange_at.is_none() {
             return Err("automatic mirroring requires a flange".into());
         }
-        if flange_at.is_some() && chosen.values().any(Option::is_some) {
-            return Err("a flange mirror cannot take feature groups".into());
-        }
         let mut inputs = vec![target];
         let op = if let Some(at) = flange_at {
             let nodes = self.graph.nodes();
@@ -2694,7 +2691,6 @@ impl Session {
             if after.len() + 1 != chosen.len() || after.iter().any(|ix| !chosen.contains_key(ix)) {
                 return Err("select the flange and consecutive operations after it in the same body history".into());
             }
-            inputs.extend([before, history[at]]);
             let is_cut = |ix: NodeIx| {
                 matches!(nodes[ix as usize].op, Op::Extrude { mode: datum_ops::Mode::Cut, through: true, wall: true, blank_only: false, .. })
             };
@@ -2712,7 +2708,21 @@ impl Session {
                 if !is_cut(ix) && !cut_pattern {
                     return Err(format!("`{}` must be a through cut or a pattern of through cuts", node.name));
                 }
-                inputs.push(ix);
+            }
+            if chosen.values().any(Option::is_some) {
+                let mut groups = BTreeSet::new();
+                for (ix, group) in chosen {
+                    if let Some(group) = group {
+                        if groups.insert(group) {
+                            inputs.push(group);
+                        }
+                    } else {
+                        inputs.push(ix);
+                    }
+                }
+            } else {
+                inputs.extend([before, history[at]]);
+                inputs.extend(after.iter().rev().copied());
             }
             "mirror_flange"
         } else {
@@ -2908,7 +2918,9 @@ impl Session {
                 if base.is_none() && face.is_none() && !external_plane {
                     fields.insert("auto".into(), json!(true));
                 }
-                (2, 1, *external_plane)
+                let end = node.inputs.len() - usize::from(*external_plane);
+                let has_group = node.inputs[1..end].iter().any(|&i| matches!(nodes[i as usize].op, Op::FeatureGroup { .. }));
+                (if has_group { 1 } else { 2 }, 1, *external_plane)
             }
             Op::Mirror { .. } => (0, 1, node.inputs.len() > 1),
             _ => return,

@@ -128,8 +128,63 @@ impl Graph {
         advanced.then(|| sources.into_iter().collect())
     }
 
-    /// Expand live feature groups to the input pairs or triples of a sheet transform.
+    /// Expand live feature groups to the input pairs, triples, or flange chain of a sheet transform.
     pub fn sheet_transform_inputs(&self, node: &Node) -> Result<Vec<NodeIx>, BrepError> {
+        if let Op::MirrorFlange { external_plane, .. } = node.op {
+            let end = node.inputs.len() - usize::from(external_plane);
+            let raw = &node.inputs[1..end];
+            if !raw.iter().any(|&ix| matches!(self.nodes[ix as usize].op, Op::FeatureGroup { .. })) {
+                return Ok(node.inputs.clone());
+            }
+            let mut chosen = std::collections::BTreeSet::new();
+            for &index in raw {
+                let source = &self.nodes[index as usize];
+                if let Op::FeatureGroup { edges } = &source.op {
+                    if !edges.is_empty() {
+                        return Err(BrepError::Unsupported(format!("group `{}` contains edges", source.name)));
+                    }
+                    chosen.extend(source.inputs.iter().copied());
+                } else {
+                    chosen.insert(index);
+                }
+            }
+            if chosen.is_empty() {
+                return Err(BrepError::Invalid("a flange mirror needs its source flange".into()));
+            }
+            let history: Vec<_> = std::iter::successors(Some(node.inputs[0]), |&ix| {
+                let feature = &self.nodes[ix as usize];
+                if matches!(feature.op, Op::Mirror { .. }) { None } else { feature.inputs.first().copied() }
+            })
+            .collect();
+            for &ix in &chosen {
+                if !history.contains(&ix) {
+                    return Err(BrepError::LostReference(format!("`{}` is outside the input body's history", self.nodes[ix as usize].name)));
+                }
+            }
+            let mut flanges =
+                history.iter().enumerate().filter(|(_, ix)| chosen.contains(ix) && matches!(self.nodes[**ix as usize].op, Op::Flange { .. }));
+            let Some((at, &flange_ix)) = flanges.next() else {
+                return Err(BrepError::LostReference("a flange mirror requires a flange in its source group".into()));
+            };
+            if flanges.next().is_some() {
+                return Err(BrepError::Unsupported("a flange mirror takes one flange".into()));
+            }
+            let before = self.nodes[flange_ix as usize]
+                .inputs
+                .first()
+                .copied()
+                .ok_or_else(|| BrepError::Invalid(format!("`{}` has no input body", self.nodes[flange_ix as usize].name)))?;
+            let newer = &history[..at];
+            let after = newer.iter().position(|ix| chosen.contains(ix)).map_or(&[][..], |i| &newer[i..]);
+            if after.len() + 1 != chosen.len() || after.iter().any(|ix| !chosen.contains(ix)) {
+                return Err(BrepError::Unsupported("select the flange and consecutive operations after it in the same body history".into()));
+            }
+            let mut inputs = Vec::with_capacity(3 + after.len() + usize::from(external_plane));
+            inputs.extend([node.inputs[0], before, flange_ix]);
+            inputs.extend(after.iter().rev().copied());
+            inputs.extend_from_slice(&node.inputs[end..]);
+            return Ok(inputs);
+        }
         let (stride, support) = match node.op {
             Op::PatternCuts { ref circular, .. } => (2, circular.is_some()),
             Op::MirrorCuts { external_plane, .. } => (3, external_plane),
@@ -683,7 +738,7 @@ impl<'a> Run<'a> {
             }
             return self.eval_sheet_group(node, &members);
         }
-        let expanded = matches!(node.op, Op::PatternCuts { .. } | Op::MirrorCuts { .. })
+        let expanded = matches!(node.op, Op::PatternCuts { .. } | Op::MirrorCuts { .. } | Op::MirrorFlange { .. })
             .then(|| self.graph.sheet_transform_inputs(node))
             .transpose()
             .map_err(EvalError::Op)?;
@@ -713,21 +768,17 @@ impl<'a> Run<'a> {
         if matches!(op.as_ref(), Op::MirrorFlange { .. })
             && let Op::MirrorFlange { flange, external_plane, .. } = op.to_mut()
         {
-            let source = &self.graph.nodes[node.inputs[2] as usize];
+            let source = &self.graph.nodes[indices[2] as usize];
             let enabled = source.enabled.resolve(&lookup).map_err(|err| EvalError::Parameter(format!("enabled: {err}")))?;
-            if enabled == 0.0
-                || !matches!(&source.op, Op::Flange { .. })
-                || !matches!(source.inputs.as_slice(), [before] if *before == node.inputs[1])
-            {
+            if enabled == 0.0 || !matches!(&source.op, Op::Flange { .. }) || !matches!(source.inputs.as_slice(), [before] if *before == indices[1]) {
                 return Err(EvalError::Op(BrepError::LostReference(format!("`{}` is no longer an applicable flange", source.name))));
             }
-            let end = node.inputs.len() - usize::from(*external_plane);
-            let effects = node
-                .inputs
+            let end = indices.len() - usize::from(*external_plane);
+            let effects = indices
                 .get(3..end)
                 .ok_or_else(|| EvalError::Op(BrepError::Invalid("a flange mirror needs its source flange and before body".into())))?;
             let is_cut = |op: &Op| matches!(op, Op::Extrude { mode: Mode::Cut, through: true, wall: true, blank_only: false, .. });
-            let mut previous = node.inputs[2];
+            let mut previous = indices[2];
             for &ix in effects {
                 let effect = &self.graph.nodes[ix as usize];
                 let on = effect.enabled.resolve(&lookup).map_err(|err| EvalError::Parameter(format!("enabled: {err}")))?;

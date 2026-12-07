@@ -2075,12 +2075,16 @@ fn is_grouped_sheet_source(f: &Json) -> bool {
     f["op"] == "edge_finish" || (matches!(f["mode"].as_str(), Some("cut" | "join")) && is_sheet_wall_extrusion(f))
 }
 
-fn is_sheet_source(f: &Json, features: &[Json], standalone: fn(&Json) -> bool) -> bool {
+fn is_grouped_mirror_source(f: &Json) -> bool {
+    is_grouped_sheet_source(f) || matches!(f["op"].as_str(), Some("flange" | "pattern_cuts"))
+}
+
+fn is_sheet_source(f: &Json, features: &[Json], standalone: fn(&Json) -> bool, grouped: fn(&Json) -> bool) -> bool {
     if f["op"] != "feature_group" {
         return standalone(f);
     }
     let mut members = source_members(f).peekable();
-    members.peek().is_some() && members.all(|name| features.iter().find(|f| f["name"] == name).is_some_and(is_grouped_sheet_source))
+    members.peek().is_some() && members.all(|name| features.iter().find(|f| f["name"] == name).is_some_and(grouped))
 }
 
 fn source_members(source: &Json) -> impl Iterator<Item = &str> {
@@ -2090,14 +2094,30 @@ fn source_members(source: &Json) -> impl Iterator<Item = &str> {
 
 fn mirror_auto(target: &PartTarget, model: &Model) -> Option<bool> {
     let features = model.inspect["features"].as_array()?;
-    let mut selected = features.iter().filter(|f| f["name"].as_str().is_some_and(|name| target.sources.iter().any(|source| source == name)));
-    if selected.clone().any(|f| f["op"] == "feature_group") {
-        return selected.all(|f| is_sheet_source(f, features, is_mirror_cut)).then_some(false);
+    let by_name = |name: &str| features.iter().find(|f| f["name"] == name);
+    let selected: Vec<_> = target.sources.iter().map(|name| by_name(name)).collect::<Option<_>>()?;
+    if selected.is_empty() {
+        return None;
     }
-    let flanges = selected.clone().filter(|f| f["op"] == "flange").count();
+    let mut expanded = Vec::new();
+    let mut has_group = false;
+    for &f in &selected {
+        if f["op"] == "feature_group" {
+            has_group = true;
+            let members: Vec<_> = source_members(f).map(by_name).collect::<Option<_>>()?;
+            if members.is_empty() {
+                return None;
+            }
+            expanded.extend(members);
+        } else {
+            expanded.push(f);
+        }
+    }
+    let flanges = expanded.iter().filter(|f| f["op"] == "flange").count();
     match flanges {
-        0 if selected.all(is_mirror_cut) => Some(false),
-        1 if selected.all(|f| f["op"] != "mirror_cuts") => Some(true),
+        0 if has_group => selected.iter().all(|f| is_sheet_source(f, features, is_mirror_cut, is_grouped_sheet_source)).then_some(false),
+        0 => selected.iter().all(|f| is_mirror_cut(f)).then_some(false),
+        1 if expanded.iter().all(|f| is_mirror_source(f) && f["op"] != "mirror_cuts") => Some(true),
         _ => None,
     }
 }
@@ -8383,16 +8403,16 @@ impl Viewer {
         if d.selection_mode != SelectionMode::Elements {
             return None;
         }
-        let target = self.cut_target(is_mirror_source)?;
+        let target = self.target_on(is_mirror_source, is_grouped_mirror_source, None)?;
         let automatic = mirror_auto(&target, d.model.as_ref()?)?;
         Some((target, automatic))
     }
 
     fn cut_target(&self, eligible: fn(&Json) -> bool) -> Option<PartTarget> {
-        self.target_on(eligible, None)
+        self.target_on(eligible, is_grouped_sheet_source, None)
     }
 
-    fn target_on(&self, eligible: fn(&Json) -> bool, input: Option<&str>) -> Option<PartTarget> {
+    fn target_on(&self, eligible: fn(&Json) -> bool, grouped: fn(&Json) -> bool, input: Option<&str>) -> Option<PartTarget> {
         let d = &self.docs[self.active];
         if d.model_selection.is_empty() {
             return None;
@@ -8407,7 +8427,7 @@ impl Viewer {
             .map(|selected| {
                 let ModelSelection::Element(name) = selected else { return None };
                 let f = by_name(name)?;
-                is_sheet_source(f, features, eligible).then(|| name.clone())
+                is_sheet_source(f, features, eligible, grouped).then(|| name.clone())
             })
             .collect::<Option<_>>()?;
         if sources.is_empty() {
@@ -8665,7 +8685,7 @@ impl Viewer {
 
     fn cut_pattern_window(&mut self, ctx: &egui::Context) {
         let Some(form) = self.docs[self.active].cut_pattern.as_ref() else { return };
-        let picked = form.picking.then(|| self.target_on(is_pattern_source, form.input_body.as_deref()));
+        let picked = form.picking.then(|| self.target_on(is_pattern_source, is_grouped_sheet_source, form.input_body.as_deref()));
         let d = &mut self.docs[self.active];
         let Some(f) = d.cut_pattern.as_mut() else { return };
         if let Some(target) = picked {
@@ -8863,7 +8883,7 @@ impl Viewer {
             return;
         }
         let Some(form) = &doc.mirror else { return };
-        let picked = form.picking_sources.then(|| self.target_on(is_mirror_source, Some(&form.target.body)));
+        let picked = form.picking_sources.then(|| self.target_on(is_mirror_source, is_grouped_mirror_source, Some(&form.target.body)));
         let d = &mut self.docs[self.active];
         let Some(f) = &mut d.mirror else { return };
         if let Some(picked) = picked {
@@ -14830,6 +14850,26 @@ mod tests {
         h.get_by_label("+").click();
         h.run();
         assert!(h.query_all_by_label_contains("extrude1  ·").next().is_some());
+    }
+
+    #[test]
+    fn a_flange_feature_group_selects_for_automatic_mirror_in_the_tree() {
+        let (mut v, _) = viewer("sheet_mirror_flange_group.json");
+        let model = v.docs[0].model.as_mut().unwrap();
+        model.bodies = vec!["pattern1".into()];
+        model.inspect["features"].as_array_mut().unwrap().push(json!({
+            "name": "group1", "op": "feature_group",
+            "inputs": ["flange1", "extrude1", "pattern1"],
+            "members": ["flange1", "extrude1", "pattern1"]
+        }));
+        let mut h = egui_kittest::Harness::builder().with_size([700.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.features_section(ui), v);
+        h.get_by_label("group1  ·  Group").click();
+        h.run();
+        assert!(h.state().cut_target(is_pattern_source).is_none());
+        let (target, automatic) = h.state().mirror_target().unwrap();
+        assert_eq!(target.body, "pattern1");
+        assert_eq!(target.sources, ["group1"]);
+        assert!(automatic);
     }
 
     /// Delete on the selected row removes that feature, and the selection goes with it.
