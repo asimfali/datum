@@ -1680,7 +1680,7 @@ impl Op {
                     let flat = values[0].with_stamp_cuts(unfold(body, face, num(k_factor)?)?)?;
                     return Ok(Value::Flat(Box::new(flat)));
                 }
-                Self::Plane { .. } | Self::Sketch { .. } | Self::Flange { .. } => {}
+                Self::Plane { .. } | Self::Sketch { .. } | Self::Flange { .. } | Self::MirrorFlange { .. } => {}
                 Self::Extrude { mode: Mode::Cut, through: true, wall: true, blank_only: false, z0, z1: None, symmetric: false, profiles, kerf }
                     if values.len() == 2 && num(z0)? == 0.0 =>
                 {

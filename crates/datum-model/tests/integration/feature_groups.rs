@@ -371,3 +371,30 @@ fn a_stamp_can_be_patterned_and_mirrored_standalone_and_in_a_group() {
     run(&mut ts, "add", json!({"name": "blank", "op": "unfold", "inputs": ["mirror1"], "face": tface, "k_factor": 0.44}));
     assert!(ts.value("blank").unwrap().flat().unwrap().pieces.len() > orig_cuts);
 }
+
+#[test]
+fn a_flange_mirror_works_on_a_sheet_with_a_formed_stamp() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/stamp-dimple-sphere.json");
+    let mut session = Session::default();
+    run(&mut session, "open", json!({"path": fixture}));
+
+    let stamp_blank = session.value("stamp").unwrap().blank().unwrap();
+    let edge = datum_ops::flange_edges(stamp_blank)
+        .into_iter()
+        .find(|(_, ends)| ends[0].x.abs() < 1e-5 && ends[1].x.abs() < 1e-5)
+        .map(|(id, _)| format!("{id:?}"))
+        .unwrap();
+
+    run(&mut session, "add", json!({"name": "flange1", "op": "flange", "inputs": ["stamp"], "edges": [edge], "height": 20.0, "radius": 2.0}));
+    let vol_one = session.value("flange1").unwrap().body().unwrap().volume();
+
+    run(&mut session, "mirror_cuts", json!({"name": "mirror1", "body": "flange1", "sources": ["flange1"], "auto": true}));
+    let mirrored = session.value("mirror1").unwrap();
+    assert!(mirrored.has_stamp(), "mirrored sheet must keep its formed stamp");
+    let body = mirrored.body().unwrap();
+    body.validate().unwrap();
+    assert!(body.volume() > vol_one);
+    let flat = mirrored.unfold_sheet(false, 0.44).unwrap();
+    assert!(flat.overlaps.is_empty());
+    assert_eq!(flat.bends.len(), 4, "unfold must include both mirrored flanges");
+}
