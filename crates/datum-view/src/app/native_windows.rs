@@ -2,6 +2,7 @@
 //! the content size is in egui points so that it survives a change of display scale.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +80,13 @@ impl NativeWindows {
             entry.placement(&monitors, initial_size)
         });
         let builder = viewport_builder(title, &placement, opening.frames == 0);
+        // TEMP diagnostic, not for the tree.
+        if opening.frames < 4 {
+            crate::log::write(&format!(
+                "window {}: frame={} placement=(size={:?} max={} pos={:?}) builder=(inner={:?} max={:?})",
+                target.key, opening.frames, placement.size, placement.maximized, placement.position, builder.inner_size, builder.maximized
+            ));
+        }
         let mut closed = false;
         ctx.show_viewport_immediate(target.id, builder, |ui, class| {
             closed = ui.input(|i| i.viewport().close_requested());
@@ -172,6 +180,22 @@ struct Placement {
 
 impl WindowGeometry {
     fn remember(&mut self, viewport: &egui::ViewportInfo, pixels_per_point: f32) {
+        // TEMP diagnostic, not for the tree: what winit reports while a remembered window is open.
+        {
+            let now = format!(
+                "window remember: maximized={:?} minimized={:?} inner={:?} outer={:?} ppp={pixels_per_point}",
+                viewport.maximized,
+                viewport.minimized,
+                viewport.inner_rect.map(|r| (r.min.x, r.min.y, r.width(), r.height())),
+                viewport.outer_rect.map(|r| (r.min.x, r.min.y, r.width(), r.height())),
+            );
+            static LAST: Mutex<Option<String>> = Mutex::new(None);
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.as_ref() != Some(&now) {
+                crate::log::write(&now);
+                *last = Some(now);
+            }
+        }
         if viewport.minimized == Some(true) || !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
             return;
         }
