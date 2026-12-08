@@ -420,6 +420,7 @@ table-value = Значение
 table-result = Результат
 table-delete-rows = Удалить строки
 table-fraction = Дробь
+table-search = Поиск по ячейкам
 table-open = Открыть таблицей
 table-materials-title = Материалы
 table-designation = Обозначение

@@ -70,6 +70,12 @@ pub struct Editor {
     cursor: (usize, usize),
     anchor: (usize, usize),
     editing: Option<Editing>,
+    /// What the rows are filtered by: a row shows when any of its cells contains it, ignoring
+    /// case; empty shows every row.
+    filter: String,
+    /// Whether the search field had the keyboard in the last frame: the grid's keys, and a letter
+    /// typed opening a cell, stay with the field while it does.
+    search_focused: bool,
     pub error: Option<String>,
     /// Pixels per millimetre in this frame: [`SCALE`] times the zoom of `settings.json`.
     scale: f32,
@@ -80,6 +86,15 @@ impl Editor {
     /// rows beyond the table: a paste may reach past its last row.
     pub fn show(&mut self, ui: &mut egui::Ui, table: &Table, editable: &dyn Fn(usize, usize) -> bool, zoom: f32, i18n: &I18n) -> Output {
         self.scale = SCALE * zoom;
+        // The rows the filter keeps, in original coordinates; without a filter the table is shown
+        // row for row and nothing is mapped.
+        let original_rows = table.rows().len();
+        let map = if self.filter.is_empty() { Vec::new() } else { row_map(table, &self.filter) };
+        let shown = (!map.is_empty()).then(|| rows_of(table, &map));
+        let table = shown.as_ref().unwrap_or(table);
+        let original = |r: usize| original_row(&map, original_rows, r);
+        // The source counts rows from the whole table, the editor from the rows it shows.
+        let editable = |r: usize, c: usize| editable(original(r), c);
         // A header too wide for its column in two lines, the header row high enough for them.
         let tall;
         let table = {
@@ -103,14 +118,30 @@ impl Editor {
         (self.cursor, self.anchor) = (clamp(self.cursor), clamp(self.anchor));
         let mut out = Output::default();
         let can = editable(self.cursor.0, self.cursor.1);
-        let button = ui.add_enabled(can, Button::new(i18n.t("table-fraction", "Fraction")));
-        // Pressing it ends the field's focus, so while a cell is edited it acts on the press, with the
-        // text cursor the field still has.
-        let pressed = ui.input(|i| i.pointer.primary_pressed());
-        if can && if self.editing.is_some() { button.hovered() && pressed } else { button.clicked() } {
+        // Taken from the last frame before the field, which may give up the focus itself (Escape),
+        // so that this frame's keys stay where they began.
+        let typing = std::mem::take(&mut self.search_focused);
+        let id = ui.make_persistent_id("datum_table_search");
+        let mut fraction = false;
+        ui.horizontal(|ui| {
+            let button = ui.add_enabled(can, Button::new(i18n.t("table-fraction", "Fraction")));
+            // Pressing it ends the field's focus, so while a cell is edited it acts on the press, with the
+            // text cursor the field still has.
+            let pressed = ui.input(|i| i.pointer.primary_pressed());
+            fraction = can && if self.editing.is_some() { button.hovered() && pressed } else { button.clicked() };
+            let search = ui
+                .add(egui::TextEdit::singleline(&mut self.filter).id(id).hint_text(i18n.t("table-search", "Search all cells")).desired_width(180.0));
+            self.search_focused = search.has_focus();
+        });
+        if fraction {
             self.add_fraction(table);
         }
-        let moved = self.editing.is_none() && ui.input(|i| i.viewport().focused != Some(false)) && self.keys(ui, table, editable, &mut out);
+        // Escape in the field clears the filter; the rows it keeps change next frame.
+        if typing && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.filter.clear();
+        }
+        let moved =
+            self.editing.is_none() && !typing && ui.input(|i| i.viewport().focused != Some(false)) && self.keys(ui, table, &editable, &mut out);
         let error = ui.visuals().error_fg_color;
         let line = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
         let area = egui::ScrollArea::both().auto_shrink([false, false]).max_width(ui.available_width());
@@ -123,7 +154,7 @@ impl Editor {
             let mm = |p: Pos2| [f64::from((p.x - rect.min.x) / scale), f64::from((p.y - rect.min.y) / scale)];
             let at = |p: Pos2| lay.at(mm(p));
             let laid = self.laid_out(ui, table, &lay);
-            self.paint(ui, table, editable, &lay, &laid, rect);
+            self.paint(ui, table, &editable, &lay, &laid, rect);
             if moved {
                 ui.scroll_to_rect(cell_rect(self.cursor), None);
             }
@@ -173,6 +204,8 @@ impl Editor {
         if let Some(e) = &self.error {
             ui.colored_label(error, e);
         }
+        // What the source is told of the rows as the whole table numbers them.
+        to_original(&mut out, &map, original_rows);
         out
     }
 
@@ -450,6 +483,52 @@ impl Editor {
             }
         }
         painter.rect_stroke(corner(self.cursor), 0.0, Stroke::new(2.0, v.selection.stroke.color), StrokeKind::Inside);
+    }
+}
+
+/// The rows of `table` the filter keeps: the header (row 0) always, then every row with a cell
+/// that contains `filter` as a substring, ignoring case, in their order.
+fn row_map(table: &Table, filter: &str) -> Vec<usize> {
+    let query = filter.to_lowercase();
+    let columns = table.columns().len();
+    (0..table.rows().len()).filter(|&r| r == 0 || (0..columns).any(|c| table.cell(r, c).to_lowercase().contains(&query))).collect()
+}
+
+/// Rows `map` of `table` as a table of their own: the same columns, the heights and the cells of
+/// those rows.
+fn rows_of(table: &Table, map: &[usize]) -> Table {
+    let mut t = Table::new(table.columns().to_vec(), map.len());
+    for (k, &r) in map.iter().enumerate() {
+        if let Some(&height) = table.rows().get(r) {
+            t.set_height(k, height);
+        }
+        for c in 0..table.columns().len() {
+            t.set(k, c, table.cell(r, c));
+        }
+    }
+    t
+}
+
+/// The original row of displayed row `r` while `map` is what the filter shows: the mapped one;
+/// without a filter, `r` itself; past the rows shown (a paste may reach beyond the last),
+/// `original_rows + k` — the source's new-entry zone, where the table's own rows end. A source
+/// counts rows from the whole table, so every row it is told or asked about is one of this
+/// table's.
+fn original_row(map: &[usize], original_rows: usize, r: usize) -> usize {
+    match map.get(r) {
+        Some(&o) => o,
+        None if map.is_empty() => r,
+        None => original_rows + (r - map.len()),
+    }
+}
+
+/// `out` with every row in the whole table's coordinates, `map` being the rows shown.
+fn to_original(out: &mut Output, map: &[usize], original_rows: usize) {
+    for edit in &mut out.edits {
+        edit.0 = original_row(map, original_rows, edit.0);
+    }
+    for row in &mut out.delete {
+        *row = original_row(map, original_rows, *row);
     }
 }
 
@@ -1571,5 +1650,82 @@ mod tests {
         assert!(edits.is_empty() && delete == [2], "{edits:?} {delete:?}");
         let (edits, delete) = run((2, 0), (2, last - 1));
         assert!(delete.is_empty() && edits.len() == last, "{edits:?} {delete:?}");
+    }
+
+    /// The filter keeps the header and the rows a search finds; without a query, every row.
+    #[test]
+    fn the_filter_keeps_the_header_and_the_rows_it_finds() {
+        let t = records(&MATERIALS, &library(), &Pending::default(), &I18n::default());
+        assert_eq!(row_map(&t, ""), (0..t.rows().len()).collect::<Vec<_>>(), "no query, every row");
+        assert_eq!(row_map(&t, "амг"), [0, 2], "a name, in any case");
+        assert_eq!(row_map(&t, "ГОСТ"), [0, 1], "a designation");
+        assert_eq!(row_map(&t, "2670"), [0, 2], "a number");
+        assert_eq!(row_map(&t, "zz"), [0], "the header alone");
+        let kept = rows_of(&t, &row_map(&t, "амг"));
+        assert_eq!((kept.rows().len(), kept.cell(0, 0), kept.cell(1, 0)), (2, "Name", "АМг2"));
+    }
+
+    /// The editor numbers its rows as the whole table does: what it reports of the rows shown, and
+    /// of those past them (a paste), is what the source's own rows are.
+    #[test]
+    fn the_output_rows_are_the_whole_table_s() {
+        let mut out = Output {
+            edits: [(0, 1, "a"), (1, 0, "b"), (2, 1, "c"), (3, 1, "d")].iter().map(|&(r, c, t)| (r, c, t.to_string())).collect(),
+            delete: vec![1, 3],
+        };
+        to_original(&mut out, &[0, 2, 5], 7);
+        assert_eq!(out.edits.iter().map(|e| e.0).collect::<Vec<_>>(), [0, 2, 5, 7], "past the rows shown, past the table's");
+        assert_eq!(out.delete, [2, 7]);
+        let mut all = Output { edits: vec![(3, 1, "d".into())], delete: vec![2] };
+        to_original(&mut all, &[], 7);
+        assert_eq!((all.edits[0].0, all.delete[0]), (3, 2), "no filter, the rows as they are");
+    }
+
+    /// The search field keeps the keyboard: a letter typed in it filters the rows and starts no
+    /// cell, the arrows, Enter and Tab move nothing in the grid, and Escape clears what was typed.
+    #[test]
+    fn the_search_field_keeps_the_keys_until_escape() {
+        let t = records(&MATERIALS, &library(), &Pending::default(), &I18n::default());
+        let mut h = egui_kittest::Harness::builder().with_size([800.0, 200.0]).build_ui_state(
+            |ui, (editor, table, out): &mut (Editor, Table, Output)| {
+                let o = editor.show(ui, table, &editable_records, 1.0, &I18n::default());
+                out.edits.extend(o.edits);
+                out.delete.extend(o.delete);
+            },
+            (Editor::default(), t, Output::default()),
+        );
+        h.run();
+        let button = h.get_by_label("Fraction").rect();
+        let search = egui::pos2(button.max.x + h.ctx.style_of(h.ctx.theme()).spacing.item_spacing.x + 20.0, button.center().y);
+        let click = |h: &mut egui_kittest::Harness<'_, (Editor, Table, Output)>| {
+            h.hover_at(search);
+            for pressed in [true, false] {
+                h.event(Event::PointerButton { pos: search, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                h.step();
+            }
+            h.run();
+            assert!(h.state().0.search_focused, "the field took the keyboard");
+        };
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let cursor = h.state().0.cursor;
+        click(&mut h);
+        h.event(Event::Text("амг".into()));
+        h.run();
+        assert_eq!(h.state().0.filter, "амг", "the letter went to the field");
+        assert!(h.state().0.editing.is_none() && h.state().2.edits.is_empty(), "no cell started");
+        h.event(key(Key::ArrowDown));
+        h.run();
+        assert_eq!(h.state().0.cursor, cursor, "the grid's cursor stayed");
+        h.event(key(Key::Escape));
+        h.run();
+        assert!(h.state().0.filter.is_empty(), "Escape cleared the filter");
+        // The keys that end the field's focus: the grid takes them not at all.
+        for end in [Key::Enter, Key::Tab] {
+            click(&mut h);
+            h.event(key(end));
+            h.run();
+            assert_eq!(h.state().0.cursor, cursor, "{end:?} moved the grid");
+            assert!(h.state().0.editing.is_none() && h.state().2.edits.is_empty(), "{end:?} started a cell");
+        }
     }
 }
