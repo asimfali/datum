@@ -76,6 +76,7 @@ pub enum Act {
     Metadata,
     NextTab,
     PreviousTab,
+    Settings,
 }
 
 /// Where an action's key works: anywhere, in the model (no sketch edited), in a sketch.
@@ -119,7 +120,7 @@ const fn plain(key: Key) -> Option<KeyboardShortcut> {
 
 use Context::{Anywhere, Model, Sketch};
 
-pub const ACTIONS: [Action; 68] = [
+pub const ACTIONS: [Action; 69] = [
     action(Act::New, "file.new", "New", "An empty model", ctrl(Key::N), Anywhere),
     action(Act::Open, "file.open", "Open…", "A model from a file; a .json dropped on the window opens too", ctrl(Key::O), Anywhere),
     action(Act::Save, "file.save", "Save", "", ctrl(Key::S), Anywhere),
@@ -458,6 +459,14 @@ pub const ACTIONS: [Action; 68] = [
         "Previous tab",
         "The tab before this one: the window shows it",
         Some(KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Tab)),
+        Anywhere,
+    ),
+    action(
+        Act::Settings,
+        "view.settings",
+        "Settings…",
+        "The window's settings: keys, language, theme, zoom, presets and the settings file",
+        Some(KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P)),
         Anywhere,
     ),
 ];
