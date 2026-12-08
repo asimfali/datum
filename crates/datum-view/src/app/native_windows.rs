@@ -85,23 +85,21 @@ impl NativeWindows {
             if class == egui::ViewportClass::Immediate {
                 if opening.frames < 3 && !closed {
                     match opening.frames {
+                        // The window is still hidden: give it its place, then show it in place.
                         1 => {
-                            // A maximized window is placed by the system: moving it restores it
-                            // (a maximized window is moved by dragging its title bar, not by
-                            // commands), and it would maximize again two frames later.
-                            if !placement.maximized
-                                && let Some(pos) = placement.position
-                            {
+                            // A maximized window is placed by the system, and is maximized while
+                            // hidden so it shows maximized (moving one restores it on Windows).
+                            if placement.maximized {
+                                ui.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                            } else if let Some(pos) = placement.position {
                                 ui.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos / ui.ctx().pixels_per_point()));
                             }
                         }
                         2 => {
-                            // A maximized window already starts maximized: sizing it now would
-                            // resize the maximized window instead.
                             if !placement.maximized {
                                 ui.send_viewport_cmd(egui::ViewportCommand::InnerSize(placement.size));
                             }
-                            ui.send_viewport_cmd(egui::ViewportCommand::Maximized(placement.maximized));
+                            ui.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         }
                         _ => {}
                     }
@@ -229,16 +227,14 @@ impl WindowGeometry {
     }
 }
 
-/// The builder of a remembered window: its saved size at creation, already maximized when the
-/// window was remembered maximized — opening at the saved size and maximizing two frames later
-/// makes the whole jump visible.
+/// The builder of a remembered window: the saved size, hidden until its place is set. A window
+/// built maximized opens restored on Windows (egui #8243: `with_inner_size` with
+/// `with_maximized(true)`), and a shown one would flash at the system's default position before
+/// its remembered one is applied.
 fn viewport_builder(title: &str, placement: &Placement, first_frame: bool) -> egui::ViewportBuilder {
     let mut builder = egui::ViewportBuilder::default().with_title(title.to_owned());
     if first_frame {
-        builder = builder.with_inner_size(placement.size);
-        if placement.maximized {
-            builder = builder.with_maximized(true);
-        }
+        builder = builder.with_inner_size(placement.size).with_visible(false);
     }
     builder
 }
@@ -351,13 +347,14 @@ mod tests {
         assert_eq!(placed.size, egui::vec2(300.0, 200.0));
     }
 
-    /// A maximized window starts maximized and sized, without the two-frames-later jump.
+    /// A remembered window starts hidden at its saved size, is placed, then shown in place.
     #[test]
-    fn a_maximized_window_starts_maximized() {
+    fn a_maximized_window_is_maximized_before_it_shows() {
         let placement = Placement { position: Some(egui::pos2(0.0, 0.0)), size: egui::vec2(600.0, 400.0), maximized: true };
         let builder = viewport_builder("Settings", &placement, true);
-        assert_eq!(builder.maximized, Some(true));
         assert_eq!(builder.inner_size, Some(egui::vec2(600.0, 400.0)));
+        assert_eq!(builder.visible, Some(false));
+        assert_eq!(builder.maximized, None, "a window built maximized opens restored on Windows (egui #8243)");
         let builder = viewport_builder("Settings", &placement, false);
         assert_eq!(builder.inner_size, None);
         let normal = Placement { maximized: false, ..placement };
