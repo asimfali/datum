@@ -466,7 +466,7 @@ pub const ACTIONS: [Action; 69] = [
         "view.settings",
         "Settings…",
         "The window's settings: keys, language, theme, zoom, presets and the settings file",
-        ctrl(Key::Comma),
+        Some(KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P)),
         Anywhere,
     ),
 ];
