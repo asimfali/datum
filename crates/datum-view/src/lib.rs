@@ -12,6 +12,7 @@ mod dock;
 mod draw;
 mod fillet;
 mod flat;
+mod fonts;
 mod i18n;
 mod icons;
 mod lesson_editor;

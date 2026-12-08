@@ -795,6 +795,7 @@ name = "datum-view"
 version = "0.5.7"
 dependencies = [
  "datum-brep",
+ "datum-drawing",
  "datum-graph",
  "datum-math",
  "datum-model",

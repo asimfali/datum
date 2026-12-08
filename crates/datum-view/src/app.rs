@@ -57,6 +57,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), String> {
             let info = rs.adapter.get_info();
             let adapter = format!("{} ({:?})", info.name, info.backend);
             crate::log::write(&format!("window on {adapter}"));
+            crate::fonts::register(&cc.egui_ctx);
             let maximized = cc.storage.and_then(|s| s.get_string(MAXIMIZED)).is_none_or(|m| m == "true");
             let kept = |key| cc.storage.and_then(|s| s.get_string(key)).unwrap_or_default();
             let project = serde_json::from_str::<Option<PathBuf>>(&kept(PROJECT)).ok().flatten().filter(|p| is_project(p));
