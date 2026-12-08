@@ -78,24 +78,28 @@ impl NativeWindows {
                 .or_insert_with(|| WindowGeometry { maximized: preferred.x > limit.x || preferred.y > limit.y, ..Default::default() });
             entry.placement(&monitors, initial_size)
         });
-        let mut builder = egui::ViewportBuilder::default().with_title(title.to_owned());
-        if opening.frames == 0 {
-            builder = builder.with_inner_size(placement.size);
-        }
+        let builder = viewport_builder(title, &placement, opening.frames == 0);
         let mut closed = false;
         ctx.show_viewport_immediate(target.id, builder, |ui, class| {
             closed = ui.input(|i| i.viewport().close_requested());
             if class == egui::ViewportClass::Immediate {
                 if opening.frames < 3 && !closed {
                     match opening.frames {
+                        // The window is still hidden: give it its place, then show it in place.
                         1 => {
-                            if let Some(pos) = placement.position {
+                            // A maximized window is placed by the system, and is maximized while
+                            // hidden so it shows maximized (moving one restores it on Windows).
+                            if placement.maximized {
+                                ui.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                            } else if let Some(pos) = placement.position {
                                 ui.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos / ui.ctx().pixels_per_point()));
                             }
                         }
                         2 => {
-                            ui.send_viewport_cmd(egui::ViewportCommand::InnerSize(placement.size));
-                            ui.send_viewport_cmd(egui::ViewportCommand::Maximized(placement.maximized));
+                            if !placement.maximized {
+                                ui.send_viewport_cmd(egui::ViewportCommand::InnerSize(placement.size));
+                            }
+                            ui.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         }
                         _ => {}
                     }
@@ -223,6 +227,18 @@ impl WindowGeometry {
     }
 }
 
+/// The builder of a remembered window: the saved size, hidden until its place is set. A window
+/// built maximized opens restored on Windows (egui #8243: `with_inner_size` with
+/// `with_maximized(true)`), and a shown one would flash at the system's default position before
+/// its remembered one is applied.
+fn viewport_builder(title: &str, placement: &Placement, first_frame: bool) -> egui::ViewportBuilder {
+    let mut builder = egui::ViewportBuilder::default().with_title(title.to_owned());
+    if first_frame {
+        builder = builder.with_inner_size(placement.size).with_visible(false);
+    }
+    builder
+}
+
 fn finite_pos(p: egui::Pos2) -> bool {
     p.x.is_finite() && p.y.is_finite()
 }
@@ -329,5 +345,19 @@ mod tests {
         assert!(!placed.maximized);
         assert_eq!(placed.position, Some(egui::pos2(10.0, 20.0)));
         assert_eq!(placed.size, egui::vec2(300.0, 200.0));
+    }
+
+    /// A remembered window starts hidden at its saved size, is placed, then shown in place.
+    #[test]
+    fn a_maximized_window_is_maximized_before_it_shows() {
+        let placement = Placement { position: Some(egui::pos2(0.0, 0.0)), size: egui::vec2(600.0, 400.0), maximized: true };
+        let builder = viewport_builder("Settings", &placement, true);
+        assert_eq!(builder.inner_size, Some(egui::vec2(600.0, 400.0)));
+        assert_eq!(builder.visible, Some(false));
+        assert_eq!(builder.maximized, None, "a window built maximized opens restored on Windows (egui #8243)");
+        let builder = viewport_builder("Settings", &placement, false);
+        assert_eq!(builder.inner_size, None);
+        let normal = Placement { maximized: false, ..placement };
+        assert_eq!(viewport_builder("Settings", &normal, true).maximized, None);
     }
 }

@@ -22,6 +22,9 @@ pub const SCALE: f32 = 5.0;
 /// A cell edited: row, column, the new text.
 pub type Edit = (usize, usize, String);
 
+/// How wide text is at a height, in millimetres, as the table lays it out in this frame.
+type Measure<'a> = Box<dyn Fn(&str, f64) -> f64 + 'a>;
+
 /// What the editor asks of its source in a frame.
 #[derive(Default)]
 pub struct Output {
@@ -88,6 +91,8 @@ pub struct Editor {
     pub error: Option<String>,
     /// Pixels per millimetre in this frame: [`SCALE`] times the zoom of `settings.json`.
     scale: f32,
+    /// Galleys of the drawing text, laid out once per (text, size) and reused every frame (D378).
+    text_painter: crate::fonts::TextPainter,
     /// The widths the engineer dragged for the columns (D377), by column, in millimetres; a column
     /// not here keeps its own. They last as long as the editor does.
     widths: BTreeMap<usize, f64>,
@@ -155,8 +160,9 @@ impl Editor {
         let table = {
             let base = shaped.as_ref().unwrap_or(table);
             let (lay, width) = (layout(base), self.width(ui));
+            let width = width.as_ref();
             let wide = (0..base.columns().len())
-                .any(|c| lay.cell(0, c).is_some_and(|cell| datum_table::two_lines(base.cell(0, c), cell, datum_table::TEXT, &width).is_some()));
+                .any(|c| lay.cell(0, c).is_some_and(|cell| datum_table::two_lines(base.cell(0, c), cell, datum_table::TEXT, width).is_some()));
             if wide {
                 shaped.get_or_insert_with(|| table.clone()).set_height(0, datum_table::TWO_LINE_ROW);
             }
@@ -355,18 +361,23 @@ impl Editor {
         (self.cursor.0.min(self.anchor.0)..=self.cursor.0.max(self.anchor.0)).collect()
     }
 
-    /// Every cell's pieces and where they go, the edited cell's with the text typed so far.
-    /// How wide text is at a height, in millimetres, in this frame's font and scale.
-    fn width<'a>(&self, ui: &'a egui::Ui) -> impl Fn(&str, f64) -> f64 + 'a {
+    /// How wide text is at a height, in millimetres: the drawing font's metrics when it is
+    /// loaded (D378), the window's font and scale otherwise.
+    fn width<'a>(&self, ui: &'a egui::Ui) -> Measure<'a> {
+        if let Some(measure) = crate::fonts::measure() {
+            return Box::new(measure);
+        }
         let (font, scale) = (TextStyle::Body.resolve(ui.style()).family, self.scale);
-        move |t: &str, h: f64| {
+        Box::new(move |t: &str, h: f64| {
             let galley = ui.painter().layout_no_wrap(t.to_string(), FontId::new(h as f32 * scale, font.clone()), Color32::PLACEHOLDER);
             f64::from(galley.size().x / scale)
-        }
+        })
     }
 
+    /// Every cell's pieces and where they go, the edited cell's with the text typed so far.
     fn laid_out(&self, ui: &egui::Ui, table: &Table, lay: &datum_table::Layout) -> Vec<(Vec<Piece>, Line)> {
         let width = self.width(ui);
+        let width = width.as_ref();
         let edited = self.editing.as_ref().filter(|e| e.part.is_some());
         let (rows, columns) = (table.rows().len(), table.columns().len());
         (0..rows * columns)
@@ -374,12 +385,12 @@ impl Editor {
                 let at = (k / columns, k % columns);
                 let cell = lay.cell(at.0, at.1);
                 if at.0 == 0
-                    && let Some(two) = cell.and_then(|cell| datum_table::two_lines(table.cell(0, at.1), cell, datum_table::TEXT, &width))
+                    && let Some(two) = cell.and_then(|cell| datum_table::two_lines(table.cell(0, at.1), cell, datum_table::TEXT, width))
                 {
                     return two;
                 }
                 let ps = edited.filter(|e| e.at == at).map_or_else(|| pieces(table.cell(at.0, at.1)), Editing::current);
-                let line = cell.map(|cell| place(&ps, cell, datum_table::TEXT, &width)).unwrap_or_default();
+                let line = cell.map(|cell| place(&ps, cell, datum_table::TEXT, width)).unwrap_or_default();
                 (ps, line)
             })
             .collect()
@@ -583,7 +594,7 @@ impl Editor {
     }
 
     fn paint(
-        &self,
+        &mut self,
         ui: &egui::Ui,
         table: &Table,
         editable: &dyn Fn(usize, usize) -> bool,
@@ -606,6 +617,7 @@ impl Editor {
             painter.line_segment([p(*from), p(*to)], grid);
         }
         let font = TextStyle::Body.resolve(ui.style());
+        let gost = crate::fonts::ready(ui.ctx());
         let columns = table.columns().len();
         for r in 0..table.rows().len() {
             for c in 0..columns {
@@ -621,13 +633,13 @@ impl Editor {
                 let (ps, line) = &laid[r * columns + c];
                 for b in &line.boxes {
                     let area = on_screen(b.rect);
-                    clip.text(
-                        area.center(),
-                        Align2::CENTER_CENTER,
-                        part(&ps[b.piece], b.slot),
-                        FontId::new(area.height(), font.family.clone()),
-                        color,
-                    );
+                    let text = part(&ps[b.piece], b.slot);
+                    if gost {
+                        // The cell's text in the drawing font, its box the cap box (D378).
+                        self.text_painter.paint(&clip, area, self.scale, b.rect.h, text, color);
+                    } else {
+                        clip.text(area.center(), Align2::CENTER_CENTER, text, FontId::new(area.height(), font.family.clone()), color);
+                    }
                 }
                 for [from, to] in &line.bars {
                     clip.line_segment([p(*from), p(*to)], Stroke::new(1.0, color));
@@ -2309,6 +2321,14 @@ mod tests {
     fn a_fraction_is_edited_where_it_is_clicked() {
         let mut t = records(&MATERIALS, &library(), &Pending::default(), &I18n::default());
         t.set(1, 1, "Лист [Б-ПН | Ст3]");
+        let width = crate::fonts::measure().expect("the bundled GOST fonts");
+        // The header row the editor makes taller for a header wider than its column (D377).
+        let lay = layout(&t);
+        let wide = (0..t.columns().len())
+            .any(|c| lay.cell(0, c).is_some_and(|cell| datum_table::two_lines(t.cell(0, c), cell, datum_table::TEXT, &width).is_some()));
+        if wide {
+            t.set_height(0, datum_table::TWO_LINE_ROW);
+        }
         let lay = layout(&t);
         let state = (Editor::default(), t.clone(), Vec::<Edit>::new());
         let mut h = egui_kittest::Harness::builder().with_size([800.0, 200.0]).with_step_dt(1.0 / 60.0).build_ui_state(
@@ -2321,11 +2341,6 @@ mod tests {
         // The cell's line laid out as the editor lays it out, under the button's row.
         let button = h.get_by_label("Fraction").rect();
         let origin = egui::pos2(button.min.x, button.max.y + h.ctx.style_of(h.ctx.theme()).spacing.item_spacing.y);
-        let font = TextStyle::Body.resolve(&h.ctx.style_of(h.ctx.theme()));
-        let width = |t: &str, mm: f64| {
-            let g = h.ctx.fonts_mut(|f| f.layout_no_wrap(t.to_string(), FontId::new(mm as f32 * SCALE, font.family.clone()), Color32::PLACEHOLDER));
-            f64::from(g.size().x / SCALE)
-        };
         let line = place(&pieces(t.cell(1, 1)), lay.cell(1, 1).unwrap(), datum_table::TEXT, &width);
         let centre = |slot: Slot| on_screen(origin, SCALE, line.boxes.iter().find(|b| b.slot == slot).unwrap().rect).center();
         let (under, word) = (centre(Slot::Under), centre(Slot::Text));
@@ -2360,6 +2375,36 @@ mod tests {
         let edits = std::mem::take(&mut h.state_mut().2);
         assert!(edits.iter().any(|(_, _, t)| t.contains("[x | ]")), "a new fraction, its over line typed: {edits:?}");
     }
+
+    /// A small table drawn with the bundled GOST faces (D378, stage 3): a header split into two
+    /// lines, a material fraction, a value cut off by a narrow column and an empty cell. The
+    /// snapshot is the picture to look at: the text sits in its boxes, centred and cut as before.
+    #[test]
+    fn the_editor_draws_gost_text() {
+        let mut t = Table::new(vec![36.0, 18.0, 22.0], 4);
+        t.set(0, 0, "Наименование материала");
+        t.set(0, 1, "Код");
+        t.set(0, 2, "Масса");
+        t.set(1, 0, "Лист [Б-ПН | Ст3]");
+        t.set(1, 1, "Ст3");
+        t.set(1, 2, "1,25");
+        t.set(2, 1, "Очень длинное значение");
+        let state = (Editor::default(), t, Vec::<Edit>::new());
+        let mut h = egui_kittest::Harness::builder().with_size([800.0, 300.0]).build_ui_state(
+            |ui, (editor, table, edits): &mut (Editor, Table, Vec<Edit>)| {
+                edits.extend(editor.show(ui, table, &|r, _| r >= 1, 1.0, &I18n::default(), &Extra::default()).edits);
+            },
+            state,
+        );
+        crate::fonts::register(&h.ctx);
+        h.run();
+        // Rendering a snapshot needs a GPU adapter, which CI runners have none of; the picture
+        // is the acceptance artefact, taken and looked at locally (UPDATE_SNAPSHOTS=1 rewrites it).
+        if std::env::var_os("CI").is_none() {
+            h.snapshot("the_editor_draws_gost_text");
+        }
+    }
+
     /// Delete on a whole row removes it, as the menu's Delete rows; on part of a row it clears the
     /// cells (a material removed by clearing its name was refused: a material needs a name).
     #[test]

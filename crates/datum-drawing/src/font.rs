@@ -333,9 +333,14 @@ impl FontFace {
     /// Deterministic advance width of `text` in millimetres for capital height `height_mm` and
     /// horizontal compression `width_factor`, including horizontal kerning.
     pub fn measure_width_mm(&self, text: &str, height_mm: f64, width_factor: f64) -> f64 {
-        let Some(face) = self.face() else { return 0.0 };
-        let units = measure_units(&face, text);
-        (units as f64) * self.metrics.scale_for_height(height_mm) * width_factor
+        (self.advance_units(text) as f64) * self.metrics.scale_for_height(height_mm) * width_factor
+    }
+
+    /// Total horizontal advance of `text` in font units (`kern` table pairs included), the
+    /// building block of [`Self::measure_width_mm`] and the PDF export.
+    pub fn advance_units(&self, text: &str) -> i64 {
+        let Some(face) = self.face() else { return 0 };
+        measure_units(&face, text)
     }
 
     /// Fits `text` into `max_width_mm`, compressing horizontally from `style.width_factor` down to
