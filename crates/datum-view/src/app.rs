@@ -7605,8 +7605,20 @@ impl Viewer {
         let capture_cell = |row: usize, column: usize| column == 1 && (1..=ACTIONS.len()).contains(&row);
         let capture = crate::table::Capture { cell: &capture_cell, at: self.settings_capture.map(|row| ((row, 1), prompt)) };
         let keys_tab = section == SettingsSection::Keys;
-        let extra =
-            crate::table::Extra { hover: keys_tab.then_some(&hover as &dyn Fn(usize, usize) -> String), capture: keys_tab.then_some(&capture) };
+        // Language and theme are words of the settings file: their cells offer the set rather
+        // than typed text (D377).
+        let choices = |row: usize, column: usize| -> Vec<String> {
+            match (section, column, row) {
+                (SettingsSection::Interface, 1, 1) => crate::i18n::languages().into_iter().map(|(code, _)| code.to_string()).collect(),
+                (SettingsSection::Interface, 1, 2) => crate::settings::THEMES.iter().map(|(word, _)| (*word).to_string()).collect(),
+                _ => Vec::new(),
+            }
+        };
+        let extra = crate::table::Extra {
+            hover: keys_tab.then_some(&hover as &dyn Fn(usize, usize) -> String),
+            capture: keys_tab.then_some(&capture),
+            choices: (!keys_tab).then_some(&choices as &dyn Fn(usize, usize) -> Vec<String>),
+        };
         let editable = |row: usize, column: usize| crate::table::editable_settings(section, row, column);
         let exists = path.is_some_and(|p| p.exists());
         let (mut open, mut create, mut tab, mut out) = (false, false, None, Default::default());
@@ -18795,6 +18807,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A theme cell on the interface tab offers the file's words; a pick applies, is written and
+    /// read back, like typed text (D377).
+    #[test]
+    fn a_settings_theme_is_chosen_from_its_values() {
+        use crate::table::SettingsSection;
+        let (mut v, _inbox) = viewer("parametric.json");
+        let dir = std::env::temp_dir().join(format!("datum-settings-choices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        v.settings_editor = Some(Default::default());
+        v.settings_tab = SettingsSection::Interface;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1100.0, 700.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
+        h.run();
+        let at = settings_cell(&h, &path, SettingsSection::Interface, 2);
+        settings_double_click(&mut h, at);
+        assert!(h.query_by_label("system").is_some() && h.query_by_label("dark").is_some(), "the words are offered");
+        h.get_by_label("dark").click();
+        h.run();
+        assert_eq!(h.state().theme, egui::ThemePreference::Dark);
+        assert!(h.state().theme_chosen, "as the menu would");
+        let read = crate::settings::load(Some(&path));
+        assert_eq!(read.theme, Some(egui::ThemePreference::Dark), "written and read back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The settings window's button makes the file when there is none (D376): an empty object.
     #[test]
     fn the_settings_file_is_made_by_its_button() {
@@ -18808,10 +18848,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Where the settings table's key cell of `row` is on screen, as the window draws it (D376).
-    fn settings_key_cell(h: &egui_kittest::Harness<'_, Viewer>, path: &Path, row: usize) -> egui::Pos2 {
+    /// Where a cell of the settings table of `section` is on screen, as the window draws it (D377).
+    fn settings_cell(h: &egui_kittest::Harness<'_, Viewer>, path: &Path, section: crate::table::SettingsSection, row: usize) -> egui::Pos2 {
         let v = h.state();
-        let table = crate::table::settings(&h.ctx, &v.keys, &v.settings_state(Some(path)), crate::table::SettingsSection::Keys, &v.i18n);
+        let table = crate::table::settings(&h.ctx, &v.keys, &v.settings_state(Some(path)), section, &v.i18n);
         let lay = datum_table::layout(&table);
         let button = h.get_by_label("Fraction").rect();
         let origin = egui::pos2(button.min.x, button.max.y + h.ctx.style_of(h.ctx.theme()).spacing.item_spacing.y);
@@ -18844,7 +18884,7 @@ mod tests {
             .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
         h.run();
         let save = ACTIONS.iter().position(|a| a.act == Act::Save).unwrap() + 1;
-        let at = settings_key_cell(&h, &path, save);
+        let at = settings_cell(&h, &path, crate::table::SettingsSection::Keys, save);
         settings_double_click(&mut h, at);
         assert_eq!(h.state().settings_capture, Some(save), "the cell waits for a key");
         let z = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
@@ -18878,7 +18918,7 @@ mod tests {
             .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
         h.run();
         let save = ACTIONS.iter().position(|a| a.act == Act::Save).unwrap() + 1;
-        let at = settings_key_cell(&h, &path, save);
+        let at = settings_cell(&h, &path, crate::table::SettingsSection::Keys, save);
         settings_double_click(&mut h, at);
         assert!(h.state().settings_capture.is_some(), "the cell waits for a key");
         let before = h.state().keys.get(Act::Save).copied();
@@ -18905,7 +18945,7 @@ mod tests {
             .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
         h.run();
         let new = ACTIONS.iter().position(|a| a.act == Act::New).unwrap() + 1;
-        let at = settings_key_cell(&h, &path, new);
+        let at = settings_cell(&h, &path, crate::table::SettingsSection::Keys, new);
         settings_double_click(&mut h, at);
         let ctrl_s = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
         h.event(egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });

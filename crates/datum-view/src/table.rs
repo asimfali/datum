@@ -76,6 +76,9 @@ pub struct Editor {
     cursor: (usize, usize),
     anchor: (usize, usize),
     editing: Option<Editing>,
+    /// The cell whose fixed set of values is offered now (D377): a list below the cell instead of
+    /// typed text.
+    choosing: Option<(usize, usize)>,
     /// What the rows are filtered by: a row shows when any of its cells contains it, ignoring
     /// case; empty shows every row.
     filter: String,
@@ -100,18 +103,22 @@ pub struct Capture<'a> {
     pub at: Option<((usize, usize), &'a str)>,
 }
 
-/// What the source adds to the grid (D376): the hint of a hovered cell, and the cells taken by a
-/// double click, with the one waiting for a key.
+/// What the source adds to the grid (D376, D377): the hint of a hovered cell, the cells taken by
+/// a double click with the one waiting for a key, and the cells whose value is one of a fixed set.
 #[derive(Default)]
 pub struct Extra<'a> {
     pub hover: Option<&'a dyn Fn(usize, usize) -> String>,
     pub capture: Option<&'a Capture<'a>>,
+    /// The values a cell takes, empty for a cell typed into: editing such a cell offers the set
+    /// instead of a text field.
+    pub choices: Option<&'a dyn Fn(usize, usize) -> Vec<String>>,
 }
 
 impl Editor {
     /// The grid of `table`. `editable(row, column)` says which cells can be changed, also for
-    /// rows beyond the table: a paste may reach past its last row. `extra` gives the hints and the
-    /// cells taken by a double click; the default adds neither.
+    /// rows beyond the table: a paste may reach past its last row. `extra` gives the hints, the
+    /// cells taken by a double click and the cells whose values are a fixed set; the default adds
+    /// none.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -134,6 +141,8 @@ impl Editor {
         let original = |r: usize| original_row(&map, original_rows, r);
         // The source counts rows from the whole table, the editor from the rows it shows.
         let editable = |r: usize, c: usize| editable(original(r), c);
+        // The values of a cell that takes a fixed set, in the whole table's rows (D377).
+        let choices = |r: usize, c: usize| extra.choices.map_or_else(Vec::new, |f| f(original(r), c));
         // The widths the engineer dragged (D377) and, for a header too wide for its column, a
         // taller header row: one clone of the table holds both.
         let mut shaped = (!self.widths.is_empty()).then(|| {
@@ -181,9 +190,13 @@ impl Editor {
         if typing && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.filter.clear();
         }
-        let moved =
-            self.editing.is_none() && !typing && ui.input(|i| i.viewport().focused != Some(false)) && self.keys(ui, table, &editable, &mut out);
+        let moved = self.editing.is_none()
+            && self.choosing.is_none()
+            && !typing
+            && ui.input(|i| i.viewport().focused != Some(false))
+            && self.keys(ui, table, &editable, &choices, &mut out);
         let error = ui.visuals().error_fg_color;
+        let mut chooser = None;
         let line = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
         let area = egui::ScrollArea::both().auto_shrink([false, false]).max_width(ui.available_width());
         area.max_height((ui.available_height() - line).max(0.0)).show(ui, |ui| {
@@ -233,6 +246,14 @@ impl Editor {
                     resp = resp.on_hover_text(hints.join("\n\n"));
                 }
             }
+            if let Some(at) = self.choosing {
+                let options = choices(at.0, at.1);
+                if lay.cell(at.0, at.1).is_some() && !options.is_empty() {
+                    chooser = Some((at, cell_rect(at), options));
+                } else {
+                    self.choosing = None;
+                }
+            }
             if moved {
                 ui.scroll_to_rect(cell_rect(self.cursor), None);
             }
@@ -272,8 +293,12 @@ impl Editor {
                 if extra.capture.is_some_and(|c| (c.cell)(original(self.cursor.0), self.cursor.1)) {
                     out.start_capture = Some(self.cursor);
                 } else if editable(self.cursor.0, self.cursor.1) {
-                    let hit = pos.and_then(|p| laid[self.cursor.0 * columns + self.cursor.1].1.at(mm(p)));
-                    self.start(table, self.cursor, hit.map(|b| (b.piece, b.slot)));
+                    if choices(self.cursor.0, self.cursor.1).is_empty() {
+                        let hit = pos.and_then(|p| laid[self.cursor.0 * columns + self.cursor.1].1.at(mm(p)));
+                        self.start(table, self.cursor, hit.map(|b| (b.piece, b.slot)));
+                    } else {
+                        self.choosing = Some(self.cursor);
+                    }
                 }
             }
             resp.context_menu(|ui| {
@@ -283,6 +308,35 @@ impl Editor {
                 }
             });
         });
+        // A cell whose value is one of a fixed set offers them below it (D377): a click picks one,
+        // a click elsewhere or Esc leaves the value as it is.
+        if let Some(((row, column), rect, mut options)) = chooser {
+            let current = table.cell(row, column).to_string();
+            if !current.is_empty() && !options.contains(&current) {
+                options.insert(0, current.clone());
+            }
+            let mut chosen = false;
+            let area = egui::Area::new(ui.id().with("datum_table_choices"))
+                .fixed_pos(rect.left_bottom() + Vec2::new(0.0, 2.0))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(rect.width());
+                        for option in &options {
+                            if ui.selectable_label(option == &current, option.as_str()).clicked() {
+                                out.edits.push((row, column, option.clone()));
+                                chosen = true;
+                            }
+                        }
+                    });
+                });
+            let popup = area.response.rect;
+            let outside = ui.ctx().input(|i| i.pointer.any_pressed() && !i.pointer.interact_pos().is_some_and(|p| popup.contains(p)));
+            let esc = ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            if chosen || outside || esc {
+                self.choosing = None;
+            }
+        }
         if let Some(e) = &self.error {
             ui.colored_label(error, e);
         }
@@ -395,7 +449,14 @@ impl Editor {
     }
 
     /// The keys while no cell is edited. Whether the cursor moved.
-    fn keys(&mut self, ui: &egui::Ui, table: &Table, editable: &dyn Fn(usize, usize) -> bool, out: &mut Output) -> bool {
+    fn keys(
+        &mut self,
+        ui: &egui::Ui,
+        table: &Table,
+        editable: &dyn Fn(usize, usize) -> bool,
+        choices: &dyn Fn(usize, usize) -> Vec<String>,
+        out: &mut Output,
+    ) -> bool {
         let before = self.cursor;
         let size = (table.rows().len(), table.columns().len());
         for (key, d) in [(Key::ArrowUp, (-1, 0)), (Key::ArrowDown, (1, 0)), (Key::ArrowLeft, (0, -1)), (Key::ArrowRight, (0, 1))] {
@@ -414,7 +475,11 @@ impl Editor {
         if (ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) | ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)))
             && editable(r, c)
         {
-            self.start(table, (r, c), None);
+            if choices(r, c).is_empty() {
+                self.start(table, (r, c), None);
+            } else {
+                self.choosing = Some((r, c));
+            }
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
             // Whole rows selected: they go, as the menu's Delete rows; else the cells are cleared.
@@ -448,9 +513,14 @@ impl Editor {
                     }
                 }
                 // A character typed replaces the cell's text; the field must not get it again.
+                // A cell whose values are fixed opens its list instead (D377).
                 Event::Text(s) if editable(r, c) && !s.chars().all(char::is_control) => {
                     ui.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Text(_))));
-                    self.edit(s);
+                    if choices(r, c).is_empty() {
+                        self.edit(s);
+                    } else {
+                        self.choosing = Some((r, c));
+                    }
                 }
                 _ => {}
             }
@@ -1734,6 +1804,72 @@ mod tests {
         assert!(h.state().0.widths.is_empty(), "the column's own width is back");
     }
 
+    /// A cell whose values are a fixed set offers them below it instead of a text field (D377): the
+    /// click is an ordinary edit, a current value outside the set shows first, and other cells are
+    /// typed into as before.
+    #[test]
+    fn a_choice_cell_offers_its_values() {
+        type State = (Editor, Table, Vec<Edit>);
+        let mut t = Table::new(vec![40.0, 40.0], 3);
+        for (r, text) in [(0, "Name"), (1, "Theme"), (2, "Preset")] {
+            t.set(r, 0, text);
+        }
+        t.set(1, 1, "light");
+        t.set(2, 1, "2.5");
+        let lay = layout(&t);
+        let state: State = (Editor::default(), t, Vec::new());
+        let mut h = egui_kittest::Harness::builder().with_size([500.0, 300.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, (editor, table, edits): &mut State| {
+                let choices = |r: usize, c: usize| -> Vec<String> {
+                    if r == 1 && c == 1 { ["system", "light", "dark"].map(String::from).to_vec() } else { Vec::new() }
+                };
+                let extra = Extra { choices: Some(&choices), ..Default::default() };
+                edits.extend(editor.show(ui, table, &|r, _| r >= 1, 1.0, &I18n::default(), &extra).edits);
+            },
+            state,
+        );
+        h.run();
+        let button = h.get_by_label("Fraction").rect();
+        let origin = egui::pos2(button.min.x, button.max.y + h.ctx.style_of(h.ctx.theme()).spacing.item_spacing.y);
+        let centre = |at: (usize, usize)| on_screen(origin, SCALE, lay.cell(at.0, at.1).unwrap()).center();
+        let double_click = |h: &mut egui_kittest::Harness<'_, State>, at| {
+            h.hover_at(at);
+            for pressed in [true, false, true, false] {
+                h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                h.step();
+            }
+            h.run();
+        };
+        // The theme's cell: a list, not a field.
+        double_click(&mut h, centre((1, 1)));
+        assert!(h.query_by_label("dark").is_some(), "the values are offered");
+        assert!(h.query_by_label("light").is_some(), "the value in force too");
+        h.get_by_label("dark").click();
+        h.run();
+        assert_eq!(h.state().2, [(1, 1, "dark".to_string())], "the pick is an ordinary edit");
+        // A value outside the set still shows, first, so it is not lost.
+        h.state_mut().1.set(1, 1, "klingon");
+        for _ in 0..40 {
+            h.step();
+        }
+        double_click(&mut h, centre((1, 1)));
+        assert!(h.query_by_label("klingon").is_some(), "the value it has is shown");
+        h.event(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.run();
+        for _ in 0..40 {
+            h.step();
+        }
+        assert!(h.state().0.choosing.is_none(), "Esc closes the list");
+        // A cell with no set is typed into, as before.
+        double_click(&mut h, centre((2, 1)));
+        assert!(h.state().0.editing.is_some(), "the cell is typed into");
+        h.event(Event::Text("0".into()));
+        h.step();
+        h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.run();
+        assert_eq!(h.state().2, [(1, 1, "dark".to_string()), (2, 1, "2.50".to_string())]);
+    }
+
     /// An own value is the element's default: changed in its row, kept if emptied or entered as
     /// shown (the short form must not round it).
     #[test]
@@ -2132,7 +2268,7 @@ mod tests {
                 let cell = |r: usize, c: usize| c == 1 && r >= 1;
                 let capture = Capture { cell: &cell, at: None };
                 let editable = |r: usize, _: usize| r >= 1;
-                let out = editor.show(ui, table, &editable, 1.0, &I18n::default(), &Extra { hover: None, capture: Some(&capture) });
+                let out = editor.show(ui, table, &editable, 1.0, &I18n::default(), &Extra { hover: None, capture: Some(&capture), choices: None });
                 starts.extend(out.start_capture);
                 edits.extend(out.edits);
             },
