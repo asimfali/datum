@@ -2,7 +2,6 @@
 //! the content size is in egui points so that it survives a change of display scale.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -79,10 +78,7 @@ impl NativeWindows {
                 .or_insert_with(|| WindowGeometry { maximized: preferred.x > limit.x || preferred.y > limit.y, ..Default::default() });
             entry.placement(&monitors, initial_size)
         });
-        let mut builder = egui::ViewportBuilder::default().with_title(title.to_owned());
-        if opening.frames == 0 {
-            builder = builder.with_inner_size(placement.size);
-        }
+        let builder = viewport_builder(title, &placement, opening.frames == 0);
         let mut closed = false;
         ctx.show_viewport_immediate(target.id, builder, |ui, class| {
             closed = ui.input(|i| i.viewport().close_requested());
@@ -95,7 +91,11 @@ impl NativeWindows {
                             }
                         }
                         2 => {
-                            ui.send_viewport_cmd(egui::ViewportCommand::InnerSize(placement.size));
+                            // A maximized window already starts maximized: sizing it now would
+                            // resize the maximized window instead.
+                            if !placement.maximized {
+                                ui.send_viewport_cmd(egui::ViewportCommand::InnerSize(placement.size));
+                            }
                             ui.send_viewport_cmd(egui::ViewportCommand::Maximized(placement.maximized));
                         }
                         _ => {}
@@ -172,23 +172,6 @@ struct Placement {
 
 impl WindowGeometry {
     fn remember(&mut self, viewport: &egui::ViewportInfo, pixels_per_point: f32) {
-        // TEMP diagnostic, not for the tree: what winit reports while a remembered window is open.
-        {
-            let now = format!(
-                "native window: maximized={:?} minimized={:?} fullscreen={:?} inner={:?} outer={:?} ppp={pixels_per_point}",
-                viewport.maximized,
-                viewport.minimized,
-                viewport.fullscreen,
-                viewport.inner_rect.map(|r| (r.min.x, r.min.y, r.width(), r.height())),
-                viewport.outer_rect.map(|r| (r.min.x, r.min.y, r.width(), r.height())),
-            );
-            static LAST: Mutex<Option<String>> = Mutex::new(None);
-            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-            if last.as_ref() != Some(&now) {
-                crate::log::write(&now);
-                *last = Some(now);
-            }
-        }
         if viewport.minimized == Some(true) || !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
             return;
         }
@@ -239,6 +222,20 @@ impl WindowGeometry {
         });
         Placement { position, size, maximized: self.maximized }
     }
+}
+
+/// The builder of a remembered window: its saved size at creation, already maximized when the
+/// window was remembered maximized — opening at the saved size and maximizing two frames later
+/// makes the whole jump visible.
+fn viewport_builder(title: &str, placement: &Placement, first_frame: bool) -> egui::ViewportBuilder {
+    let mut builder = egui::ViewportBuilder::default().with_title(title.to_owned());
+    if first_frame {
+        builder = builder.with_inner_size(placement.size);
+        if placement.maximized {
+            builder = builder.with_maximized(true);
+        }
+    }
+    builder
 }
 
 fn finite_pos(p: egui::Pos2) -> bool {
@@ -347,5 +344,18 @@ mod tests {
         assert!(!placed.maximized);
         assert_eq!(placed.position, Some(egui::pos2(10.0, 20.0)));
         assert_eq!(placed.size, egui::vec2(300.0, 200.0));
+    }
+
+    /// A maximized window starts maximized and sized, without the two-frames-later jump.
+    #[test]
+    fn a_maximized_window_starts_maximized() {
+        let placement = Placement { position: Some(egui::pos2(0.0, 0.0)), size: egui::vec2(600.0, 400.0), maximized: true };
+        let builder = viewport_builder("Settings", &placement, true);
+        assert_eq!(builder.maximized, Some(true));
+        assert_eq!(builder.inner_size, Some(egui::vec2(600.0, 400.0)));
+        let builder = viewport_builder("Settings", &placement, false);
+        assert_eq!(builder.inner_size, None);
+        let normal = Placement { maximized: false, ..placement };
+        assert_eq!(viewport_builder("Settings", &normal, true).maximized, None);
     }
 }
