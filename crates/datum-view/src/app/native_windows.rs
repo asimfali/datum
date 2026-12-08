@@ -2,6 +2,7 @@
 //! the content size is in egui points so that it survives a change of display scale.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -171,6 +172,23 @@ struct Placement {
 
 impl WindowGeometry {
     fn remember(&mut self, viewport: &egui::ViewportInfo, pixels_per_point: f32) {
+        // TEMP diagnostic, not for the tree: what winit reports while a remembered window is open.
+        {
+            let now = format!(
+                "native window: maximized={:?} minimized={:?} fullscreen={:?} inner={:?} outer={:?} ppp={pixels_per_point}",
+                viewport.maximized,
+                viewport.minimized,
+                viewport.fullscreen,
+                viewport.inner_rect.map(|r| (r.min.x, r.min.y, r.width(), r.height())),
+                viewport.outer_rect.map(|r| (r.min.x, r.min.y, r.width(), r.height())),
+            );
+            static LAST: Mutex<Option<String>> = Mutex::new(None);
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.as_ref() != Some(&now) {
+                crate::log::write(&now);
+                *last = Some(now);
+            }
+        }
         if viewport.minimized == Some(true) || !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
             return;
         }
