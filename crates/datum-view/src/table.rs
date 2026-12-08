@@ -91,6 +91,8 @@ pub struct Editor {
     pub error: Option<String>,
     /// Pixels per millimetre in this frame: [`SCALE`] times the zoom of `settings.json`.
     scale: f32,
+    /// Galleys of the drawing text, laid out once per (text, size) and reused every frame (D378).
+    text_painter: crate::fonts::TextPainter,
     /// The widths the engineer dragged for the columns (D377), by column, in millimetres; a column
     /// not here keeps its own. They last as long as the editor does.
     widths: BTreeMap<usize, f64>,
@@ -592,7 +594,7 @@ impl Editor {
     }
 
     fn paint(
-        &self,
+        &mut self,
         ui: &egui::Ui,
         table: &Table,
         editable: &dyn Fn(usize, usize) -> bool,
@@ -634,7 +636,7 @@ impl Editor {
                     let text = part(&ps[b.piece], b.slot);
                     if gost {
                         // The cell's text in the drawing font, its box the cap box (D378).
-                        crate::fonts::paint_text(&clip, area, self.scale, b.rect.h, text, color);
+                        self.text_painter.paint(&clip, area, self.scale, b.rect.h, text, color);
                     } else {
                         clip.text(area.center(), Align2::CENTER_CENTER, text, FontId::new(area.height(), font.family.clone()), color);
                     }
@@ -2398,6 +2400,7 @@ mod tests {
         h.run();
         h.snapshot("the_editor_draws_gost_text");
     }
+
     /// Delete on a whole row removes it, as the menu's Delete rows; on part of a row it clears the
     /// cells (a material removed by clearing its name was refused: a material needs a name).
     #[test]

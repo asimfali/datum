@@ -7,7 +7,8 @@
 //! because characters are shaped one by one (the fonts' `GPOS` kerning is not read by the
 //! measurer either), as the test at the end of this module asserts.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use datum_drawing::font::{DEFAULT_FONT_FAMILY, FontFace, FontStore, Slant, TextStyle};
 use egui::text::{ByteIndex, LayoutJob, LayoutSection};
@@ -73,7 +74,28 @@ pub fn ready(ctx: &egui::Context) -> bool {
 /// layout and fractions; `None` when the fonts are not loaded, so the caller falls back to egui.
 pub fn measure() -> Option<impl Fn(&str, f64) -> f64> {
     let face = default_face()?;
-    Some(move |text: &str, height_mm: f64| face.measure_width_mm(text, height_mm, 1.0))
+    Some(move |text: &str, height_mm: f64| measured_width(face, text, height_mm))
+}
+
+/// Advance units of a text, cached: the measurer runs for every table cell every frame, and each
+/// uncached run re-parses the face and looks every character up in `cmap`.
+static UNITS: Mutex<BTreeMap<Box<str>, i64>> = Mutex::new(BTreeMap::new());
+
+/// The width `text` has at capital height `height_mm`: the same arithmetic as
+/// [`FontFace::measure_width_mm`], over cached advance units, so the value is the same bit for
+/// bit while the per-character work runs once per distinct text.
+fn measured_width(face: &FontFace, text: &str, height_mm: f64) -> f64 {
+    let units = match UNITS.lock().ok().and_then(|map| map.get(text).copied()) {
+        Some(units) => units,
+        None => {
+            let units = face.advance_units(text);
+            if let Ok(mut map) = UNITS.lock() {
+                map.insert(Box::from(text), units);
+            }
+            units
+        }
+    };
+    (units as f64) * face.metrics().scale_for_height(height_mm)
 }
 
 /// The egui family of a GOST slant.
@@ -99,19 +121,12 @@ pub fn register(ctx: &egui::Context) {
     ctx.set_fonts(definitions);
 }
 
-/// Draws `text` with the default style in `box_rect`, whose height in millimetres is the capital
-/// height: the baseline sits at the box's bottom edge and the cap top at its top, centred across.
-/// `px_per_mm` is the screen scale; the context must have the families registered ([`register`],
-/// see [`ready`]). Returns the drawn rect, or `None` when the fonts are missing.
-pub fn paint_text(painter: &Painter, box_rect: Rect, px_per_mm: f32, height_mm: f64, text: &str, color: Color32) -> Option<Rect> {
-    paint_styled(painter, box_rect, px_per_mm, &drawing_style(height_mm), text, color)
-}
-
-/// The layout job of `text` drawn one character at a time. egui shapes each section on its own,
-/// so no `GPOS` kerning runs between characters — just as [`FontFace::measure_width_mm`] reads no
-/// `kern` table — and the galley's advance is the measurer's width.
-fn unshaped_job(text: &str, font: FontId, color: Color32) -> LayoutJob {
-    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+/// The layout job of `text` drawn one character at a time, coloured by [`TextShape`]'s fallback
+/// (`PLACEHOLDER` everywhere), so a galley serves every colour. egui shapes each section on its
+/// own, so no `GPOS` kerning runs between characters — just as [`FontFace::measure_width_mm`]
+/// reads no `kern` table — and the galley's advance is the measurer's width.
+fn unshaped_job(text: &str, font: FontId) -> LayoutJob {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, Color32::PLACEHOLDER);
     let format = job.sections[0].format.clone();
     job.sections = text
         .char_indices()
@@ -124,30 +139,41 @@ fn unshaped_job(text: &str, font: FontId, color: Color32) -> LayoutJob {
     job
 }
 
-/// [`paint_text`] with an explicit style: `width_factor` compresses the galley horizontally, and
-/// `angle_deg` (counter-clockwise, as in [`TextStyle`]) rotates it about the box's centre.
-pub fn paint_styled(painter: &Painter, box_rect: Rect, px_per_mm: f32, style: &TextStyle, text: &str, color: Color32) -> Option<Rect> {
-    let face = store().and_then(|store| store.resolve(&style.font, style.slant).ok())?;
-    if text.is_empty() || !style.height_mm.is_finite() || style.height_mm <= 0.0 || !px_per_mm.is_finite() || px_per_mm <= 0.0 {
+/// The `em`-square size in pixels that puts the capital height `height_mm` on screen at
+/// `px_per_mm`, or `None` when `height_mm` or `px_per_mm` cannot size text.
+fn em_px(face: &FontFace, height_mm: f64, px_per_mm: f32) -> Option<f32> {
+    if !height_mm.is_finite() || height_mm <= 0.0 || !px_per_mm.is_finite() {
         return None;
     }
-    let em_px = (face.metrics().em_size_mm(style.height_mm) * f64::from(px_per_mm)) as f32;
-    if !em_px.is_finite() || em_px <= 0.0 {
+    let em_px = (face.metrics().em_size_mm(height_mm) * f64::from(px_per_mm)) as f32;
+    (em_px.is_finite() && em_px > 0.0).then_some(em_px)
+}
+
+/// The galley of `text` laid out in `style`'s face at its size for `px_per_mm` on screen.
+fn shape(face: &FontFace, painter: &Painter, style: &TextStyle, px_per_mm: f32, text: &str) -> Option<Arc<Galley>> {
+    let em_px = em_px(face, style.height_mm, px_per_mm)?;
+    if text.is_empty() {
         return None;
     }
-    let mut galley = painter.layout_job(unshaped_job(text, FontId::new(em_px, egui_family(style.slant)), color));
+    let galley = painter.layout_job(unshaped_job(text, FontId::new(em_px, egui_family(style.slant))));
     if galley.rows.is_empty() {
         return None;
     }
+    let mut galley = galley;
     compress(&mut galley, style.width_factor as f32);
+    Some(galley)
+}
 
+/// Draws the galley of [`shape`] in the cap box `box_rect`: the baseline at the box's bottom edge,
+/// the cap top at its top, centred across, `angle_deg` (counter-clockwise) about the box's centre.
+fn draw(painter: &Painter, box_rect: Rect, px_per_mm: f32, height_mm: f64, angle_deg: f64, galley: &Arc<Galley>, color: Color32) -> Rect {
     // The baseline of the first row: the row's own offset plus the glyphs' baseline in it.
     let baseline_in_galley = galley.rows[0].pos.y + galley.rows[0].glyphs.first().map_or(0.0, |g| g.pos.y);
-    let baseline_y = box_rect.center().y + (style.height_mm * f64::from(px_per_mm) / 2.0) as f32;
+    let baseline_y = box_rect.center().y + (height_mm * f64::from(px_per_mm) / 2.0) as f32;
     let mut pos = egui::pos2(box_rect.center().x - galley.size().x / 2.0, baseline_y - baseline_in_galley);
 
     // TextShape turns clockwise in screen coordinates: the style's angle is counter-clockwise.
-    let angle = -(style.angle_deg as f32).to_radians();
+    let angle = -(angle_deg as f32).to_radians();
     if angle != 0.0 {
         // Keep the cap box's centre where it was: the pivot is the galley's origin.
         let v = box_rect.center() - pos;
@@ -155,8 +181,42 @@ pub fn paint_styled(painter: &Painter, box_rect: Rect, px_per_mm: f32, style: &T
         pos = box_rect.center() - egui::vec2(cos * v.x - sin * v.y, sin * v.x + cos * v.y);
     }
     let rect = Rect::from_min_size(pos, galley.size());
-    painter.add(egui::epaint::TextShape::new(pos, galley, color).with_angle(angle));
-    Some(rect)
+    painter.add(egui::epaint::TextShape::new(pos, galley.clone(), color).with_angle(angle));
+    rect
+}
+
+/// The galleys of the drawing text, built once per distinct (text, pixel size) and reused every
+/// frame: egui caches a laid-out galley only while it is asked for, and building its layout job
+/// (one [`LayoutSection`] per character) every frame is what showed up as a slowdown.
+#[derive(Default)]
+pub struct TextPainter {
+    galleys: BTreeMap<(Box<str>, u32), Arc<Galley>>,
+}
+
+impl TextPainter {
+    /// The most distinct galleys a cache holds; past it, the whole cache resets (a zoom change
+    /// starts new sizes anyway, and the editor's texts are bounded).
+    const LIMIT: usize = 4096;
+
+    /// [`paint_styled`] with the default style, cached. The caller (the table editor) owns the
+    /// cache, so the galleys die with the context that laid them out.
+    pub fn paint(&mut self, painter: &Painter, box_rect: Rect, px_per_mm: f32, height_mm: f64, text: &str, color: Color32) -> Option<Rect> {
+        let face = default_face()?;
+        if self.galleys.len() > Self::LIMIT {
+            self.galleys.clear();
+        }
+        let em_px = em_px(face, height_mm, px_per_mm)?;
+        let key = (Box::from(text), em_px.to_bits());
+        let galley = match self.galleys.get(&key) {
+            Some(galley) => galley.clone(),
+            None => {
+                let galley = shape(face, painter, &drawing_style(height_mm), px_per_mm, text)?;
+                self.galleys.insert(key, galley.clone());
+                galley
+            }
+        };
+        Some(draw(painter, box_rect, px_per_mm, height_mm, 0.0, &galley, color))
+    }
 }
 
 /// Scales the galley's glyph meshes horizontally about its origin by `width_factor` (D378).
@@ -210,7 +270,7 @@ mod tests {
     /// The galley width in millimetres as egui lays it out for a capital height `height_mm`.
     fn galley_width(ctx: &egui::Context, text: &str, height_mm: f64) -> f64 {
         let em_px = (face(Slant::Slanted).metrics().em_size_mm(height_mm) * f64::from(SCALE)) as f32;
-        let job = unshaped_job(text, FontId::new(em_px, egui_family(Slant::Slanted)), Color32::PLACEHOLDER);
+        let job = unshaped_job(text, FontId::new(em_px, egui_family(Slant::Slanted)));
         let galley = ctx.fonts_mut(|f| f.layout_job(job));
         f64::from(galley.size().x) / f64::from(SCALE)
     }
