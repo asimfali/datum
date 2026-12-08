@@ -35,6 +35,9 @@ pub struct Output {
 /// The narrowest a part's field is, in millimetres: an empty part is a sliver to type into.
 const FIELD_MIN: f32 = 10.0;
 
+/// The narrowest a column can be dragged, in millimetres: one character and its padding.
+const MIN_WIDTH: f64 = 3.0;
+
 /// A cell being edited, and whether its field still has to take the keyboard. With a `part` of
 /// the cell's `pieces` only that part is edited (its text is `text`, `pieces` holds the rest),
 /// otherwise the whole text of the cell. `caret` is the text cursor, in characters.
@@ -73,6 +76,9 @@ pub struct Editor {
     cursor: (usize, usize),
     anchor: (usize, usize),
     editing: Option<Editing>,
+    /// The cell whose fixed set of values is offered now (D377): a list below the cell instead of
+    /// typed text.
+    choosing: Option<(usize, usize)>,
     /// What the rows are filtered by: a row shows when any of its cells contains it, ignoring
     /// case; empty shows every row.
     filter: String,
@@ -82,6 +88,9 @@ pub struct Editor {
     pub error: Option<String>,
     /// Pixels per millimetre in this frame: [`SCALE`] times the zoom of `settings.json`.
     scale: f32,
+    /// The widths the engineer dragged for the columns (D377), by column, in millimetres; a column
+    /// not here keeps its own. They last as long as the editor does.
+    widths: BTreeMap<usize, f64>,
 }
 
 /// A cell that takes its key by a double click rather than typed text, and the cell waiting for
@@ -94,18 +103,22 @@ pub struct Capture<'a> {
     pub at: Option<((usize, usize), &'a str)>,
 }
 
-/// What the source adds to the grid (D376): the hint of a hovered cell, and the cells taken by a
-/// double click, with the one waiting for a key.
+/// What the source adds to the grid (D376, D377): the hint of a hovered cell, the cells taken by
+/// a double click with the one waiting for a key, and the cells whose value is one of a fixed set.
 #[derive(Default)]
 pub struct Extra<'a> {
     pub hover: Option<&'a dyn Fn(usize, usize) -> String>,
     pub capture: Option<&'a Capture<'a>>,
+    /// The values a cell takes, empty for a cell typed into: editing such a cell offers the set
+    /// instead of a text field.
+    pub choices: Option<&'a dyn Fn(usize, usize) -> Vec<String>>,
 }
 
 impl Editor {
     /// The grid of `table`. `editable(row, column)` says which cells can be changed, also for
-    /// rows beyond the table: a paste may reach past its last row. `extra` gives the hints and the
-    /// cells taken by a double click; the default adds neither.
+    /// rows beyond the table: a paste may reach past its last row. `extra` gives the hints, the
+    /// cells taken by a double click and the cells whose values are a fixed set; the default adds
+    /// none.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -128,22 +141,26 @@ impl Editor {
         let original = |r: usize| original_row(&map, original_rows, r);
         // The source counts rows from the whole table, the editor from the rows it shows.
         let editable = |r: usize, c: usize| editable(original(r), c);
-        // A header too wide for its column in two lines, the header row high enough for them.
-        let tall;
-        let table = {
-            let (lay, width) = (layout(table), self.width(ui));
-            let wide = (0..table.columns().len())
-                .any(|c| lay.cell(0, c).is_some_and(|cell| datum_table::two_lines(table.cell(0, c), cell, datum_table::TEXT, &width).is_some()));
-            if wide {
-                tall = {
-                    let mut t = table.clone();
-                    t.set_height(0, datum_table::TWO_LINE_ROW);
-                    t
-                };
-                &tall
-            } else {
-                table
+        // The values of a cell that takes a fixed set, in the whole table's rows (D377).
+        let choices = |r: usize, c: usize| extra.choices.map_or_else(Vec::new, |f| f(original(r), c));
+        // The widths the engineer dragged (D377) and, for a header too wide for its column, a
+        // taller header row: one clone of the table holds both.
+        let mut shaped = (!self.widths.is_empty()).then(|| {
+            let mut t = table.clone();
+            for (&column, &width) in &self.widths {
+                t.set_width(column, width);
             }
+            t
+        });
+        let table = {
+            let base = shaped.as_ref().unwrap_or(table);
+            let (lay, width) = (layout(base), self.width(ui));
+            let wide = (0..base.columns().len())
+                .any(|c| lay.cell(0, c).is_some_and(|cell| datum_table::two_lines(base.cell(0, c), cell, datum_table::TEXT, &width).is_some()));
+            if wide {
+                shaped.get_or_insert_with(|| table.clone()).set_height(0, datum_table::TWO_LINE_ROW);
+            }
+            shaped.as_ref().unwrap_or(table)
         };
         let lay = layout(table);
         let (rows, columns) = (table.rows().len(), table.columns().len());
@@ -173,9 +190,13 @@ impl Editor {
         if typing && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.filter.clear();
         }
-        let moved =
-            self.editing.is_none() && !typing && ui.input(|i| i.viewport().focused != Some(false)) && self.keys(ui, table, &editable, &mut out);
+        let moved = self.editing.is_none()
+            && self.choosing.is_none()
+            && !typing
+            && ui.input(|i| i.viewport().focused != Some(false))
+            && self.keys(ui, table, &editable, &choices, &mut out);
         let error = ui.visuals().error_fg_color;
+        let mut chooser = None;
         let line = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
         let area = egui::ScrollArea::both().auto_shrink([false, false]).max_width(ui.available_width());
         area.max_height((ui.available_height() - line).max(0.0)).show(ui, |ui| {
@@ -188,13 +209,49 @@ impl Editor {
             let at = |p: Pos2| lay.at(mm(p));
             let laid = self.laid_out(ui, table, &lay);
             self.paint(ui, table, &editable, &lay, &laid, rect);
-            // The cell under the pointer: its hint, when the source has one (D376).
-            if let Some(hover) = extra.hover
-                && let Some((r, c)) = ui.input(|i| i.pointer.hover_pos()).and_then(at)
-            {
-                let text = hover(original(r), c);
-                if !text.is_empty() {
-                    resp = resp.on_hover_text(text);
+            // A column's right edge in the header: dragged, it takes the width the engineer gives
+            // it (D377); a double click gives the column its own width back.
+            for c in 0..columns {
+                let head = cell_rect((0, c));
+                let edge = Rect::from_center_size(Pos2::new(head.right(), head.center().y), Vec2::new(10.0, head.height()));
+                let handle = ui.interact(edge, ui.id().with(("datum_table_width", c)), Sense::click_and_drag());
+                if handle.hovered() || handle.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if handle.dragged() {
+                    let width = table.columns()[c] + f64::from(handle.drag_delta().x) / f64::from(scale);
+                    self.widths.insert(c, width.max(MIN_WIDTH));
+                }
+                if handle.double_clicked() {
+                    self.widths.remove(&c);
+                }
+            }
+            // The cell under the pointer: the source's hint and, when the text does not fit, the
+            // text itself (D376, D377), the source's hint first.
+            if let Some((r, c)) = ui.input(|i| i.pointer.hover_pos()).and_then(at) {
+                let mut hints = Vec::new();
+                if let Some(hover) = extra.hover {
+                    let text = hover(original(r), c);
+                    if !text.is_empty() {
+                        hints.push(text);
+                    }
+                }
+                if cut_off(table, &lay, &laid, (r, c)) {
+                    let full = table.cell(r, c);
+                    if !full.is_empty() {
+                        hints.push(full.to_string());
+                    }
+                }
+                if !hints.is_empty() {
+                    resp = resp.on_hover_text(hints.join("\n\n"));
+                }
+            }
+            if let Some(at) = self.choosing {
+                let options = choices(at.0, at.1);
+                if lay.cell(at.0, at.1).is_some() && !options.is_empty() {
+                    chooser = Some((at, cell_rect(at), options));
+                } else {
+                    self.choosing = None;
                 }
             }
             if moved {
@@ -236,8 +293,12 @@ impl Editor {
                 if extra.capture.is_some_and(|c| (c.cell)(original(self.cursor.0), self.cursor.1)) {
                     out.start_capture = Some(self.cursor);
                 } else if editable(self.cursor.0, self.cursor.1) {
-                    let hit = pos.and_then(|p| laid[self.cursor.0 * columns + self.cursor.1].1.at(mm(p)));
-                    self.start(table, self.cursor, hit.map(|b| (b.piece, b.slot)));
+                    if choices(self.cursor.0, self.cursor.1).is_empty() {
+                        let hit = pos.and_then(|p| laid[self.cursor.0 * columns + self.cursor.1].1.at(mm(p)));
+                        self.start(table, self.cursor, hit.map(|b| (b.piece, b.slot)));
+                    } else {
+                        self.choosing = Some(self.cursor);
+                    }
                 }
             }
             resp.context_menu(|ui| {
@@ -247,6 +308,35 @@ impl Editor {
                 }
             });
         });
+        // A cell whose value is one of a fixed set offers them below it (D377): a click picks one,
+        // a click elsewhere or Esc leaves the value as it is.
+        if let Some(((row, column), rect, mut options)) = chooser {
+            let current = table.cell(row, column).to_string();
+            if !current.is_empty() && !options.contains(&current) {
+                options.insert(0, current.clone());
+            }
+            let mut chosen = false;
+            let area = egui::Area::new(ui.id().with("datum_table_choices"))
+                .fixed_pos(rect.left_bottom() + Vec2::new(0.0, 2.0))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(rect.width());
+                        for option in &options {
+                            if ui.selectable_label(option == &current, option.as_str()).clicked() {
+                                out.edits.push((row, column, option.clone()));
+                                chosen = true;
+                            }
+                        }
+                    });
+                });
+            let popup = area.response.rect;
+            let outside = ui.ctx().input(|i| i.pointer.any_pressed() && !i.pointer.interact_pos().is_some_and(|p| popup.contains(p)));
+            let esc = ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            if chosen || outside || esc {
+                self.choosing = None;
+            }
+        }
         if let Some(e) = &self.error {
             ui.colored_label(error, e);
         }
@@ -359,7 +449,14 @@ impl Editor {
     }
 
     /// The keys while no cell is edited. Whether the cursor moved.
-    fn keys(&mut self, ui: &egui::Ui, table: &Table, editable: &dyn Fn(usize, usize) -> bool, out: &mut Output) -> bool {
+    fn keys(
+        &mut self,
+        ui: &egui::Ui,
+        table: &Table,
+        editable: &dyn Fn(usize, usize) -> bool,
+        choices: &dyn Fn(usize, usize) -> Vec<String>,
+        out: &mut Output,
+    ) -> bool {
         let before = self.cursor;
         let size = (table.rows().len(), table.columns().len());
         for (key, d) in [(Key::ArrowUp, (-1, 0)), (Key::ArrowDown, (1, 0)), (Key::ArrowLeft, (0, -1)), (Key::ArrowRight, (0, 1))] {
@@ -378,7 +475,11 @@ impl Editor {
         if (ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) | ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)))
             && editable(r, c)
         {
-            self.start(table, (r, c), None);
+            if choices(r, c).is_empty() {
+                self.start(table, (r, c), None);
+            } else {
+                self.choosing = Some((r, c));
+            }
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
             // Whole rows selected: they go, as the menu's Delete rows; else the cells are cleared.
@@ -412,9 +513,14 @@ impl Editor {
                     }
                 }
                 // A character typed replaces the cell's text; the field must not get it again.
+                // A cell whose values are fixed opens its list instead (D377).
                 Event::Text(s) if editable(r, c) && !s.chars().all(char::is_control) => {
                     ui.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Text(_))));
-                    self.edit(s);
+                    if choices(r, c).is_empty() {
+                        self.edit(s);
+                    } else {
+                        self.choosing = Some((r, c));
+                    }
                 }
                 _ => {}
             }
@@ -563,6 +669,15 @@ fn capture_prompt(table: &Table, map: &[usize], at: Option<((usize, usize), &str
     let mut t = table.clone();
     t.set(row, column, prompt);
     Some(t)
+}
+
+/// Whether the text laid out for cell `at` runs past the cell's right edge: it is drawn cut
+/// (D377).
+fn cut_off(table: &Table, lay: &datum_table::Layout, laid: &[(Vec<Piece>, Line)], at: (usize, usize)) -> bool {
+    let (Some(cell), Some((_, line))) = (lay.cell(at.0, at.1), laid.get(at.0 * table.columns().len() + at.1)) else {
+        return false;
+    };
+    line.boxes.iter().any(|b| b.rect.x + b.rect.w > cell.x + cell.w)
 }
 
 /// The original row of displayed row `r` while `map` is what the filter shows: the mapped one;
@@ -1226,16 +1341,38 @@ fn context_word(context: Context, i18n: &I18n) -> &str {
     }
 }
 
-/// The window's settings (`keys`, `cur`) as a table (D376): a row per action (its label, the key
-/// in force, where it works, its name in the file), a row for each of the interface's own
-/// settings, and the settings file. The values can be edited ([`editable_settings`]); what an
-/// edit does is [`settings_edits`].
-pub fn settings(ctx: &egui::Context, keys: &Keys, cur: &SettingsState, i18n: &I18n) -> Table {
-    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), ACTIONS.len() + 7);
+/// The tab of the settings window whose table is built (D377).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    /// The actions and the keys in force.
+    #[default]
+    Keys,
+    /// The interface's own settings and the settings file.
+    Interface,
+}
+
+/// The header both settings tables share.
+fn settings_header(t: &mut Table, i18n: &I18n) {
     t.set(0, 0, i18n.t("settings-col-action", "Action"));
     t.set(0, 1, i18n.t("settings-col-key", "Key"));
     t.set(0, 2, i18n.t("settings-col-where", "Where"));
     t.set(0, 3, i18n.t("settings-col-name", "Name in file"));
+}
+
+/// The window's settings (`keys`, `cur`) as the table of `section` (D376, D377): the actions and
+/// their keys, or the interface's own settings and the settings file. The values can be edited
+/// ([`editable_settings`]); what an edit does is [`settings_edits`].
+pub fn settings(ctx: &egui::Context, keys: &Keys, cur: &SettingsState, section: SettingsSection, i18n: &I18n) -> Table {
+    match section {
+        SettingsSection::Keys => settings_keys(ctx, keys, i18n),
+        SettingsSection::Interface => settings_interface(cur, i18n),
+    }
+}
+
+/// A row per action (its label, the key in force, where it works, its name in the file).
+fn settings_keys(ctx: &egui::Context, keys: &Keys, i18n: &I18n) -> Table {
+    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), ACTIONS.len() + 1);
+    settings_header(&mut t, i18n);
     for (k, a) in ACTIONS.iter().enumerate() {
         let (r, key) = (k + 1, keys.get(a.act));
         t.set(r, 0, i18n.label(a.act));
@@ -1243,6 +1380,13 @@ pub fn settings(ctx: &egui::Context, keys: &Keys, cur: &SettingsState, i18n: &I1
         t.set(r, 2, context_word(a.context, i18n));
         t.set(r, 3, a.name);
     }
+    t
+}
+
+/// A row for each of the interface's own settings, and the settings file.
+fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
+    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), 7);
+    settings_header(&mut t, i18n);
     let fillet: Vec<String> = cur.fillet_presets.iter().map(|r| crate::settings::point(*r)).collect();
     let chamfer: Vec<String> = cur
         .chamfer_presets
@@ -1260,12 +1404,12 @@ pub fn settings(ctx: &egui::Context, keys: &Keys, cur: &SettingsState, i18n: &I1
         (i18n.t("settings-chamfer-presets", "Chamfer presets"), chamfer.join(", "), "chamfer_presets"),
     ];
     for (k, (label, value, name)) in rows.into_iter().enumerate() {
-        let r = ACTIONS.len() + 1 + k;
+        let r = 1 + k;
         t.set(r, 0, label);
         t.set(r, 1, value);
         t.set(r, 3, name);
     }
-    let file = ACTIONS.len() + 6;
+    let file = 6;
     t.set(file, 0, i18n.t("settings-file", "File"));
     t.set(
         file,
@@ -1275,10 +1419,14 @@ pub fn settings(ctx: &egui::Context, keys: &Keys, cur: &SettingsState, i18n: &I1
     t
 }
 
-/// The cells of the settings table that can be edited (D376): the value column of the actions
-/// and of the interface's own rows; not the header's, not the file's.
-pub fn editable_settings(row: usize, column: usize) -> bool {
-    column == 1 && (1..=ACTIONS.len() + 5).contains(&row)
+/// The cells of the settings table that can be edited (D376): the value column of the actions on
+/// the keys tab and of the interface's own rows, not the header's, not the file's.
+pub fn editable_settings(section: SettingsSection, row: usize, column: usize) -> bool {
+    column == 1
+        && match section {
+            SettingsSection::Keys => (1..=ACTIONS.len()).contains(&row),
+            SettingsSection::Interface => (1..=5).contains(&row),
+        }
 }
 
 /// An edit of the settings table that stands: what the window applies and writes into the file.
@@ -1318,12 +1466,12 @@ fn chamfer_sizes(text: &str) -> Result<Vec<(f64, Option<f64>)>, usize> {
     text.split(',').enumerate().map(|(i, part)| chamfer_pair(part).ok_or(i)).collect()
 }
 
-/// What the edits do (D376): a change for each cell that stands, and the last error: a key, a
-/// word, a number or a list the settings file cannot take. An edit of an unchanged value changes
-/// nothing; only the value column is read. The edits come in the whole table's rows.
-pub fn settings_edits(keys: &Keys, cur: &SettingsState, edits: &[Edit], _i18n: &I18n) -> (Vec<Change>, Option<String>) {
+/// What the edits do (D376, D377): a change for each cell that stands, and the last error: a key,
+/// a word, a number or a list the settings file cannot take. An edit of an unchanged value changes
+/// nothing; only the value column of the section's table is read. The edits come in that table's
+/// rows.
+pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState, edits: &[Edit], _i18n: &I18n) -> (Vec<Change>, Option<String>) {
     use crate::settings::{THEME_PROBLEM, ZOOM_PROBLEM};
-    let base = ACTIONS.len();
     let mut changes = Vec::new();
     let mut error = None;
     for (row, column, text) in edits {
@@ -1331,10 +1479,9 @@ pub fn settings_edits(keys: &Keys, cur: &SettingsState, edits: &[Edit], _i18n: &
             continue;
         }
         let text = text.trim();
-        let change = match *row {
-            0 => continue,
-            r if r <= base => {
-                let act = ACTIONS[r - 1].act;
+        let change = match section {
+            SettingsSection::Keys => {
+                let Some(act) = row.checked_sub(1).and_then(|k| ACTIONS.get(k)).map(|a| a.act) else { continue };
                 let key = if text.is_empty() || text == "\u{2014}" {
                     None
                 } else {
@@ -1348,51 +1495,53 @@ pub fn settings_edits(keys: &Keys, cur: &SettingsState, edits: &[Edit], _i18n: &
                 };
                 (keys.get(act) != key.as_ref()).then_some(Change::Key(act, key))
             }
-            r if r == base + 1 => match crate::i18n::known(text) {
-                true => (cur.language != text).then(|| Change::Language(text.to_string())),
-                false => {
-                    error = Some(crate::settings::language_problem());
-                    None
-                }
-            },
-            r if r == base + 2 => match crate::settings::theme(text) {
-                Some(pref) => (crate::settings::word(pref) != cur.theme).then(|| Change::Theme(text.to_string())),
-                None => {
-                    error = Some(THEME_PROBLEM.to_string());
-                    None
-                }
-            },
-            r if r == base + 3 => {
-                let zoom = text.replace(',', ".").parse::<f64>().ok().filter(|z| z.is_finite() && (0.5..=4.0).contains(z));
-                match zoom {
-                    Some(z) => ((z as f32) != cur.table_zoom).then_some(Change::Zoom(z as f32)),
-                    None => {
-                        error = Some(ZOOM_PROBLEM.to_string());
+            SettingsSection::Interface => match *row {
+                1 => match crate::i18n::known(text) {
+                    true => (cur.language != text).then(|| Change::Language(text.to_string())),
+                    false => {
+                        error = Some(crate::settings::language_problem());
                         None
                     }
+                },
+                2 => match crate::settings::theme(text) {
+                    Some(pref) => (crate::settings::word(pref) != cur.theme).then(|| Change::Theme(text.to_string())),
+                    None => {
+                        error = Some(THEME_PROBLEM.to_string());
+                        None
+                    }
+                },
+                3 => {
+                    let zoom = text.replace(',', ".").parse::<f64>().ok().filter(|z| z.is_finite() && (0.5..=4.0).contains(z));
+                    match zoom {
+                        Some(z) => ((z as f32) != cur.table_zoom).then_some(Change::Zoom(z as f32)),
+                        None => {
+                            error = Some(ZOOM_PROBLEM.to_string());
+                            None
+                        }
+                    }
                 }
-            }
-            r if r == base + 4 => match numbers(text) {
-                Ok(v) => {
-                    let v = crate::settings::sorted_fillet(v);
-                    (v != cur.fillet_presets).then_some(Change::Fillet(v))
-                }
-                Err(i) => {
-                    error = Some(crate::settings::fillet_problem(i));
-                    None
-                }
+                4 => match numbers(text) {
+                    Ok(v) => {
+                        let v = crate::settings::sorted_fillet(v);
+                        (v != cur.fillet_presets).then_some(Change::Fillet(v))
+                    }
+                    Err(i) => {
+                        error = Some(crate::settings::fillet_problem(i));
+                        None
+                    }
+                },
+                5 => match chamfer_sizes(text) {
+                    Ok(v) => {
+                        let v = crate::settings::sorted_chamfer(v);
+                        (v != cur.chamfer_presets).then_some(Change::Chamfer(v))
+                    }
+                    Err(i) => {
+                        error = Some(crate::settings::chamfer_problem(i));
+                        None
+                    }
+                },
+                _ => continue,
             },
-            r if r == base + 5 => match chamfer_sizes(text) {
-                Ok(v) => {
-                    let v = crate::settings::sorted_chamfer(v);
-                    (v != cur.chamfer_presets).then_some(Change::Chamfer(v))
-                }
-                Err(i) => {
-                    error = Some(crate::settings::chamfer_problem(i));
-                    None
-                }
-            },
-            _ => continue,
         };
         if let Some(change) = change {
             changes.push(change);
@@ -1475,8 +1624,8 @@ mod tests {
         assert!(!editable_presets(1, 0) && !editable_presets(0, 1) && editable_presets(1, 1) && editable_presets(2, 0) && editable_presets(4, 2));
     }
 
-    /// The settings table (D376): a row per action with the key in force, where it works and its
-    /// name in the file; the interface's settings; the file.
+    /// The settings tables (D376, D377): a row per action with the key in force, where it works
+    /// and its name in the file; the interface's settings and the file in their own table.
     #[test]
     fn the_settings_are_a_table() {
         use crate::actions::ACTIONS;
@@ -1491,60 +1640,234 @@ mod tests {
             chamfer_presets: &[(2.0, None), (2.0, Some(4.0))],
             file: None,
         };
-        let t = settings(&ctx, &keys, &state, &I18n::default());
-        let row = |r: usize| (0..4).map(|c| t.cell(r, c).to_string()).collect::<Vec<_>>();
-        assert_eq!(t.rows().len(), ACTIONS.len() + 7);
-        assert_eq!(row(0), ["Action", "Key", "Where", "Name in file"]);
+        let row = |t: &Table, r: usize| (0..4).map(|c| t.cell(r, c).to_string()).collect::<Vec<_>>();
+        let keys_tab = settings(&ctx, &keys, &state, SettingsSection::Keys, &I18n::default());
+        assert_eq!(keys_tab.rows().len(), ACTIONS.len() + 1);
+        assert_eq!(row(&keys_tab, 0), ["Action", "Key", "Where", "Name in file"]);
         let save = ACTIONS.iter().position(|a| a.act == Act::Save).unwrap() + 1;
-        assert_eq!(row(save), ["Save", "Ctrl+S", "Anywhere", "file.save"]);
+        assert_eq!(row(&keys_tab, save), ["Save", "Ctrl+S", "Anywhere", "file.save"]);
         let exit = ACTIONS.iter().position(|a| a.act == Act::Exit).unwrap() + 1;
-        assert_eq!(row(exit)[1], "", "no key in force");
-        assert_eq!(row(exit)[3], "file.exit");
-        let interface = ACTIONS.len() + 1;
-        assert_eq!(row(interface), ["Language", "ru", "", "language"]);
-        assert_eq!(row(interface + 1), ["Theme", "dark", "", "theme"]);
-        assert_eq!(row(interface + 2), ["Table zoom", "1.5", "", "table.zoom"]);
-        assert_eq!(row(interface + 3), ["Fillet presets", "2, 5", "", "fillet_presets"]);
-        assert_eq!(row(interface + 4), ["Chamfer presets", "2, 2x4", "", "chamfer_presets"]);
-        assert_eq!(row(interface + 5), ["File", "no file yet, one is made at the first edit", "", ""]);
+        assert_eq!(row(&keys_tab, exit)[1], "", "no key in force");
+        assert_eq!(row(&keys_tab, exit)[3], "file.exit");
+        assert!(editable_settings(SettingsSection::Keys, 1, 1) && editable_settings(SettingsSection::Keys, ACTIONS.len(), 1));
+        assert!(!editable_settings(SettingsSection::Keys, 0, 1) && !editable_settings(SettingsSection::Keys, save, 0));
+        let interface = settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default());
+        assert_eq!(interface.rows().len(), 7);
+        assert_eq!(row(&interface, 0), ["Action", "Key", "Where", "Name in file"]);
+        assert_eq!(row(&interface, 1), ["Language", "ru", "", "language"]);
+        assert_eq!(row(&interface, 2), ["Theme", "dark", "", "theme"]);
+        assert_eq!(row(&interface, 3), ["Table zoom", "1.5", "", "table.zoom"]);
+        assert_eq!(row(&interface, 4), ["Fillet presets", "2, 5", "", "fillet_presets"]);
+        assert_eq!(row(&interface, 5), ["Chamfer presets", "2, 2x4", "", "chamfer_presets"]);
+        assert_eq!(row(&interface, 6), ["File", "no file yet, one is made at the first edit", "", ""]);
+        assert!(editable_settings(SettingsSection::Interface, 1, 1) && editable_settings(SettingsSection::Interface, 5, 1));
+        assert!(!editable_settings(SettingsSection::Interface, 6, 1), "the file's row is not edited");
         let file = std::path::Path::new("/tmp/settings.json");
         let state = SettingsState { file: Some(file), ..state };
-        assert_eq!(settings(&ctx, &keys, &state, &I18n::default()).cell(interface + 5, 1), "/tmp/settings.json");
+        assert_eq!(settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default()).cell(6, 1), "/tmp/settings.json");
     }
 
-    /// The settings table's edits (D376): the value column only; a key, a word, a number or a
-    /// list the file cannot take changes nothing and says why.
+    /// The search filters the rows of its own tab only (D377): an action's name is not in the
+    /// interface's table and the other way round.
+    #[test]
+    fn the_settings_search_keeps_each_tab_s_rows() {
+        let ctx = egui::Context::default();
+        let keys = Keys::default();
+        let keys_tab = settings(&ctx, &keys, &state(), SettingsSection::Keys, &I18n::default());
+        let interface = settings(&ctx, &keys, &state(), SettingsSection::Interface, &I18n::default());
+        assert_eq!(row_map(&keys_tab, "Language"), [0], "an interface word finds no action");
+        assert_eq!(row_map(&interface, "Language").len(), 2, "the header and the language's row");
+        assert_eq!(row_map(&interface, "Save"), [0], "an action's name finds no interface row");
+        let save = ACTIONS.iter().position(|a| a.act == Act::Save).unwrap() + 1;
+        assert!(row_map(&keys_tab, "Save").contains(&save), "the action's own row");
+    }
+
+    /// The settings table's edits (D376, D377): the value column only; a key, a word, a number or
+    /// a list the file cannot take changes nothing and says why.
     #[test]
     fn the_settings_table_takes_only_what_the_file_takes() {
         let keys = Keys::default();
-        let base = ACTIONS.len();
         let save = ACTIONS.iter().position(|a| a.act == Act::Save).unwrap() + 1;
-        let run = |edits: &[(usize, usize, &str)]| {
+        let run = |section: SettingsSection, edits: &[(usize, usize, &str)]| {
             let edits: Vec<Edit> = edits.iter().map(|&(r, c, t)| (r, c, t.to_string())).collect();
-            settings_edits(&keys, &state(), &edits, &I18n::default())
+            settings_edits(section, &keys, &state(), &edits, &I18n::default())
         };
         let ctrl_shift_z = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
-        assert_eq!(run(&[(save, 1, "Ctrl+Shift+Z")]).0, [Change::Key(Act::Save, Some(ctrl_shift_z))]);
-        assert_eq!(run(&[(save, 1, "\u{2014}")]).0, [Change::Key(Act::Save, None)], "an em dash takes the key off");
-        assert_eq!(run(&[(save, 1, " ")]).0, [Change::Key(Act::Save, None)], "an empty cell too");
-        assert_eq!(run(&[(save, 1, "Ctrl+S")]).0, [], "the default as it is changes nothing");
-        let (changes, error) = run(&[(save, 1, "Hyper+Q")]);
+        assert_eq!(run(SettingsSection::Keys, &[(save, 1, "Ctrl+Shift+Z")]).0, [Change::Key(Act::Save, Some(ctrl_shift_z))]);
+        assert_eq!(run(SettingsSection::Keys, &[(save, 1, "\u{2014}")]).0, [Change::Key(Act::Save, None)], "an em dash takes the key off");
+        assert_eq!(run(SettingsSection::Keys, &[(save, 1, " ")]).0, [Change::Key(Act::Save, None)], "an empty cell too");
+        assert_eq!(run(SettingsSection::Keys, &[(save, 1, "Ctrl+S")]).0, [], "the default as it is changes nothing");
+        let (changes, error) = run(SettingsSection::Keys, &[(save, 1, "Hyper+Q")]);
         assert!(changes.is_empty() && error.unwrap().contains("is not a key"));
-        assert_eq!(run(&[(save, 0, "x"), (0, 1, "x"), (base + 6, 1, "x")]).0, [], "only the value column of the rows that take it");
-        assert_eq!(run(&[(base + 1, 1, "en")]).0, [Change::Language("en".into())]);
-        assert!(run(&[(base + 1, 1, "klingon")]).1.unwrap().contains("`language`: one of"));
-        assert_eq!(run(&[(base + 2, 1, "light")]).0, [Change::Theme("light".into())]);
-        assert_eq!(run(&[(base + 2, 1, "dark")]).0, [], "the theme it has changes nothing");
-        assert!(run(&[(base + 2, 1, "blue")]).1.unwrap().contains("`theme`: system, light or dark"));
-        assert_eq!(run(&[(base + 3, 1, "2,5")]).0, [Change::Zoom(2.5)], "one cell: a comma is a point");
-        assert_eq!(run(&[(base + 3, 1, "0.5")]).0, [Change::Zoom(0.5)]);
-        assert_eq!(run(&[(base + 3, 1, "4")]).0, [Change::Zoom(4.0)]);
-        assert!(run(&[(base + 3, 1, "4.5")]).1.unwrap().contains("0.5 to 4"));
-        assert_eq!(run(&[(base + 4, 1, "3, 2.5")]).0, [Change::Fillet(vec![2.5, 3.0])], "a list, sorted");
-        assert_eq!(run(&[(base + 4, 1, "")]).0, [Change::Fillet(Vec::new())], "none");
-        assert!(run(&[(base + 4, 1, "2, big")]).1.unwrap().contains("positive numbers"));
-        assert_eq!(run(&[(base + 5, 1, "2x4, 3")]).0, [Change::Chamfer(vec![(2.0, Some(4.0)), (3.0, None)])]);
-        assert!(run(&[(base + 5, 1, "2x")]).1.unwrap().contains("a number or a pair"));
+        assert_eq!(run(SettingsSection::Keys, &[(save, 0, "x"), (0, 1, "x")]).0, [], "only the value column of the action rows");
+        assert_eq!(run(SettingsSection::Interface, &[(6, 1, "x")]).0, [], "the file's row is not edited");
+        let interface = SettingsSection::Interface;
+        assert_eq!(run(interface, &[(1, 1, "en")]).0, [Change::Language("en".into())]);
+        assert!(run(interface, &[(1, 1, "klingon")]).1.unwrap().contains("`language`: one of"));
+        assert_eq!(run(interface, &[(2, 1, "light")]).0, [Change::Theme("light".into())]);
+        assert_eq!(run(interface, &[(2, 1, "dark")]).0, [], "the theme it has changes nothing");
+        assert!(run(interface, &[(2, 1, "blue")]).1.unwrap().contains("`theme`: system, light or dark"));
+        assert_eq!(run(interface, &[(3, 1, "2,5")]).0, [Change::Zoom(2.5)], "one cell: a comma is a point");
+        assert_eq!(run(interface, &[(3, 1, "0.5")]).0, [Change::Zoom(0.5)]);
+        assert_eq!(run(interface, &[(3, 1, "4")]).0, [Change::Zoom(4.0)]);
+        assert!(run(interface, &[(3, 1, "4.5")]).1.unwrap().contains("0.5 to 4"));
+        assert_eq!(run(interface, &[(4, 1, "3, 2.5")]).0, [Change::Fillet(vec![2.5, 3.0])], "a list, sorted");
+        assert_eq!(run(interface, &[(4, 1, "")]).0, [Change::Fillet(Vec::new())], "none");
+        assert!(run(interface, &[(4, 1, "2, big")]).1.unwrap().contains("positive numbers"));
+        assert_eq!(run(interface, &[(5, 1, "2x4, 3")]).0, [Change::Chamfer(vec![(2.0, Some(4.0)), (3.0, None)])]);
+        assert!(run(interface, &[(5, 1, "2x")]).1.unwrap().contains("a number or a pair"));
+    }
+
+    /// A cell too narrow for its text is cut off and says so; one that fits is not (D377).
+    #[test]
+    fn a_cell_too_narrow_is_cut_off() {
+        let mut t = Table::new(vec![8.0, 40.0], 2);
+        t.set(1, 0, "abcdefgh");
+        t.set(1, 1, "ab");
+        let lay = layout(&t);
+        let width = |text: &str, height: f64| text.chars().count() as f64 * height * 0.5;
+        let line = |at: (usize, usize)| {
+            let text = t.cell(at.0, at.1);
+            (pieces(text), place(&pieces(text), lay.cell(at.0, at.1).unwrap(), datum_table::TEXT, &width))
+        };
+        let laid = vec![(Vec::new(), Line::default()), (Vec::new(), Line::default()), line((1, 0)), line((1, 1))];
+        assert!(cut_off(&t, &lay, &laid, (1, 0)), "eight characters do not fit eight millimetres");
+        assert!(!cut_off(&t, &lay, &laid, (1, 1)), "two do");
+    }
+
+    /// A drag on a header edge widens its column, and the cursor says it can be dragged; the same
+    /// editor keeps the width for its next window (D377).
+    #[test]
+    fn a_header_edge_resizes_its_column() {
+        type State = (Editor, Table, Vec<Edit>);
+        let mut t = Table::new(vec![30.0, 40.0], 2);
+        t.set(0, 0, "Name");
+        t.set(1, 0, "a");
+        let lay = layout(&t);
+        let state: State = (Editor::default(), t, Vec::new());
+        let mut h = egui_kittest::Harness::builder().with_size([500.0, 300.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, (editor, table, edits): &mut State| {
+                edits.extend(editor.show(ui, table, &editable_records, 1.0, &I18n::default(), &Extra::default()).edits);
+            },
+            state,
+        );
+        h.run();
+        let button = h.get_by_label("Fraction").rect();
+        let origin = egui::pos2(button.min.x, button.max.y + h.ctx.style_of(h.ctx.theme()).spacing.item_spacing.y);
+        let head = on_screen(origin, SCALE, lay.cell(0, 0).unwrap());
+        let at = egui::pos2(head.right(), head.center().y);
+        h.hover_at(at);
+        h.step();
+        h.run();
+        let far = at + egui::vec2(40.0, 0.0);
+        h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.step();
+        h.event(Event::PointerMoved(far));
+        h.step();
+        h.event(Event::PointerButton { pos: far, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.step();
+        h.run();
+        assert_eq!(h.state().0.widths.get(&0).copied(), Some(38.0), "30 mm and 40 pixels at 5 pixels a millimetre");
+        // The same editor, a window again: the width is still its.
+        let editor = std::mem::take(&mut h.state_mut().0);
+        assert_eq!(editor.widths.get(&0).copied(), Some(38.0));
+    }
+
+    /// A double click on a header edge gives the column its own width back (D377).
+    #[test]
+    fn a_header_edge_double_click_gives_the_width_back() {
+        type State = (Editor, Table, Vec<Edit>);
+        let mut t = Table::new(vec![30.0, 40.0], 2);
+        t.set(0, 0, "Name");
+        t.set(1, 0, "a");
+        let mut shaped = t.clone();
+        shaped.set_width(0, 50.0);
+        let lay = layout(&shaped);
+        let state: State = (Editor { widths: [(0, 50.0)].into_iter().collect(), ..Default::default() }, t, Vec::new());
+        let mut h = egui_kittest::Harness::builder().with_size([500.0, 300.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, (editor, table, edits): &mut State| {
+                edits.extend(editor.show(ui, table, &editable_records, 1.0, &I18n::default(), &Extra::default()).edits);
+            },
+            state,
+        );
+        h.run();
+        let button = h.get_by_label("Fraction").rect();
+        let origin = egui::pos2(button.min.x, button.max.y + h.ctx.style_of(h.ctx.theme()).spacing.item_spacing.y);
+        let head = on_screen(origin, SCALE, lay.cell(0, 0).unwrap());
+        let at = egui::pos2(head.right(), head.center().y);
+        h.hover_at(at);
+        for pressed in [true, false, true, false] {
+            h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run();
+        assert!(h.state().0.widths.is_empty(), "the column's own width is back");
+    }
+
+    /// A cell whose values are a fixed set offers them below it instead of a text field (D377): the
+    /// click is an ordinary edit, a current value outside the set shows first, and other cells are
+    /// typed into as before.
+    #[test]
+    fn a_choice_cell_offers_its_values() {
+        type State = (Editor, Table, Vec<Edit>);
+        let mut t = Table::new(vec![40.0, 40.0], 3);
+        for (r, text) in [(0, "Name"), (1, "Theme"), (2, "Preset")] {
+            t.set(r, 0, text);
+        }
+        t.set(1, 1, "light");
+        t.set(2, 1, "2.5");
+        let lay = layout(&t);
+        let state: State = (Editor::default(), t, Vec::new());
+        let mut h = egui_kittest::Harness::builder().with_size([500.0, 300.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, (editor, table, edits): &mut State| {
+                let choices = |r: usize, c: usize| -> Vec<String> {
+                    if r == 1 && c == 1 { ["system", "light", "dark"].map(String::from).to_vec() } else { Vec::new() }
+                };
+                let extra = Extra { choices: Some(&choices), ..Default::default() };
+                edits.extend(editor.show(ui, table, &|r, _| r >= 1, 1.0, &I18n::default(), &extra).edits);
+            },
+            state,
+        );
+        h.run();
+        let button = h.get_by_label("Fraction").rect();
+        let origin = egui::pos2(button.min.x, button.max.y + h.ctx.style_of(h.ctx.theme()).spacing.item_spacing.y);
+        let centre = |at: (usize, usize)| on_screen(origin, SCALE, lay.cell(at.0, at.1).unwrap()).center();
+        let double_click = |h: &mut egui_kittest::Harness<'_, State>, at| {
+            h.hover_at(at);
+            for pressed in [true, false, true, false] {
+                h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                h.step();
+            }
+            h.run();
+        };
+        // The theme's cell: a list, not a field.
+        double_click(&mut h, centre((1, 1)));
+        assert!(h.query_by_label("dark").is_some(), "the values are offered");
+        assert!(h.query_by_label("light").is_some(), "the value in force too");
+        h.get_by_label("dark").click();
+        h.run();
+        assert_eq!(h.state().2, [(1, 1, "dark".to_string())], "the pick is an ordinary edit");
+        // A value outside the set still shows, first, so it is not lost.
+        h.state_mut().1.set(1, 1, "klingon");
+        for _ in 0..40 {
+            h.step();
+        }
+        double_click(&mut h, centre((1, 1)));
+        assert!(h.query_by_label("klingon").is_some(), "the value it has is shown");
+        h.event(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.run();
+        for _ in 0..40 {
+            h.step();
+        }
+        assert!(h.state().0.choosing.is_none(), "Esc closes the list");
+        // A cell with no set is typed into, as before.
+        double_click(&mut h, centre((2, 1)));
+        assert!(h.state().0.editing.is_some(), "the cell is typed into");
+        h.event(Event::Text("0".into()));
+        h.step();
+        h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.run();
+        assert_eq!(h.state().2, [(1, 1, "dark".to_string()), (2, 1, "2.50".to_string())]);
     }
 
     /// An own value is the element's default: changed in its row, kept if emptied or entered as
@@ -1945,7 +2268,7 @@ mod tests {
                 let cell = |r: usize, c: usize| c == 1 && r >= 1;
                 let capture = Capture { cell: &cell, at: None };
                 let editable = |r: usize, _: usize| r >= 1;
-                let out = editor.show(ui, table, &editable, 1.0, &I18n::default(), &Extra { hover: None, capture: Some(&capture) });
+                let out = editor.show(ui, table, &editable, 1.0, &I18n::default(), &Extra { hover: None, capture: Some(&capture), choices: None });
                 starts.extend(out.start_capture);
                 edits.extend(out.edits);
             },
