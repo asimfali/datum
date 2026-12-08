@@ -24,6 +24,8 @@ schemars = "1.2"
 datum-mcp = { path = "crates/datum-mcp" }
 datum-sketch = { path = "crates/datum-sketch" }
 datum-table = { path = "crates/datum-table" }
+datum-drawing = { path = "crates/datum-drawing" }
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "glyph-names"] }
 proptest = "1.12"
 rayon = "1.12"
 criterion = { version = "0.8", default-features = false }

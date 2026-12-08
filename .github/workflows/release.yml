@@ -50,6 +50,7 @@ jobs:
           mkdir -p "$dir"/library
           cp -r library/material library/rule library/tool "$dir"/library/
           cp -r lessons "$dir"/
+          cp -r fonts "$dir"/
           cp README.md README.ru.md TESTERS.md LICENSE-MIT LICENSE-APACHE "$dir"/
           if [ "${{ runner.os }}" = Windows ]; then
             cp target/release/datum.exe "$dir"/

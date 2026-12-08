@@ -8,6 +8,7 @@
 //! {"folders": {"part": "Детали", "stl": "3D-печать"}}
 //! ```
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -18,6 +19,10 @@ pub const PROJECT_FILE: &str = "datum-project.json";
 /// The engineer's settings file name (D132): one, shared by the window and the presets the
 /// command layer lists (D277).
 pub const SETTINGS_FILE: &str = "settings.json";
+
+/// The folder name for drawing fonts (D378): project `fonts/` then program `fonts/`, never OS
+/// system fonts.
+pub const FONTS_FOLDER: &str = "fonts";
 
 /// The settings file: beside the program if there, else in the user's folder (there or not):
 /// `%APPDATA%\Datum` on Windows, `$XDG_CONFIG_HOME/datum` or `~/.config/datum` elsewhere.
@@ -75,6 +80,71 @@ fn one_name(name: &str) -> bool {
     matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(_)), None)) && !name.contains(['/', '\\'])
 }
 
+/// Font directories in cascade priority order (D378): the active project's `fonts/` (honouring
+/// `folders.fonts` in `datum-project.json`), then `fonts/` beside the executable, or the
+/// repository's `fonts/` in a dev build when none sits beside the executable. OS system fonts are
+/// never searched.
+pub fn font_dirs(project: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+    let program = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).map(|r| r.join(FONTS_FOLDER));
+    font_dirs_with(project, program.as_deref(), dev.as_deref())
+}
+
+/// Same cascade as [`font_dirs`] with explicit `program` and `dev_fallback` roots for tests.
+pub fn font_dirs_with(project: Option<&Path>, program: Option<&Path>, dev_fallback: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+    let mut dirs = Vec::new();
+    let mut push_dir = |dir: PathBuf| {
+        if dir.is_dir() && !dirs.iter().any(|existing| existing == &dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(root) = project {
+        push_dir(folder_in(root, FONTS_FOLDER)?);
+    }
+    let program_fonts = program.map(|p| p.join(FONTS_FOLDER));
+    let has_program_fonts = program_fonts.as_ref().is_some_and(|d| d.is_dir());
+    if let Some(dir) = program_fonts {
+        push_dir(dir);
+    }
+    if !has_program_fonts && let Some(dir) = dev_fallback {
+        push_dir(dir.to_path_buf());
+    }
+    Ok(dirs)
+}
+
+/// Finds a single font file by `file_name` across `dirs` in priority order (D378). Rejects path
+/// separators and `..`.
+pub fn find_font_in(file_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if !one_name(file_name) {
+        return None;
+    }
+    dirs.iter().map(|d| d.join(file_name)).find(|p| p.is_file())
+}
+
+/// Lists `.ttf` and `.otf` files across `dirs` in deterministic order by lowercase filename;
+/// earlier directories in `dirs` take precedence on name collisions (D378).
+pub fn font_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        let mut local: Vec<(String, PathBuf)> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && is_font_file(p))
+            .filter_map(|p| Some((p.file_name()?.to_str()?.to_ascii_lowercase(), p)))
+            .collect();
+        local.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, path) in local {
+            found.entry(key).or_insert(path);
+        }
+    }
+    found.into_values().collect()
+}
+
+fn is_font_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf"))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -116,5 +186,64 @@ mod tests {
         }
         let root = project("broken", "{not json");
         assert!(folder_in(&root, "part").is_err(), "a broken project file is said");
+    }
+
+    #[test]
+    fn font_dirs_cascade_project_before_program() {
+        let proj = project("fonts-proj", r#"{"folders": {"fonts": "Шрифты"}}"#);
+        std::fs::create_dir_all(proj.join("Шрифты")).unwrap();
+        let prog = std::env::temp_dir().join("datum-workspace-fonts-prog");
+        let _ = std::fs::remove_dir_all(&prog);
+        std::fs::create_dir_all(prog.join("fonts")).unwrap();
+        let dev = std::env::temp_dir().join("datum-workspace-fonts-dev");
+        let _ = std::fs::remove_dir_all(&dev);
+        std::fs::create_dir_all(&dev).unwrap();
+
+        let dirs = font_dirs_with(Some(&proj), Some(&prog), Some(&dev)).unwrap();
+        assert_eq!(dirs, vec![proj.join("Шрифты"), prog.join("fonts")], "dev fallback skipped when program has fonts/");
+    }
+
+    #[test]
+    fn font_dirs_uses_dev_fallback_only_without_program_fonts() {
+        let prog = std::env::temp_dir().join("datum-workspace-fonts-empty-prog");
+        let _ = std::fs::remove_dir_all(&prog);
+        std::fs::create_dir_all(&prog).unwrap();
+        let dev = std::env::temp_dir().join("datum-workspace-fonts-dev-only");
+        let _ = std::fs::remove_dir_all(&dev);
+        std::fs::create_dir_all(&dev).unwrap();
+
+        let dirs = font_dirs_with(None, Some(&prog), Some(&dev)).unwrap();
+        assert_eq!(dirs, vec![dev]);
+    }
+
+    #[test]
+    fn find_font_prefers_project_and_rejects_paths() {
+        let proj = project("fonts-override-proj", "{}");
+        let prog = std::env::temp_dir().join("datum-workspace-fonts-override-prog");
+        let _ = std::fs::remove_dir_all(&prog);
+        std::fs::create_dir_all(proj.join("fonts")).unwrap();
+        std::fs::create_dir_all(prog.join("fonts")).unwrap();
+        std::fs::write(proj.join("fonts/A.ttf"), b"proj").unwrap();
+        std::fs::write(prog.join("fonts/A.ttf"), b"prog").unwrap();
+        std::fs::write(prog.join("fonts/B.otf"), b"prog-b").unwrap();
+        std::fs::write(prog.join("fonts/LICENSE"), b"ignore").unwrap();
+
+        let dirs = font_dirs_with(Some(&proj), Some(&prog), None).unwrap();
+        assert_eq!(find_font_in("A.ttf", &dirs), Some(proj.join("fonts/A.ttf")));
+        assert_eq!(find_font_in("B.otf", &dirs), Some(prog.join("fonts/B.otf")));
+        assert_eq!(find_font_in("missing.ttf", &dirs), None);
+        assert_eq!(find_font_in("../A.ttf", &dirs), None);
+        assert_eq!(find_font_in("sub/A.ttf", &dirs), None);
+        assert_eq!(find_font_in("", &dirs), None);
+
+        let files = font_files_in(&dirs);
+        assert_eq!(files, vec![proj.join("fonts/A.ttf"), prog.join("fonts/B.otf")]);
+    }
+
+    #[test]
+    fn bundled_gost_fonts_found_via_default_cascade() {
+        let dirs = font_dirs(None).unwrap();
+        assert!(find_font_in("GOST2.304-81TypeB-Regular.ttf", &dirs).is_some(), "Regular GOST font must be bundled");
+        assert!(find_font_in("GOST2.304-81TypeB-Slanted.ttf", &dirs).is_some(), "Slanted GOST font must be bundled");
     }
 }

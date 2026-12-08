@@ -1,0 +1,20 @@
+[package]
+name = "datum-drawing"
+description = "Drawings of the Datum kernel: fonts, text metrics, sheets and deterministic PDF export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+blake3.workspace = true
+libm.workspace = true
+schemars.workspace = true
+serde.workspace = true
+ttf-parser.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
