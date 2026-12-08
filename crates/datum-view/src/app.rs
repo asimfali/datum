@@ -1696,6 +1696,10 @@ struct Viewer {
     chamfer_presets: Vec<(f64, Option<f64>)>,
     /// The presets' editor (D284), open or none.
     fillet_presets_editor: Option<crate::presets::Editor>,
+    /// The settings window (D376), open or none: the window's own, not a document's.
+    settings_editor: Option<crate::table::Editor>,
+    /// The row of the settings table whose key the window is waiting for (D376).
+    settings_capture: Option<usize>,
     /// Frames drawn so far, up to two: the window is maximized once it is shown (after the
     /// first), if it was left so. Asked of the window as it is made, Windows drops it when eframe
     /// shows the window.
@@ -2840,6 +2844,8 @@ impl Viewer {
             fillet_presets,
             chamfer_presets,
             fillet_presets_editor: None,
+            settings_editor: None,
+            settings_capture: None,
             shown: 0,
             maximized: false,
             lessons: Vec::new(),
@@ -7535,23 +7541,261 @@ impl Viewer {
         close |= close_requested;
         if save {
             match ed.parse() {
-                Ok((fillet, chamfer)) => match crate::settings::path().map(|p| crate::settings::save_presets(&p, &fillet, &chamfer)) {
-                    None => ed.error = Some(self.i18n.t("presets-no-file", "The settings file is not found").into()),
-                    Some(Err(e)) => ed.error = Some(e),
-                    Some(Ok(())) => {
-                        self.fillet_presets = fillet;
-                        self.chamfer_presets = chamfer;
-                        if let Some(sk) = &mut self.docs[self.active].sketch {
-                            sk.draft.fillet_presets = self.fillet_presets.clone();
-                            sk.draft.chamfer_presets = self.chamfer_presets.clone();
+                Ok((fillet, chamfer)) => {
+                    let sections = [
+                        ("fillet_presets".to_string(), crate::settings::fillet_json(&fillet)),
+                        ("chamfer_presets".to_string(), crate::settings::chamfer_json(&chamfer)),
+                    ];
+                    match crate::settings::path().map(|p| crate::settings::save(&p, &sections)) {
+                        None => ed.error = Some(self.i18n.t("presets-no-file", "The settings file is not found").into()),
+                        Some(Err(e)) => ed.error = Some(e),
+                        Some(Ok(())) => {
+                            self.fillet_presets = fillet;
+                            self.chamfer_presets = chamfer;
+                            self.sync_preset_drafts();
+                            close = true;
                         }
-                        close = true;
                     }
-                },
+                }
                 Err(e) => ed.error = Some(e),
             }
         }
         self.fillet_presets_editor = (!close).then_some(ed);
+    }
+
+    /// The settings window (D376): every action with its key in force, the interface's settings
+    /// and the settings file, as an editable table of its own. An edit applies at once — as the
+    /// menu does — and the sections it touched are written into `settings.json`; what the file
+    /// cannot take is said under the table. The window belongs to the window, not to a document.
+    fn settings_window(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
+        let path = crate::settings::path();
+        self.settings_window_at(ctx, frame, path.as_deref());
+    }
+
+    /// [`Self::settings_window`], the settings file given: the window as the tests open it.
+    fn settings_window_at(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>, path: Option<&Path>) {
+        let Some(mut ed) = self.settings_editor.take() else {
+            self.settings_capture = None;
+            return;
+        };
+        if let Some(message) = self.settings_capture_step(ctx, path) {
+            ed.error = Some(message);
+        }
+        let title = self.i18n.t("settings-title", "Settings…");
+        let table = crate::table::settings(ctx, &self.keys, &self.settings_state(path), &self.i18n);
+        let width = datum_table::layout(&table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0;
+        let (keys, i18n) = (&self.keys, &self.i18n);
+        let hover = |row: usize, column: usize| -> String {
+            match row.checked_sub(1).and_then(|k| ACTIONS.get(k)) {
+                Some(a) if column == 3 => keys.hint(ctx, i18n, a.act),
+                _ => String::new(),
+            }
+        };
+        let prompt = i18n.t("settings-capture", "Press a key combination…");
+        let capture_cell = |row: usize, column: usize| column == 1 && (1..=ACTIONS.len()).contains(&row);
+        let capture = crate::table::Capture { cell: &capture_cell, at: self.settings_capture.map(|row| ((row, 1), prompt)) };
+        let exists = path.is_some_and(|p| p.exists());
+        let (mut open, mut create, mut out) = (false, false, Default::default());
+        let closed = self.native_windows.show(
+            ctx,
+            frame,
+            native_windows::Target { id: egui::ViewportId::from_hash_of("table.settings"), key: crate::table::Source::Settings.window_key() },
+            title,
+            egui::vec2(width, 500.0),
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        open = ui.add_enabled(exists, egui::Button::new(self.i18n.t("settings-open-file", "Open file"))).clicked();
+                        create = ui
+                            .add_enabled(!exists && path.is_some(), egui::Button::new(self.i18n.t("settings-create-file", "Create file")))
+                            .clicked();
+                    });
+                    out = ed.show(
+                        ui,
+                        &table,
+                        &crate::table::editable_settings,
+                        self.table_zoom,
+                        &self.i18n,
+                        &crate::table::Extra { hover: Some(&hover), capture: Some(&capture) },
+                    );
+                });
+            },
+        );
+        // A key cell taken by a double click waits for the key; the prompt shows meanwhile.
+        if let Some((row, _)) = out.start_capture
+            && (1..=ACTIONS.len()).contains(&row)
+        {
+            self.settings_capture = Some(row);
+        }
+        let acted = !out.edits.is_empty() || open || create;
+        if acted {
+            ed.error = self.settings_commands(ctx, path, &out.edits, open, create);
+        }
+        self.settings_editor = (!closed).then_some(ed);
+        if closed {
+            self.settings_capture = None;
+        }
+    }
+
+    /// One step of the settings window's key capture (D376): the first key pressed for the
+    /// captured cell stands, consumed so the table does not type it; Esc, a click or a lost focus
+    /// cancels. Returns what to say under the table: a key taken from another action.
+    fn settings_capture_step(&mut self, ctx: &egui::Context, path: Option<&Path>) -> Option<String> {
+        let row = self.settings_capture?;
+        if ctx.input(|i| i.viewport().focused == Some(false) || i.pointer.any_pressed()) {
+            self.settings_capture = None;
+            return None;
+        }
+        let mut captured = None;
+        let mut escape = false;
+        ctx.input_mut(|i| {
+            let mut kept = Vec::with_capacity(i.events.len());
+            for event in std::mem::take(&mut i.events) {
+                if captured.is_none()
+                    && !escape
+                    && let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = &event
+                {
+                    if *key == egui::Key::Escape {
+                        escape = true;
+                    } else {
+                        captured = Some(egui::KeyboardShortcut::new(*modifiers, *key));
+                    }
+                    continue;
+                }
+                kept.push(event);
+            }
+            i.events = kept;
+        });
+        if escape {
+            self.settings_capture = None;
+            return None;
+        }
+        let captured = captured?;
+        self.settings_capture = None;
+        let text = ctx.format_shortcut(&captured);
+        let (taken, error) = self.settings_apply_changes(ctx, path, &[(row, 1, text.clone())]);
+        let names: Vec<String> = taken.iter().map(|a| format!("`{}`", a.action().name)).collect();
+        let conflict = (!names.is_empty()).then(|| {
+            self.i18n.f("settings-taken-from", "{ $key } is taken from { $names }", &[("key", &format!("`{text}`")), ("names", &names.join(", "))])
+        });
+        error.or(conflict)
+    }
+
+    /// The settings as the window shows them (D376), `file` being the settings file.
+    fn settings_state<'a>(&'a self, file: Option<&'a Path>) -> crate::table::SettingsState<'a> {
+        crate::table::SettingsState {
+            language: &self.language,
+            theme: crate::settings::word(self.theme),
+            table_zoom: self.table_zoom,
+            fillet_presets: &self.fillet_presets,
+            chamfer_presets: &self.chamfer_presets,
+            file,
+        }
+    }
+
+    /// What the settings window does after its table drew: the edits applied and the sections
+    /// they touched written into the settings at `path`, then the file buttons. The last error is
+    /// what the window says; none: all stands.
+    fn settings_commands(
+        &mut self,
+        ctx: &egui::Context,
+        path: Option<&Path>,
+        edits: &[crate::table::Edit],
+        open: bool,
+        create: bool,
+    ) -> Option<String> {
+        let error = self.settings_apply(ctx, path, edits);
+        if let Some(p) = path {
+            if open && let Err(e) = crate::settings::open(p) {
+                return Some(e);
+            }
+            if create && let Err(e) = crate::settings::save(p, &[]) {
+                return Some(e);
+            }
+        }
+        error
+    }
+
+    /// Applies the edits of the settings table (D376) to the window's state at once and writes
+    /// the sections they changed. A value the file cannot take changes nothing.
+    fn settings_apply(&mut self, ctx: &egui::Context, path: Option<&Path>, edits: &[crate::table::Edit]) -> Option<String> {
+        self.settings_apply_changes(ctx, path, edits).1
+    }
+
+    /// [`Self::settings_apply`], with the actions a key was taken from: what the window says when
+    /// a captured combination was another action's.
+    fn settings_apply_changes(&mut self, ctx: &egui::Context, path: Option<&Path>, edits: &[crate::table::Edit]) -> (Vec<Act>, Option<String>) {
+        use crate::table::Change;
+        let (changes, error) = {
+            let state = self.settings_state(path);
+            crate::table::settings_edits(&self.keys, &state, edits, &self.i18n)
+        };
+        let mut taken = Vec::new();
+        let mut touched = std::collections::BTreeSet::new();
+        for change in changes {
+            match change {
+                Change::Key(act, key) => {
+                    taken.extend(self.keys.set(act, key));
+                    touched.insert("keys");
+                }
+                Change::Language(code) => {
+                    self.set_language(&code);
+                    touched.insert("language");
+                }
+                Change::Theme(word) => {
+                    if let Some(pref) = crate::settings::theme(&word) {
+                        self.set_theme(ctx, pref);
+                        touched.insert("theme");
+                    }
+                }
+                Change::Zoom(zoom) => {
+                    self.table_zoom = zoom;
+                    touched.insert("table");
+                }
+                Change::Fillet(presets) => {
+                    self.fillet_presets = presets;
+                    self.sync_preset_drafts();
+                    touched.insert("fillet_presets");
+                }
+                Change::Chamfer(presets) => {
+                    self.chamfer_presets = presets;
+                    self.sync_preset_drafts();
+                    touched.insert("chamfer_presets");
+                }
+            }
+        }
+        let sections: Vec<(String, Json)> = touched.into_iter().map(|name| (name.to_string(), self.settings_section(name))).collect();
+        let written = if sections.is_empty() {
+            None
+        } else {
+            match path {
+                Some(p) => crate::settings::save(p, &sections).err(),
+                None => Some(self.i18n.t("presets-no-file", "The settings file is not found").to_string()),
+            }
+        };
+        (taken, written.or(error))
+    }
+
+    /// Section `name` of `settings.json` as the window's state has it now (D376).
+    fn settings_section(&self, name: &str) -> Json {
+        match name {
+            "keys" => crate::settings::keys_json(&self.keys),
+            "language" => json!(self.language),
+            "theme" => json!(crate::settings::word(self.theme)),
+            "table" => json!({"zoom": self.table_zoom}),
+            "fillet_presets" => crate::settings::fillet_json(&self.fillet_presets),
+            "chamfer_presets" => crate::settings::chamfer_json(&self.chamfer_presets),
+            _ => unreachable!("a section the window does not write"),
+        }
+    }
+
+    /// The active sketch's draft gets the presets the window has now, as the presets' editor does
+    /// (D284).
+    fn sync_preset_drafts(&mut self) {
+        if let Some(sk) = &mut self.docs[self.active].sketch {
+            sk.draft.fillet_presets = self.fillet_presets.clone();
+            sk.draft.chamfer_presets = self.chamfer_presets.clone();
+        }
     }
 
     /// The parameters, the materials or the rules of one material in a window of its own (D178,
@@ -7593,12 +7837,15 @@ impl Viewer {
             Source::Rules => (crate::table::records(&RULES, &rules, &self.new_rule, &self.i18n), self.i18n.t("table-rules-title", "Rules")),
             Source::Tools => (crate::table::records(&TOOLS, &self.tools, &self.new_tool, &self.i18n), self.i18n.t("table-tools-title", "Tools")),
             Source::Presets => (crate::table::presets(element, &self.new_preset, &self.i18n), self.i18n.t("table-presets-title", "Presets")),
+            // The settings window is the window's own, never a document's (D376).
+            Source::Settings => unreachable!("the settings window is global"),
         };
         let rows = table.rows().len();
         let editable: Box<dyn Fn(usize, usize) -> bool> = match source {
             Source::Parameters => Box::new(crate::table::editable(rows)),
             Source::Materials | Source::Rules | Source::Tools => Box::new(crate::table::editable_records),
             Source::Presets => Box::new(crate::table::editable_presets),
+            Source::Settings => unreachable!("the settings window is global"),
         };
         let (mut out, mut picked) = (Default::default(), None);
         let width = datum_table::layout(&table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0;
@@ -7628,7 +7875,7 @@ impl Viewer {
                         });
                         ui.separator();
                     }
-                    out = editor.show(ui, &table, &editable, self.table_zoom, &self.i18n);
+                    out = editor.show(ui, &table, &editable, self.table_zoom, &self.i18n, &crate::table::Extra::default());
                 });
             },
         );
@@ -7662,6 +7909,7 @@ impl Viewer {
             (Source::Rules, Some(material)) => library(&RULES, &rules, json!({"material": material}), &mut self.new_rule),
             (Source::Rules, None) => Default::default(),
             (Source::Tools, _) => library(&TOOLS, &self.tools, json!({"kind": "roll"}), &mut self.new_tool),
+            (Source::Settings, _) => unreachable!("the settings window is global"),
         };
         if !out.edits.is_empty() {
             editor.error = error;
@@ -11160,6 +11408,7 @@ impl Viewer {
             Act::Loft => self.docs[self.active].loft.is_some(),
             Act::EdgeFinish => self.docs[self.active].edge_finish.is_some(),
             Act::ToolTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Tools),
+            Act::Settings => self.settings_editor.is_some(),
             Act::MaterialTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Materials),
             Act::RuleTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Rules),
             _ if TOOLS.contains(&act) => draft.is_some_and(|d| d.tool == tool(act)),
@@ -11195,6 +11444,9 @@ impl Viewer {
             Act::ToolTable => self.toggle_table(crate::table::Source::Tools),
             Act::FilletPresets => {
                 self.fillet_presets_editor = Some(crate::presets::Editor::of(&self.fillet_presets, &self.chamfer_presets));
+            }
+            Act::Settings => {
+                self.settings_editor = if self.settings_editor.is_some() { None } else { Some(Default::default()) };
             }
             Act::MaterialTable => self.toggle_table(crate::table::Source::Materials),
             Act::RuleTable => self.toggle_table(crate::table::Source::Rules),
@@ -11477,6 +11729,7 @@ impl Viewer {
             self.item(ui, Act::MaterialTable, true);
             self.item(ui, Act::RuleTable, true);
             self.item(ui, Act::ToolTable, true);
+            self.item(ui, Act::Settings, true);
             self.item(ui, Act::FilletPresets, true);
             self.item(ui, Act::SmoothEdges, true);
             self.item(ui, Act::Touchpad, true);
@@ -11908,6 +12161,7 @@ impl Viewer {
         self.extrusion_form(ui.ctx());
         self.table_window(ui.ctx(), frame);
         self.presets_window(ui.ctx(), frame);
+        self.settings_window(ui.ctx(), frame);
         self.native_windows.finish_frame();
         self.settings_said(ui.ctx());
         self.docs[self.active].edge_hover = None;
@@ -12111,6 +12365,8 @@ mod tests {
             fillet_presets: vec![2.0, 5.0],
             chamfer_presets: vec![(2.0, None), (4.0, None)],
             fillet_presets_editor: None,
+            settings_editor: None,
+            settings_capture: None,
             shown: 0,
             maximized: false,
             lessons: Vec::new(),
@@ -18385,6 +18641,209 @@ mod tests {
         assert_eq!(v.active, 0, "round");
         v.cycle_tab(-1);
         assert_eq!(v.active, 1, "back round");
+    }
+
+    /// The settings window (D376): its action opens it, a second press closes it; it is the
+    /// window's own, drawn beside the documents.
+    #[test]
+    fn the_settings_window_opens_and_closes() {
+        let (v, _inbox) = viewer("parametric.json");
+        let step = std::rc::Rc::new(std::cell::Cell::new(0u8));
+        let reads = step.clone();
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 700.0]).build_ui_state(
+            move |ui, v: &mut Viewer| {
+                if reads.replace(0) > 0 {
+                    v.run(ui, Act::Settings);
+                }
+                v.settings_window(ui.ctx(), None);
+            },
+            v,
+        );
+        step.set(1);
+        h.run();
+        assert!(h.state().settings_editor.is_some(), "the action opens the window");
+        assert_eq!(h.state().native_windows.openings(), 1);
+        assert!(h.query_by_role(egui::accesskit::Role::TextInput).is_some(), "the table is drawn");
+        step.set(1);
+        h.run();
+        assert!(h.state().settings_editor.is_none(), "the action again closes it");
+    }
+
+    /// The settings window edits at once (D376): a key typed in its cell applies and is written
+    /// into the file, a bad one changes nothing and is said, and the zoom applies too.
+    #[test]
+    fn a_settings_edit_applies_and_is_written() {
+        let (v, _inbox) = viewer("parametric.json");
+        let dir = std::env::temp_dir().join(format!("datum-settings-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("folder").join("settings.json");
+        let save = ACTIONS.iter().position(|a| a.act == Act::Save).unwrap() + 1;
+        let edits = std::cell::RefCell::new(Vec::new());
+        let mut h = egui_kittest::Harness::builder().with_size([1000.0, 700.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                let table = crate::table::settings(ui.ctx(), &v.keys, &v.settings_state(Some(&path)), &v.i18n);
+                let ed = v.settings_editor.get_or_insert_with(Default::default);
+                edits.borrow_mut().extend(ed.show(ui, &table, &crate::table::editable_settings, v.table_zoom, &v.i18n, &Default::default()).edits);
+            },
+            v,
+        );
+        h.run();
+        for _ in 0..save {
+            h.key_press(egui::Key::ArrowDown);
+            h.run();
+        }
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+        h.event(egui::Event::Text("Ctrl+Shift+Z".into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        let edits = edits.borrow().clone();
+        assert_eq!(edits, [(save, 1, "Ctrl+Shift+Z".to_string())]);
+        let ctx = h.ctx.clone();
+        assert_eq!(h.state_mut().settings_apply(&ctx, Some(&path), &edits), None);
+        let ctrl_shift_z = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+        assert_eq!(h.state().keys.get(Act::Save), Some(&ctrl_shift_z));
+        let read = crate::settings::load(Some(&path));
+        assert_eq!(read.keys.get(Act::Save), Some(&ctrl_shift_z), "read back from the file");
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        // A value the file cannot take changes nothing and is said.
+        let error = h.state_mut().settings_apply(&ctx, Some(&path), &[(save, 1, "Hyper+Q".into())]);
+        assert!(error.unwrap().contains("is not a key"));
+        assert_eq!(h.state().keys.get(Act::Save), Some(&ctrl_shift_z), "nothing changed");
+        // The zoom: one cell, so a comma is a point.
+        let zoom = ACTIONS.len() + 3;
+        assert_eq!(h.state_mut().settings_apply(&ctx, Some(&path), &[(zoom, 1, "2,5".into())]), None);
+        assert_eq!(h.state().table_zoom, 2.5);
+        let read = crate::settings::load(Some(&path));
+        assert_eq!(read.table_zoom, 2.5, "written");
+        assert_eq!(read.keys.get(Act::Save), Some(&ctrl_shift_z), "the keys section kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The settings window's button makes the file when there is none (D376): an empty object.
+    #[test]
+    fn the_settings_file_is_made_by_its_button() {
+        let (mut v, _inbox) = viewer("parametric.json");
+        let dir = std::env::temp_dir().join(format!("datum-settings-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("folder").join("settings.json");
+        let ctx = egui::Context::default();
+        assert_eq!(v.settings_commands(&ctx, Some(&path), &[], false, true), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "{}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where the settings table's key cell of `row` is on screen, as the window draws it (D376).
+    fn settings_key_cell(h: &egui_kittest::Harness<'_, Viewer>, path: &Path, row: usize) -> egui::Pos2 {
+        let v = h.state();
+        let table = crate::table::settings(&h.ctx, &v.keys, &v.settings_state(Some(path)), &v.i18n);
+        let lay = datum_table::layout(&table);
+        let button = h.get_by_label("Fraction").rect();
+        let origin = egui::pos2(button.min.x, button.max.y + h.ctx.style_of(h.ctx.theme()).spacing.item_spacing.y);
+        let cell = lay.cell(row, 1).unwrap();
+        origin + egui::vec2((cell.x + cell.w / 2.0) as f32, (cell.y + cell.h / 2.0) as f32) * crate::table::SCALE
+    }
+
+    /// A double click at `at`, as the window sees it.
+    fn settings_double_click(h: &mut egui_kittest::Harness<'_, Viewer>, at: egui::Pos2) {
+        h.hover_at(at);
+        for pressed in [true, false, true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        h.run();
+    }
+
+    /// A key cell captured by a double click takes the next combination, applies it and writes
+    /// the keys section (D376).
+    #[test]
+    fn a_captured_key_applies_and_is_written() {
+        let (mut v, _inbox) = viewer("parametric.json");
+        let dir = std::env::temp_dir().join(format!("datum-settings-capture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        v.settings_editor = Some(Default::default());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1100.0, 700.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
+        h.run();
+        let save = ACTIONS.iter().position(|a| a.act == Act::Save).unwrap() + 1;
+        let at = settings_key_cell(&h, &path, save);
+        settings_double_click(&mut h, at);
+        assert_eq!(h.state().settings_capture, Some(save), "the cell waits for a key");
+        let z = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+        h.event(egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        });
+        h.run();
+        assert_eq!(h.state().settings_capture, None, "one capture, one combination");
+        assert_eq!(h.state().keys.get(Act::Save), Some(&z));
+        let read = crate::settings::load(Some(&path));
+        assert_eq!(read.keys.get(Act::Save), Some(&z), "written, and the file reads back");
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Esc cancels a capture and leaves the key as it was (D376).
+    #[test]
+    fn escape_cancels_a_settings_capture() {
+        let (mut v, _inbox) = viewer("parametric.json");
+        let dir = std::env::temp_dir().join(format!("datum-settings-escape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        v.settings_editor = Some(Default::default());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1100.0, 700.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
+        h.run();
+        let save = ACTIONS.iter().position(|a| a.act == Act::Save).unwrap() + 1;
+        let at = settings_key_cell(&h, &path, save);
+        settings_double_click(&mut h, at);
+        assert!(h.state().settings_capture.is_some(), "the cell waits for a key");
+        let before = h.state().keys.get(Act::Save).copied();
+        h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.run();
+        assert_eq!(h.state().settings_capture, None, "Esc cancels the capture");
+        assert_eq!(h.state().keys.get(Act::Save), before.as_ref(), "the key stands");
+        assert!(!path.exists(), "nothing was written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A captured key another action had is taken from it (D132) and the window says whose it was
+    /// (D376).
+    #[test]
+    fn a_captured_key_taken_is_said_whose_it_was() {
+        let (mut v, _inbox) = viewer("parametric.json");
+        let dir = std::env::temp_dir().join(format!("datum-settings-taken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        v.settings_editor = Some(Default::default());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1100.0, 700.0])
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
+        h.run();
+        let new = ACTIONS.iter().position(|a| a.act == Act::New).unwrap() + 1;
+        let at = settings_key_cell(&h, &path, new);
+        settings_double_click(&mut h, at);
+        let ctrl_s = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+        h.event(egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.run();
+        assert_eq!(h.state().keys.get(Act::New), Some(&ctrl_s));
+        assert_eq!(h.state().keys.get(Act::Save), None, "taken from the save");
+        let said = h.state().settings_editor.as_ref().unwrap().error.clone().unwrap();
+        assert!(said.contains("file.save") && said.contains("is taken from"), "{said}");
+        let read = crate::settings::load(Some(&path));
+        assert_eq!(read.keys.get(Act::New), Some(&ctrl_s), "written");
+        assert_eq!(read.keys.get(Act::Save), None, "the file has the loss too");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Tables belong to their tabs (D134): both windows stay when another tab is shown, and an

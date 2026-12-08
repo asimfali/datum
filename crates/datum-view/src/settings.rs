@@ -42,6 +42,38 @@ pub fn theme(word: &str) -> Option<egui::ThemePreference> {
     THEMES.iter().find(|(w, _)| *w == word).map(|(_, pref)| *pref)
 }
 
+/// The word a theme is written with in the settings file: the reverse of [`theme`].
+pub fn word(pref: egui::ThemePreference) -> &'static str {
+    THEMES.iter().find(|(_, p)| *p == pref).map_or("system", |(w, _)| *w)
+}
+
+/// Why `text` is not a key, as the settings file says it.
+pub(crate) fn key_problem(text: &str) -> String {
+    format!("`{text}` is not a key; keys are written as the menu shows them, e.g. Ctrl+Shift+S, F2, Delete")
+}
+
+/// Why the language is not one the window has, as the settings file says it.
+pub(crate) fn language_problem() -> String {
+    format!("`language`: one of {} (the system's language stands)", crate::i18n::codes())
+}
+
+pub(crate) const THEME_PROBLEM: &str = "`theme`: system, light or dark (the system's stands)";
+pub(crate) const ZOOM_PROBLEM: &str = "`table`: `zoom` from 0.5 to 4 (1 stands)";
+
+/// Why the `i`th fillet preset is not one, as the settings file says it.
+pub(crate) fn fillet_problem(i: usize) -> String {
+    format!("`fillet_presets`: positive numbers (the {i}th is not; it stands not)")
+}
+
+pub(crate) const FILLET_LIST_PROBLEM: &str = "`fillet_presets`: a list of numbers (the defaults stand)";
+
+/// Why the `i`th chamfer preset is not one, as the settings file says it.
+pub(crate) fn chamfer_problem(i: usize) -> String {
+    format!("`chamfer_presets`: a number or a pair of two (the {i}th is not; it stands not)")
+}
+
+pub(crate) const CHAMFER_LIST_PROBLEM: &str = "`chamfer_presets`: a list of numbers or pairs (the defaults stand)";
+
 /// What the file says, and what could not be applied.
 pub struct Settings {
     pub keys: Keys,
@@ -96,17 +128,17 @@ fn parse(text: &str) -> Settings {
     match sections.get("language").map(|l| l.as_str().filter(|c| crate::i18n::known(c))) {
         None => {}
         Some(Some(code)) => settings.language = Some(code.to_string()),
-        Some(None) => settings.problems.push(format!("`language`: one of {} (the system's language stands)", crate::i18n::codes())),
+        Some(None) => settings.problems.push(language_problem()),
     }
     match sections.get("theme").map(|t| t.as_str().and_then(theme)) {
         None => {}
         Some(Some(pref)) => settings.theme = Some(pref),
-        Some(None) => settings.problems.push("`theme`: system, light or dark (the system's stands)".into()),
+        Some(None) => settings.problems.push(THEME_PROBLEM.into()),
     }
     match sections.get("table").map(|t| t["zoom"].as_f64().filter(|z| (0.5..=4.0).contains(z))) {
         None => {}
         Some(Some(zoom)) => settings.table_zoom = zoom as f32,
-        Some(None) => settings.problems.push("`table`: `zoom` from 0.5 to 4 (1 stands)".into()),
+        Some(None) => settings.problems.push(ZOOM_PROBLEM.into()),
     }
     // The fillet tool's presets (D283): positive numbers; what is not one is said, what is, stays.
     // A chamfer's entry (D284) is a number, or a pair of two (the second waits for the geometry).
@@ -117,13 +149,12 @@ fn parse(text: &str) -> Settings {
             for (i, size) in v.iter().enumerate() {
                 match size.as_f64().filter(|r| r.is_finite() && *r > 0.0) {
                     Some(r) => settings.fillet_presets.push(r),
-                    None => settings.problems.push(format!("`fillet_presets`: positive numbers (the {i}th is not; it stands not)")),
+                    None => settings.problems.push(fillet_problem(i)),
                 }
             }
-            settings.fillet_presets.sort_by(f64::total_cmp);
-            settings.fillet_presets.dedup();
+            settings.fillet_presets = sorted_fillet(settings.fillet_presets);
         }
-        Some(_) => settings.problems.push("`fillet_presets`: a list of numbers (the defaults stand)".into()),
+        Some(_) => settings.problems.push(FILLET_LIST_PROBLEM.into()),
     }
     match sections.get("chamfer_presets") {
         None | Some(Json::Null) => {}
@@ -132,20 +163,12 @@ fn parse(text: &str) -> Settings {
             for (i, size) in v.iter().enumerate() {
                 match chamfer_size(size) {
                     Some(s) => settings.chamfer_presets.push(s),
-                    None => settings.problems.push(format!("`chamfer_presets`: a number or a pair of two (the {i}th is not; it stands not)")),
+                    None => settings.problems.push(chamfer_problem(i)),
                 }
             }
-            settings.chamfer_presets.sort_by(|a, b| {
-                a.0.total_cmp(&b.0).then_with(|| match (a.1, b.1) {
-                    (None, None) => std::cmp::Ordering::Equal,
-                    (None, Some(_)) => std::cmp::Ordering::Less,
-                    (Some(_), None) => std::cmp::Ordering::Greater,
-                    (Some(x), Some(y)) => x.total_cmp(&y),
-                })
-            });
-            settings.chamfer_presets.dedup_by(|a, b| a.0.total_cmp(&b.0) == std::cmp::Ordering::Equal && a.1 == b.1);
+            settings.chamfer_presets = sorted_chamfer(settings.chamfer_presets);
         }
-        Some(_) => settings.problems.push("`chamfer_presets`: a list of numbers or pairs (the defaults stand)".into()),
+        Some(_) => settings.problems.push(CHAMFER_LIST_PROBLEM.into()),
     }
     let entries = match sections.get("keys") {
         None => &Vec::new(),
@@ -172,10 +195,31 @@ fn chamfer_size(size: &Json) -> Option<(f64, Option<f64>)> {
     Some((one(size)?, None))
 }
 
-/// Writes the fillet tool's presets (D284) into the settings at `path`: the file read, the two
-/// sections set, the rest kept as it is; the file made when there is none. What could not be read
-/// or written is said, the file stands.
-pub fn save_presets(path: &std::path::Path, fillet: &[f64], chamfer: &[(f64, Option<f64>)]) -> Result<(), String> {
+/// The fillet presets sorted, without repeats.
+pub(crate) fn sorted_fillet(mut presets: Vec<f64>) -> Vec<f64> {
+    presets.sort_by(f64::total_cmp);
+    presets.dedup();
+    presets
+}
+
+/// The chamfer presets sorted, without repeats.
+pub(crate) fn sorted_chamfer(mut presets: Vec<(f64, Option<f64>)>) -> Vec<(f64, Option<f64>)> {
+    presets.sort_by(|a, b| {
+        a.0.total_cmp(&b.0).then_with(|| match (a.1, b.1) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => x.total_cmp(&y),
+        })
+    });
+    presets.dedup_by(|a, b| a.0.total_cmp(&b.0) == std::cmp::Ordering::Equal && a.1 == b.1);
+    presets
+}
+
+/// Writes `sections` into the settings at `path`: the file read, those sections set, the rest
+/// (sections this version does not know too) kept as it is; the file and its folder made when
+/// there is none. What could not be read or written is said, the file stands.
+pub fn save(path: &std::path::Path, sections: &[(String, Json)]) -> Result<(), String> {
     let mut json: Json = match std::fs::read_to_string(path).map(|t| serde_json::from_str(&t)) {
         Ok(Ok(json)) => json,
         Ok(Err(e)) => return Err(format!("the file is not read, nothing written: {e}")),
@@ -184,21 +228,80 @@ pub fn save_presets(path: &std::path::Path, fillet: &[f64], chamfer: &[(f64, Opt
     let Some(object) = json.as_object_mut() else {
         return Err("the file is not a JSON object, nothing written".into());
     };
-    object.insert("fillet_presets".into(), Json::Array(fillet.iter().map(|r| json!(short_save(*r))).collect()));
-    object.insert(
-        "chamfer_presets".into(),
-        Json::Array(
-            chamfer
-                .iter()
-                .map(|(a, b)| match b {
-                    None => json!(short_save(*a)),
-                    Some(b) => json!([short_save(*a), short_save(*b)]),
-                })
-                .collect(),
-        ),
-    );
+    for (name, value) in sections {
+        object.insert(name.clone(), value.clone());
+    }
     let text = format!("{}\n", serde_json::to_string_pretty(&json).unwrap_or_default());
+    if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
+        std::fs::create_dir_all(folder).map_err(|e| format!("not written: {e}"))?;
+    }
     std::fs::write(path, text).map_err(|e| format!("not written: {e}"))
+}
+
+/// Opens the file at `path` in the system's own program for it: the settings file, as the
+/// engineer asked to see it.
+pub fn open(path: &std::path::Path) -> Result<(), String> {
+    let mut command = if cfg!(windows) {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", ""]);
+        command
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    command.arg(path).spawn().map(drop).map_err(|e| format!("not opened: {e}"))
+}
+
+/// The `fillet_presets` section (D284): the radiuses as the file writes them.
+pub(crate) fn fillet_json(fillet: &[f64]) -> Json {
+    Json::Array(fillet.iter().map(|r| json!(short_save(*r))).collect())
+}
+
+/// The `chamfer_presets` section (D284): a size, or a pair of two.
+pub(crate) fn chamfer_json(chamfer: &[(f64, Option<f64>)]) -> Json {
+    Json::Array(
+        chamfer
+            .iter()
+            .map(|(a, b)| match b {
+                None => json!(short_save(*a)),
+                Some(b) => json!([short_save(*a), short_save(*b)]),
+            })
+            .collect(),
+    )
+}
+
+/// The `keys` section (D132, D376): the differences from the defaults, each written as the file
+/// takes it — a key given to an action, or a key taken off with `"action": null`. The keys taken
+/// off go first, so that a key given to an action is not taken off again.
+pub(crate) fn keys_json(keys: &Keys) -> Json {
+    let mut entries = Vec::new();
+    let mut taken_off: Vec<KeyboardShortcut> = Vec::new();
+    for a in &ACTIONS {
+        if let (None, Some(default)) = (keys.get(a.act), a.key)
+            && !taken_off.contains(&default)
+        {
+            taken_off.push(default);
+            entries.push(json!({"key": default.format(&egui::ModifierNames::NAMES, false), "action": Json::Null}));
+        }
+    }
+    for a in &ACTIONS {
+        let in_force = keys.get(a.act);
+        if in_force == a.key.as_ref() {
+            continue;
+        }
+        if let Some(key) = in_force {
+            entries.push(json!({"key": key.format(&egui::ModifierNames::NAMES, false), "action": a.name}));
+        }
+    }
+    Json::Array(entries)
+}
+
+/// A number as the settings file and the settings table write it: a point, no trailing zeros.
+pub(crate) fn point(x: f64) -> String {
+    let s = format!("{x:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
 }
 
 /// Rounds to the 6th decimal, as the sketch's numbers are kept.
@@ -209,8 +312,7 @@ fn short_save(x: f64) -> f64 {
 /// Applies one entry of `keys`; an action losing its key to it is said in `problems`.
 fn apply(keys: &mut Keys, entry: &Json, problems: &mut Vec<String>) -> Result<(), String> {
     let text = entry["key"].as_str().ok_or("no `key`")?;
-    let key =
-        shortcut(text).ok_or_else(|| format!("`{text}` is not a key; keys are written as the menu shows them, e.g. Ctrl+Shift+S, F2, Delete"))?;
+    let key = shortcut(text).ok_or_else(|| key_problem(text))?;
     match &entry["action"] {
         Json::Null if entry.get("action").is_some() => {
             let had = keys.with(&key);
@@ -233,7 +335,7 @@ fn apply(keys: &mut Keys, entry: &Json, problems: &mut Vec<String>) -> Result<()
 }
 
 /// A key as written: modifiers and a key joined by `+`, in any case ("ctrl+shift+s", "F2").
-fn shortcut(text: &str) -> Option<KeyboardShortcut> {
+pub(crate) fn shortcut(text: &str) -> Option<KeyboardShortcut> {
     let mut parts: Vec<&str> = text.split('+').map(str::trim).collect();
     let key = parts.pop()?;
     let mut modifiers = Modifiers::NONE;
@@ -319,6 +421,9 @@ mod tests {
     /// The theme is one of the three words; anything else is said.
     #[test]
     fn the_theme_is_one_of_the_three() {
+        for (w, pref) in THEMES {
+            assert_eq!(word(pref), w, "the reverse");
+        }
         assert_eq!(parse(&json!({"theme": "dark"}).to_string()).theme, Some(egui::ThemePreference::Dark));
         assert_eq!(parse("{}").theme, None);
         let Settings { theme, problems, .. } = parse(&json!({"theme": "blue"}).to_string());
@@ -372,31 +477,67 @@ mod tests {
         assert!(said.contains("`chamfer_presets`: a number or a pair"), "{problems:?}");
     }
 
-    /// The editor's save (D284): the two sections set into the file, the rest kept; a broken file
-    /// is said, nothing written; no file, one made.
+    /// The editor's save (D284, D376): the sections set into the file, the rest kept; a broken
+    /// file is said, nothing written; no file or folder, they are made.
     #[test]
-    fn the_presets_are_saved_into_the_settings() {
+    fn the_sections_are_saved_into_the_settings() {
         let dir = std::env::temp_dir().join(format!("datum-settings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        // No file: one is made with the two sections.
-        crate::settings::save_presets(&path, &[2.0, 5.0], &[(2.0, None), (2.0, Some(4.0))]).unwrap();
+        let path = dir.join("nested").join("settings.json");
+        let presets = || {
+            [
+                ("fillet_presets".to_string(), fillet_json(&[2.0, 5.0])),
+                ("chamfer_presets".to_string(), chamfer_json(&[(2.0, None), (2.0, Some(4.0))])),
+            ]
+        };
+        // No file and no folder: they are made with the two sections.
+        crate::settings::save(&path, &presets()).unwrap();
         let said = std::fs::read_to_string(&path).unwrap();
         assert_eq!(parse(&said).fillet_presets, [2.0, 5.0]);
         assert_eq!(parse(&said).chamfer_presets, [(2.0, None), (2.0, Some(4.0))]);
-        // A section of the engineer's stays, the presets change.
-        std::fs::write(&path, r#"{"language": "ru", "fillet_presets": [3]}"#).unwrap();
-        crate::settings::save_presets(&path, &[2.0], &[(4.0, None)]).unwrap();
-        let s = parse(&std::fs::read_to_string(&path).unwrap());
+        // A section of the engineer's, one this version does not know, stays; the presets change.
+        std::fs::write(&path, r#"{"language": "ru", "metadata_presets": {"a": 1}, "fillet_presets": [3]}"#).unwrap();
+        crate::settings::save(
+            &path,
+            &[("fillet_presets".to_string(), fillet_json(&[2.0])), ("chamfer_presets".to_string(), chamfer_json(&[(4.0, None)]))],
+        )
+        .unwrap();
+        let json: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let s = parse(&json.to_string());
         assert_eq!(s.language.as_deref(), Some("ru"), "the rest kept");
+        assert_eq!(json["metadata_presets"]["a"], 1, "a section this version does not know kept");
         assert_eq!(s.fillet_presets, [2.0]);
         assert_eq!(s.chamfer_presets, [(4.0, None)]);
         // A broken file: nothing written, said.
         std::fs::write(&path, "not json").unwrap();
-        let err = crate::settings::save_presets(&path, &[2.0], &[]).unwrap_err();
+        let err = crate::settings::save(&path, &[("theme".to_string(), json!("dark"))]).unwrap_err();
         assert!(err.contains("not read"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json", "the file stands");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `keys` section (D376) holds the differences from the defaults and reads back as the
+    /// same keys: one changed, one taken off, one left as it was.
+    #[test]
+    fn the_keys_are_written_as_the_file_takes_them() {
+        let mut keys = Keys::default();
+        let redo = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        keys.set(Act::Redo, Some(redo));
+        keys.set(Act::Close, None);
+        let written = keys_json(&keys);
+        let entries = written.as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{written}");
+        assert!(entries.iter().any(|e| e["action"] == "edit.redo" && e["key"] == "Ctrl+Shift+Z"), "{written}");
+        assert!(entries.iter().any(|e| e["action"].is_null() && e["key"] == "Ctrl+W"), "{written}");
+        let read = parse(&json!({"keys": written}).to_string());
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        for a in &ACTIONS {
+            assert_eq!(read.keys.get(a.act), keys.get(a.act), "{}", a.name);
+        }
+        // Back to the defaults: nothing has to be written.
+        let mut keys = Keys::default();
+        keys.set(Act::Save, Act::Save.action().key);
+        assert_eq!(keys_json(&keys), json!([]));
     }
 
     #[test]
