@@ -6,7 +6,7 @@
 
 ## Задача
 
-**Массив эскиза: правка сохраняет сдвиги копий.** Диалог массива («Готово») пересобирал JSON паттерна и затирал `shift`/`skip`/`metadata`, записанные меню на копиях (`CopiesForm`). Теперь `PatternForm::patch()` переносит эти ключи из прежнего паттерна; тест `editing_keeps_the_copies_shifted_and_left_out`. `CI=true scripts/check.sh` зелёный (STEP read-back — OCP нет, прогонит CI). Не закоммичено; приёмка на `test27.json` в Windows. Файл: `crates/datum-view/src/pattern.rs`.
+**Массив эскиза: правка сохраняет сдвиги копий.** Диалог массива («Готово») пересобирал JSON паттерна и затирал `shift`/`skip`/`metadata`, записанные меню на копиях (`CopiesForm`). Теперь `PatternForm::patch()` переносит эти ключи из прежнего паттерна; тест `editing_keeps_the_copies_shifted_and_left_out`. `CI=true scripts/check.sh` зелёный (STEP read-back — OCP нет, прогонит CI). Принято на `test27.json` в Windows (`c704f1d1`); открыт [PR #329](https://github.com/asimfali/datum/pull/329). Файл: `crates/datum-view/src/pattern.rs`.
 
 **Чертежи: шрифты, лист и PDF (D378).** Этапы 1–2 (`fonts/`, ГОСТ тип Б, `datum-drawing::font`) и этап 3 (`datum-view::fonts`: измеритель таблиц — `datum-drawing`, текст ячеек — ГОСТ egui-галереей посимвольно, кэши ширин и галерей, debug 59,6→3,1 мс/кадр) влиты (`PR #327`, `PR #328`). Окна: развёрнутое запоминается развёрнутым, без моргания (`PR #328`, egui #8243) — принято в Windows. Далее — этап 4 (лист, форматы, основная надпись; сначала согласовать состав полей форм 1/2/2а) и PDF (этап 5). [План](status/drawing.md).
 
