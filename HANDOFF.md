@@ -6,7 +6,7 @@
 
 ## Задача
 
-**Текст в эскизе с перемычками и DXF со сплайнами (D381, `feat/sketch-text`).** Реализован этап 1: `Sketch.texts` (`datum-sketch/src/text.rs`), шрифты строго из `fonts/` (выпадающий список, без системных ОС), аналитические автоперемычки (`C \ B`, де Кастельжо, `bridge_count: 1..=4`), `FlatPiece::Spline` и общий DXF R2000 (`sketch_dxf`, `export_sketch_dxf`, `datum dxf`), отрисовка/форма текста и кнопка «DXF» в `datum-view`. `scripts/check.sh` зелёный. Далее — приёмка в Windows и при необходимости этап 2 (сквозной вырез в листе). [План](status/sketch-text.md).
+**Текст в эскизе с перемычками и экспорт в DXF (D381, `feat/sketch-text`).** Реализован этап 1: `Sketch.texts` (`datum-sketch/src/text.rs`), шрифты строго из `fonts/` (проект/программа, выпадающий список без хардкода), аналитические перемычки (`C \ B`, де Кастельжо, `bridge_count: 1..=4`), штриховка гравировки (`ENGRAVE`), выбор кривых DXF (`ARC` / `LINE` / `SPLINE`), поля `LAYER` `370`/`390` для AutoCAD, панель в `datum-view`. Принято в Windows (`275fdf1`); открыт PR. Далее при необходимости — этап 2 (сквозной вырез в листе). [План](status/sketch-text.md).
 
 **Массив эскиза: правка сохраняет сдвиги копий.** Диалог массива («Готово») пересобирал JSON паттерна и затирал `shift`/`skip`/`metadata`, записанные меню на копиях (`CopiesForm`). Теперь `PatternForm::patch()` переносит эти ключи из прежнего паттерна; тест `editing_keeps_the_copies_shifted_and_left_out`. `CI=true scripts/check.sh` зелёный (STEP read-back — OCP нет, прогонит CI). Принято на `test27.json` в Windows (`c704f1d1`); открыт [PR #329](https://github.com/asimfali/datum/pull/329). Файл: `crates/datum-view/src/pattern.rs`.
 
