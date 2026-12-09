@@ -57,6 +57,14 @@ fn is_default_valign(v: &TextVAlign) -> bool {
     *v == TextVAlign::Baseline
 }
 
+fn default_bridge_count() -> u8 {
+    1
+}
+
+fn is_default_bridge_count(n: &u8) -> bool {
+    *n == 1
+}
+
 /// A text annotation / cutout contour block in a 2D sketch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +92,9 @@ pub struct Text {
     /// Optional bridge width in millimetres for connecting falling islands to the outer sheet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_width: Option<Num>,
+    /// Number of bridges per falling island (`1..=4`, default `1`; e.g. `2` = top+bottom, `4` = all four sides).
+    #[serde(default = "default_bridge_count", skip_serializing_if = "is_default_bridge_count")]
+    pub bridge_count: u8,
 }
 
 /// One exact curve segment of a text outline in sketch coordinates (millimetres).
@@ -531,7 +542,18 @@ pub fn text_outlines(text: &Text, anchor: Vec2) -> Result<TextOutlines, String> 
 
     let bytes = load_font_bytes(&text.font)?;
     let face = Face::parse(&bytes, 0).map_err(|e| format!("invalid font '{}': {e}", text.font))?;
-    text_outlines_with_face(&face, &text.text, height, angle_deg, text.align, text.valign, line_spacing, bridge_width, anchor)
+    text_outlines_with_face(
+        &face,
+        &text.text,
+        height,
+        angle_deg,
+        text.align,
+        text.valign,
+        line_spacing,
+        bridge_width,
+        text.bridge_count.clamp(1, 4),
+        anchor,
+    )
 }
 
 /// Lower-level outline builder taking a parsed `ttf_parser::Face` (handy for unit tests).
@@ -545,6 +567,7 @@ pub fn text_outlines_with_face(
     valign: TextVAlign,
     line_spacing: f64,
     bridge_width: Option<f64>,
+    bridge_count: u8,
     anchor: Vec2,
 ) -> Result<TextOutlines, String> {
     let cap_u = cap_height_units(face);
@@ -609,7 +632,7 @@ pub fn text_outlines_with_face(
             if let Some(w) = bridge_width
                 && !glyph_loops.is_empty()
             {
-                let (bridged, glyph_warns) = apply_stencil_bridges(glyph_loops, w, ch);
+                let (bridged, glyph_warns) = apply_stencil_bridges(glyph_loops, w, bridge_count.clamp(1, 4), ch);
                 glyph_loops = bridged;
                 warnings.extend(glyph_warns);
             }
@@ -1192,14 +1215,36 @@ fn subtract_oriented_bridge(loops: &[TextLoop], origin: Vec2, dir: Vec2, half_wi
 // Stencil bridge placement for a glyph
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 struct BridgeCandidate {
+    dir_idx: usize,
     dir: Vec2,
+    y_start: f64,
     y_end: f64,
     score: f64,
+    hits_other_island: bool,
     narrow_island: bool,
 }
 
-fn best_bridge_for_island(island_idx: usize, polys: &[Vec<Vec2>], depths: &[usize], bridge_width: f64) -> Option<(Vec2, BridgeCandidate)> {
+/// Find the starting coordinate `y_start in [0, t_island)` closest to the island's exit wall
+/// where the full bridge width `[-half_width, +half_width]` stays strictly inside `island_poly`.
+/// This prevents the inner corners of the bridge rectangle from nicking sloping walls (e.g. `A`).
+fn safe_bridge_y_start(anchor: Vec2, dir: Vec2, half_width: f64, t_island: f64, island_poly: &[Vec2]) -> f64 {
+    let perp = Vec2::new(dir.y, -dir.x);
+    let world = |lx: f64, ly: f64| Vec2::new(anchor.x + lx * perp.x + ly * dir.x, anchor.y + lx * perp.y + ly * dir.y);
+    let steps = 20;
+    for k in 1..=steps {
+        let y = t_island * (1.0 - k as f64 / (steps as f64 + 1.0));
+        let all_inside = [-1.0, -0.5, 0.0, 0.5, 1.0].iter().all(|&f| point_in_poly(world(f * half_width, y), island_poly));
+        if all_inside {
+            return y;
+        }
+    }
+    // Fallback when island is narrower than bridge_width everywhere: start near the exit wall.
+    (t_island * 0.5).max(0.0)
+}
+
+fn bridge_candidates_for_island(island_idx: usize, polys: &[Vec<Vec2>], depths: &[usize], bridge_width: f64) -> Option<(Vec2, Vec<BridgeCandidate>)> {
     let island_poly = &polys[island_idx];
     let anchor = interior_anchor(island_poly)?;
     let island_depth = depths[island_idx];
@@ -1207,17 +1252,17 @@ fn best_bridge_for_island(island_idx: usize, polys: &[Vec<Vec2>], depths: &[usiz
 
     let inv_s2 = 1.0 / libm::sqrt(2.0);
     let dirs = [
-        (Vec2::new(0.0, -1.0), true),  // down
-        (Vec2::new(0.0, 1.0), true),   // up
-        (Vec2::new(-1.0, 0.0), false), // left
-        (Vec2::new(1.0, 0.0), false),  // right
+        (Vec2::new(0.0, -1.0), true),  // 0: down
+        (Vec2::new(0.0, 1.0), true),   // 1: up
+        (Vec2::new(-1.0, 0.0), false), // 2: left
+        (Vec2::new(1.0, 0.0), false),  // 3: right
         (Vec2::new(inv_s2, -inv_s2), false),
         (Vec2::new(-inv_s2, -inv_s2), false),
         (Vec2::new(inv_s2, inv_s2), false),
         (Vec2::new(-inv_s2, inv_s2), false),
     ];
 
-    let mut best: Option<BridgeCandidate> = None;
+    let mut cands = Vec::new();
 
     for (dir_idx, &(dir, is_vertical)) in dirs.iter().enumerate() {
         let island_hits = ray_poly_hits(anchor, dir, island_poly);
@@ -1255,6 +1300,8 @@ fn best_bridge_for_island(island_idx: usize, polys: &[Vec<Vec2>], depths: &[usiz
             None => t_mainland + extra,
         };
 
+        let y_start = safe_bridge_y_start(anchor, dir, bridge_width * 0.5, t_island, island_poly);
+
         // Measure island span perpendicular to `dir`
         let perp_span = if dir.x.abs() < 1e-6 {
             ihi.x - ilo.x
@@ -1281,41 +1328,82 @@ fn best_bridge_for_island(island_idx: usize, polys: &[Vec<Vec2>], depths: &[usiz
             score -= 0.05 * wall;
         }
 
-        let cand = BridgeCandidate { dir, y_end, score, narrow_island };
-        if best.as_ref().is_none_or(|b| cand.score < b.score) {
-            best = Some(cand);
-        }
+        cands.push(BridgeCandidate { dir_idx, dir, y_start, y_end, score, hits_other_island, narrow_island });
     }
 
-    best.map(|c| (anchor, c))
+    if cands.is_empty() {
+        return None;
+    }
+    cands.sort_by(|a, b| a.score.total_cmp(&b.score));
+    Some((anchor, cands))
+}
+
+fn pick_bridges(cands: &[BridgeCandidate], bridge_count: u8) -> Vec<BridgeCandidate> {
+    let want = (bridge_count.clamp(1, 4)) as usize;
+    if want == 1 || cands.len() <= 1 {
+        return cands.first().copied().into_iter().collect();
+    }
+    let clean_cardinal: Vec<BridgeCandidate> = cands.iter().copied().filter(|c| c.dir_idx < 4 && !c.hits_other_island).collect();
+    if clean_cardinal.is_empty() {
+        return cands.first().copied().into_iter().collect();
+    }
+    if want == 2 {
+        // Prefer symmetric opposite pairs: Down+Up (0,1), then Left+Right (2,3).
+        for (a, b) in [(0, 1), (2, 3)] {
+            if let (Some(&ca), Some(&cb)) = (clean_cardinal.iter().find(|c| c.dir_idx == a), clean_cardinal.iter().find(|c| c.dir_idx == b)) {
+                return vec![ca, cb];
+            }
+        }
+    }
+    clean_cardinal.into_iter().take(want).collect()
 }
 
 /// Automatically connect all falling islands (odd nesting depth) of a glyph to the outer sheet
-/// with bridges of `bridge_width` millimetres.
-pub fn apply_stencil_bridges(mut loops: Vec<TextLoop>, bridge_width: f64, ch: char) -> (Vec<TextLoop>, Vec<String>) {
+/// with `bridge_count` (`1..=4`) bridges of `bridge_width` millimetres.
+pub fn apply_stencil_bridges(mut loops: Vec<TextLoop>, bridge_width: f64, bridge_count: u8, ch: char) -> (Vec<TextLoop>, Vec<String>) {
     let mut warnings = Vec::new();
-    let max_iters = loops.len() * 2 + 4;
+    let count = bridge_count.clamp(1, 4);
 
+    // Plan bridges for all initial odd-depth islands up front so multi-bridge counts (2, 3, 4)
+    // place symmetric bridges before the first bridge merges the island into the outer loop.
+    let initial_depths = loop_depths(&loops);
+    let initial_polys: Vec<Vec<Vec2>> = loops.iter().map(|l| flatten_loop(l, FLATTEN_STEPS)).collect();
+    let mut planned: Vec<(Vec2, BridgeCandidate)> = Vec::new();
+    for (idx, &d) in initial_depths.iter().enumerate() {
+        if d % 2 == 1
+            && let Some((anchor, cands)) = bridge_candidates_for_island(idx, &initial_polys, &initial_depths, bridge_width)
+        {
+            for cand in pick_bridges(&cands, count) {
+                if cand.narrow_island {
+                    warnings.push(format!("bridge width {bridge_width:.2} mm exceeds island opening in '{ch}'"));
+                }
+                planned.push((anchor, cand));
+            }
+        }
+    }
+
+    for (anchor, cand) in planned {
+        let next_loops = subtract_oriented_bridge(&loops, anchor, cand.dir, bridge_width * 0.5, cand.y_start, cand.y_end);
+        if !next_loops.is_empty() {
+            loops = next_loops;
+        }
+    }
+
+    // Safety pass: ensure no falling island remains (e.g. deeper nesting or unexpected split).
+    let max_iters = loops.len() * 2 + 4;
     for _ in 0..max_iters {
         let depths = loop_depths(&loops);
-        // Find the shallowest odd-depth island (depth 1 first, then depth 3, etc.)
         let island_idx = depths.iter().enumerate().filter(|&(_, &d)| d % 2 == 1).min_by_key(|&(i, &d)| (d, i)).map(|(i, _)| i);
-
         let Some(idx) = island_idx else {
             break;
         };
-
         let polys: Vec<Vec<Vec2>> = loops.iter().map(|l| flatten_loop(l, FLATTEN_STEPS)).collect();
-        let Some((anchor, cand)) = best_bridge_for_island(idx, &polys, &depths, bridge_width) else {
+        let Some((anchor, cands)) = bridge_candidates_for_island(idx, &polys, &depths, bridge_width) else {
             warnings.push(format!("could not place bridge for island in '{ch}'"));
             break;
         };
-
-        if cand.narrow_island {
-            warnings.push(format!("bridge width {bridge_width:.2} mm exceeds island opening in '{ch}'"));
-        }
-
-        let next_loops = subtract_oriented_bridge(&loops, anchor, cand.dir, bridge_width * 0.5, 0.0, cand.y_end);
+        let Some(&cand) = cands.first() else { break };
+        let next_loops = subtract_oriented_bridge(&loops, anchor, cand.dir, bridge_width * 0.5, cand.y_start, cand.y_end);
         if next_loops == loops || next_loops.is_empty() {
             warnings.push(format!("bridge subtraction made no progress on '{ch}'"));
             break;
@@ -1376,7 +1464,7 @@ mod tests {
         let loops = vec![outer, inner];
         assert_eq!(loop_depths(&loops), vec![0, 1]);
 
-        let (bridged, warns) = apply_stencil_bridges(loops, 1.2, 'O');
+        let (bridged, warns) = apply_stencil_bridges(loops, 1.2, 1, 'O');
         assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
         assert_eq!(bridged.len(), 1, "expected 1 merged loop, got {}", bridged.len());
         assert_eq!(loop_depths(&bridged), vec![0]);
@@ -1406,6 +1494,7 @@ mod tests {
                 TextVAlign::Baseline,
                 1.35,
                 Some(1.0),
+                1,
                 Vec2::new(0.0, 0.0),
             ) else {
                 continue;
@@ -1431,7 +1520,7 @@ mod tests {
         };
         let lines = [("КОМАНДА ГОДА", 4.5, 1.0), ("2026", 4.5, 1.0), ("Комплекс отелей VALO", 2.8, 0.6)];
         for (s, h, bw) in lines {
-            let out = text_outlines_with_face(&face, s, h, 0.0, TextAlign::Center, TextVAlign::Middle, 1.35, Some(bw), Vec2::new(27.5, 19.0));
+            let out = text_outlines_with_face(&face, s, h, 0.0, TextAlign::Center, TextVAlign::Middle, 1.35, Some(bw), 1, Vec2::new(27.5, 19.0));
             assert!(out.is_ok(), "failed for '{s}': {out:?}");
             let out = out.unwrap_or_default();
             let depths = loop_depths(&out.loops);
@@ -1439,6 +1528,47 @@ mod tests {
             assert_eq!(islands, 0, "line '{s}': {islands} islands remained");
             assert_watertight(&out.loops, s);
             assert!(out.loops.iter().flatten().any(|seg| matches!(seg, CurveSeg::Quad(..))), "line '{s}' should contain exact quadratic splines");
+        }
+    }
+
+    #[test]
+    fn arial_letter_a_has_no_leg_notch_and_o_supports_multi_bridges() {
+        let Ok(bytes) = load_font_bytes("Arial") else {
+            return;
+        };
+        let Ok(face) = Face::parse(&bytes, 0) else {
+            return;
+        };
+        // Letter 'А' (Cyrillic) and 'A' (Latin): 1 bottom bridge must only cut the horizontal crossbar,
+        // without nicking the sloping legs (exact segment count = unbridged + 4).
+        for ch in ["А", "A"] {
+            let raw = text_outlines_with_face(&face, ch, 10.0, 0.0, TextAlign::Center, TextVAlign::Middle, 1.35, None, 1, Vec2::new(0.0, 0.0))
+                .unwrap_or_default();
+            let raw_segs: usize = raw.loops.iter().map(Vec::len).sum();
+            let bridged =
+                text_outlines_with_face(&face, ch, 10.0, 0.0, TextAlign::Center, TextVAlign::Middle, 1.35, Some(1.0), 1, Vec2::new(0.0, 0.0))
+                    .unwrap_or_default();
+            assert_eq!(bridged.loops.len(), 1, "'{ch}' should merge into 1 loop");
+            assert_eq!(loop_depths(&bridged.loops), vec![0]);
+            assert_watertight(&bridged.loops, ch);
+            let bridged_segs = bridged.loops[0].len();
+            assert_eq!(
+                bridged_segs,
+                raw_segs + 4,
+                "'{ch}' bridge should only split the crossbar (expected {} segs, got {} — extra segments indicate a leg notch)",
+                raw_segs + 4,
+                bridged_segs
+            );
+        }
+        // Letter 'О' with 2 bridges -> 2 halves; with 4 bridges -> 4 quadrants, all watertight with splines.
+        for (count, expected_loops) in [(2u8, 2usize), (4u8, 4usize)] {
+            let out =
+                text_outlines_with_face(&face, "О", 10.0, 0.0, TextAlign::Center, TextVAlign::Middle, 1.35, Some(1.0), count, Vec2::new(0.0, 0.0))
+                    .unwrap_or_default();
+            assert_eq!(out.loops.len(), expected_loops, "О with {count} bridges should split into {expected_loops} loops");
+            assert!(loop_depths(&out.loops).iter().all(|&d| d == 0));
+            assert_watertight(&out.loops, &format!("О x{count}"));
+            assert!(out.loops.iter().flatten().any(|s| matches!(s, CurveSeg::Quad(..))));
         }
     }
 }

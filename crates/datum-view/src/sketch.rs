@@ -637,6 +637,7 @@ impl SketchEdit {
             valign: datum_sketch::TextVAlign::Middle,
             line_spacing: 1.35.into(),
             bridge_width: Some(1.0.into()),
+            bridge_count: 1,
         };
         patch.insert("texts".into(), json!({ name: text }));
         self.apply(patch)

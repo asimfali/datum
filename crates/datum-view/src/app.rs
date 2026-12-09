@@ -5876,6 +5876,16 @@ impl Viewer {
                                 *bw = w.into();
                                 changed = true;
                             }
+                            ui.label("×");
+                            let mut cnt = t.bridge_count.clamp(1, 4);
+                            if ui
+                                .add(egui::DragValue::new(&mut cnt).speed(0.1).range(1..=4))
+                                .on_hover_text(self.i18n.t("sketch-text-bridge-count-hint", "Number of bridges per island (1–4)"))
+                                .changed()
+                            {
+                                t.bridge_count = cnt;
+                                changed = true;
+                            }
                         }
                     });
                     if remove {

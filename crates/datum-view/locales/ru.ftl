@@ -866,5 +866,6 @@ sketch-text-font = Шрифт
 sketch-text-height = H (мм)
 sketch-text-angle = °
 sketch-text-bridge = Перемычки (мм)
+sketch-text-bridge-count-hint = Количество перемычек на каждый выпадающий остров (1–4)
 sketch-export-dxf = DXF
 sketch-export-dxf-hint = Экспорт эскиза и сплайнов текста в DXF R2000

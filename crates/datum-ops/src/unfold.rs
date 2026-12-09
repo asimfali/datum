@@ -2051,6 +2051,7 @@ mod tests {
                     valign: datum_sketch::TextVAlign::Middle,
                     line_spacing: 1.35.into(),
                     bridge_width: Some(bw.into()),
+                    bridge_count: 1,
                 },
             );
         }
