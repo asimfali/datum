@@ -5846,8 +5846,17 @@ impl Viewer {
                     }
                     ui.horizontal(|ui| {
                         ui.label(self.i18n.t("sketch-text-font", "Font"));
-                        if ui.add(egui::TextEdit::singleline(&mut t.font).desired_width(110.0)).changed() {
-                            changed = true;
+                        let fonts = datum_sketch::text::available_fonts();
+                        if fonts.is_empty() {
+                            ui.weak(self.i18n.t("sketch-text-no-fonts", "No fonts in fonts/"));
+                        } else {
+                            egui::ComboBox::from_id_salt(("sketch_text_font", &tname)).selected_text(&t.font).width(150.0).show_ui(ui, |ui| {
+                                for fname in &fonts {
+                                    if ui.selectable_value(&mut t.font, fname.clone(), fname).changed() {
+                                        changed = true;
+                                    }
+                                }
+                            });
                         }
                     });
                     ui.horizontal(|ui| {

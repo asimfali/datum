@@ -863,6 +863,7 @@ pattern-circle-count = Для создания массива укажите ц�
 sketch-text = Текст
 sketch-text-add = + Добавить текст
 sketch-text-font = Шрифт
+sketch-text-no-fonts = Нет шрифтов в папке fonts/
 sketch-text-height = H (мм)
 sketch-text-angle = °
 sketch-text-bridge = Перемычки (мм)

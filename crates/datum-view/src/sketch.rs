@@ -627,10 +627,11 @@ impl SketchEdit {
             }
             i += 1;
         };
+        let default_font = datum_sketch::text::available_fonts().into_iter().next().unwrap_or_else(|| "GOST2.304-81TypeB-Regular".to_string());
         let text = datum_sketch::Text {
             at,
             text: "TEXT".to_string(),
-            font: "Arial".to_string(),
+            font: default_font,
             height: 5.0.into(),
             angle: 0.0.into(),
             align: datum_sketch::TextAlign::Center,

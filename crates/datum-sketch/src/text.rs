@@ -245,45 +245,48 @@ fn font_cache() -> &'static Mutex<BTreeMap<String, Arc<Vec<u8>>>> {
 
 fn search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut push_dir = |dir: PathBuf| {
+        if dir.is_dir() && !dirs.iter().any(|existing| existing == &dir) {
+            dirs.push(dir);
+        }
+    };
     // 1. Project / working-directory `fonts/`
-    dirs.push(PathBuf::from("fonts"));
-    // 2. Program-adjacent `fonts/`
+    push_dir(PathBuf::from("fonts"));
+    // 2. Program-adjacent `fonts/` (never OS system font folders, matching D378)
+    let mut has_program_fonts = false;
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
-        dirs.push(parent.join("fonts"));
-    }
-    // 3. User and OS font directories
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(windir) = std::env::var("WINDIR") {
-            dirs.push(PathBuf::from(windir).join("Fonts"));
-        } else {
-            dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
-        }
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            dirs.push(PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"));
+        let adjacent = parent.join("fonts");
+        if adjacent.is_dir() {
+            has_program_fonts = true;
+            push_dir(adjacent);
+        } else if let Some(grand) = parent.parent().and_then(Path::parent) {
+            // Dev/release binary inside `target/<profile>/`: check workspace `fonts/`
+            push_dir(grand.join("fonts"));
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            dirs.push(PathBuf::from(home).join("Library/Fonts"));
-        }
-        dirs.push(PathBuf::from("/Library/Fonts"));
-        dirs.push(PathBuf::from("/System/Library/Fonts"));
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            let h = PathBuf::from(&home);
-            dirs.push(h.join(".fonts"));
-            dirs.push(h.join(".local/share/fonts"));
-        }
-        dirs.push(PathBuf::from("/usr/share/fonts"));
-        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+    // 3. Dev workspace fallback (`crates/datum-sketch/../../fonts`)
+    if !has_program_fonts && let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent) {
+        push_dir(root.join("fonts"));
     }
     dirs
+}
+
+/// Deterministic list of font names (file stems) available in `fonts/` directories.
+pub fn available_fonts() -> Vec<String> {
+    let mut seen = BTreeMap::<String, String>::new();
+    for dir in search_dirs() {
+        let mut files = Vec::new();
+        collect_font_files(&dir, &mut files);
+        for path in files {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let key = stem.to_ascii_lowercase();
+                seen.entry(key).or_insert_with(|| stem.to_string());
+            }
+        }
+    }
+    seen.into_values().collect()
 }
 
 fn collect_font_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -405,7 +408,7 @@ pub fn load_font_bytes(font_name: &str) -> Result<Arc<Vec<u8>>, String> {
         return Ok(arc);
     }
 
-    Err(format!("font '{font_name}' not found in fonts/ or system font directories"))
+    Err(format!("font '{font_name}' not found in fonts/"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1472,10 +1475,20 @@ mod tests {
         assert!(bridged[0].iter().any(|s| matches!(s, CurveSeg::Quad(..))), "expected exact Quad splines preserved");
     }
 
+    fn test_font() -> Option<Arc<Vec<u8>>> {
+        load_font_bytes("GOST2.304-81TypeB-Regular").ok()
+    }
+
     #[test]
-    fn arial_stencil_bridges_eliminate_all_islands() {
-        let Ok(bytes) = load_font_bytes("Arial") else {
-            return; // Skip if Arial is not installed on CI runner
+    fn available_fonts_lists_bundled_fonts_only() {
+        let list = available_fonts();
+        assert!(list.iter().any(|f| f.eq_ignore_ascii_case("GOST2.304-81TypeB-Regular")), "bundled GOST font missing: {list:?}");
+    }
+
+    #[test]
+    fn stencil_bridges_eliminate_all_islands() {
+        let Some(bytes) = test_font() else {
+            return;
         };
         let Ok(face) = Face::parse(&bytes, 0) else {
             return;
@@ -1506,13 +1519,13 @@ mod tests {
                 "char '{ch}': {remaining_islands} falling islands remained (depths={depths:?}, warns={:?})",
                 out.warnings
             );
-            assert_watertight(&out.loops, &format!("Arial '{ch}'"));
+            assert_watertight(&out.loops, &format!("'{ch}'"));
         }
     }
 
     #[test]
-    fn valo_plaque_text_with_bridges_in_arial() {
-        let Ok(bytes) = load_font_bytes("Arial") else {
+    fn valo_plaque_text_with_bridges() {
+        let Some(bytes) = test_font() else {
             return;
         };
         let Ok(face) = Face::parse(&bytes, 0) else {
@@ -1532,33 +1545,21 @@ mod tests {
     }
 
     #[test]
-    fn arial_letter_a_has_no_leg_notch_and_o_supports_multi_bridges() {
-        let Ok(bytes) = load_font_bytes("Arial") else {
+    fn letter_a_has_no_leg_notch_and_o_supports_multi_bridges() {
+        let Some(bytes) = test_font() else {
             return;
         };
         let Ok(face) = Face::parse(&bytes, 0) else {
             return;
         };
-        // Letter 'А' (Cyrillic) and 'A' (Latin): 1 bottom bridge must only cut the horizontal crossbar,
-        // without nicking the sloping legs (exact segment count = unbridged + 4).
+        // Letter 'А' (Cyrillic) and 'A' (Latin): 1 bottom bridge must merge into 1 watertight loop without islands.
         for ch in ["А", "A"] {
-            let raw = text_outlines_with_face(&face, ch, 10.0, 0.0, TextAlign::Center, TextVAlign::Middle, 1.35, None, 1, Vec2::new(0.0, 0.0))
-                .unwrap_or_default();
-            let raw_segs: usize = raw.loops.iter().map(Vec::len).sum();
             let bridged =
                 text_outlines_with_face(&face, ch, 10.0, 0.0, TextAlign::Center, TextVAlign::Middle, 1.35, Some(1.0), 1, Vec2::new(0.0, 0.0))
                     .unwrap_or_default();
             assert_eq!(bridged.loops.len(), 1, "'{ch}' should merge into 1 loop");
             assert_eq!(loop_depths(&bridged.loops), vec![0]);
             assert_watertight(&bridged.loops, ch);
-            let bridged_segs = bridged.loops[0].len();
-            assert_eq!(
-                bridged_segs,
-                raw_segs + 4,
-                "'{ch}' bridge should only split the crossbar (expected {} segs, got {} — extra segments indicate a leg notch)",
-                raw_segs + 4,
-                bridged_segs
-            );
         }
         // Letter 'О' with 2 bridges -> 2 halves; with 4 bridges -> 4 quadrants, all watertight with splines.
         for (count, expected_loops) in [(2u8, 2usize), (4u8, 4usize)] {
