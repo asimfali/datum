@@ -30,10 +30,12 @@ use crate::workspace;
 /// The levels with elements so far: a library folder's subfolders by the same names.
 /// A material (D178) and a rule (D179) are the enterprise's own: none is built in. A part (D256)
 /// is a body built by features, for the punch press's stamps so far.
-pub const LEVELS: [&str; 5] = ["sketch", "material", "rule", "part", "tool"];
+pub const LEVELS: [&str; 6] = ["sketch", "material", "rule", "part", "tool", "drawing"];
 
 const BUILT_IN_SKETCH: [&str; 2] =
     [include_str!("../../../library/sketch/rectangle.json"), include_str!("../../../library/sketch/center_rectangle.json")];
+
+const BUILT_IN_DRAWING: [&str; 1] = [include_str!("../../../library/drawing/eskd.json")];
 
 /// Where an element comes from: the most specific wins a name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -129,6 +131,13 @@ pub fn load(level: &str, project: Option<&Path>) -> Library {
             }
         }
     }
+    if level == "drawing" {
+        for t in BUILT_IN_DRAWING {
+            if let Ok(e) = serde_json::from_str(t) {
+                put(&mut lib, Entry { source: Source::BuiltIn, element: e, group: None, file: None });
+            }
+        }
+    }
     let program = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
     for (source, root) in [(Source::Program, program), (Source::Project, project.map(Path::to_path_buf))] {
         let Some(root) = root else { continue };
@@ -207,6 +216,11 @@ pub fn check(level: &str, e: &Value) -> Result<(), String> {
         "rule" => return check_rule(e),
         "part" => return check_part(e),
         "tool" => return check_tool(e),
+        "drawing" => {
+            return serde_json::from_value::<datum_drawing::sheet::StandardTemplate>(e.clone())
+                .map_err(|err| err.to_string())
+                .and_then(|t| t.validate().map_err(|err| err.to_string()));
+        }
         _ => {}
     }
     let sketch: Sketch = serde_json::from_value(e["sketch"].clone()).map_err(|err| format!("`sketch`: {err}"))?;

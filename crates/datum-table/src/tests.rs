@@ -133,3 +133,18 @@ fn a_wide_header_takes_two_lines() {
     t.set_height(0, TWO_LINE_ROW);
     assert_eq!(t.rows(), [TWO_LINE_ROW, ROW, ROW]);
 }
+
+#[test]
+fn merged_layout_omits_interior_grid_lines_and_computes_span_rects() {
+    let t = Table::new(vec![10.0, 20.0, 30.0], 3);
+    let spans = [Span { row: 0, col: 0, row_span: 2, col_span: 2 }];
+    let laid = layout_merged(&t, &spans);
+    assert_eq!(laid.span(spans[0]), Some(Rect { x: 0.0, y: 0.0, w: 30.0, h: 16.0 }));
+    assert_eq!(laid.span(Span { row: 0, col: 0, row_span: 0, col_span: 1 }), None);
+    // The horizontal line at y = 8.0 must only span column 2 (x = 30..60), not cross the merge.
+    assert!(laid.lines.contains(&[[30.0, 8.0], [60.0, 8.0]]));
+    assert!(!laid.lines.iter().any(|l| (l[0][1] - 8.0).abs() < 1e-9 && l[0][0] < 30.0));
+    // The vertical line at x = 10.0 must only span row 2 (y = 16..24), not cross rows 0..2.
+    assert!(laid.lines.contains(&[[10.0, 16.0], [10.0, 24.0]]));
+    assert!(!laid.lines.iter().any(|l| (l[0][0] - 10.0).abs() < 1e-9 && l[0][1] < 16.0));
+}

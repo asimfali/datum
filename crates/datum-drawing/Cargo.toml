@@ -8,13 +8,14 @@ repository.workspace = true
 
 [dependencies]
 blake3.workspace = true
+datum-table.workspace = true
 libm.workspace = true
 schemars.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 ttf-parser.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -67,9 +67,46 @@ pub enum PatternSource {
 }
 
 /// In JSON the kind is the `"op"` field: `{"op": "prism", "polygon": [[0, 0], …], "z0": 0, "z1": 3}`.
+/// Orientation of a drawing sheet node (`Op::DrawingSheet`, D378).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DrawingOrientation {
+    Portrait,
+    Landscape,
+}
+
+/// Evaluated value of a drawing sheet node in the document graph (D378, D379).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawingSheetValue {
+    pub standard: String,
+    pub format: String,
+    pub orientation: Option<DrawingOrientation>,
+    pub title_block: Option<String>,
+    pub gap_mm: Option<f64>,
+    pub properties: BTreeMap<String, String>,
+    pub hash: [u8; 32],
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
+    /// A drawing sheet in the document graph (D378, D379): references a JSON standard template
+    /// (`standard`, e.g. `"ESKD"`), format (`"A4"`, `"A3"`, `"A4x3"`, …), optional orientation,
+    /// title block form (`"form1"`, `"form2"`, `"form2a"`, or `""` for none), optional chain gap
+    /// on the X canvas, and per-sheet property overrides. Zero inputs, or one optional input: the
+    /// previous sheet in the horizontal chain.
+    DrawingSheet {
+        standard: String,
+        format: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orientation: Option<DrawingOrientation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title_block: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        properties: BTreeMap<String, String>,
+    },
     /// A named selection of features, or edges of its sole input body.
     FeatureGroup {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -988,6 +1025,8 @@ impl WorkAxis {
 /// What a feature produces.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
+    /// A drawing sheet node (D378, D379). Boxed to keep `Value` compact.
+    DrawingSheet(Box<DrawingSheetValue>),
     FeatureGroup,
     EdgeGroup(Vec<TopoId>),
     Body(Body),
@@ -1007,6 +1046,7 @@ impl Value {
     /// Content hash: equal values hash equal (a body's Merkle hash, a sketch's placed geometry).
     pub fn hash(&self) -> [u8; 32] {
         match self {
+            Self::DrawingSheet(s) => s.hash,
             Self::FeatureGroup => *blake3::hash(b"feature_group").as_bytes(),
             Self::EdgeGroup(edges) => {
                 let mut h = blake3::Hasher::new();
@@ -1110,6 +1150,7 @@ fn z_axis() -> Vec3 {
 impl Op {
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::DrawingSheet { .. } => "drawing_sheet",
             Self::FeatureGroup { .. } => "feature_group",
             Self::Mirror { .. } => "mirror",
             Self::MirrorCuts { .. } => "mirror_cuts",
@@ -1154,6 +1195,7 @@ impl Op {
     /// Allowed numbers of inputs.
     pub fn arity(&self) -> RangeInclusive<usize> {
         match self {
+            Self::DrawingSheet { .. } => 0..=1,
             Self::Prism { .. } | Self::Terrain { .. } => 0..=0,
             Self::Sketch { .. } => 0..=usize::MAX,
             Self::FeatureGroup { edges } if !edges.is_empty() => 1..=1,
@@ -1378,7 +1420,9 @@ impl Op {
                 radius: radius.as_ref().map(|n| r(n, "radius")).transpose()?,
                 k_factor: k_factor.as_ref().map(|n| r(n, "k_factor")).transpose()?,
             },
-            Self::Boolean { .. } | Self::Terrain { .. } | Self::Axis { .. } | Self::FeatureGroup { .. } => return Ok(Cow::Borrowed(self)),
+            Self::Boolean { .. } | Self::Terrain { .. } | Self::Axis { .. } | Self::FeatureGroup { .. } | Self::DrawingSheet { .. } => {
+                return Ok(Cow::Borrowed(self));
+            }
         }))
     }
 
@@ -1391,6 +1435,36 @@ impl Op {
         };
         let value = |n: &Num| n.value().unwrap_or(f64::NAN);
         match self {
+            Self::DrawingSheet { standard, format, orientation, title_block, gap_mm, properties } => {
+                h.update(standard.as_bytes());
+                h.update(&[0]);
+                h.update(format.as_bytes());
+                h.update(&[0]);
+                h.update(&[match orientation {
+                    None => 0,
+                    Some(DrawingOrientation::Portrait) => 1,
+                    Some(DrawingOrientation::Landscape) => 2,
+                }]);
+                if let Some(tb) = title_block {
+                    h.update(&[1]);
+                    h.update(tb.as_bytes());
+                } else {
+                    h.update(&[0]);
+                }
+                if let Some(gap) = gap_mm {
+                    h.update(&[1]);
+                    h.update(&gap.to_bits().to_le_bytes());
+                } else {
+                    h.update(&[0]);
+                }
+                h.update(&(properties.len() as u64).to_le_bytes());
+                for (k, v) in properties {
+                    h.update(&(k.len() as u64).to_le_bytes());
+                    h.update(k.as_bytes());
+                    h.update(&(v.len() as u64).to_le_bytes());
+                    h.update(v.as_bytes());
+                }
+            }
             Self::FeatureGroup { edges } => {
                 if !edges.is_empty() {
                     h.update(format!("{edges:?}").as_bytes());
@@ -1558,6 +1632,39 @@ impl Op {
     pub fn eval_named(&self, feature: TopoId, values: &[&Value], names: &[&str]) -> Result<Value, BrepError> {
         if !self.arity().contains(&values.len()) {
             return Err(BrepError::Invalid(format!("{} takes {} input(s), got {}", self.kind(), describe_arity(self.arity()), values.len())));
+        }
+        if let Self::DrawingSheet { standard, format, orientation, title_block, gap_mm, properties } = self {
+            if standard.trim().is_empty() {
+                return Err(BrepError::Invalid("drawing sheet `standard` must not be empty".into()));
+            }
+            if format.trim().is_empty() {
+                return Err(BrepError::Invalid("drawing sheet `format` must not be empty".into()));
+            }
+            if let Some(gap) = gap_mm
+                && (!gap.is_finite() || *gap < 0.0)
+            {
+                return Err(BrepError::Invalid("drawing sheet `gap_mm` must be non-negative".into()));
+            }
+            if let [prev] = values
+                && !matches!(prev, Value::DrawingSheet(_))
+            {
+                return Err(BrepError::Invalid("a drawing sheet may only chain from another drawing sheet".into()));
+            }
+            let mut h = blake3::Hasher::new();
+            h.update(b"drawing_sheet_value");
+            self.hash_params(&mut h);
+            if let [prev] = values {
+                h.update(&prev.hash());
+            }
+            return Ok(Value::DrawingSheet(Box::new(DrawingSheetValue {
+                standard: standard.clone(),
+                format: format.clone(),
+                orientation: *orientation,
+                title_block: title_block.clone(),
+                gap_mm: *gap_mm,
+                properties: properties.clone(),
+                hash: *h.finalize().as_bytes(),
+            })));
         }
         if let Self::FeatureGroup { edges } = self {
             if !edges.is_empty() {
@@ -2094,7 +2201,7 @@ impl Op {
                 result
             }
             // Made above, before inputs are taken as bodies.
-            Self::Plane { .. } | Self::Axis { .. } | Self::FeatureGroup { .. } | Self::Flange { path: true, .. } => {
+            Self::Plane { .. } | Self::Axis { .. } | Self::FeatureGroup { .. } | Self::DrawingSheet { .. } | Self::Flange { path: true, .. } => {
                 return Err(BrepError::Invalid("construction geometry is no body".into()));
             }
         };

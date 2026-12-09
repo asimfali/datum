@@ -18,6 +18,7 @@ use std::fmt;
 
 use datum_math::expr::Num;
 
+pub mod drawing;
 pub mod levels;
 pub mod library;
 mod patch;

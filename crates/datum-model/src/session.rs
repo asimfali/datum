@@ -3005,6 +3005,7 @@ impl Session {
                             Feature::Plane(p) => json!({"plane": {"origin": p.origin, "x_axis": p.x_axis, "normal": p.normal}, "hash": hash}),
                             Feature::Axis(a) => json!({"axis": {"origin": a.origin, "direction": a.direction}, "hash": hash}),
                             Feature::FeatureGroup | Feature::EdgeGroup(_) => json!({"hash": hash}),
+                            Feature::DrawingSheet(s) => json!({"sheet": {"standard": s.standard, "format": s.format}, "hash": hash}),
                         };
                         f.insert("status".into(), status);
                         let warnings = self.warnings_of(i);
