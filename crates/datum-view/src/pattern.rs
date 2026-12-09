@@ -466,7 +466,16 @@ impl PatternForm {
                 group
             }
         };
-        patch.set("patterns", &self.name, self.pattern(&of, &bounds)?);
+        let mut pattern = self.pattern(&of, &bounds)?;
+        // What the fields do not edit: the copies' shifts, the ones left out, metadata.
+        if let Some(old) = self.before["sketch"]["patterns"].get(self.name.as_str()) {
+            for k in ["shift", "skip", "metadata"] {
+                if let Some(v) = old.get(k) {
+                    pattern[k] = v.clone();
+                }
+            }
+        }
+        patch.set("patterns", &self.name, pattern);
         Ok(patch.done())
     }
 
@@ -754,6 +763,43 @@ mod tests {
         assert_eq!(patch["patterns"]["pattern1"], json!({"of": "cell1", "step": [[8.0, 0.0], [0.0, 8.0]], "count": [3.0, 2.0]}));
         form.cancel(&mut sk);
         assert!(sk.placed.as_ref().unwrap().patterns.is_empty());
+    }
+
+    /// Edited, a pattern keeps what the form does not edit: the copies' shifts, the ones left
+    /// out, metadata. A new pattern carries nothing over.
+    #[test]
+    fn editing_keeps_the_copies_shifted_and_left_out() {
+        let mut sk = plate();
+        let mut form = PatternForm::new(&sk, base_of(&sk).unwrap());
+        select(&mut sk, vec![Pick::Curve("hole".into()), Pick::Point("h".into())]);
+        form.take_cell(&sk);
+        form.fields.insert("s1", "10".into());
+        form.fields.insert("s2", "10".into());
+        form.fields.insert("n2", "2".into());
+        let name = form.name.clone();
+        let patch = form.patch().unwrap().unwrap();
+        lay(&mut sk, &form.before, Some(&patch)).unwrap();
+        let key = name.as_str();
+        assert_eq!(sk.json["sketch"]["patterns"][key]["count"], json!([3.0, 2.0]));
+        // As the copies' menu writes them (shifted, left out).
+        sk.json["sketch"]["patterns"][key]["shift"] = json!({"2,0": [2.0, 0.0]});
+        sk.json["sketch"]["patterns"][key]["skip"] = json!([[1, 0]]);
+        sk.json["sketch"]["patterns"][key]["metadata"] = json!({"note": "kept"});
+        let mut again = PatternForm::edit(&sk, &name).unwrap();
+        again.fields.insert("n2", "3".into());
+        let patch = again.patch().unwrap().unwrap();
+        let p = &patch["patterns"][key];
+        assert_eq!(p["count"], json!([3.0, 3.0]), "the field edited");
+        assert_eq!(p["shift"], json!({"2,0": [2.0, 0.0]}));
+        assert_eq!(p["skip"], json!([[1, 0]]));
+        assert_eq!(p["metadata"], json!({"note": "kept"}));
+        // A pattern that was not there yet has nothing to carry over.
+        let mut fresh = PatternForm::new(&sk, Base::Grid([[1.0, 0.0], [0.0, 1.0]]));
+        fresh.cell = vec!["hole".into()];
+        fresh.fields.insert("s1", "10".into());
+        fresh.fields.insert("s2", "10".into());
+        let fresh = &fresh.patch().unwrap().unwrap()["patterns"][fresh.name.as_str()];
+        assert!(fresh.get("shift").is_none() && fresh.get("skip").is_none() && fresh.get("metadata").is_none());
     }
 
     /// Around a point, the other way; along a group, a formula for the step; filling a closed
