@@ -5823,12 +5823,31 @@ impl Viewer {
                     "Click to place · type a number for the length (diameter, radius), Enter · snaps to points, middles, curves and the face's edges · Shift: no snaps · Esc, a right click or the tool's button again ends the command",
                 ),
             };
+            // Register project `fonts/` directories (walking up from the open file) before program `fonts/`.
+            let mut extra_fonts = Vec::new();
+            if let Some(file) = d.path.as_deref() {
+                for anc in file.ancestors().skip(1).take(4) {
+                    let cand = anc.join("fonts");
+                    if cand.is_dir() && !extra_fonts.contains(&cand) {
+                        extra_fonts.push(cand);
+                    }
+                }
+            }
+            if let Ok(dirs) = datum_model::workspace::font_dirs(None) {
+                for dir in dirs {
+                    if !extra_fonts.contains(&dir) {
+                        extra_fonts.push(dir);
+                    }
+                }
+            }
+            datum_sketch::text::set_extra_font_dirs(extra_fonts);
             // Text blocks in the sketch (with optional stencil bridges for DXF cutting).
             let mut export_sketch_dxf = None;
             ui.collapsing(self.i18n.t("sketch-text", "Text"), |ui| {
                 if ui.button(self.i18n.t("sketch-text-add", "+ Add text")).clicked() {
                     sent.push(Request::Command("edit_sketch", sk.add_text()));
                 }
+                let fonts = datum_sketch::text::available_fonts();
                 let texts = sk.texts();
                 for (tname, mut t) in texts {
                     ui.separator();
@@ -5846,11 +5865,11 @@ impl Viewer {
                     }
                     ui.horizontal(|ui| {
                         ui.label(self.i18n.t("sketch-text-font", "Font"));
-                        let fonts = datum_sketch::text::available_fonts();
                         if fonts.is_empty() {
                             ui.weak(self.i18n.t("sketch-text-no-fonts", "No fonts in fonts/"));
                         } else {
-                            egui::ComboBox::from_id_salt(("sketch_text_font", &tname)).selected_text(&t.font).width(150.0).show_ui(ui, |ui| {
+                            let shown = if fonts.iter().any(|f| f.eq_ignore_ascii_case(&t.font)) { t.font.as_str() } else { fonts[0].as_str() };
+                            egui::ComboBox::from_id_salt(("sketch_text_font", &tname)).selected_text(shown).width(150.0).show_ui(ui, |ui| {
                                 for fname in &fonts {
                                     if ui.selectable_value(&mut t.font, fname.clone(), fname).changed() {
                                         changed = true;

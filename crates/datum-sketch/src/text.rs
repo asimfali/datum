@@ -238,9 +238,26 @@ pub struct TextOutlines {
 // ---------------------------------------------------------------------------
 
 static FONT_CACHE: OnceLock<Mutex<BTreeMap<String, Arc<Vec<u8>>>>> = OnceLock::new();
+static EXTRA_FONT_DIRS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 
 fn font_cache() -> &'static Mutex<BTreeMap<String, Arc<Vec<u8>>>> {
     FONT_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn extra_font_dirs() -> &'static Mutex<Vec<PathBuf>> {
+    EXTRA_FONT_DIRS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Register additional `fonts/` directories (e.g. from the active project workspace, highest priority).
+pub fn set_extra_font_dirs(dirs: Vec<PathBuf>) {
+    if let Ok(mut guard) = extra_font_dirs().lock()
+        && *guard != dirs
+    {
+        *guard = dirs;
+        if let Ok(mut cache) = font_cache().lock() {
+            cache.clear();
+        }
+    }
 }
 
 fn search_dirs() -> Vec<PathBuf> {
@@ -250,6 +267,12 @@ fn search_dirs() -> Vec<PathBuf> {
             dirs.push(dir);
         }
     };
+    // 0. Extra registered `fonts/` directories (active project workspace)
+    if let Ok(extra) = extra_font_dirs().lock() {
+        for dir in extra.iter() {
+            push_dir(dir.clone());
+        }
+    }
     // 1. Project / working-directory `fonts/`
     push_dir(PathBuf::from("fonts"));
     // 2. Program-adjacent `fonts/` (never OS system font folders, matching D378)
@@ -326,31 +349,33 @@ fn is_regular_style(style: &str) -> bool {
     s.is_empty() || s == "regular" || s == "normal" || s == "book" || s == "roman"
 }
 
-/// Locate and load a TrueType/OpenType font by family name, file name, or file path.
+/// Locate and load a TrueType/OpenType font from `fonts/` directories by file name, stem or family name.
+/// If `font_name` is empty or not found, falls back to the first available font in `fonts/`.
 pub fn load_font_bytes(font_name: &str) -> Result<Arc<Vec<u8>>, String> {
     let key = font_name.trim().to_ascii_lowercase();
-    if key.is_empty() {
-        return Err("font name must not be empty".to_string());
-    }
-    if let Ok(cache) = font_cache().lock()
+    if !key.is_empty()
+        && let Ok(cache) = font_cache().lock()
         && let Some(bytes) = cache.get(&key)
     {
         return Ok(Arc::clone(bytes));
     }
 
     // Direct file path
-    let direct = Path::new(font_name.trim());
-    if direct.is_file() {
-        let data = std::fs::read(direct).map_err(|e| format!("cannot read font '{}': {e}", direct.display()))?;
-        Face::parse(&data, 0).map_err(|e| format!("invalid font '{}': {e}", direct.display()))?;
-        let arc = Arc::new(data);
-        if let Ok(mut cache) = font_cache().lock() {
-            cache.insert(key, Arc::clone(&arc));
+    if !key.is_empty() {
+        let direct = Path::new(font_name.trim());
+        if direct.is_file() {
+            let data = std::fs::read(direct).map_err(|e| format!("cannot read font '{}': {e}", direct.display()))?;
+            Face::parse(&data, 0).map_err(|e| format!("invalid font '{}': {e}", direct.display()))?;
+            let arc = Arc::new(data);
+            if let Ok(mut cache) = font_cache().lock() {
+                cache.insert(key, Arc::clone(&arc));
+            }
+            return Ok(arc);
         }
-        return Ok(arc);
     }
 
     let mut fallback_match: Option<Arc<Vec<u8>>> = None;
+    let mut first_available: Option<Arc<Vec<u8>>> = None;
 
     for dir in search_dirs() {
         if !dir.is_dir() {
@@ -359,56 +384,68 @@ pub fn load_font_bytes(font_name: &str) -> Result<Arc<Vec<u8>>, String> {
         let mut files = Vec::new();
         collect_font_files(&dir, &mut files);
         for path in files {
-            // Fast check by file name or stem first
-            let fname_match = path.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(font_name.trim()));
-            let stem_match = path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(font_name.trim()));
+            if !key.is_empty() {
+                // Fast check by file name or stem first
+                let fname_match = path.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(font_name.trim()));
+                let stem_match = path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(font_name.trim()));
 
-            if (fname_match || stem_match)
-                && let Ok(data) = std::fs::read(&path)
-                && Face::parse(&data, 0).is_ok()
-            {
-                let arc = Arc::new(data);
-                if let Ok(mut cache) = font_cache().lock() {
-                    cache.insert(key, Arc::clone(&arc));
-                }
-                return Ok(arc);
-            }
-        }
-    }
-
-    // Second pass: match by TTF family name table
-    for dir in search_dirs() {
-        if !dir.is_dir() {
-            continue;
-        }
-        let mut files = Vec::new();
-        collect_font_files(&dir, &mut files);
-        for path in files {
-            let Ok(data) = std::fs::read(&path) else { continue };
-            let Some((family, style)) = face_family_and_style(&data) else { continue };
-            if family.trim().eq_ignore_ascii_case(font_name.trim()) {
-                let arc = Arc::new(data);
-                if is_regular_style(&style) {
+                if (fname_match || stem_match)
+                    && let Ok(data) = std::fs::read(&path)
+                    && Face::parse(&data, 0).is_ok()
+                {
+                    let arc = Arc::new(data);
                     if let Ok(mut cache) = font_cache().lock() {
                         cache.insert(key, Arc::clone(&arc));
                     }
                     return Ok(arc);
                 }
-                if fallback_match.is_none() {
-                    fallback_match = Some(arc);
+            }
+            if first_available.is_none()
+                && let Ok(data) = std::fs::read(&path)
+                && Face::parse(&data, 0).is_ok()
+            {
+                first_available = Some(Arc::new(data));
+            }
+        }
+    }
+
+    // Second pass: match by TTF family name table
+    if !key.is_empty() {
+        for dir in search_dirs() {
+            if !dir.is_dir() {
+                continue;
+            }
+            let mut files = Vec::new();
+            collect_font_files(&dir, &mut files);
+            for path in files {
+                let Ok(data) = std::fs::read(&path) else { continue };
+                let Some((family, style)) = face_family_and_style(&data) else { continue };
+                if family.trim().eq_ignore_ascii_case(font_name.trim()) {
+                    let arc = Arc::new(data);
+                    if is_regular_style(&style) {
+                        if let Ok(mut cache) = font_cache().lock() {
+                            cache.insert(key, Arc::clone(&arc));
+                        }
+                        return Ok(arc);
+                    }
+                    if fallback_match.is_none() {
+                        fallback_match = Some(arc);
+                    }
                 }
             }
         }
     }
 
-    if let Some(arc) = fallback_match {
-        if let Ok(mut cache) = font_cache().lock() {
+    if let Some(arc) = fallback_match.or(first_available) {
+        if !key.is_empty()
+            && let Ok(mut cache) = font_cache().lock()
+        {
             cache.insert(key, Arc::clone(&arc));
         }
         return Ok(arc);
     }
 
-    Err(format!("font '{font_name}' not found in fonts/"))
+    Err("no fonts found in fonts/".to_string())
 }
 
 // ---------------------------------------------------------------------------
