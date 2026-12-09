@@ -5907,6 +5907,37 @@ impl Viewer {
                     ui.colored_label(ui.visuals().warn_fg_color, w);
                 }
             });
+            ui.collapsing(self.i18n.t("sketch-dxf-options", "DXF Export"), |ui| {
+                ui.checkbox(&mut sk.dxf_opts.with_bridges, self.i18n.t("sketch-dxf-bridges", "With bridges (cut, layer 0)"));
+                ui.checkbox(&mut sk.dxf_opts.engrave_hatch, self.i18n.t("sketch-dxf-engrave", "Engrave without bridges + hatch (ENGRAVE)"));
+                if sk.dxf_opts.engrave_hatch {
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-dxf-hatch-step", "Step (mm)"));
+                        ui.add(egui::DragValue::new(&mut sk.dxf_opts.hatch_step).speed(0.05).range(0.05..=10.0));
+                        ui.label(self.i18n.t("sketch-text-angle", "°"));
+                        ui.add(egui::DragValue::new(&mut sk.dxf_opts.hatch_angle).speed(1.0).range(-180.0..=180.0));
+                    });
+                }
+                let curve_label = |mode: datum_ops::DxfCurveMode| match mode {
+                    datum_ops::DxfCurveMode::Arc => self.i18n.t("sketch-dxf-curves-arc", "Arcs (ARC)"),
+                    datum_ops::DxfCurveMode::Polyline => self.i18n.t("sketch-dxf-curves-poly", "Polyline (LINE)"),
+                    datum_ops::DxfCurveMode::Spline => self.i18n.t("sketch-dxf-curves-spline", "Splines (SPLINE)"),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(self.i18n.t("sketch-dxf-curves", "Curves"));
+                    egui::ComboBox::from_id_salt("sketch_dxf_curves").selected_text(curve_label(sk.dxf_opts.curves)).show_ui(ui, |ui| {
+                        for mode in [datum_ops::DxfCurveMode::Arc, datum_ops::DxfCurveMode::Polyline, datum_ops::DxfCurveMode::Spline] {
+                            ui.selectable_value(&mut sk.dxf_opts.curves, mode, curve_label(mode));
+                        }
+                    });
+                });
+                if sk.dxf_opts.curves != datum_ops::DxfCurveMode::Spline {
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-dxf-tol", "Tolerance (mm)"));
+                        ui.add(egui::DragValue::new(&mut sk.dxf_opts.tolerance).speed(0.002).range(0.001..=0.5));
+                    });
+                }
+            });
             ui.horizontal(|ui| {
                 let r = ui.button(self.i18n.t("done", "Done"));
                 self.spots.insert("sketch.done", r.rect);
@@ -5916,14 +5947,14 @@ impl Viewer {
                     .on_hover_text(self.i18n.t("sketch-export-dxf-hint", "Export sketch and text splines to DXF R2000"))
                     .clicked()
                 {
-                    export_sketch_dxf = Some(sk.feature.clone());
+                    export_sketch_dxf = Some((sk.feature.clone(), sk.dxf_opts.clone()));
                 }
                 ui.weak(self.i18n.t("how", "How?")).on_hover_text(how);
             });
             ui.separator();
-            if let Some(sname) = export_sketch_dxf {
+            if let Some((sname, opts)) = export_sketch_dxf {
                 // Handled below outside the `sk` borrow.
-                sent.push(Request::Command("__export_sketch_dxf_dialog", json!({"name": sname})));
+                sent.push(Request::Command("__export_sketch_dxf_dialog", json!({"name": sname, "opts": opts})));
             }
         }
         if done {
@@ -5937,7 +5968,10 @@ impl Viewer {
                 && let Some(sname) = p["name"].as_str()
             {
                 if let Some(path) = self.exported("dxf", sname).save_file() {
-                    self.send(Request::Command("export_sketch_dxf", json!({"name": sname, "path": path.display().to_string()})));
+                    let mut cmd = p["opts"].as_object().cloned().unwrap_or_default();
+                    cmd.insert("name".into(), json!(sname));
+                    cmd.insert("path".into(), json!(path.display().to_string()));
+                    self.send(Request::Command("export_sketch_dxf", Json::Object(cmd)));
                 }
                 continue;
             }

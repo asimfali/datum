@@ -57,7 +57,10 @@ pub use sketch::{
     Developed, FlatSide, ORIGIN, OriginPlane, Placed, Projection, SketchPlane, Source, chosen, contour_at, crosses, depth_to, extrude_sketch,
     face_plane, open_curves, parallel, place, profile_curves, profile_regions,
 };
-pub use unfold::{Flat, FlatPiece, LineCut, POLYLINE_DEVIATION, SketchDxf, dxf_from_pieces, sheet_sides, sketch_dxf, unfold, unfold_side};
+pub use unfold::{
+    DxfCurveMode, Flat, FlatPiece, LineCut, POLYLINE_DEVIATION, SketchDxf, SketchDxfOptions, dxf_from_layers, dxf_from_pieces, sheet_sides,
+    sketch_dxf, sketch_dxf_with, unfold, unfold_side,
+};
 
 /// Live source data resolved by the graph before evaluating a sheet pattern.
 #[derive(Clone, Debug, PartialEq)]

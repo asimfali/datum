@@ -156,8 +156,23 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "export_sketch_dxf",
-        description: "Write 2D sketch feature `name` as DXF (R2000: lines, arcs, circles and text outlines as exact SPLINE/LINE on layer 0, mm) to `path`.",
-        params: || json!({"type": "object", "properties": {"name": {"type": "string"}, "path": {"type": "string"}}, "required": ["name", "path"]}),
+        description: "Write 2D sketch feature `name` as DXF (R2000) to `path`, with optional stencil bridges (`with_bridges`), engraving hatch on layer ENGRAVE (`engrave_hatch`, `hatch_step`, `hatch_angle`), and curve mode (`curves`: `spline` | `arc` | `polyline`, `tolerance`).",
+        params: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "path": {"type": "string"},
+                    "with_bridges": {"type": "boolean"},
+                    "engrave_hatch": {"type": "boolean"},
+                    "hatch_step": {"type": "number"},
+                    "hatch_angle": {"type": "number"},
+                    "curves": {"type": "string", "enum": ["spline", "arc", "polyline"]},
+                    "tolerance": {"type": "number"}
+                },
+                "required": ["name", "path"]
+            })
+        },
         run: |s, p| {
             let name = text(p, "name")?;
             let ix = s.find(name)?;
@@ -168,8 +183,31 @@ const COMMANDS: &[Command] = &[
             let resolved = sketch
                 .resolve(&|k| values.get(k).cloned().unwrap_or_else(|| Err(ExprError::Unknown(k.into()))))
                 .map_err(|e| format!("sketch `{name}`: {e}"))?;
+            let mut opts = datum_ops::SketchDxfOptions::default();
+            if let Some(v) = p.get("with_bridges").and_then(Value::as_bool) {
+                opts.with_bridges = v;
+            }
+            if let Some(v) = p.get("engrave_hatch").and_then(Value::as_bool) {
+                opts.engrave_hatch = v;
+            }
+            if let Some(v) = p.get("hatch_step").and_then(Value::as_f64) {
+                opts.hatch_step = v;
+            }
+            if let Some(v) = p.get("hatch_angle").and_then(Value::as_f64) {
+                opts.hatch_angle = v;
+            }
+            if let Some(v) = p.get("curves").and_then(Value::as_str) {
+                opts.curves = match v {
+                    "arc" => datum_ops::DxfCurveMode::Arc,
+                    "polyline" => datum_ops::DxfCurveMode::Polyline,
+                    _ => datum_ops::DxfCurveMode::Spline,
+                };
+            }
+            if let Some(v) = p.get("tolerance").and_then(Value::as_f64) {
+                opts.tolerance = v;
+            }
             let path = PathBuf::from(text(p, "path")?);
-            let out = crate::write_sketch_dxf(&resolved, &path)?;
+            let out = crate::write_sketch_dxf_with(&resolved, &path, &opts)?;
             Ok(json!({
                 "written": path.display().to_string(),
                 "pieces": out.pieces,

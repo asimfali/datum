@@ -378,7 +378,16 @@ pub fn write_dxf(flat: &datum_ops::Flat, path: &std::path::Path, approximate: bo
 /// Writes a 2D sketch (non-construction geometry + text outlines as exact DXF `SPLINE`/`LINE`)
 /// as DXF R2000 to `path`.
 pub fn write_sketch_dxf(sketch: &datum_sketch::Sketch, path: &std::path::Path) -> Result<datum_ops::SketchDxf, String> {
-    let out = datum_ops::sketch_dxf(sketch)?;
+    write_sketch_dxf_with(sketch, path, &datum_ops::SketchDxfOptions::default())
+}
+
+/// Writes a 2D sketch as DXF R2000 to `path` with explicit export options (bridges, engraving hatch, curve mode).
+pub fn write_sketch_dxf_with(
+    sketch: &datum_sketch::Sketch,
+    path: &std::path::Path,
+    opts: &datum_ops::SketchDxfOptions,
+) -> Result<datum_ops::SketchDxf, String> {
+    let out = datum_ops::sketch_dxf_with(sketch, opts)?;
     std::fs::write(path, &out.dxf).map_err(|err| format!("{}: {err}", path.display()))?;
     Ok(out)
 }

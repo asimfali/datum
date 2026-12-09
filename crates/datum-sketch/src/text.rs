@@ -523,6 +523,12 @@ fn kerning_units(face: &Face<'_>, prev: GlyphId, next: GlyphId) -> f64 {
 /// If `bridge_width` is `Some(w)` with `w > 0`, falling islands are analytically connected
 /// to the outer sheet with bridges of width `w`.
 pub fn text_outlines(text: &Text, anchor: Vec2) -> Result<TextOutlines, String> {
+    text_outlines_with_options(text, anchor, true)
+}
+
+/// Same as [`text_outlines`], allowing bridges to be explicitly enabled or disabled
+/// (e.g. disabled for engraving/hatching export).
+pub fn text_outlines_with_options(text: &Text, anchor: Vec2, apply_bridges: bool) -> Result<TextOutlines, String> {
     let height = text.height.value().ok_or_else(|| "text height is not resolved".to_string())?;
     if !height.is_finite() || height <= 0.0 {
         return Err(format!("text height must be > 0, got {height}"));
@@ -532,15 +538,19 @@ pub fn text_outlines(text: &Text, anchor: Vec2) -> Result<TextOutlines, String> 
     if !line_spacing.is_finite() || line_spacing <= 0.0 {
         return Err(format!("text line_spacing must be > 0, got {line_spacing}"));
     }
-    let bridge_width = match &text.bridge_width {
-        Some(n) => {
-            let w = n.value().ok_or_else(|| "text bridge_width is not resolved".to_string())?;
-            if !w.is_finite() || w < 0.0 {
-                return Err(format!("text bridge_width must be >= 0, got {w}"));
+    let bridge_width = if apply_bridges {
+        match &text.bridge_width {
+            Some(n) => {
+                let w = n.value().ok_or_else(|| "text bridge_width is not resolved".to_string())?;
+                if !w.is_finite() || w < 0.0 {
+                    return Err(format!("text bridge_width must be >= 0, got {w}"));
+                }
+                if w > 0.0 { Some(w) } else { None }
             }
-            if w > 0.0 { Some(w) } else { None }
+            None => None,
         }
-        None => None,
+    } else {
+        None
     };
 
     let bytes = load_font_bytes(&text.font)?;
@@ -1415,6 +1425,74 @@ pub fn apply_stencil_bridges(mut loops: Vec<TextLoop>, bridge_width: f64, bridge
     }
 
     (loops, warnings)
+}
+
+/// Generate parallel scanline hatch segments filling the even-odd interior of `loops`
+/// (e.g. for laser engraving without bridges). `step_mm` is the spacing between hatch lines
+/// and `angle_deg` is their angle in degrees.
+pub fn hatch_loops(loops: &[TextLoop], step_mm: f64, angle_deg: f64) -> Vec<(Vec2, Vec2)> {
+    if loops.is_empty() || !step_mm.is_finite() || step_mm <= 0.0 {
+        return Vec::new();
+    }
+    let step = step_mm.max(0.02);
+    let rad = angle_deg.to_radians();
+    let (s, c) = (libm::sin(rad), libm::cos(rad));
+    // Rotate by -angle so hatch lines become horizontal (y = const)
+    let to_hatch = |p: Vec2| Vec2::new(p.x * c + p.y * s, -p.x * s + p.y * c);
+    let from_hatch = |x: f64, y: f64| Vec2::new(x * c - y * s, x * s + y * c);
+
+    let polys: Vec<Vec<Vec2>> = loops.iter().map(|lp| flatten_loop(lp, FLATTEN_STEPS).into_iter().map(to_hatch).collect()).collect();
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    for poly in &polys {
+        for &p in poly {
+            y_min = y_min.min(p.y);
+            y_max = y_max.max(p.y);
+        }
+    }
+    if !y_min.is_finite() || !y_max.is_finite() || y_max - y_min < 1e-6 {
+        return Vec::new();
+    }
+
+    let mut segments = Vec::new();
+    let mut xs = Vec::new();
+    let mut row = 0usize;
+    let mut y = y_min + 0.5 * step;
+    while y < y_max {
+        xs.clear();
+        for poly in &polys {
+            let n = poly.len();
+            if n < 3 {
+                continue;
+            }
+            for i in 0..n {
+                let a = poly[i];
+                let b = poly[(i + 1) % n];
+                if (a.y > y) != (b.y > y) {
+                    let x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y);
+                    xs.push(x);
+                }
+            }
+        }
+        xs.sort_by(|a, b| a.total_cmp(b));
+        let mut row_segs: Vec<(Vec2, Vec2)> = Vec::new();
+        for &[x0, x1] in xs.as_chunks::<2>().0 {
+            if x1 - x0 > 1e-4 {
+                row_segs.push((from_hatch(x0, y), from_hatch(x1, y)));
+            }
+        }
+        // Alternate scanline direction (boustrophedon) to minimize laser rapid moves.
+        if row % 2 == 1 {
+            row_segs.reverse();
+            for (a, b) in &mut row_segs {
+                std::mem::swap(a, b);
+            }
+        }
+        segments.extend(row_segs);
+        row += 1;
+        y += step;
+    }
+    segments
 }
 
 #[cfg(test)]

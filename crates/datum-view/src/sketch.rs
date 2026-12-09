@@ -86,6 +86,8 @@ pub struct SketchEdit {
     pub text_loops: Vec<Vec<[f64; 2]>>,
     /// Warnings produced while building text stencil bridges.
     pub text_warnings: Vec<String>,
+    /// Export options for sketch DXF (bridges, engraving hatch, curve mode).
+    pub dxf_opts: datum_ops::SketchDxfOptions,
     pub camera: SketchCamera,
     /// The view turned away from the plane while projecting (D248), none: the sketch's own.
     pub turned: Option<crate::turned::Turned>,
@@ -419,6 +421,7 @@ impl SketchEdit {
             fill: Vec::new(),
             text_loops: Vec::new(),
             text_warnings: Vec::new(),
+            dxf_opts: datum_ops::SketchDxfOptions { curves: datum_ops::DxfCurveMode::Arc, ..datum_ops::SketchDxfOptions::default() },
             camera,
             turned: None,
             hover: None,
