@@ -82,6 +82,12 @@ pub struct SketchEdit {
     /// The regions the profiles bound, as triangles in sketch coordinates: filled, holes left
     /// open, so a hole pushed out of its outline shows as the disc it becomes.
     pub fill: Vec<[[f64; 2]; 3]>,
+    /// Cached flattened text outline loops for fast 2D rendering in the sketch editor.
+    pub text_loops: Vec<Vec<[f64; 2]>>,
+    /// Warnings produced while building text stencil bridges.
+    pub text_warnings: Vec<String>,
+    /// Export options for sketch DXF (bridges, engraving hatch, curve mode).
+    pub dxf_opts: datum_ops::SketchDxfOptions,
     pub camera: SketchCamera,
     /// The view turned away from the plane while projecting (D248), none: the sketch's own.
     pub turned: Option<crate::turned::Turned>,
@@ -413,6 +419,9 @@ impl SketchEdit {
             params,
             placed: Err(String::new()),
             fill: Vec::new(),
+            text_loops: Vec::new(),
+            text_warnings: Vec::new(),
+            dxf_opts: datum_ops::SketchDxfOptions { curves: datum_ops::DxfCurveMode::Arc, ..datum_ops::SketchDxfOptions::default() },
             camera,
             turned: None,
             hover: None,
@@ -482,6 +491,9 @@ impl SketchEdit {
             }
             datum_ops::FlatPiece::Circle { center, radius } => Flat::Arc { c: [center.x, center.y], r: *radius, start: 0.0, sweep: TAU },
             datum_ops::FlatPiece::Polyline(pts) => Flat::Polyline(pts.iter().map(|q| [q.x, q.y]).collect()),
+            datum_ops::FlatPiece::Spline { degree, control_points, .. } => {
+                Flat::Polyline(datum_ops::FlatPiece::sample_spline(*degree, control_points, 12).into_iter().map(|q| [q.x, q.y]).collect())
+            }
         };
         pieces.map(|(_, (piece, &id))| take(id, shape(piece))).chain(bends.map(|(id, piece, _)| take(id, shape(&piece)))).collect()
     }
@@ -530,6 +542,43 @@ impl SketchEdit {
     /// extrusion would sweep), triangulated as a face of a body one unit thick.
     fn set(&mut self, placed: Result<Placed, String>) {
         self.fill = placed.as_ref().ok().and_then(|p| fill(self.context.id, p)).unwrap_or_default();
+        self.text_loops.clear();
+        self.text_warnings.clear();
+        if let Ok(p) = &placed
+            && let Ok(Op::Sketch { sketch, .. }) = self.op()
+            && !sketch.texts.is_empty()
+        {
+            let lookup = |n: &str| self.params.get(n).copied().ok_or_else(|| datum_math::expr::ExprError::Unknown(n.to_string()));
+            if let Ok(resolved) = sketch.resolve(&lookup) {
+                for (name, text) in &resolved.texts {
+                    let Some(&anchor) = p.solved.points.get(&text.at) else { continue };
+                    match datum_sketch::text_outlines(text, anchor) {
+                        Ok(out) => {
+                            self.text_warnings.extend(out.warnings);
+                            for lp in out.loops {
+                                let mut pts = Vec::with_capacity(lp.len() * 4);
+                                if let Some(first) = lp.first() {
+                                    let s = first.start();
+                                    pts.push([s.x, s.y]);
+                                }
+                                let mut buf = Vec::new();
+                                for seg in lp {
+                                    buf.clear();
+                                    seg.flatten_into(10, &mut buf);
+                                    for q in &buf {
+                                        pts.push([q.x, q.y]);
+                                    }
+                                }
+                                if pts.len() >= 2 {
+                                    self.text_loops.push(pts);
+                                }
+                            }
+                        }
+                        Err(e) => self.text_warnings.push(format!("{name}: {e}")),
+                    }
+                }
+            }
+        }
         if let Ok(p) = &placed
             && self.draft.projectable_on != Some(p.frame)
         {
@@ -538,6 +587,78 @@ impl SketchEdit {
             self.draft.projectable_on = Some(p.frame);
         }
         self.placed = placed;
+    }
+
+    /// Current text blocks in this sketch.
+    pub fn texts(&self) -> BTreeMap<String, datum_sketch::Text> {
+        match self.op() {
+            Ok(Op::Sketch { sketch, .. }) => sketch.texts,
+            _ => BTreeMap::new(),
+        }
+    }
+
+    /// Add a new text block (anchored at the selected point, or a new point at camera center).
+    pub fn add_text(&mut self) -> Json {
+        let mut patch = serde_json::Map::new();
+        let at = self
+            .selected
+            .iter()
+            .find_map(|p| match p {
+                Pick::Point(n) => Some(n.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                let mut i = 1usize;
+                let existing = self.json["sketch"]["points"].as_object();
+                let name = loop {
+                    let cand = format!("t{i}");
+                    if existing.is_none_or(|m| !m.contains_key(&cand)) {
+                        break cand;
+                    }
+                    i += 1;
+                };
+                let c = self.camera.center;
+                patch.insert("points".into(), json!({ name.clone(): [c[0], c[1]] }));
+                name
+            });
+        let mut i = 1usize;
+        let existing_texts = self.json["sketch"]["texts"].as_object();
+        let name = loop {
+            let cand = format!("text{i}");
+            if existing_texts.is_none_or(|m| !m.contains_key(&cand)) {
+                break cand;
+            }
+            i += 1;
+        };
+        let default_font = datum_sketch::text::available_fonts().into_iter().next().unwrap_or_default();
+        let text = datum_sketch::Text {
+            at,
+            text: "TEXT".to_string(),
+            font: default_font,
+            height: 5.0.into(),
+            angle: 0.0.into(),
+            align: datum_sketch::TextAlign::Center,
+            valign: datum_sketch::TextVAlign::Middle,
+            line_spacing: 1.35.into(),
+            bridge_width: Some(1.0.into()),
+            bridge_count: 1,
+        };
+        patch.insert("texts".into(), json!({ name: text }));
+        self.apply(patch)
+    }
+
+    /// Replace an existing text block in the sketch.
+    pub fn update_text(&mut self, name: &str, text: &datum_sketch::Text) -> Json {
+        let mut patch = serde_json::Map::new();
+        patch.insert("texts".into(), json!({ name: text }));
+        self.apply(patch)
+    }
+
+    /// Remove a text block from the sketch.
+    pub fn remove_text(&mut self, name: &str) -> Json {
+        let mut patch = serde_json::Map::new();
+        patch.insert("texts".into(), json!({ name: Json::Null }));
+        self.apply(patch)
     }
 
     /// The view turned, or the sketch's own again: what can be projected is found anew, every
@@ -1861,6 +1982,14 @@ impl SketchEdit {
                 if let Some(r) = at {
                     painter.galley(r.min, galley, NAME);
                 }
+            }
+        }
+        // Text outlines (with stencil bridges applied when configured).
+        if !self.text_loops.is_empty() {
+            let stroke = egui::Stroke::new(1.4, DEFINED);
+            for lp in &self.text_loops {
+                let pts: Vec<egui::Pos2> = lp.iter().copied().map(screen).collect();
+                painter.add(egui::Shape::line(pts, stroke));
             }
         }
         // The copies of patterns: each one's outline while few, the selected and the one under

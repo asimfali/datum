@@ -6,7 +6,7 @@
 
 ## Задача
 
-**Массив эскиза: правка сохраняет сдвиги копий.** Диалог массива («Готово») пересобирал JSON паттерна и затирал `shift`/`skip`/`metadata`, записанные меню на копиях (`CopiesForm`). Теперь `PatternForm::patch()` переносит эти ключи из прежнего паттерна; тест `editing_keeps_the_copies_shifted_and_left_out`. `CI=true scripts/check.sh` зелёный (STEP read-back — OCP нет, прогонит CI). Принято на `test27.json` в Windows (`c704f1d1`); открыт [PR #329](https://github.com/asimfali/datum/pull/329). Файл: `crates/datum-view/src/pattern.rs`.
+**Текст в эскизе с перемычками и DXF (D382, `feat/sketch-text`).** Этап 1: `Sketch.texts`, шрифты строго из `fonts/` (выпадающий список), перемычки (`1..=4`, де Кастельжо), гравировка (`ENGRAVE`), кривые DXF (`ARC`/`LINE`/`SPLINE`), `LAYER` `370`/`390` для AutoCAD, панель в `datum-view`. Принято в Windows (`275fdf1`); открыт PR. [План](status/sketch-text.md).
 
 **Чертежи: шрифты, лист и PDF (D378, D381).** Этапы 1–3 влиты (`PR #327`, `PR #328`; шрифты обновлены в `PR #331`). Этап 4 (D381) готов в `feat/drawing-sheet-title-block`: `Op::DrawingSheet`, `library/drawing/eskd.json` (форматы, кратные, формы 1/2/2а, доп. графы), `datum-table::layout_merged`, `datum-drawing::sheet` (дроби, автосжатие, цепочка по X) и `datum-model::drawing`. Далее — этап 5 (векторный PDF) и отрисовка листа в `datum-view`. [План](status/drawing.md).
 

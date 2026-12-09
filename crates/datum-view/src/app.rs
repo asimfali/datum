@@ -5823,13 +5823,158 @@ impl Viewer {
                     "Click to place · type a number for the length (diameter, radius), Enter · snaps to points, middles, curves and the face's edges · Shift: no snaps · Esc, a right click or the tool's button again ends the command",
                 ),
             };
+            // Register project `fonts/` directories (walking up from the open file) before program `fonts/`.
+            let mut extra_fonts = Vec::new();
+            if let Some(file) = d.path.as_deref() {
+                for anc in file.ancestors().skip(1).take(4) {
+                    let cand = anc.join("fonts");
+                    if cand.is_dir() && !extra_fonts.contains(&cand) {
+                        extra_fonts.push(cand);
+                    }
+                }
+            }
+            if let Ok(dirs) = datum_model::workspace::font_dirs(None) {
+                for dir in dirs {
+                    if !extra_fonts.contains(&dir) {
+                        extra_fonts.push(dir);
+                    }
+                }
+            }
+            datum_sketch::text::set_extra_font_dirs(extra_fonts);
+            // Text blocks in the sketch (with optional stencil bridges for DXF cutting).
+            let mut export_sketch_dxf = None;
+            ui.collapsing(self.i18n.t("sketch-text", "Text"), |ui| {
+                if ui.button(self.i18n.t("sketch-text-add", "+ Add text")).clicked() {
+                    sent.push(Request::Command("edit_sketch", sk.add_text()));
+                }
+                let fonts = datum_sketch::text::available_fonts();
+                let texts = sk.texts();
+                for (tname, mut t) in texts {
+                    ui.separator();
+                    let mut changed = false;
+                    let mut remove = false;
+                    ui.horizontal(|ui| {
+                        ui.strong(&tname);
+                        ui.weak(format!("@ {}", t.at));
+                        if ui.small_button("×").clicked() {
+                            remove = true;
+                        }
+                    });
+                    if ui.add(egui::TextEdit::multiline(&mut t.text).desired_rows(2)).changed() {
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-text-font", "Font"));
+                        if fonts.is_empty() {
+                            ui.weak(self.i18n.t("sketch-text-no-fonts", "No fonts in fonts/"));
+                        } else {
+                            let shown = if fonts.iter().any(|f| f.eq_ignore_ascii_case(&t.font)) { t.font.as_str() } else { fonts[0].as_str() };
+                            egui::ComboBox::from_id_salt(("sketch_text_font", &tname)).selected_text(shown).width(150.0).show_ui(ui, |ui| {
+                                for fname in &fonts {
+                                    if ui.selectable_value(&mut t.font, fname.clone(), fname).changed() {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-text-height", "H (mm)"));
+                        let mut h = t.height.value().unwrap_or(5.0);
+                        if ui.add(egui::DragValue::new(&mut h).speed(0.1).range(0.5..=500.0)).changed() {
+                            t.height = h.into();
+                            changed = true;
+                        }
+                        ui.label(self.i18n.t("sketch-text-angle", "°"));
+                        let mut a = t.angle.value().unwrap_or(0.0);
+                        if ui.add(egui::DragValue::new(&mut a).speed(1.0).range(-360.0..=360.0)).changed() {
+                            t.angle = a.into();
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let mut bridged = t.bridge_width.is_some();
+                        if ui.checkbox(&mut bridged, self.i18n.t("sketch-text-bridge", "Bridges (mm)")).changed() {
+                            t.bridge_width = if bridged { Some(1.0.into()) } else { None };
+                            changed = true;
+                        }
+                        if let Some(bw) = &mut t.bridge_width {
+                            let mut w = bw.value().unwrap_or(1.0);
+                            if ui.add(egui::DragValue::new(&mut w).speed(0.05).range(0.1..=50.0)).changed() {
+                                *bw = w.into();
+                                changed = true;
+                            }
+                            ui.label("×");
+                            let mut cnt = t.bridge_count.clamp(1, 4);
+                            if ui
+                                .add(egui::DragValue::new(&mut cnt).speed(0.1).range(1..=4))
+                                .on_hover_text(self.i18n.t("sketch-text-bridge-count-hint", "Number of bridges per island (1–4)"))
+                                .changed()
+                            {
+                                t.bridge_count = cnt;
+                                changed = true;
+                            }
+                        }
+                    });
+                    if remove {
+                        sent.push(Request::Command("edit_sketch", sk.remove_text(&tname)));
+                    } else if changed {
+                        sent.push(Request::Command("edit_sketch", sk.update_text(&tname, &t)));
+                    }
+                }
+                for w in &sk.text_warnings {
+                    ui.colored_label(ui.visuals().warn_fg_color, w);
+                }
+            });
+            ui.collapsing(self.i18n.t("sketch-dxf-options", "DXF Export"), |ui| {
+                ui.checkbox(&mut sk.dxf_opts.with_bridges, self.i18n.t("sketch-dxf-bridges", "With bridges (cut, layer 0)"));
+                ui.checkbox(&mut sk.dxf_opts.engrave_hatch, self.i18n.t("sketch-dxf-engrave", "Engrave without bridges + hatch (ENGRAVE)"));
+                if sk.dxf_opts.engrave_hatch {
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-dxf-hatch-step", "Step (mm)"));
+                        ui.add(egui::DragValue::new(&mut sk.dxf_opts.hatch_step).speed(0.05).range(0.05..=10.0));
+                        ui.label(self.i18n.t("sketch-text-angle", "°"));
+                        ui.add(egui::DragValue::new(&mut sk.dxf_opts.hatch_angle).speed(1.0).range(-180.0..=180.0));
+                    });
+                }
+                let curve_label = |mode: datum_ops::DxfCurveMode| match mode {
+                    datum_ops::DxfCurveMode::Arc => self.i18n.t("sketch-dxf-curves-arc", "Arcs (ARC)"),
+                    datum_ops::DxfCurveMode::Polyline => self.i18n.t("sketch-dxf-curves-poly", "Polyline (LINE)"),
+                    datum_ops::DxfCurveMode::Spline => self.i18n.t("sketch-dxf-curves-spline", "Splines (SPLINE)"),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(self.i18n.t("sketch-dxf-curves", "Curves"));
+                    egui::ComboBox::from_id_salt("sketch_dxf_curves").selected_text(curve_label(sk.dxf_opts.curves)).show_ui(ui, |ui| {
+                        for mode in [datum_ops::DxfCurveMode::Arc, datum_ops::DxfCurveMode::Polyline, datum_ops::DxfCurveMode::Spline] {
+                            ui.selectable_value(&mut sk.dxf_opts.curves, mode, curve_label(mode));
+                        }
+                    });
+                });
+                if sk.dxf_opts.curves != datum_ops::DxfCurveMode::Spline {
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t("sketch-dxf-tol", "Tolerance (mm)"));
+                        ui.add(egui::DragValue::new(&mut sk.dxf_opts.tolerance).speed(0.002).range(0.001..=0.5));
+                    });
+                }
+            });
             ui.horizontal(|ui| {
                 let r = ui.button(self.i18n.t("done", "Done"));
                 self.spots.insert("sketch.done", r.rect);
                 done = r.clicked();
+                if ui
+                    .button(self.i18n.t("sketch-export-dxf", "DXF"))
+                    .on_hover_text(self.i18n.t("sketch-export-dxf-hint", "Export sketch and text splines to DXF R2000"))
+                    .clicked()
+                {
+                    export_sketch_dxf = Some((sk.feature.clone(), sk.dxf_opts.clone()));
+                }
                 ui.weak(self.i18n.t("how", "How?")).on_hover_text(how);
             });
             ui.separator();
+            if let Some((sname, opts)) = export_sketch_dxf {
+                // Handled below outside the `sk` borrow.
+                sent.push(Request::Command("__export_sketch_dxf_dialog", json!({"name": sname, "opts": opts})));
+            }
         }
         if done {
             self.leave();
@@ -5838,6 +5983,17 @@ impl Viewer {
             self.run(ui, Act::Pattern);
         }
         for r in sent {
+            if let Request::Command("__export_sketch_dxf_dialog", ref p) = r
+                && let Some(sname) = p["name"].as_str()
+            {
+                if let Some(path) = self.exported("dxf", sname).save_file() {
+                    let mut cmd = p["opts"].as_object().cloned().unwrap_or_default();
+                    cmd.insert("name".into(), json!(sname));
+                    cmd.insert("path".into(), json!(path.display().to_string()));
+                    self.send(Request::Command("export_sketch_dxf", Json::Object(cmd)));
+                }
+                continue;
+            }
             self.send(r);
         }
     }

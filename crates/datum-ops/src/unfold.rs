@@ -38,8 +38,22 @@ pub(crate) fn next_piece(w: TopoId) -> TopoId {
 #[derive(Clone, Debug, PartialEq)]
 pub enum FlatPiece {
     Line(Vec2, Vec2),
-    Arc { center: Vec2, radius: f64, start: f64, end: f64 },
-    Circle { center: Vec2, radius: f64 },
+    Arc {
+        center: Vec2,
+        radius: f64,
+        start: f64,
+        end: f64,
+    },
+    Circle {
+        center: Vec2,
+        radius: f64,
+    },
+    /// Planar B-spline curve (e.g. quadratic/cubic Bezier from sketch text outlines).
+    Spline {
+        degree: u8,
+        control_points: Vec<Vec2>,
+        knots: Vec<f64>,
+    },
     Polyline(Vec<Vec2>),
 }
 
@@ -48,6 +62,37 @@ pub enum FlatPiece {
 pub const POLYLINE_DEVIATION: f64 = 1e-3;
 
 impl FlatPiece {
+    /// Sample a clamped Bezier `Spline` (degree 2 or 3) into points for preview/bounds.
+    pub fn sample_spline(degree: u8, control_points: &[Vec2], steps: usize) -> Vec<Vec2> {
+        if control_points.is_empty() {
+            return Vec::new();
+        }
+        let n = steps.max(2);
+        let mut pts = Vec::with_capacity(n + 1);
+        match (degree, control_points) {
+            (2, [p0, p1, p2]) => {
+                for i in 0..=n {
+                    let t = i as f64 / n as f64;
+                    let u = 1.0 - t;
+                    pts.push(Vec2::new(u * u * p0.x + 2.0 * u * t * p1.x + t * t * p2.x, u * u * p0.y + 2.0 * u * t * p1.y + t * t * p2.y));
+                }
+            }
+            (3, [p0, p1, p2, p3]) => {
+                for i in 0..=n {
+                    let t = i as f64 / n as f64;
+                    let u = 1.0 - t;
+                    let (u2, t2) = (u * u, t * t);
+                    pts.push(Vec2::new(
+                        u2 * u * p0.x + 3.0 * u2 * t * p1.x + 3.0 * u * t2 * p2.x + t2 * t * p3.x,
+                        u2 * u * p0.y + 3.0 * u2 * t * p1.y + 3.0 * u * t2 * p2.y + t2 * t * p3.y,
+                    ));
+                }
+            }
+            _ => pts.extend_from_slice(control_points),
+        }
+        pts
+    }
+
     /// The same piece moved by `-lo`.
     pub(crate) fn shifted(&self, lo: Vec2) -> Self {
         let s = |p: Vec2| Vec2::new(p.x - lo.x, p.y - lo.y);
@@ -55,6 +100,9 @@ impl FlatPiece {
             Self::Line(a, b) => Self::Line(s(*a), s(*b)),
             Self::Arc { center, radius, start, end } => Self::Arc { center: s(*center), radius: *radius, start: *start, end: *end },
             Self::Circle { center, radius } => Self::Circle { center: s(*center), radius: *radius },
+            Self::Spline { degree, control_points, knots } => {
+                Self::Spline { degree: *degree, control_points: control_points.iter().map(|&p| s(p)).collect(), knots: knots.clone() }
+            }
             Self::Polyline(pts) => Self::Polyline(pts.iter().map(|&p| s(p)).collect()),
         }
     }
@@ -1215,6 +1263,7 @@ fn overlaps(parents: &[Option<usize>], rims: &[(usize, FlatPiece, [Vec2; 2])]) -
                 vec![Vec2::new(center.x - radius, center.y - radius), Vec2::new(center.x + radius, center.y + radius)]
             }
             FlatPiece::Polyline(ref q) => q.clone(),
+            FlatPiece::Spline { degree, ref control_points, .. } => FlatPiece::sample_spline(degree, control_points, 12),
             FlatPiece::Line(..) => Vec::new(),
         };
         for q in ends.iter().copied().chain(reach) {
@@ -1285,6 +1334,10 @@ fn chords_of(p: &FlatPiece, [from, to]: [Vec2; 2]) -> Vec<[Vec2; 2]> {
     let inner: Vec<Vec2> = match *p {
         FlatPiece::Line(..) => Vec::new(),
         FlatPiece::Polyline(ref q) => q[1..q.len() - 1].to_vec(),
+        FlatPiece::Spline { degree, ref control_points, .. } => {
+            let q = FlatPiece::sample_spline(degree, control_points, 16);
+            if q.len() > 2 { q[1..q.len() - 1].to_vec() } else { Vec::new() }
+        }
         FlatPiece::Circle { center, radius } => {
             return chords_of(&FlatPiece::Arc { center, radius, start: 0.0, end: TAU }, [Vec2::new(center.x + radius, center.y); 2]);
         }
@@ -1332,6 +1385,7 @@ pub(crate) fn key_points(p: &FlatPiece) -> Vec<Vec2> {
             points
         }
         FlatPiece::Circle { center, radius } => vec![on(center, radius, -1.0, -1.0), on(center, radius, 1.0, 1.0)],
+        FlatPiece::Spline { ref control_points, .. } => control_points.clone(),
         FlatPiece::Polyline(ref pts) => pts.clone(),
     }
 }
@@ -1433,6 +1487,7 @@ fn cone_blank(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
         match *p {
             FlatPiece::Line(a, b) => [a, b].into_iter().for_each(&mut grow),
             FlatPiece::Polyline(ref pts) => pts.iter().copied().for_each(&mut grow),
+            FlatPiece::Spline { ref control_points, .. } => control_points.iter().copied().for_each(&mut grow),
             FlatPiece::Arc { center, radius, start, end } => {
                 let span = (end - start).rem_euclid(TAU);
                 let extremes = (0..4).map(|q| f64::from(q) * std::f64::consts::FRAC_PI_2).filter(|&a| (a - start).rem_euclid(TAU) <= span);
@@ -1519,6 +1574,15 @@ fn flat_hash(pieces: &[FlatPiece], bend_curves: &[FlatPiece]) -> [u8; 32] {
                     bytes.extend(pts.iter().flat_map(|q| [q.x, q.y]).flat_map(|x| x.to_bits().to_le_bytes()));
                     continue;
                 }
+                FlatPiece::Spline { degree, ref control_points, ref knots } => {
+                    bytes.push(5);
+                    bytes.push(degree);
+                    bytes.extend((control_points.len() as u64).to_le_bytes());
+                    bytes.extend(control_points.iter().flat_map(|q| [q.x, q.y]).flat_map(|x| x.to_bits().to_le_bytes()));
+                    bytes.extend((knots.len() as u64).to_le_bytes());
+                    bytes.extend(knots.iter().flat_map(|x| x.to_bits().to_le_bytes()));
+                    continue;
+                }
             };
             bytes.push(tag);
             bytes.extend(v.iter().flat_map(|x| x.to_bits().to_le_bytes()));
@@ -1575,7 +1639,7 @@ fn joined(body: &Body, mut cycle: Vec<(FlatPiece, Vec2, Ix)>, out: &mut Vec<(Fla
             FlatPiece::Line(..) => FlatPiece::Line(from, to),
             FlatPiece::Arc { center, radius, .. } if k == 0 && last == n - 1 => FlatPiece::Circle { center, radius },
             FlatPiece::Arc { center, start, .. } => arc_piece(center, from, to, ccw(center, start)),
-            FlatPiece::Circle { .. } | FlatPiece::Polyline(_) => p,
+            FlatPiece::Circle { .. } | FlatPiece::Polyline(_) | FlatPiece::Spline { .. } => p,
         };
         out.push((piece, name, ends));
         k = last + 1;
@@ -1652,7 +1716,7 @@ impl Flat {
                 FlatPiece::Line(..) => n[0] += 1,
                 FlatPiece::Arc { .. } => n[1] += 1,
                 FlatPiece::Circle { .. } => n[2] += 1,
-                FlatPiece::Polyline(_) => {}
+                FlatPiece::Polyline(_) | FlatPiece::Spline { .. } => {}
             }
         }
         n
@@ -1664,90 +1728,363 @@ impl Flat {
         self.pieces.iter().chain(&self.bend_curves).filter(|p| matches!(p, FlatPiece::Polyline(_))).count()
     }
 
-    /// The blank as DXF R2000 (AC1015, D211): lines, arcs, circles and lightweight polylines in
+    /// The blank as DXF R2000 (AC1015, D211): lines, arcs, circles, splines and lightweight polylines in
     /// millimetres, cuts on layer 0 and bend center guides on BEND. The other sections (tables, blocks,
     /// objects) are a fixed file made by ezdxf (`dxf2000.dxf`); the entities go into its model
     /// space with handles after the file's own, and its handle seed follows them.
     pub fn dxf(&self) -> String {
-        const TEMPLATE: &str = include_str!("dxf2000.dxf");
-        const SEED: &str = "$HANDSEED\n  5\n32\n";
-        const ENTITIES: &str = "ENTITIES\n  0\nENDSEC\n";
-        const LAYER_TABLE: &str = "LAYER\n  5\n1\n330\n0\n100\nAcDbSymbolTable\n 70\n2\n";
-        const BEND_LAYER: &str = "BEND";
-        // The template's handle seed, and its model space's block record.
-        const FIRST: u32 = 0x32;
-        const MODEL_SPACE: &str = "17";
-        // Writing to a `String` cannot fail.
-        fn put(s: &mut String, code: u32, value: impl std::fmt::Display) {
-            let _ = writeln!(s, "{code:>3}\n{value}");
-        }
-        // Coordinates as shortest round-trip decimals, always with a point.
-        fn num(s: &mut String, code: u32, x: f64) {
-            let _ = writeln!(s, "{code:>3}\n{x:?}");
-        }
-        let mut s = String::with_capacity((self.pieces.len() + self.bend_curves.len()) * 160 + 200);
-        let mut handle = FIRST;
-        let bend_table = (!self.bend_curves.is_empty()).then(|| {
-            let mut table = LAYER_TABLE.replacen(" 70\n2\n", " 70\n3\n", 1);
+        dxf_from_pieces(&self.pieces, &self.bend_curves)
+    }
+}
+
+/// Write `cuts` (layer `0`) and optional `bend_curves` (layer `BEND`) as DXF R2000 (AC1015).
+pub fn dxf_from_pieces(cuts: &[FlatPiece], bend_curves: &[FlatPiece]) -> String {
+    dxf_from_layers(cuts, &[("BEND", 7, bend_curves)])
+}
+
+/// Write `cuts` (layer `0`) and optional named extra layers (`(name, ACI color, pieces)`) as DXF R2000.
+pub fn dxf_from_layers(cuts: &[FlatPiece], extra_layers: &[(&str, u16, &[FlatPiece])]) -> String {
+    const TEMPLATE: &str = include_str!("dxf2000.dxf");
+    const SEED: &str = "$HANDSEED\n  5\n32\n";
+    const ENTITIES: &str = "ENTITIES\n  0\nENDSEC\n";
+    const LAYER_TABLE: &str = "LAYER\n  5\n1\n330\n0\n100\nAcDbSymbolTable\n 70\n2\n";
+    // The template's handle seed, and its model space's block record.
+    const FIRST: u32 = 0x32;
+    const MODEL_SPACE: &str = "17";
+    // Writing to a `String` cannot fail.
+    fn put(s: &mut String, code: u32, value: impl std::fmt::Display) {
+        let _ = writeln!(s, "{code:>3}\n{value}");
+    }
+    // Coordinates as shortest round-trip decimals, always with a point.
+    fn num(s: &mut String, code: u32, x: f64) {
+        let _ = writeln!(s, "{code:>3}\n{x:?}");
+    }
+    let active_extra: Vec<(&str, u16, &[FlatPiece])> = extra_layers.iter().copied().filter(|(_, _, pcs)| !pcs.is_empty()).collect();
+    let total_pieces = cuts.len() + active_extra.iter().map(|(_, _, p)| p.len()).sum::<usize>();
+    let mut s = String::with_capacity(total_pieces * 160 + 200);
+    let mut handle = FIRST;
+    let extra_table = (!active_extra.is_empty()).then(|| {
+        let new_count = 2 + active_extra.len();
+        let mut table = LAYER_TABLE.replacen(" 70\n2\n", &format!(" 70\n{new_count}\n"), 1);
+        for &(layer_name, color, _) in &active_extra {
             put(&mut table, 0, "LAYER");
             put(&mut table, 5, format_args!("{handle:X}"));
             put(&mut table, 330, "1");
             put(&mut table, 100, "AcDbSymbolTableRecord");
             put(&mut table, 100, "AcDbLayerTableRecord");
-            put(&mut table, 2, BEND_LAYER);
+            put(&mut table, 2, layer_name);
             put(&mut table, 70, 0);
-            put(&mut table, 62, 7);
+            put(&mut table, 62, color);
             put(&mut table, 6, "Continuous");
+            put(&mut table, 370, -3);
+            put(&mut table, 390, "13");
             handle += 1;
-            table
-        });
-        let cuts = self.pieces.iter().map(|p| ("0", p));
-        let guides = self.bend_curves.iter().map(|p| (BEND_LAYER, p));
-        for (layer, p) in cuts.chain(guides) {
-            let (kind, class) = match p {
-                FlatPiece::Line(..) => ("LINE", "AcDbLine"),
-                FlatPiece::Arc { .. } | FlatPiece::Circle { .. } => (if matches!(p, FlatPiece::Arc { .. }) { "ARC" } else { "CIRCLE" }, "AcDbCircle"),
-                FlatPiece::Polyline(_) => ("LWPOLYLINE", "AcDbPolyline"),
-            };
-            put(&mut s, 0, kind);
-            put(&mut s, 5, format_args!("{handle:X}"));
-            put(&mut s, 330, MODEL_SPACE);
-            put(&mut s, 100, "AcDbEntity");
-            put(&mut s, 8, layer);
-            put(&mut s, 100, class);
-            handle += 1;
-            match p {
-                FlatPiece::Line(a, b) => {
-                    for (c, v) in [(10, a.x), (20, a.y), (30, 0.0), (11, b.x), (21, b.y), (31, 0.0)] {
-                        num(&mut s, c, v);
-                    }
+        }
+        table
+    });
+    let all_entities = cuts.iter().map(|p| ("0", p)).chain(active_extra.iter().flat_map(|&(lname, _, pcs)| pcs.iter().map(move |p| (lname, p))));
+    for (layer, p) in all_entities {
+        let (kind, class) = match p {
+            FlatPiece::Line(..) => ("LINE", "AcDbLine"),
+            FlatPiece::Arc { .. } | FlatPiece::Circle { .. } => (if matches!(p, FlatPiece::Arc { .. }) { "ARC" } else { "CIRCLE" }, "AcDbCircle"),
+            FlatPiece::Spline { .. } => ("SPLINE", "AcDbSpline"),
+            FlatPiece::Polyline(_) => ("LWPOLYLINE", "AcDbPolyline"),
+        };
+        put(&mut s, 0, kind);
+        put(&mut s, 5, format_args!("{handle:X}"));
+        put(&mut s, 330, MODEL_SPACE);
+        put(&mut s, 100, "AcDbEntity");
+        put(&mut s, 8, layer);
+        put(&mut s, 100, class);
+        handle += 1;
+        match p {
+            FlatPiece::Line(a, b) => {
+                for (c, v) in [(10, a.x), (20, a.y), (30, 0.0), (11, b.x), (21, b.y), (31, 0.0)] {
+                    num(&mut s, c, v);
                 }
-                FlatPiece::Circle { center, radius } | FlatPiece::Arc { center, radius, .. } => {
-                    for (c, v) in [(10, center.x), (20, center.y), (30, 0.0), (40, *radius)] {
-                        num(&mut s, c, v);
-                    }
-                    if let FlatPiece::Arc { start, end, .. } = p {
-                        put(&mut s, 100, "AcDbArc");
-                        num(&mut s, 50, start.to_degrees());
-                        num(&mut s, 51, end.to_degrees());
-                    }
+            }
+            FlatPiece::Circle { center, radius } | FlatPiece::Arc { center, radius, .. } => {
+                for (c, v) in [(10, center.x), (20, center.y), (30, 0.0), (40, *radius)] {
+                    num(&mut s, c, v);
                 }
-                FlatPiece::Polyline(pts) => {
-                    put(&mut s, 90, pts.len());
-                    put(&mut s, 70, 0);
-                    for q in pts {
-                        num(&mut s, 10, q.x);
-                        num(&mut s, 20, q.y);
-                    }
+                if let FlatPiece::Arc { start, end, .. } = p {
+                    put(&mut s, 100, "AcDbArc");
+                    num(&mut s, 50, start.to_degrees().rem_euclid(360.0));
+                    num(&mut s, 51, end.to_degrees().rem_euclid(360.0));
+                }
+            }
+            FlatPiece::Spline { degree, control_points, knots } => {
+                num(&mut s, 210, 0.0);
+                num(&mut s, 220, 0.0);
+                num(&mut s, 230, 1.0);
+                put(&mut s, 70, 8); // planar
+                put(&mut s, 71, *degree);
+                put(&mut s, 72, knots.len());
+                put(&mut s, 73, control_points.len());
+                put(&mut s, 74, 0);
+                num(&mut s, 42, 1e-7);
+                num(&mut s, 43, 1e-7);
+                for &k in knots {
+                    num(&mut s, 40, k);
+                }
+                for q in control_points {
+                    num(&mut s, 10, q.x);
+                    num(&mut s, 20, q.y);
+                    num(&mut s, 30, 0.0);
+                }
+            }
+            FlatPiece::Polyline(pts) => {
+                put(&mut s, 90, pts.len());
+                put(&mut s, 70, 0);
+                for q in pts {
+                    num(&mut s, 10, q.x);
+                    num(&mut s, 20, q.y);
                 }
             }
         }
-        let dxf = TEMPLATE.replacen(SEED, &format!("$HANDSEED\n  5\n{handle:X}\n"), 1).replacen(ENTITIES, &format!("ENTITIES\n{s}  0\nENDSEC\n"), 1);
-        match bend_table {
-            Some(table) => dxf.replacen(LAYER_TABLE, &table, 1),
-            None => dxf,
+    }
+    let dxf = TEMPLATE.replacen(SEED, &format!("$HANDSEED\n  5\n{handle:X}\n"), 1).replacen(ENTITIES, &format!("ENTITIES\n{s}  0\nENDSEC\n"), 1);
+    match extra_table {
+        Some(table) => dxf.replacen(LAYER_TABLE, &table, 1),
+        None => dxf,
+    }
+}
+
+/// How font Bezier curves are written in DXF.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DxfCurveMode {
+    /// Exact DXF `SPLINE` entities (degree 2 / 3).
+    #[default]
+    Spline,
+    /// Smooth circular `ARC` + `LINE` approximation (laser-friendly).
+    Arc,
+    /// Straight `LINE` segment approximation (universal CAM fallback).
+    Polyline,
+}
+
+/// Options controlling sketch DXF export (cutting with bridges, engraving with hatch, curve type).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct SketchDxfOptions {
+    /// Export text with stencil bridges on layer `0` (cutting).
+    pub with_bridges: bool,
+    /// Export text without bridges + scanline hatch fill on layer `ENGRAVE`.
+    pub engrave_hatch: bool,
+    /// Hatch line spacing in millimetres (default `0.3`).
+    pub hatch_step: f64,
+    /// Hatch line angle in degrees (default `45.0`).
+    pub hatch_angle: f64,
+    /// How font Bezier curves are represented (`spline`, `arc`, `polyline`).
+    pub curves: DxfCurveMode,
+    /// Approximation tolerance in millimetres for `arc` and `polyline` modes (default `0.01`).
+    pub tolerance: f64,
+}
+
+impl Default for SketchDxfOptions {
+    fn default() -> Self {
+        Self { with_bridges: true, engrave_hatch: false, hatch_step: 0.3, hatch_angle: 45.0, curves: DxfCurveMode::Spline, tolerance: 0.01 }
+    }
+}
+
+/// Exported DXF of a 2D sketch (non-construction geometry + text outlines / engraving hatch).
+#[derive(Clone, Debug)]
+pub struct SketchDxf {
+    pub dxf: String,
+    pub pieces: usize,
+    pub splines: usize,
+    pub warnings: Vec<String>,
+}
+
+fn point_line_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len = libm::hypot(dx, dy);
+    if len < 1e-12 {
+        return libm::hypot(p.x - a.x, p.y - a.y);
+    }
+    ((p.x - a.x) * dy - (p.y - a.y) * dx).abs() / len
+}
+
+fn seg_flatness(seg: datum_sketch::CurveSeg) -> f64 {
+    match seg {
+        datum_sketch::CurveSeg::Line(..) => 0.0,
+        datum_sketch::CurveSeg::Quad(a, c, b) => point_line_dist(c, a, b),
+        datum_sketch::CurveSeg::Cubic(a, c1, c2, b) => point_line_dist(c1, a, b).max(point_line_dist(c2, a, b)),
+    }
+}
+
+fn approx_polyline(seg: datum_sketch::CurveSeg, tol: f64, depth: u8, out: &mut Vec<FlatPiece>) {
+    if depth >= 10 || seg_flatness(seg) <= tol || seg.approx_len() < 1e-4 {
+        out.push(FlatPiece::Line(seg.start(), seg.end()));
+        return;
+    }
+    let (l, r) = seg.split_at(0.5);
+    approx_polyline(l, tol, depth + 1, out);
+    approx_polyline(r, tol, depth + 1, out);
+}
+
+fn circumcircle(a: Vec2, m: Vec2, b: Vec2) -> Option<(Vec2, f64, bool)> {
+    let ax = a.x;
+    let ay = a.y;
+    let bx = m.x;
+    let by = m.y;
+    let cx = b.x;
+    let cy = b.y;
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if d.abs() < 1e-10 {
+        return None;
+    }
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let center = Vec2::new(ux, uy);
+    let r = libm::hypot(ax - ux, ay - uy);
+    if !r.is_finite() || !(1e-4..=1e4).contains(&r) {
+        return None;
+    }
+    let ccw = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) > 0.0;
+    Some((center, r, ccw))
+}
+
+fn approx_arcs(seg: datum_sketch::CurveSeg, tol: f64, depth: u8, out: &mut Vec<FlatPiece>) {
+    let a = seg.start();
+    let b = seg.end();
+    if seg_flatness(seg) <= tol || seg.approx_len() < 1e-4 {
+        out.push(FlatPiece::Line(a, b));
+        return;
+    }
+    let m = seg.eval(0.5);
+    if let Some((center, radius, ccw)) = circumcircle(a, m, b) {
+        let err = [0.25, 0.75]
+            .iter()
+            .map(|&t| {
+                let p = seg.eval(t);
+                (libm::hypot(p.x - center.x, p.y - center.y) - radius).abs()
+            })
+            .fold(0.0_f64, f64::max);
+        if err <= tol {
+            let (p_start, p_end) = if ccw { (a, b) } else { (b, a) };
+            let start = libm::atan2(p_start.y - center.y, p_start.x - center.x);
+            let end = libm::atan2(p_end.y - center.y, p_end.x - center.x);
+            out.push(FlatPiece::Arc { center, radius, start, end });
+            return;
         }
     }
+    if depth >= 8 {
+        out.push(FlatPiece::Line(a, b));
+        return;
+    }
+    let (l, r) = seg.split_at(0.5);
+    approx_arcs(l, tol, depth + 1, out);
+    approx_arcs(r, tol, depth + 1, out);
+}
+
+fn push_curve_seg(seg: datum_sketch::CurveSeg, mode: DxfCurveMode, tol: f64, out: &mut Vec<FlatPiece>, splines: &mut usize) {
+    match seg {
+        datum_sketch::CurveSeg::Line(a, b) => out.push(FlatPiece::Line(a, b)),
+        datum_sketch::CurveSeg::Quad(p0, p1, p2) => match mode {
+            DxfCurveMode::Spline => {
+                *splines += 1;
+                out.push(FlatPiece::Spline { degree: 2, control_points: vec![p0, p1, p2], knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0] });
+            }
+            DxfCurveMode::Arc => approx_arcs(seg, tol, 0, out),
+            DxfCurveMode::Polyline => approx_polyline(seg, tol, 0, out),
+        },
+        datum_sketch::CurveSeg::Cubic(p0, p1, p2, p3) => match mode {
+            DxfCurveMode::Spline => {
+                *splines += 1;
+                out.push(FlatPiece::Spline { degree: 3, control_points: vec![p0, p1, p2, p3], knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0] });
+            }
+            DxfCurveMode::Arc => approx_arcs(seg, tol, 0, out),
+            DxfCurveMode::Polyline => approx_polyline(seg, tol, 0, out),
+        },
+    }
+}
+
+/// Convert a solved `datum_sketch::Sketch` into DXF R2000 with default options
+/// (bridged text with exact splines).
+pub fn sketch_dxf(sketch: &datum_sketch::Sketch) -> Result<SketchDxf, String> {
+    sketch_dxf_with(sketch, &SketchDxfOptions::default())
+}
+
+/// Convert a solved `datum_sketch::Sketch` into DXF R2000 with explicit export options.
+pub fn sketch_dxf_with(sketch: &datum_sketch::Sketch, opts: &SketchDxfOptions) -> Result<SketchDxf, String> {
+    let solved = datum_sketch::solve(sketch).map_err(|e| format!("sketch failed to solve: {e}"))?;
+    let mut pieces: Vec<FlatPiece> = Vec::new();
+    let mut engrave: Vec<FlatPiece> = Vec::new();
+    let mut splines = 0usize;
+    let mut warnings = Vec::new();
+    let tol = opts.tolerance.clamp(1e-4, 1.0);
+
+    for line in sketch.lines.values() {
+        if line.construction {
+            continue;
+        }
+        let Some(&a) = solved.points.get(&line.from) else { continue };
+        let Some(&b) = solved.points.get(&line.to) else { continue };
+        pieces.push(FlatPiece::Line(a, b));
+    }
+
+    for arc in sketch.arcs.values() {
+        if arc.construction {
+            continue;
+        }
+        let Some(&center) = solved.points.get(&arc.center) else { continue };
+        let Some(&from) = solved.points.get(&arc.from) else { continue };
+        let Some(&to) = solved.points.get(&arc.to) else { continue };
+        let radius = libm::hypot(from.x - center.x, from.y - center.y);
+        let start = libm::atan2(from.y - center.y, from.x - center.x);
+        let end = libm::atan2(to.y - center.y, to.x - center.x);
+        pieces.push(FlatPiece::Arc { center, radius, start, end });
+    }
+
+    for circle in sketch.circles.values() {
+        if circle.construction {
+            continue;
+        }
+        let Some(&center) = solved.points.get(&circle.center) else { continue };
+        let radius = if let Some(through) = &circle.through {
+            let Some(&p) = solved.points.get(through) else { continue };
+            libm::hypot(p.x - center.x, p.y - center.y)
+        } else {
+            let Some(d) = circle.diameter.value() else { continue };
+            0.5 * d
+        };
+        if radius > 0.0 {
+            pieces.push(FlatPiece::Circle { center, radius });
+        }
+    }
+
+    for (name, text) in &sketch.texts {
+        let Some(&anchor) = solved.points.get(&text.at) else {
+            return Err(format!("text `{name}` references unknown point `{}`", text.at));
+        };
+        if opts.with_bridges {
+            let out = datum_sketch::text::text_outlines_with_options(text, anchor, true).map_err(|e| format!("text `{name}`: {e}"))?;
+            warnings.extend(out.warnings);
+            for lp in out.loops {
+                for seg in lp {
+                    push_curve_seg(seg, opts.curves, tol, &mut pieces, &mut splines);
+                }
+            }
+        }
+        if opts.engrave_hatch {
+            let out = datum_sketch::text::text_outlines_with_options(text, anchor, false).map_err(|e| format!("text `{name}`: {e}"))?;
+            for (a, b) in datum_sketch::text::hatch_loops(&out.loops, opts.hatch_step, opts.hatch_angle) {
+                engrave.push(FlatPiece::Line(a, b));
+            }
+            for lp in out.loops {
+                for seg in lp {
+                    push_curve_seg(seg, opts.curves, tol, &mut engrave, &mut splines);
+                }
+            }
+        }
+    }
+
+    let dxf = dxf_from_layers(&pieces, &[("ENGRAVE", 1, &engrave)]);
+    Ok(SketchDxf { dxf, pieces: pieces.len() + engrave.len(), splines, warnings })
 }
 
 #[cfg(test)]
@@ -1825,5 +2162,92 @@ mod tests {
             assert!((from_end(a.x) - 10.0).abs() < 1e-9 && (from_end(b.x) - 20.0).abs() < 1e-9, "{a:?} {b:?}");
             assert_eq!([a.y, b.y], [8.0, 14.0]);
         }
+    }
+
+    #[test]
+    fn dxf_spline_entity_format() {
+        let p = Vec2::new;
+        let spline =
+            FlatPiece::Spline { degree: 2, control_points: vec![p(0.0, 0.0), p(5.0, 10.0), p(10.0, 0.0)], knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0] };
+        let dxf = super::dxf_from_pieces(&[FlatPiece::Line(p(0.0, 0.0), p(10.0, 0.0)), spline], &[]);
+        assert!(dxf.contains("SPLINE\n"), "missing SPLINE entity");
+        assert!(dxf.contains("AcDbSpline\n"), "missing AcDbSpline subclass");
+        assert!(dxf.contains(" 71\n2\n"), "missing spline degree 2");
+        assert!(dxf.contains(" 72\n6\n"), "missing knot count 6");
+        assert!(dxf.contains(" 73\n3\n"), "missing control point count 3");
+    }
+
+    #[test]
+    fn sketch_dxf_with_bridged_text_exports_splines() {
+        let font = if datum_sketch::text::load_font_bytes("Arial").is_ok() {
+            "Arial"
+        } else if datum_sketch::text::load_font_bytes("GOST2.304-81TypeB-Regular.ttf").is_ok() {
+            "GOST2.304-81TypeB-Regular.ttf"
+        } else {
+            return;
+        };
+        let mut s = datum_sketch::Sketch::default();
+        s.points.insert("p0".into(), Vec2::new(0.0, 0.0));
+        s.points.insert("p1".into(), Vec2::new(55.0, 0.0));
+        s.points.insert("p2".into(), Vec2::new(55.0, 38.0));
+        s.points.insert("p3".into(), Vec2::new(0.0, 38.0));
+        s.points.insert("t1".into(), Vec2::new(27.5, 28.0));
+        s.points.insert("t2".into(), Vec2::new(27.5, 19.0));
+        s.points.insert("t3".into(), Vec2::new(27.5, 10.0));
+        for (n, f, t) in [("b", "p0", "p1"), ("r", "p1", "p2"), ("t", "p2", "p3"), ("l", "p3", "p0")] {
+            s.lines.insert(n.into(), datum_sketch::Line { from: f.into(), to: t.into(), construction: false });
+        }
+        for (n, at, txt, h, bw) in
+            [("title", "t1", "КОМАНДА ГОДА", 4.5, 1.0), ("year", "t2", "2026", 4.5, 1.0), ("sub", "t3", "Комплекс отелей VALO", 2.8, 0.6)]
+        {
+            s.texts.insert(
+                n.into(),
+                datum_sketch::Text {
+                    at: at.into(),
+                    text: txt.into(),
+                    font: font.into(),
+                    height: h.into(),
+                    angle: 0.0.into(),
+                    align: datum_sketch::TextAlign::Center,
+                    valign: datum_sketch::TextVAlign::Middle,
+                    line_spacing: 1.35.into(),
+                    bridge_width: Some(bw.into()),
+                    bridge_count: 1,
+                },
+            );
+        }
+        let res = super::sketch_dxf(&s).unwrap();
+        assert!(res.splines > 0, "expected exact SPLINE entities in DXF");
+        assert!(res.dxf.contains("AcDbSpline\n"));
+        assert!(res.dxf.contains("AcDbLine\n"));
+
+        // Arc approximation: zero SPLINE entities, contains ARC + LINE.
+        let arc_opts = super::SketchDxfOptions { curves: super::DxfCurveMode::Arc, ..Default::default() };
+        let res_arc = super::sketch_dxf_with(&s, &arc_opts).unwrap();
+        assert_eq!(res_arc.splines, 0, "arc mode must emit no SPLINEs");
+        assert!(!res_arc.dxf.contains("AcDbSpline\n"));
+        assert!(res_arc.dxf.contains("AcDbArc\n"));
+
+        // Polyline approximation: zero SPLINE and zero ARC entities.
+        let poly_opts = super::SketchDxfOptions { curves: super::DxfCurveMode::Polyline, ..Default::default() };
+        let res_poly = super::sketch_dxf_with(&s, &poly_opts).unwrap();
+        assert_eq!(res_poly.splines, 0, "polyline mode must emit no SPLINEs");
+        assert!(!res_poly.dxf.contains("AcDbSpline\n"));
+        assert!(!res_poly.dxf.contains("AcDbArc\n"));
+
+        // Engraving hatch without bridges on registered ENGRAVE layer.
+        let engrave_opts = super::SketchDxfOptions {
+            with_bridges: false,
+            engrave_hatch: true,
+            hatch_step: 0.4,
+            hatch_angle: 45.0,
+            curves: super::DxfCurveMode::Arc,
+            tolerance: 0.01,
+        };
+        let res_eng = super::sketch_dxf_with(&s, &engrave_opts).unwrap();
+        assert!(res_eng.dxf.contains("AcDbLayerTableRecord\n  2\nENGRAVE\n"));
+        assert!(res_eng.dxf.contains("  6\nContinuous\n370\n-3\n390\n13\n"));
+        assert!(res_eng.dxf.contains("  8\nENGRAVE\n"));
+        assert!(res_eng.pieces > res_arc.pieces, "engraving hatch should add hatch lines");
     }
 }

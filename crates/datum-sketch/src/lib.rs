@@ -14,6 +14,7 @@
 mod contours;
 mod equations;
 mod solver;
+pub mod text;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 pub use contours::{Contours, Step, contours, contours_by, reversed};
 use equations::{Equations, Group};
+pub use text::{CurveSeg, Text, TextAlign, TextLoop, TextOutlines, TextVAlign, text_outlines};
 
 /// A sketch in its own plane. In JSON:
 /// `{"points": {"a": [0, 0], …}, "lines": {"bottom": {"from": "a", "to": "b"}, …},
@@ -47,6 +49,10 @@ pub struct Sketch {
     /// another (`equal_radius`) takes that one's diameter instead of its own.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub circles: BTreeMap<String, Circle>,
+    /// Text blocks anchored at named points: outlines from TrueType/OpenType fonts, with
+    /// optional stencil bridges for falling islands.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub texts: BTreeMap<String, Text>,
     #[serde(default)]
     pub constraints: Vec<Constraint>,
     /// Reference dimensions by name: measured on the solved sketch, they constrain nothing.
@@ -81,12 +87,13 @@ pub struct Sketch {
 impl fmt::Debug for Sketch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Destructured whole, so a field added later is not left out of the key without a word.
-        let Sketch { points, lines, arcs, circles, constraints, measures, groups, patterns, metadata: _, quick } = self;
+        let Sketch { points, lines, arcs, circles, texts, constraints, measures, groups, patterns, metadata: _, quick } = self;
         f.debug_struct("Sketch")
             .field("points", points)
             .field("lines", lines)
             .field("arcs", arcs)
             .field("circles", circles)
+            .field("texts", texts)
             .field("constraints", constraints)
             .field("measures", measures)
             .field("groups", groups)
@@ -408,14 +415,18 @@ pub enum Measure {
 
 impl Sketch {
     /// JSON fields holding the sketch's own named primitives.
-    pub const PRIMITIVE_FIELDS: [&'static str; 4] = ["points", "lines", "arcs", "circles"];
+    pub const PRIMITIVE_FIELDS: [&'static str; 5] = ["points", "lines", "arcs", "circles", "texts"];
 
     pub fn has_metadata_element(&self, n: &str) -> bool {
-        self.points.contains_key(n) || self.lines.contains_key(n) || self.arcs.contains_key(n) || self.circles.contains_key(n)
+        self.points.contains_key(n)
+            || self.lines.contains_key(n)
+            || self.arcs.contains_key(n)
+            || self.circles.contains_key(n)
+            || self.texts.contains_key(n)
     }
 
     pub fn metadata_elements(&self) -> impl Iterator<Item = &String> {
-        self.points.keys().chain(self.lines.keys()).chain(self.arcs.keys()).chain(self.circles.keys())
+        self.points.keys().chain(self.lines.keys()).chain(self.arcs.keys()).chain(self.circles.keys()).chain(self.texts.keys())
     }
 
     /// Drops properties when their primitive is removed or their property map is empty.
@@ -439,6 +450,14 @@ impl Sketch {
         for (name, c) in &mut s.circles {
             if c.through.is_none() {
                 c.diameter = Num::Value(c.diameter.resolve(lookup).map_err(|e| format!("circle `{name}`: {e}"))?);
+            }
+        }
+        for (name, t) in &mut s.texts {
+            t.height = Num::Value(t.height.resolve(lookup).map_err(|e| format!("text `{name}`: height: {e}"))?);
+            t.angle = Num::Value(t.angle.resolve(lookup).map_err(|e| format!("text `{name}`: angle: {e}"))?);
+            t.line_spacing = Num::Value(t.line_spacing.resolve(lookup).map_err(|e| format!("text `{name}`: line_spacing: {e}"))?);
+            if let Some(bw) = &mut t.bridge_width {
+                *bw = Num::Value(bw.resolve(lookup).map_err(|e| format!("text `{name}`: bridge_width: {e}"))?);
             }
         }
         for (name, p) in &mut s.patterns {

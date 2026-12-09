@@ -155,6 +155,68 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "export_sketch_dxf",
+        description: "Write 2D sketch feature `name` as DXF (R2000) to `path`, with optional stencil bridges (`with_bridges`), engraving hatch on layer ENGRAVE (`engrave_hatch`, `hatch_step`, `hatch_angle`), and curve mode (`curves`: `spline` | `arc` | `polyline`, `tolerance`).",
+        params: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "path": {"type": "string"},
+                    "with_bridges": {"type": "boolean"},
+                    "engrave_hatch": {"type": "boolean"},
+                    "hatch_step": {"type": "number"},
+                    "hatch_angle": {"type": "number"},
+                    "curves": {"type": "string", "enum": ["spline", "arc", "polyline"]},
+                    "tolerance": {"type": "number"}
+                },
+                "required": ["name", "path"]
+            })
+        },
+        run: |s, p| {
+            let name = text(p, "name")?;
+            let ix = s.find(name)?;
+            let Op::Sketch { sketch, .. } = &s.graph.nodes()[ix as usize].op else {
+                return Err(format!("`{name}` is not a sketch"));
+            };
+            let values = parameter_values(s.graph.parameters());
+            let resolved = sketch
+                .resolve(&|k| values.get(k).cloned().unwrap_or_else(|| Err(ExprError::Unknown(k.into()))))
+                .map_err(|e| format!("sketch `{name}`: {e}"))?;
+            let mut opts = datum_ops::SketchDxfOptions::default();
+            if let Some(v) = p.get("with_bridges").and_then(Value::as_bool) {
+                opts.with_bridges = v;
+            }
+            if let Some(v) = p.get("engrave_hatch").and_then(Value::as_bool) {
+                opts.engrave_hatch = v;
+            }
+            if let Some(v) = p.get("hatch_step").and_then(Value::as_f64) {
+                opts.hatch_step = v;
+            }
+            if let Some(v) = p.get("hatch_angle").and_then(Value::as_f64) {
+                opts.hatch_angle = v;
+            }
+            if let Some(v) = p.get("curves").and_then(Value::as_str) {
+                opts.curves = match v {
+                    "arc" => datum_ops::DxfCurveMode::Arc,
+                    "polyline" => datum_ops::DxfCurveMode::Polyline,
+                    _ => datum_ops::DxfCurveMode::Spline,
+                };
+            }
+            if let Some(v) = p.get("tolerance").and_then(Value::as_f64) {
+                opts.tolerance = v;
+            }
+            let path = PathBuf::from(text(p, "path")?);
+            let out = crate::write_sketch_dxf_with(&resolved, &path, &opts)?;
+            Ok(json!({
+                "written": path.display().to_string(),
+                "pieces": out.pieces,
+                "splines": out.splines,
+                "warnings": out.warnings,
+            }))
+        },
+    },
+    Command {
         name: "export_step",
         description: "Write the final bodies as a STEP part (AP242, mm) to `path`, with validation properties (volume, area, \
                       centroid). Geometry STEP has no exact type for (cuts through a rolled sheet along circles or oblique lines) \
@@ -3224,7 +3286,8 @@ pub fn patch_sketch(op: &mut Map<String, Value>, p: &Map<String, Value>) -> Resu
     let removed_in = |key: &str| -> Vec<String> {
         p.get(key).and_then(Value::as_object).map(|m| m.iter().filter(|(_, v)| v.is_null()).map(|(n, _)| n.clone()).collect()).unwrap_or_default()
     };
-    let mut gone: Vec<String> = ["points", "lines", "arcs", "circles", "measures", "groups", "patterns"].iter().flat_map(|k| removed_in(k)).collect();
+    let mut gone: Vec<String> =
+        ["points", "lines", "arcs", "circles", "texts", "measures", "groups", "patterns"].iter().flat_map(|k| removed_in(k)).collect();
     // A projection's points and curves are `<name>` and `<name>.…` (a face's: `<name>.<id>.start`).
     let projections = removed_in("project");
     let projected = |n: &str| projections.iter().any(|p| n.strip_prefix(p.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('.')));
@@ -3240,7 +3303,7 @@ pub fn patch_sketch(op: &mut Map<String, Value>, p: &Map<String, Value>) -> Resu
         let k = constraints.iter().position(|c| parse(c).is_ok_and(|c| c == gone)).ok_or_else(|| format!("no constraint {gone:?}"))?;
         constraints.remove(k);
     }
-    for key in ["points", "lines", "arcs", "circles", "measures", "groups", "patterns"] {
+    for key in ["points", "lines", "arcs", "circles", "texts", "measures", "groups", "patterns"] {
         merge(sketch, key, p.get(key))?;
     }
     // A curve's properties (D276): a whole map replaces the curve's, null takes the curve's away;
@@ -3278,7 +3341,7 @@ pub fn patch_sketch(op: &mut Map<String, Value>, p: &Map<String, Value>) -> Resu
         found
     };
     // Curves on removed points, then dimensions on anything removed.
-    for key in ["lines", "arcs", "circles", "measures"] {
+    for key in ["lines", "arcs", "circles", "texts", "measures"] {
         if let Some(m) = sketch.get_mut(key).and_then(Value::as_object_mut) {
             let doomed: Vec<String> = m.iter().filter(|(_, v)| refers(v, &gone)).map(|(n, _)| n.clone()).collect();
             for n in doomed {
