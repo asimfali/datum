@@ -189,9 +189,33 @@ fn cmd_dxf(args: &[String], level: Option<&str>) -> Result<(), String> {
     let (name, flat) = match flats[..] {
         [one] => one,
         [] => {
-            return Err(
-                feature.map_or_else(|| "the model has no unfold feature".into(), |f| format!("`{f}` is not an unfold feature that succeeded"))
-            );
+            // Fall back to exporting a sketch feature directly (e.g. a sketch with text + stencil bridges).
+            let sketches: Vec<_> = g
+                .nodes()
+                .iter()
+                .filter_map(|n| match &n.op {
+                    datum_graph::Op::Sketch { sketch, .. } if feature.is_none_or(|f| f == n.name) => Some((n.name.as_str(), sketch)),
+                    _ => None,
+                })
+                .collect();
+            return match sketches[..] {
+                [(sname, sketch)] => {
+                    let params = g.parameters();
+                    let resolved =
+                        sketch.resolve(&|k| params.get(k).and_then(|v| v.value()).ok_or_else(|| datum_math::expr::ExprError::Unknown(k.into())))?;
+                    let res = datum_model::write_sketch_dxf(&resolved, Path::new(out))?;
+                    println!("{sname}: {} pieces ({} splines) → {out}", res.pieces, res.splines);
+                    for w in &res.warnings {
+                        eprintln!("warning: {w}");
+                    }
+                    Ok(())
+                }
+                [] => Err(feature.map_or_else(
+                    || "the model has no unfold or sketch feature".into(),
+                    |f| format!("`{f}` is not an unfold or sketch feature that succeeded"),
+                )),
+                _ => Err(format!("sketch features: {}; choose one with --feature", sketches.iter().map(|s| s.0).collect::<Vec<_>>().join(", "))),
+            };
         }
         _ => return Err(format!("unfold features: {}; choose one with --feature", flats.iter().map(|f| f.0).collect::<Vec<_>>().join(", "))),
     };

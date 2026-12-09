@@ -703,6 +703,10 @@ fn blank_shapes(name: &str, which: &str, flat: &Flat, frame: &[Vec3; 4]) -> Resu
                 let (Some(&a), Some(&b)) = (pts.first(), pts.last()) else { continue };
                 parts.extend([(format!("{n}.start"), Shape::Point(end(a))), (format!("{n}.end"), Shape::Point(end(b)))]);
             }
+            FlatPiece::Spline { control_points, .. } => {
+                let (Some(&a), Some(&b)) = (control_points.first(), control_points.last()) else { continue };
+                parts.extend([(format!("{n}.start"), Shape::Point(end(a))), (format!("{n}.end"), Shape::Point(end(b)))]);
+            }
         }
     }
     named_once(name, parts)

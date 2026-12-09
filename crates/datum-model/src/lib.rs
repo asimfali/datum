@@ -375,6 +375,14 @@ pub fn write_dxf(flat: &datum_ops::Flat, path: &std::path::Path, approximate: bo
     Ok(n)
 }
 
+/// Writes a 2D sketch (non-construction geometry + text outlines as exact DXF `SPLINE`/`LINE`)
+/// as DXF R2000 to `path`.
+pub fn write_sketch_dxf(sketch: &datum_sketch::Sketch, path: &std::path::Path) -> Result<datum_ops::SketchDxf, String> {
+    let out = datum_ops::sketch_dxf(sketch)?;
+    std::fs::write(path, &out.dxf).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(out)
+}
+
 /// Canonical JSON: sorted keys, two-space indent, trailing newline.
 pub fn to_json(g: &Graph) -> String {
     to_json_doc(&levels::Doc { root: g.clone(), ..levels::Doc::default() })

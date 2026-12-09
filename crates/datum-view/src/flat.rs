@@ -104,6 +104,9 @@ fn paint(painter: &egui::Painter, flat: &Flat, screen: impl Fn([f64; 2]) -> egui
             FlatPiece::Arc { center, radius, start, end } => arc_points(center, radius, start, end),
             FlatPiece::Circle { center, radius } => arc_points(center, radius, 0.0, 0.0),
             FlatPiece::Polyline(ref pts) => pts.iter().copied().map(point).collect(),
+            FlatPiece::Spline { degree, ref control_points, .. } => {
+                FlatPiece::sample_spline(degree, control_points, 12).into_iter().map(point).collect()
+            }
         };
         crate::draw::dashed(painter, &points, guide, 7.0, 4.0);
     }
@@ -121,6 +124,10 @@ fn paint(painter: &egui::Painter, flat: &Flat, screen: impl Fn([f64; 2]) -> egui
             }
             FlatPiece::Polyline(ref pts) => {
                 painter.add(egui::Shape::line(pts.iter().copied().map(point).collect(), stroke));
+            }
+            FlatPiece::Spline { degree, ref control_points, .. } => {
+                let pts = FlatPiece::sample_spline(degree, control_points, 12).into_iter().map(point).collect();
+                painter.add(egui::Shape::line(pts, stroke));
             }
         }
     }

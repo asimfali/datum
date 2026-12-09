@@ -859,3 +859,12 @@ pattern-axis-edge = Ребро детали «{ $body }»
 pattern-axis-hint = Щёлкните вспомогательную ось, прямое ребро или цилиндрическую грань
 pattern-axis-face = Цилиндрическая грань детали «{ $body }»
 pattern-circle-count = Для создания массива укажите целое количество от двух
+
+sketch-text = Текст
+sketch-text-add = + Добавить текст
+sketch-text-font = Шрифт
+sketch-text-height = H (мм)
+sketch-text-angle = °
+sketch-text-bridge = Перемычки (мм)
+sketch-export-dxf = DXF
+sketch-export-dxf-hint = Экспорт эскиза и сплайнов текста в DXF R2000

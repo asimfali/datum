@@ -129,7 +129,7 @@ fn the_outline_and_bend_lines_project_by_name() {
             }
             FlatPiece::Arc { .. } => assert!(placed.arcs.contains_key(&name), "{name}"),
             FlatPiece::Circle { .. } => assert!(placed.circles.contains_key(&name), "{name}"),
-            FlatPiece::Polyline(_) => assert!(placed.solved.points.contains_key(&format!("{name}.start")), "{name}"),
+            FlatPiece::Polyline(_) | FlatPiece::Spline { .. } => assert!(placed.solved.points.contains_key(&format!("{name}.start")), "{name}"),
         }
     }
     for (bend, id) in flat.bends.iter().zip(&flat.bend_ids) {

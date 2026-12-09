@@ -21,6 +21,7 @@ fn points(p: &FlatPiece) -> Option<Vec<Vec2>> {
     Some(match p {
         FlatPiece::Line(a, b) => vec![*a, *b],
         FlatPiece::Polyline(pts) => pts.clone(),
+        FlatPiece::Spline { degree, control_points, .. } => FlatPiece::sample_spline(*degree, control_points, 12),
         FlatPiece::Arc { center, radius, start, end } => {
             let mut sweep = end - start;
             if sweep <= 0.0 {
