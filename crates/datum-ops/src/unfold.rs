@@ -1776,6 +1776,8 @@ pub fn dxf_from_layers(cuts: &[FlatPiece], extra_layers: &[(&str, u16, &[FlatPie
             put(&mut table, 70, 0);
             put(&mut table, 62, color);
             put(&mut table, 6, "Continuous");
+            put(&mut table, 370, -3);
+            put(&mut table, 390, "13");
             handle += 1;
         }
         table
@@ -1807,8 +1809,8 @@ pub fn dxf_from_layers(cuts: &[FlatPiece], extra_layers: &[(&str, u16, &[FlatPie
                 }
                 if let FlatPiece::Arc { start, end, .. } = p {
                     put(&mut s, 100, "AcDbArc");
-                    num(&mut s, 50, start.to_degrees());
-                    num(&mut s, 51, end.to_degrees());
+                    num(&mut s, 50, start.to_degrees().rem_euclid(360.0));
+                    num(&mut s, 51, end.to_degrees().rem_euclid(360.0));
                 }
             }
             FlatPiece::Spline { degree, control_points, knots } => {
@@ -2244,6 +2246,7 @@ mod tests {
         };
         let res_eng = super::sketch_dxf_with(&s, &engrave_opts).unwrap();
         assert!(res_eng.dxf.contains("AcDbLayerTableRecord\n  2\nENGRAVE\n"));
+        assert!(res_eng.dxf.contains("  6\nContinuous\n370\n-3\n390\n13\n"));
         assert!(res_eng.dxf.contains("  8\nENGRAVE\n"));
         assert!(res_eng.pieces > res_arc.pieces, "engraving hatch should add hatch lines");
     }
