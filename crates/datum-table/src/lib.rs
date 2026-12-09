@@ -96,11 +96,33 @@ pub struct Layout {
     pub lines: Vec<[[f64; 2]; 2]>,
 }
 
+/// A merged region of a table: starts at `(row, col)` and spans `row_span` rows by `col_span`
+/// columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub row: usize,
+    pub col: usize,
+    pub row_span: usize,
+    pub col_span: usize,
+}
+
 impl Layout {
     /// Cell `(row, column)`'s rectangle.
     pub fn cell(&self, row: usize, column: usize) -> Option<Rect> {
         let (x, y) = (*self.xs.get(column)?, *self.ys.get(row)?);
         Some(Rect { x, y, w: self.xs.get(column + 1)? - x, h: self.ys.get(row + 1)? - y })
+    }
+
+    /// Rectangle of merged region `span`, if it is non-empty and within the table.
+    pub fn span(&self, span: Span) -> Option<Rect> {
+        if span.row_span == 0 || span.col_span == 0 {
+            return None;
+        }
+        let x0 = *self.xs.get(span.col)?;
+        let x1 = *self.xs.get(span.col.checked_add(span.col_span)?)?;
+        let y0 = *self.ys.get(span.row)?;
+        let y1 = *self.ys.get(span.row.checked_add(span.row_span)?)?;
+        Some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
     }
 
     /// The whole table's width and height.
@@ -121,6 +143,67 @@ impl Layout {
 /// Where `t`'s cells and lines are. Edges are summed from the top left in order: the same
 /// numbers on every machine.
 pub fn layout(t: &Table) -> Layout {
+    let (xs, ys) = grid_edges(t);
+    let [w, h] = [xs[xs.len() - 1], ys[ys.len() - 1]];
+    let mut lines = Vec::with_capacity(xs.len() + ys.len());
+    lines.extend(ys.iter().map(|&y| [[0.0, y], [w, y]]));
+    lines.extend(xs.iter().map(|&x| [[x, 0.0], [x, h]]));
+    Layout { xs, ys, lines }
+}
+
+/// Like [`layout`], omitting grid lines that cross the interior of any merged [`Span`].
+/// Contiguous visible segments along the same grid line are joined deterministically.
+pub fn layout_merged(t: &Table, spans: &[Span]) -> Layout {
+    let (xs, ys) = grid_edges(t);
+    let rows = t.rows.len();
+    let cols = t.columns.len();
+    let mut owner: Vec<Option<usize>> = vec![None; rows * cols];
+    for (id, s) in spans.iter().enumerate() {
+        let r_end = s.row.saturating_add(s.row_span).min(rows);
+        let c_end = s.col.saturating_add(s.col_span).min(cols);
+        for r in s.row..r_end {
+            for c in s.col..c_end {
+                owner[r * cols + c] = Some(id);
+            }
+        }
+    }
+    let same_span = |r1: usize, c1: usize, r2: usize, c2: usize| -> bool {
+        let a = owner[r1 * cols + c1];
+        a.is_some() && a == owner[r2 * cols + c2]
+    };
+    let mut lines = Vec::new();
+    for (r, &y) in ys.iter().enumerate() {
+        let mut run_start: Option<usize> = None;
+        for c in 0..cols {
+            let hidden = r > 0 && r < rows && same_span(r - 1, c, r, c);
+            if !hidden && run_start.is_none() {
+                run_start = Some(c);
+            } else if hidden && let Some(start) = run_start.take() {
+                lines.push([[xs[start], y], [xs[c], y]]);
+            }
+        }
+        if let Some(start) = run_start {
+            lines.push([[xs[start], y], [xs[cols], y]]);
+        }
+    }
+    for (c, &x) in xs.iter().enumerate() {
+        let mut run_start: Option<usize> = None;
+        for r in 0..rows {
+            let hidden = c > 0 && c < cols && same_span(r, c - 1, r, c);
+            if !hidden && run_start.is_none() {
+                run_start = Some(r);
+            } else if hidden && let Some(start) = run_start.take() {
+                lines.push([[x, ys[start]], [x, ys[r]]]);
+            }
+        }
+        if let Some(start) = run_start {
+            lines.push([[x, ys[start]], [x, ys[rows]]]);
+        }
+    }
+    Layout { xs, ys, lines }
+}
+
+fn grid_edges(t: &Table) -> (Vec<f64>, Vec<f64>) {
     let edges = |sizes: &[f64]| {
         let mut v = Vec::with_capacity(sizes.len() + 1);
         v.push(0.0);
@@ -129,12 +212,7 @@ pub fn layout(t: &Table) -> Layout {
         }
         v
     };
-    let (xs, ys) = (edges(&t.columns), edges(&t.rows));
-    let [w, h] = [xs[xs.len() - 1], ys[ys.len() - 1]];
-    let mut lines = Vec::with_capacity(xs.len() + ys.len());
-    lines.extend(ys.iter().map(|&y| [[0.0, y], [w, y]]));
-    lines.extend(xs.iter().map(|&x| [[x, 0.0], [x, h]]));
-    Layout { xs, ys, lines }
+    (edges(&t.columns), edges(&t.rows))
 }
 
 /// A range as Excel puts it on the clipboard: cells by tabs, rows by line ends; a cell holding a

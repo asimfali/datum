@@ -316,7 +316,7 @@ impl Graph {
     pub fn finals(&self) -> Vec<NodeIx> {
         let users = self.users();
         (0..self.nodes.len() as NodeIx)
-            .filter(|&i| users[i as usize].is_empty() && !matches!(self.nodes[i as usize].op, Op::FeatureGroup { .. }))
+            .filter(|&i| users[i as usize].is_empty() && !matches!(self.nodes[i as usize].op, Op::FeatureGroup { .. } | Op::DrawingSheet { .. }))
             .collect()
     }
 
@@ -325,7 +325,16 @@ impl Graph {
     pub fn users(&self) -> Vec<Vec<NodeIx>> {
         let mut users = vec![Vec::new(); self.nodes.len()];
         for (k, n) in self.nodes.iter().enumerate().filter(|(_, n)| {
-            !matches!(n.op, Op::FeatureGroup { .. } | Op::Unfold { .. } | Op::Sketch { .. } | Op::Plane { .. } | Op::Axis { .. } | Op::Mirror { .. })
+            !matches!(
+                n.op,
+                Op::FeatureGroup { .. }
+                    | Op::DrawingSheet { .. }
+                    | Op::Unfold { .. }
+                    | Op::Sketch { .. }
+                    | Op::Plane { .. }
+                    | Op::Axis { .. }
+                    | Op::Mirror { .. }
+            )
         }) {
             // The flange reads the face, it does not take the body apart (D305): that body, named in
             // `to_face`, stays what the model shows, as the body a work plane is on does. The first

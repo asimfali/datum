@@ -694,6 +694,7 @@ name = "datum-drawing"
 version = "0.5.7"
 dependencies = [
  "blake3",
+ "datum-table",
  "libm",
  "schemars",
  "serde",
@@ -745,6 +746,7 @@ version = "0.5.7"
 dependencies = [
  "blake3",
  "datum-brep",
+ "datum-drawing",
  "datum-graph",
  "datum-math",
  "datum-ops",

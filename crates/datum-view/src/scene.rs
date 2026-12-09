@@ -258,7 +258,7 @@ impl Scene {
                 Value::Formed(f) => s.bodies.push(cache.get(&f.body, true)),
                 // A flat blank is for export (DXF), not drawn in the 3D scene.
                 // Work planes are drawn over the picture, from the model's inspection.
-                Value::Flat(_) | Value::Plane(_) | Value::Axis(_) | Value::FeatureGroup | Value::EdgeGroup(_) => {}
+                Value::Flat(_) | Value::Plane(_) | Value::Axis(_) | Value::FeatureGroup | Value::EdgeGroup(_) | Value::DrawingSheet(_) => {}
                 Value::Sketch(p) => {
                     let start = s.sketch_lines.len();
                     sketch_lines(p, &mut s.sketch_lines);

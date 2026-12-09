@@ -18,6 +18,7 @@ datum-brep = { workspace = true }
 datum-math = { workspace = true }
 datum-sketch = { workspace = true }
 datum-ops = { workspace = true }
+datum-drawing = { workspace = true }
 libm = { workspace = true }
 blake3 = { workspace = true }
 

@@ -141,6 +141,9 @@ fn cmd_build(args: &[String], level: Option<&str>) -> Result<(), String> {
                 _ if matches!(v.as_ref(), Value::FeatureGroup | Value::EdgeGroup(_)) => {
                     println!("{:width$}  {:>16}  {}", node.name, "group", hex8(v.hash()))
                 }
+                _ if matches!(v.as_ref(), Value::DrawingSheet(_)) => {
+                    println!("{:width$}  {:>16}  {}", node.name, "sheet", hex8(v.hash()))
+                }
                 _ if v.plane().is_some() => println!("{:width$}  {:>16}  {}", node.name, "plane", hex8(v.hash())),
                 _ => println!("{:width$}  {:>16}  {}", node.name, "sketch", hex8(v.hash())),
             },

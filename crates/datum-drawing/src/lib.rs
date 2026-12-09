@@ -3,3 +3,4 @@
 //! sheets, title blocks and vector PDF export.
 
 pub mod font;
+pub mod sheet;
