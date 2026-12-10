@@ -1,0 +1,86 @@
+{
+  "name": "ESKD",
+  "description": "ГОСТ 2.301-68 (форматы), ГОСТ 2.303-68 (линии), ГОСТ 2.104 (основные надписи форм 1, 2, 2а и дополнительные графы)",
+  "default_format": "A4",
+  "default_title_block": "form1",
+  "chain_gap_mm": 20.0,
+  "strokes_mm": {
+    "thick": 0.7,
+    "thin": 0.35
+  },
+  "text": {
+    "font": "GOST 2.304-81 Type B",
+    "slant": "slanted",
+    "height_mm": 3.5,
+    "width_factor": 1.0,
+    "min_width_factor": 0.65
+  },
+  "formats": {
+    "A4": {
+      "short_mm": 210.0,
+      "long_mm": 297.0,
+      "default_orientation": "portrait"
+    },
+    "A3": {
+      "short_mm": 297.0,
+      "long_mm": 420.0,
+      "default_orientation": "landscape"
+    },
+    "A2": {
+      "short_mm": 420.0,
+      "long_mm": 594.0,
+      "default_orientation": "landscape"
+    },
+    "A1": {
+      "short_mm": 594.0,
+      "long_mm": 841.0,
+      "default_orientation": "landscape"
+    },
+    "A0": {
+      "short_mm": 841.0,
+      "long_mm": 1189.0,
+      "default_orientation": "landscape"
+    }
+  },
+  "multiples": {
+    "separator": "x",
+    "rules": {
+      "A4": {
+        "min": 3,
+        "max": 9,
+        "default_orientation": "landscape"
+      },
+      "A3": {
+        "min": 3,
+        "max": 7,
+        "default_orientation": "landscape"
+      },
+      "A2": {
+        "min": 3,
+        "max": 5,
+        "default_orientation": "landscape"
+      },
+      "A1": {
+        "min": 3,
+        "max": 4,
+        "default_orientation": "landscape"
+      },
+      "A0": {
+        "min": 2,
+        "max": 3,
+        "default_orientation": "landscape"
+      }
+    }
+  },
+  "frame": "frame.json",
+  "dimensions": "dimensions.json",
+  "title_blocks": {
+    "form1": "form1.json",
+    "form2": "form2.json",
+    "form2a": "form2a.json"
+  },
+  "side_stamps": [
+    "filing_margin.json",
+    "top_designation.json"
+  ]
+}

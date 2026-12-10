@@ -150,12 +150,12 @@ fn em_px(face: &FontFace, height_mm: f64, px_per_mm: f32) -> Option<f32> {
 }
 
 /// The galley of `text` laid out in `style`'s face at its size for `px_per_mm` on screen.
-fn shape(face: &FontFace, painter: &Painter, style: &TextStyle, px_per_mm: f32, text: &str) -> Option<Arc<Galley>> {
+fn shape(face: &FontFace, painter: &Painter, style: &TextStyle, px_per_mm: f32, text: &str, family: FontFamily) -> Option<Arc<Galley>> {
     let em_px = em_px(face, style.height_mm, px_per_mm)?;
     if text.is_empty() {
         return None;
     }
-    let galley = painter.layout_job(unshaped_job(text, FontId::new(em_px, egui_family(style.slant))));
+    let galley = painter.layout_job(unshaped_job(text, FontId::new(em_px, family)));
     if galley.rows.is_empty() {
         return None;
     }
@@ -167,8 +167,7 @@ fn shape(face: &FontFace, painter: &Painter, style: &TextStyle, px_per_mm: f32, 
 /// Draws the galley of [`shape`] in the cap box `box_rect`: the baseline at the box's bottom edge,
 /// the cap top at its top, centred across, `angle_deg` (counter-clockwise) about the box's centre.
 fn draw(painter: &Painter, box_rect: Rect, px_per_mm: f32, height_mm: f64, angle_deg: f64, galley: &Arc<Galley>, color: Color32) -> Rect {
-    // The baseline of the first row: the row's own offset plus the glyphs' baseline in it.
-    let baseline_in_galley = galley.rows[0].pos.y + galley.rows[0].glyphs.first().map_or(0.0, |g| g.pos.y);
+    let baseline_in_galley = baseline(galley);
     let baseline_y = box_rect.center().y + (height_mm * f64::from(px_per_mm) / 2.0) as f32;
     let mut pos = egui::pos2(box_rect.center().x - galley.size().x / 2.0, baseline_y - baseline_in_galley);
 
@@ -183,6 +182,52 @@ fn draw(painter: &Painter, box_rect: Rect, px_per_mm: f32, height_mm: f64, angle
     let rect = Rect::from_min_size(pos, galley.size());
     painter.add(egui::epaint::TextShape::new(pos, galley.clone(), color).with_angle(angle));
     rect
+}
+
+fn baseline(galley: &Galley) -> f32 {
+    galley.rows[0].pos.y + galley.rows[0].glyphs.first().map_or(0.0, |g| g.pos.y)
+}
+
+/// Registers the exact project face on demand, without replacing the application fonts.
+pub fn project_family(ctx: &egui::Context, face: &FontFace) -> Option<FontFamily> {
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+
+    let name = face.hash().to_hex();
+    let family = FontFamily::Name(name.as_str().into());
+    if ctx.fonts_mut(|fonts| fonts.families().contains(&family)) {
+        return Some(family);
+    }
+    ctx.add_font(FontInsert::new(
+        &name,
+        FontData::from_owned(face.bytes().to_vec()),
+        vec![InsertFontFamily { family, priority: FontPriority::Highest }],
+    ));
+    ctx.request_repaint();
+    None
+}
+
+/// Draws a placed run about its baseline anchor, in the font used by the PDF.
+pub fn paint_placed(
+    painter: &Painter,
+    face: &FontFace,
+    family: FontFamily,
+    text: &datum_drawing::sheet::PlacedText,
+    anchor: egui::Pos2,
+    px_per_mm: f32,
+    color: Color32,
+) {
+    let Some(galley) = shape(face, painter, &text.style, px_per_mm, &text.text, family) else { return };
+    let angle = -text.style.angle_deg.to_radians();
+    let (sin, cos) = libm::sincos(angle);
+    let offset = egui::vec2(-(sin as f32), cos as f32) * baseline(&galley);
+    let position = anchor - offset;
+    if text.style.bold {
+        let radius = text.style.bold_stroke_mm() as f32 * px_per_mm / 2.0;
+        for direction in [egui::Vec2::X, -egui::Vec2::X, egui::Vec2::Y, -egui::Vec2::Y] {
+            painter.add(egui::epaint::TextShape::new(position + radius * direction, galley.clone(), color).with_angle(angle as f32));
+        }
+    }
+    painter.add(egui::epaint::TextShape::new(position, galley, color).with_angle(angle as f32));
 }
 
 /// The galleys of the drawing text, built once per distinct (text, pixel size) and reused every
@@ -210,7 +255,7 @@ impl TextPainter {
         let galley = match self.galleys.get(&key) {
             Some(galley) => galley.clone(),
             None => {
-                let galley = shape(face, painter, &drawing_style(height_mm), px_per_mm, text)?;
+                let galley = shape(face, painter, &drawing_style(height_mm), px_per_mm, text, egui_family(Slant::Slanted))?;
                 self.galleys.insert(key, galley.clone());
                 galley
             }

@@ -46,6 +46,9 @@ pub struct TextStyle {
     /// Upright (`regular`) or slanted (`slanted`) face.
     #[serde(default)]
     pub slant: Slant,
+    /// Embolden the existing outlines without changing the text advance.
+    #[serde(default)]
+    pub bold: bool,
     /// Capital letter height `h` in millimetres (GOST 2.304-81).
     pub height_mm: f64,
     /// Horizontal width factor (compression), `1.0` = uncompressed.
@@ -62,12 +65,25 @@ pub struct TextStyle {
 impl TextStyle {
     /// Slanted GOST 2.304-81 Type B style at `height_mm`.
     pub fn gost(height_mm: f64) -> Self {
-        Self { font: DEFAULT_FONT_FAMILY.to_string(), slant: Slant::Slanted, height_mm, width_factor: 1.0, min_width_factor: None, angle_deg: 0.0 }
+        Self {
+            font: DEFAULT_FONT_FAMILY.to_string(),
+            slant: Slant::Slanted,
+            bold: false,
+            height_mm,
+            width_factor: 1.0,
+            min_width_factor: None,
+            angle_deg: 0.0,
+        }
     }
 
     /// Upright GOST 2.304-81 Type B style at `height_mm`.
     pub fn gost_regular(height_mm: f64) -> Self {
         Self { slant: Slant::Regular, ..Self::gost(height_mm) }
+    }
+
+    /// Width of the centered stroke used to embolden a glyph outline.
+    pub fn bold_stroke_mm(&self) -> f64 {
+        if self.bold { self.height_mm * 0.05 } else { 0.0 }
     }
 
     pub fn with_width_factor(mut self, width_factor: f64) -> Self {
@@ -304,7 +320,7 @@ impl FontFace {
         self.metrics
     }
 
-    fn face(&self) -> Option<Face<'_>> {
+    pub(crate) fn face(&self) -> Option<Face<'_>> {
         Face::parse(&self.bytes, 0).ok()
     }
 
@@ -558,7 +574,7 @@ fn measure_units(face: &Face<'_>, text: &str) -> i64 {
     total
 }
 
-fn kerning_units(face: &Face<'_>, left: GlyphId, right: GlyphId) -> i16 {
+pub(crate) fn kerning_units(face: &Face<'_>, left: GlyphId, right: GlyphId) -> i16 {
     let Some(kern) = face.tables().kern else { return 0 };
     for subtable in kern.subtables {
         if subtable.horizontal

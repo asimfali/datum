@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use datum_drawing::standard_files::{self, MANIFEST};
 use datum_math::Vec2;
 use datum_math::expr::{ExprError, eval, substitute, valid_name};
 use datum_ops::PartDef;
@@ -34,8 +35,6 @@ pub const LEVELS: [&str; 6] = ["sketch", "material", "rule", "part", "tool", "dr
 
 const BUILT_IN_SKETCH: [&str; 2] =
     [include_str!("../../../library/sketch/rectangle.json"), include_str!("../../../library/sketch/center_rectangle.json")];
-
-const BUILT_IN_DRAWING: [&str; 1] = [include_str!("../../../library/drawing/eskd.json")];
 
 /// Where an element comes from: the most specific wins a name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -116,30 +115,35 @@ pub fn load(level: &str, project: Option<&Path>) -> Library {
     let mut lib = Library::default();
     // One of a name from a more specific place takes the place of the other, whatever group each
     // is in; two of a name in one source are both kept.
-    let put = |lib: &mut Library, entry: Entry| match lib
-        .entries
-        .iter_mut()
-        .find(|e| e.element["name"] == entry.element["name"] && e.source != entry.source)
-    {
+    let put = |lib: &mut Library, entry: Entry, previous_folder: Option<&Path>| match lib.entries.iter_mut().find(|e| {
+        e.element["name"] == entry.element["name"]
+            && (e.source != entry.source || previous_folder.is_some_and(|folder| e.file.as_ref().is_some_and(|file| file.starts_with(folder))))
+    }) {
         Some(e) => *e = entry,
         None => lib.entries.push(entry),
     };
     if level == "sketch" {
         for t in BUILT_IN_SKETCH {
             if let Ok(e) = serde_json::from_str(t) {
-                put(&mut lib, Entry { source: Source::BuiltIn, element: e, group: None, file: None });
+                put(&mut lib, Entry { source: Source::BuiltIn, element: e, group: None, file: None }, None);
             }
         }
     }
-    if level == "drawing" {
-        for t in BUILT_IN_DRAWING {
-            if let Ok(e) = serde_json::from_str(t) {
-                put(&mut lib, Entry { source: Source::BuiltIn, element: e, group: None, file: None });
-            }
+    let drawing = level == "drawing";
+    if drawing {
+        match standard_files::built_in_eskd() {
+            Ok(element) => put(&mut lib, Entry { source: Source::BuiltIn, element, group: None, file: None }, None),
+            Err(error) => lib.skipped.push(error),
         }
     }
-    let program = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-    for (source, root) in [(Source::Program, program), (Source::Project, project.map(Path::to_path_buf))] {
+    let program = workspace::root(None);
+    let checkout = program.as_deref().filter(|_| drawing).and_then(drawing_checkout);
+    let checkout_library = checkout.as_ref().map(|root| root.join("library/drawing"));
+    for (source, root, previous_folder) in [
+        (Source::Program, checkout, None),
+        (Source::Program, program, checkout_library.as_deref()),
+        (Source::Project, project.map(Path::to_path_buf), None),
+    ] {
         let Some(root) = root else { continue };
         let dir = match workspace::folder_in(&root, "library") {
             Ok(d) => d,
@@ -155,13 +159,13 @@ pub fn load(level: &str, project: Option<&Path>) -> Library {
             lib.skipped.push(format!("{}: not read, the project keeps its library in {}", old.display(), dir.display()));
         }
         let dir = dir.join(level);
-        for (group, f) in json_files_in(&dir) {
-            let element = std::fs::read_to_string(&f)
-                .map_err(|e| e.to_string())
-                .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
-                .and_then(|e| check(level, &e).map(|()| e));
+        let mut files = Vec::new();
+        files_in(&dir, None, drawing, &mut files);
+        for (group, f) in files {
+            let element = if drawing && is_drawing_bundle(&f) { read_drawing_bundle(&f) } else { read_json(&f) }
+                .and_then(|element| check(level, &element).map(|()| element));
             match element {
-                Ok(e) => put(&mut lib, Entry { source, element: e, group, file: Some(f) }),
+                Ok(e) => put(&mut lib, Entry { source, element: e, group, file: Some(f) }, previous_folder),
                 Err(why) => lib.skipped.push(format!("{}: {why}", f.display())),
             }
         }
@@ -174,7 +178,7 @@ pub fn load(level: &str, project: Option<&Path>) -> Library {
 /// directories (starting with `.`) and does not follow directory symlinks (D259).
 pub fn json_files_in(dir: &Path) -> Vec<(Option<String>, PathBuf)> {
     let mut out = Vec::new();
-    files_in(dir, None, &mut out);
+    files_in(dir, None, false, &mut out);
     out
 }
 
@@ -182,7 +186,7 @@ pub fn json_files_in(dir: &Path) -> Vec<(Option<String>, PathBuf)> {
 /// the folder it is in, `None` at the top. Sorted by path, so the file system's order never
 /// shows; a folder whose name starts with `.` is not read, and a folder that is a symlink is
 /// not entered: a link to an ancestor would loop (D259).
-fn files_in(dir: &Path, group: Option<&str>, out: &mut Vec<(Option<String>, PathBuf)>) {
+fn files_in(dir: &Path, group: Option<&str>, drawing: bool, out: &mut Vec<(Option<String>, PathBuf)>) {
     let Ok(read) = std::fs::read_dir(dir) else { return };
     let mut paths: Vec<(PathBuf, bool)> = read.flatten().filter_map(|e| e.file_type().ok().map(|t| (e.path(), t.is_dir()))).collect();
     paths.sort();
@@ -192,15 +196,41 @@ fn files_in(dir: &Path, group: Option<&str>, out: &mut Vec<(Option<String>, Path
             if name.starts_with('.') {
                 continue;
             }
-            let group = match group {
-                Some(g) => format!("{g}/{name}"),
-                None => name,
-            };
-            files_in(&path, Some(&group), out);
+            let manifest = path.join(MANIFEST);
+            if drawing && is_drawing_bundle(&manifest) {
+                out.push((group.map(str::to_string), manifest));
+            } else {
+                let group = match group {
+                    Some(g) => format!("{g}/{name}"),
+                    None => name,
+                };
+                files_in(&path, Some(&group), drawing, out);
+            }
         } else if path.extension().is_some_and(|x| x == "json") {
             out.push((group.map(str::to_string), path));
         }
     }
+}
+
+fn read_json(file: &Path) -> Result<Value, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+fn is_drawing_bundle(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == MANIFEST) && read_json(path).is_ok_and(|json| json["frame"].is_string())
+}
+
+fn read_drawing_bundle(manifest: &Path) -> Result<Value, String> {
+    let folder = manifest.parent().ok_or("drawing standard has no folder")?;
+    let text = std::fs::read_to_string(manifest).map_err(|e| e.to_string())?;
+    standard_files::assemble(&text, |name| std::fs::read_to_string(folder.join(name)).map_err(|e| format!("{name}: {e}")))
+}
+
+// A Cargo build runs two directories below the editable source library.
+fn drawing_checkout(program: &Path) -> Option<PathBuf> {
+    let root = program.parent().filter(|dir| dir.ends_with("target")).and_then(Path::parent)?;
+    root.join("library/drawing/ESKD").join(MANIFEST).is_file().then(|| root.to_path_buf())
 }
 
 /// Whether `e` is an element of `level`: why not, if it is not.
@@ -1342,11 +1372,94 @@ pub fn save(level: &str, element: &Value, was: Option<&str>, group: Option<&str>
         },
     };
     let path = dir.join(file_name(name));
+    if level == "drawing"
+        && let Some(old) = old.as_deref().filter(|path| is_drawing_bundle(path))
+    {
+        let folder = old.parent().ok_or("drawing standard has no folder")?;
+        if name == was && group.is_none_or(|group| lib.get_in(Some(group), was).is_some()) {
+            return write_drawing_bundle(folder, element);
+        }
+        let path = if group.is_none() { folder.parent().ok_or("drawing standard has no library folder")?.join(file_name(name)) } else { path };
+        if path.exists() {
+            return Err(format!("{} exists and is not `{was}`", path.display()));
+        }
+        write(&path, element)?;
+        drop_moved(Some(old), &path)?;
+        return Ok(path);
+    }
     if old.as_ref() != Some(&path) && path.exists() {
         return Err(format!("{} exists and is not `{was}`", path.display()));
     }
     write(&path, element)?;
     drop_moved(old.as_deref(), &path)?;
+    Ok(path)
+}
+
+/// Saves a new drawing standard as a folder, or updates the settings of the selected
+/// on-disk standard. An existing single-file standard keeps its format.
+pub fn save_drawing_settings(element: &Value, existing: Option<&Entry>, project: Option<&Path>) -> Result<PathBuf, String> {
+    check("drawing", element)?;
+    if let Some(path) = existing.and_then(|entry| entry.file.as_ref()) {
+        let mut saved = read_json(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        saved["strokes_mm"] = element["strokes_mm"].clone();
+        if let Some(dimensions) = element.get("dimensions") {
+            if path.file_name().is_some_and(|name| name == MANIFEST) && saved["frame"].is_string() {
+                let current = read_drawing_bundle(path)?;
+                if current.get("dimensions") != Some(dimensions) {
+                    let folder = path.parent().ok_or("drawing standard has no folder")?;
+                    let file = saved["dimensions"].as_str().unwrap_or("dimensions.json");
+                    write(&folder.join(file), dimensions)?;
+                    saved["dimensions"] = json!(file);
+                }
+            } else {
+                saved["dimensions"] = dimensions.clone();
+            }
+        }
+        write(path, &saved)?;
+        return Ok(path.clone());
+    }
+    let name = element["name"].as_str().unwrap_or_default();
+    if load("drawing", project).get(name).is_some() {
+        return Err(format!("drawing standard `{name}` already exists"));
+    }
+    let base = level_folder("drawing", project)?;
+    let filename = file_name(name);
+    let stem = Path::new(&filename).file_stem().ok_or("drawing standard needs a folder name")?;
+    let folder = base.join(stem);
+    std::fs::create_dir_all(&base).map_err(|error| format!("{}: {error}", base.display()))?;
+    std::fs::create_dir(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    let outcome = write_drawing_bundle(&folder, element);
+    if outcome.is_err() {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+    outcome
+}
+
+fn write_drawing_bundle(folder: &Path, element: &Value) -> Result<PathBuf, String> {
+    let mut manifest = element.as_object().cloned().ok_or("drawing standard must be an object")?;
+    let frame = manifest.remove("margins_mm").ok_or("missing drawing frame")?;
+    write(&folder.join("frame.json"), &frame)?;
+    manifest.insert("frame".into(), json!("frame.json"));
+    if let Some(dimensions) = manifest.remove("dimensions") {
+        write(&folder.join("dimensions.json"), &dimensions)?;
+        manifest.insert("dimensions".into(), json!("dimensions.json"));
+    }
+    let forms = manifest.get_mut("title_blocks").and_then(Value::as_object_mut).ok_or("missing title blocks")?;
+    for (index, (name, form)) in forms.iter_mut().enumerate() {
+        let file = file_name(&format!("title-{index}-{name}"));
+        write(&folder.join(&file), form)?;
+        *form = json!(file);
+    }
+    if let Some(stamps) = manifest.get_mut("side_stamps").and_then(Value::as_array_mut) {
+        for (index, stamp) in stamps.iter_mut().enumerate() {
+            let name = stamp["name"].as_str().unwrap_or_default();
+            let file = file_name(&format!("stamp-{index}-{name}"));
+            write(&folder.join(&file), stamp)?;
+            *stamp = json!(file);
+        }
+    }
+    let path = folder.join(MANIFEST);
+    write(&path, &Value::Object(manifest))?;
     Ok(path)
 }
 
@@ -1673,7 +1786,7 @@ mod tests {
         for level in ["material", "rule", "tool"] {
             let dir = format!("{root}{level}");
             let mut paths = Vec::new();
-            files_in(Path::new(&dir), None, &mut paths);
+            files_in(Path::new(&dir), None, false, &mut paths);
             for (_, path) in paths {
                 let file = path.display().to_string();
                 let e: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

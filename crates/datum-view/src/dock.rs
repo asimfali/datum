@@ -1,5 +1,4 @@
-//! The window's main panes (D161): the 3D view, the flat pattern, the sketch library (later
-//! drawings, documents),
+//! The window's main panes (D161): the 3D view, the flat pattern, the drawing and the library,
 //! each a tab of a dock (`egui_dock`): put left or right, below, together as tabs, closed and
 //! opened again from the View menu. The layout is kept between runs. The model's sections live in
 //! the side bar (D162).
@@ -16,6 +15,8 @@ pub enum Pane {
     Model,
     /// The flat pattern of a body.
     Flat,
+    /// Drawing sheets of the active document.
+    Drawing,
     /// Sketch elements while editing a sketch (D163), part elements in the 3D view (D325).
     Library,
 }
@@ -25,6 +26,7 @@ impl Pane {
         match self {
             Pane::Model => "3D",
             Pane::Flat => i18n.t("pane-flat", "Flat pattern"),
+            Pane::Drawing => i18n.t("pane-drawing", "Drawing"),
             Pane::Library => i18n.t("pane-library", "Library"),
         }
     }
@@ -48,8 +50,20 @@ pub fn open(dock: &mut DockState<Pane>, pane: Pane) {
         let _ = dock.set_active_tab(path);
         return;
     }
+    let sibling = match pane {
+        Pane::Flat => Some(Pane::Drawing),
+        Pane::Drawing => Some(Pane::Flat),
+        _ => None,
+    };
+    if let Some(path) = sibling.and_then(|sibling| dock.find_tab(&sibling)) {
+        dock[path.node_path()].append_tab(pane);
+        if let Some(path) = dock.find_tab(&pane) {
+            let _ = dock.set_active_tab(path);
+        }
+        return;
+    }
     match dock.find_main_surface_tab(&Pane::Model) {
-        Some((model, _)) if pane == Pane::Flat => {
+        Some((model, _)) if matches!(pane, Pane::Flat | Pane::Drawing) => {
             dock.main_surface_mut().split_right(model, 0.5, vec![pane]);
         }
         Some((model, _)) if pane == Pane::Library => {
@@ -67,7 +81,7 @@ pub fn close(dock: &mut DockState<Pane>, pane: Pane) {
 }
 
 /// The layout as kept between runs, and back; a layout that does not read (or lacks the 3D
-/// view) gives the default. The flat pattern is left out: it opens when asked, not with every run.
+/// view) gives the default. The flat pattern and drawing open on request.
 pub fn to_text(dock: &DockState<Pane>) -> String {
     serde_json::to_string(dock).unwrap_or_default()
 }
@@ -77,6 +91,7 @@ pub fn from_text(text: &str) -> DockState<Pane> {
     unbounded(&mut v);
     let mut dock = serde_json::from_value::<DockState<Pane>>(v).ok().filter(|d| is_open(d, Pane::Model)).unwrap_or_else(default_layout);
     close(&mut dock, Pane::Flat);
+    close(&mut dock, Pane::Drawing);
     dock
 }
 
@@ -100,6 +115,21 @@ fn unbounded(v: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawing_and_flat_pattern_share_a_dock_leaf() {
+        for (first, second) in [(Pane::Flat, Pane::Drawing), (Pane::Drawing, Pane::Flat)] {
+            let mut dock = default_layout();
+            open(&mut dock, first);
+            open(&mut dock, second);
+            let first_path = dock.find_tab(&first).unwrap();
+            let second_path = dock.find_tab(&second).unwrap();
+            assert_eq!(first_path.node_path(), second_path.node_path());
+            let restored = from_text(&to_text(&dock));
+            assert!(!is_open(&restored, Pane::Drawing));
+            assert!(!is_open(&restored, Pane::Flat));
+        }
+    }
 
     #[test]
     fn panes_open_close_and_are_kept() {

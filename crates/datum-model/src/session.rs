@@ -217,6 +217,16 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "export_pdf",
+        description: "Write enabled drawing sheets of the current document level as a vector PDF to `path`.",
+        params: || json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+        run: |s, p| {
+            let path = PathBuf::from(text(p, "path")?);
+            let pages = crate::drawing::write_pdf(&s.graph, &s.last, s.project().as_deref(), &path)?;
+            Ok(json!({"written": path.display().to_string(), "pages": pages}))
+        },
+    },
+    Command {
         name: "export_step",
         description: "Write the final bodies as a STEP part (AP242, mm) to `path`, with validation properties (volume, area, \
                       centroid). Geometry STEP has no exact type for (cuts through a rolled sheet along circles or oblique lines) \
@@ -1847,6 +1857,13 @@ impl Session {
 
     pub fn graph(&self) -> &Graph {
         &self.graph
+    }
+
+    /// Drawing sheets and their fonts for a preview of the current document level.
+    pub fn drawing_pages(&self) -> Result<(Vec<crate::drawing::DrawingPage>, datum_drawing::font::FontStore), String> {
+        let project = self.project();
+        let (pages, fonts) = crate::drawing::document_pages(&self.graph, &self.last, project.as_deref())?;
+        Ok((pages, fonts))
     }
 
     /// Every command with its description and parameter schema.

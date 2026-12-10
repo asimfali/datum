@@ -4,12 +4,14 @@
 mod actions;
 mod app;
 pub mod camera;
+mod canvas;
 pub mod capture;
 mod constrain;
 mod cube;
 mod dims;
 mod dock;
 mod draw;
+mod drawing;
 mod fillet;
 mod flat;
 mod fonts;

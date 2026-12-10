@@ -1,0 +1,22 @@
+{
+  "name": "top_designation",
+  "anchor": "frame_top_left_inside",
+  "rotation_deg": 180.0,
+  "table": {
+    "columns_mm": [
+      70.0
+    ],
+    "rows_mm": [
+      14.0
+    ],
+    "cells": [
+      {
+        "row": 0,
+        "col": 0,
+        "text": "{designation}",
+        "height_mm": 5.0,
+        "align": "center"
+      }
+    ]
+  }
+}
