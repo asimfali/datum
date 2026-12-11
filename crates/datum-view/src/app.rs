@@ -19058,7 +19058,7 @@ mod tests {
         assert_eq!((v.docs.len(), v.active), (1, 0), "the tab that has it is shown");
         v.docs[0].file_state = Some((SystemTime::now(), 0));
         v.open_path(&ctx, path.clone());
-        assert_eq!(v.last_opened.as_deref(), Some(path.as_path()));
+        assert_eq!(v.last_opened, Some(std::path::absolute(&path).unwrap()));
         assert_eq!((v.docs.len(), v.active), (1, 0));
         assert!(v.docs[0].busy, "reloaded in place");
     }
