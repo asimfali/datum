@@ -2,12 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use datum_math::{Vec2, Vec3, orient2d_det, orient3d_det, parallel2d};
+use datum_math::{Sign, Vec2, Vec3, orient2d, orient2d_det, orient3d_det, parallel2d};
 use rayon::prelude::*;
 
 use crate::{Arc, Body, Box2, BrepError, Ix, Surface, TopoId, Torus, edge_points, face_mesh, in_order, overlap};
 
 type Segment = [Vec2; 2];
+type EdgeSegment = (TopoId, Segment);
 
 #[derive(Clone, Copy)]
 struct Candidate {
@@ -23,11 +24,24 @@ struct Triangle {
     curved: bool,
 }
 
+/// A straight model edge that is at least partly visible in the projection.
+pub struct ProjectedStraightEdge {
+    /// Projections of the two model vertices before visibility clipping.
+    pub endpoints: [Vec2; 2],
+    /// Visible fragments ordered from the first endpoint.
+    pub visible: Vec<[Vec2; 2]>,
+}
+
 /// Visible linework and its dimensionable model references, in model millimetres.
 pub struct OrthographicProjection {
     pub lines: Vec<[Vec2; 2]>,
+    pub straight_edges: BTreeMap<TopoId, ProjectedStraightEdge>,
     pub vertices: BTreeMap<TopoId, Vec2>,
     pub arc_centers: BTreeMap<TopoId, Vec2>,
+    /// Visible extrema of circular edges, in left, right, bottom, top order.
+    pub arc_tangencies: BTreeMap<TopoId, [Option<Vec2>; 4]>,
+    /// The two visible straight sides adjoining a circular edge, from their far ends to the arc.
+    pub rounded_sides: BTreeMap<TopoId, [EdgeSegment; 2]>,
     /// Circular contours seen along their axis, in model millimetres.
     pub circles: Vec<(Vec2, f64)>,
 }
@@ -241,8 +255,11 @@ fn visible_lines(
     let mut hidden = vec![Vec::new(); candidates.len()];
     clip_candidates(&candidates, &front, chord, &mut hidden);
     let mut lines = Vec::new();
+    let mut straight_edges = BTreeMap::new();
     let mut vertices = BTreeMap::new();
     let mut visible_edges = BTreeSet::new();
+    let mut visible_ends = vec![[false; 2]; body.edges().len()];
+    let mut arc_tangencies = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for (edge, intervals) in candidates.iter().zip(&mut hidden) {
         intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
@@ -251,18 +268,37 @@ fn visible_lines(
         let mut emit = |start, end| {
             if start < end {
                 let points = [at(start), at(end)];
+                if let Some(index) = edge.edge {
+                    let source = &body.edges()[index as usize];
+                    if let Some(arc) = body.edge_arc(source) {
+                        let axis = project(arc.axis);
+                        if axis.x == 0.0 && axis.y == 0.0 {
+                            let extrema = arc_tangencies.entry(source.id).or_insert([None; 4]);
+                            visible_tangencies(xy(project(arc.center)), arc.radius, points, extrema);
+                        }
+                    }
+                }
                 let mut key = points.map(|p| [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()]);
                 key.sort_unstable();
                 if key[0] != key[1] && seen.insert(key) {
                     lines.push(points);
                     if let Some(index) = edge.edge {
                         visible_edges.insert(index);
-                        let half = &body.half_edges()[body.edges()[index as usize].half as usize];
-                        for vertex in [half.origin, body.half_edges()[half.twin as usize].origin] {
+                        let source = &body.edges()[index as usize];
+                        if source.curve.is_none() {
+                            straight_edges
+                                .entry(source.id)
+                                .or_insert_with(|| ProjectedStraightEdge { endpoints: [a, b], visible: Vec::new() })
+                                .visible
+                                .push(points);
+                        }
+                        let half = &body.half_edges()[source.half as usize];
+                        for (end_index, vertex) in [half.origin, body.half_edges()[half.twin as usize].origin].into_iter().enumerate() {
                             let vertex = &body.vertices()[vertex as usize];
                             let projected = project(vertex.point);
                             if (start == 0.0 && projected == edge.points[0]) || (end == 1.0 && projected == edge.points[1]) {
                                 vertices.insert(vertex.id, xy(projected));
+                                visible_ends[index as usize][end_index] = true;
                             }
                         }
                     }
@@ -277,6 +313,7 @@ fn visible_lines(
         emit(cursor, 1.0);
     }
     let mut arc_centers = BTreeMap::new();
+    let mut rounded_sides = BTreeMap::new();
     let mut checked_loops = BTreeSet::new();
     let mut circles = Vec::new();
     for &index in &visible_edges {
@@ -289,6 +326,30 @@ fn visible_lines(
         let center = xy(project(arc.center));
         arc_centers.insert(edge.id, center);
         let half = &body.half_edges()[edge.half as usize];
+        let straight_sides = [edge.half, half.twin].map(|h| {
+            let half = &body.half_edges()[h as usize];
+            if visible_ends[index as usize] != [true; 2] {
+                return None;
+            }
+            let cycle = body.loop_half_edges(half.loop_ix);
+            let prev = if h == cycle.start { cycle.end - 1 } else { h - 1 };
+            let before = &body.half_edges()[prev as usize];
+            let after = &body.half_edges()[body.next(h) as usize];
+            let segment = |side: &crate::HalfEdge, at_arc: Ix, far: Ix| {
+                let straight = &body.edges()[side.edge as usize];
+                let at_second = at_arc != body.half_edges()[straight.half as usize].origin;
+                (straight.curve.is_none() && visible_ends[side.edge as usize][usize::from(at_second)])
+                    .then(|| (straight.id, [xy(project(body.point(far))), xy(project(body.point(at_arc)))]))
+            };
+            Some([segment(before, half.origin, before.origin)?, segment(after, after.origin, body.half_edges()[after.twin as usize].origin)?])
+        });
+        match straight_sides {
+            [Some(a), Some(b)] if a != [b[1], b[0]] => {}
+            [Some(sides), _] | [_, Some(sides)] => {
+                rounded_sides.insert(edge.id, sides);
+            }
+            [None, None] => {}
+        }
         for loop_ix in [half.loop_ix, body.half_edges()[half.twin as usize].loop_ix] {
             if !checked_loops.insert(loop_ix) {
                 continue;
@@ -305,7 +366,21 @@ fn visible_lines(
             }
         }
     }
-    OrthographicProjection { lines, vertices, arc_centers, circles }
+    OrthographicProjection { lines, straight_edges, vertices, arc_centers, arc_tangencies, rounded_sides, circles }
+}
+
+fn visible_tangencies(center: Vec2, radius: f64, [mut from, mut to]: Segment, extrema: &mut [Option<Vec2>; 4]) {
+    match orient2d(center, from, to) {
+        Sign::Zero => return,
+        Sign::Negative => std::mem::swap(&mut from, &mut to),
+        Sign::Positive => {}
+    }
+    for (extremum, Vec2 { x, y }) in extrema.iter_mut().zip(Vec2::CARDINALS) {
+        let point = Vec2::new(center.x + x * radius, center.y + y * radius);
+        if extremum.is_none() && orient2d(center, from, point) != Sign::Negative && orient2d(center, point, to) != Sign::Negative {
+            *extremum = Some(point);
+        }
+    }
 }
 
 fn bounds(points: &[Vec3]) -> Box2 {

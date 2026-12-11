@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use datum_brep::{OrthographicProjection, TopoId};
-use datum_drawing::dimension::{DimensionEnd, DimensionLayout, DimensionLine, LinearDimension, LinearDirection};
+use datum_brep::{OrthographicProjection, ProjectedStraightEdge, TopoId};
+use datum_drawing::dimension::{AngularLine, DimensionEnd, DimensionLayout, DimensionLine, LinearDimension, LinearDirection};
 use datum_drawing::font::{FontFace, TextStyle};
-use datum_drawing::pdf::Stroke;
+use datum_drawing::pdf::{Geometry, Stroke};
 use datum_drawing::sheet::{DimensionStyle, StandardTemplate};
+use datum_math::{Vec2, orient2d_det, parallel2d};
 use datum_ops::{Flat, FlatPiece};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -37,7 +38,14 @@ pub enum AnchorKind {
     Center,
     Bend,
     Vertex,
+    TangentLeft,
+    TangentRight,
+    TangentBottom,
+    TangentTop,
+    RoundedCorner,
 }
+
+const TANGENCIES: [AnchorKind; 4] = [AnchorKind::TangentLeft, AnchorKind::TangentRight, AnchorKind::TangentBottom, AnchorKind::TangentTop];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -56,9 +64,43 @@ pub struct DrawingDimension {
     pub placement: [f64; 2],
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AngularDimension {
+    #[serde(default, skip_serializing_if = "DimensionView::is_flat")]
+    pub view: DimensionView,
+    pub edges: [String; 2],
+    pub placement: [f64; 2],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum DrawingAnnotation {
+    Linear(DrawingDimension),
+    Angular(AngularDimension),
+}
+
+impl DrawingAnnotation {
+    pub fn view(&self) -> DimensionView {
+        match self {
+            Self::Linear(dimension) => dimension.view,
+            Self::Angular(dimension) => dimension.view,
+        }
+    }
+
+    pub fn placement(&self) -> [f64; 2] {
+        match self {
+            Self::Linear(dimension) => dimension.placement,
+            Self::Angular(dimension) => dimension.placement,
+        }
+    }
+}
+
 /// Selectable points and straight bend axes. Positions are in model or blank millimetres.
 pub struct DimensionGeometry {
     targets: BTreeMap<(TopoId, AnchorKind), [[f64; 2]; 2]>,
+    straight_edges: BTreeMap<TopoId, ProjectedStraightEdge>,
+    corners: BTreeMap<TopoId, [Vec2; 2]>,
     origin: [f64; 2],
     minimum: [f64; 2],
     scale: f64,
@@ -70,6 +112,7 @@ pub struct DimensionGeometry {
 impl DimensionGeometry {
     pub(super) fn flat(flat: &Flat, origin: [f64; 2], scale: f64, template: &StandardTemplate, text_style: TextStyle) -> Self {
         let mut targets = BTreeMap::new();
+        let mut corners = BTreeMap::new();
         let mut insert = |id, kind, points| {
             // An ambiguous topology reference cannot be picked or silently rebound.
             targets.entry((id, kind)).and_modify(|points| *points = None).or_insert(Some(points));
@@ -85,6 +128,34 @@ impl DimensionGeometry {
                 }
                 _ => {}
             }
+            for (kind, point) in TANGENCIES.into_iter().zip(piece.circular_extrema()) {
+                if let Some(point) = point {
+                    insert(id, kind, [point.into(); 2]);
+                }
+            }
+        }
+        let outer = flat.outer.clone();
+        for (index, ends) in outer.clone().zip(&flat.ends) {
+            if outer.len() < 3 || !matches!(flat.pieces[index], FlatPiece::Arc { .. }) {
+                continue;
+            }
+            let before = if index == outer.start { outer.end - 1 } else { index - 1 };
+            let after = if index + 1 == outer.end { outer.start } else { index + 1 };
+            let side = |i| {
+                let FlatPiece::Line(a, b) = flat.pieces[i] else { return None };
+                match (ends.contains(&a), ends.contains(&b)) {
+                    (false, true) => Some([a, b]),
+                    (true, false) => Some([b, a]),
+                    _ => None,
+                }
+            };
+            if let (Some(a), Some(b)) = (side(before), side(after))
+                && let Some((point, ends)) = rounded_corner([a, b])
+            {
+                let id = corner_id(flat.ids[index], [flat.ids[before], flat.ids[after]]);
+                insert(id, AnchorKind::RoundedCorner, [point.into(); 2]);
+                corners.insert(id, ends);
+            }
         }
         for bend in &flat.bend_centers {
             insert(bend.face, AnchorKind::Bend, bend.ends.map(Into::into));
@@ -94,9 +165,25 @@ impl DimensionGeometry {
                 insert(id, AnchorKind::Bend, [(*start).into(), (*end).into()]);
             }
         }
-        let targets = targets.into_iter().filter_map(|(key, points)| Some((key, points?))).collect();
+        let targets: BTreeMap<_, _> = targets.into_iter().filter_map(|(key, points)| Some((key, points?))).collect();
+        let straight_edges = targets
+            .iter()
+            .filter_map(|(&(id, kind), &[from, to])| {
+                let ends = match kind {
+                    AnchorKind::Start => [from, targets.get(&(id, AnchorKind::End))?[0]],
+                    AnchorKind::Bend => [from, to],
+                    _ => return None,
+                };
+                (ends[0] != ends[1]).then(|| {
+                    let endpoints = ends.map(Vec2::from);
+                    (id, ProjectedStraightEdge { endpoints, visible: vec![endpoints] })
+                })
+            })
+            .collect();
         Self {
             targets,
+            straight_edges,
+            corners,
             origin,
             minimum: [0.0; 2],
             scale,
@@ -107,22 +194,39 @@ impl DimensionGeometry {
     }
 
     pub(super) fn orthographic(
-        projection: &OrthographicProjection,
+        projection: &mut OrthographicProjection,
         origin: [f64; 2],
         minimum: datum_math::Vec2,
         scale: f64,
         template: &StandardTemplate,
         text_style: TextStyle,
     ) -> Self {
-        let targets = projection
+        let mut targets: BTreeMap<_, _> = projection
             .vertices
             .iter()
             .map(|(id, p)| (id, AnchorKind::Vertex, p))
             .chain(projection.arc_centers.iter().map(|(id, p)| (id, AnchorKind::Center, p)))
             .map(|(&id, kind, &point)| ((id, kind), [point.into(); 2]))
             .collect();
+        for (&id, points) in &projection.arc_tangencies {
+            for (kind, point) in TANGENCIES.into_iter().zip(*points) {
+                if let Some(point) = point {
+                    targets.insert((id, kind), [point.into(); 2]);
+                }
+            }
+        }
+        let mut corners = BTreeMap::new();
+        for (&id, &sides) in &projection.rounded_sides {
+            if let Some((point, ends)) = rounded_corner(sides.map(|(_, points)| points)) {
+                let id = corner_id(id, sides.map(|(side, _)| side));
+                targets.insert((id, AnchorKind::RoundedCorner), [point.into(); 2]);
+                corners.insert(id, ends);
+            }
+        }
         Self {
             targets,
+            straight_edges: std::mem::take(&mut projection.straight_edges),
+            corners,
             origin,
             minimum: minimum.into(),
             scale,
@@ -154,6 +258,10 @@ impl DimensionGeometry {
         line.layout(ends, self.style, self.width_mm, &self.text_style, face, strokes)
     }
 
+    pub(super) fn layout_angle(&self, line: &AngularLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
+        line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
+    }
+
     fn sheet_point(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         [self.origin[0] + (x - self.minimum[0]) / self.scale, self.origin[1] + (y - self.minimum[1]) / self.scale]
     }
@@ -163,6 +271,69 @@ impl DimensionGeometry {
             .iter()
             .filter(move |&(&(_, kind), &points)| supports(kind, points, direction))
             .map(|(&(id, kind), &points)| (id, kind, points.map(|p| self.sheet_point(p))))
+    }
+
+    pub fn angular_targets(&self) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
+        self.straight_edges
+            .iter()
+            .flat_map(move |(&id, edge)| edge.visible.iter().map(move |segment| (id, segment.map(|p| self.sheet_point(p.into())))))
+    }
+
+    fn angular_lines(&self, edges: &[String; 2]) -> Option<[&ProjectedStraightEdge; 2]> {
+        let [a, b] = edges.each_ref().map(|id| self.straight_edges.get(&TopoId::parse(id)?));
+        let (a, b) = (a?, b?);
+        let [p, q] = a.endpoints;
+        let [r, s] = b.endpoints;
+        (!parallel2d(p, q, r, s)).then_some([a, b])
+    }
+
+    pub fn angular_pair(&self, edges: &[String; 2]) -> bool {
+        self.angular_lines(edges).is_some()
+    }
+
+    pub(super) fn resolve_angle(&self, dimension: &AngularDimension) -> Option<AngularLine> {
+        use std::f64::consts::{PI, TAU};
+
+        let edges = self.angular_lines(&dimension.edges)?;
+        let [[a, b], [c, d]] = edges.map(|edge| edge.endpoints);
+        let side_a = orient2d_det(c, d, a);
+        let side_b = orient2d_det(c, d, b);
+        let at = side_a / (side_a - side_b);
+        let center = Vec2::new(a.x + at * (b.x - a.x), a.y + at * (b.y - a.y));
+        let origin = self.sheet_point(center.into());
+        let [dx, dy] = std::array::from_fn(|i| dimension.placement[i] - origin[i]);
+        let radius_mm = libm::hypot(dx, dy);
+        if radius_mm == 0.0 || !(radius_mm * PI).is_finite() {
+            return None;
+        }
+        let mut rays: [(f64, usize); 4] = std::array::from_fn(|index| {
+            let edge = index / 2;
+            let [from, to] = edges[edge].endpoints;
+            let angle = libm::atan2(to.y - from.y, to.x - from.x) + (index % 2) as f64 * PI;
+            (angle.rem_euclid(TAU), edge)
+        });
+        rays.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let cursor = libm::atan2(dy, dx).rem_euclid(TAU);
+        let end = rays.partition_point(|&(angle, _)| angle <= cursor) % 4;
+        let start = (end + 3) % 4;
+        let (start_rad, sweep_rad) = (rays[start].0, (rays[end].0 - rays[start].0).rem_euclid(TAU));
+        if !(0.0..PI).contains(&sweep_rad) || sweep_rad == 0.0 {
+            return None;
+        }
+        let extensions_from = [start, end].map(|ray| {
+            let (angle, edge) = rays[ray];
+            let (sin, cos) = libm::sincos(angle);
+            edges[edge]
+                .visible
+                .iter()
+                .map(|segment| {
+                    let [a, b] = segment.map(|p| ((p.x - center.x) * cos + (p.y - center.y) * sin) / self.scale);
+                    radius_mm.clamp(a.min(b), a.max(b)).max(0.0)
+                })
+                .min_by(|a, b| (a - radius_mm).abs().total_cmp(&(b - radius_mm).abs()))
+                .unwrap_or_default()
+        });
+        Some(AngularLine { center: origin, radius_mm, start_rad, sweep_rad, extensions_from })
     }
 
     pub fn resolve(&self, dimension: &DrawingDimension) -> Option<LinearDimension> {
@@ -203,6 +374,46 @@ impl DimensionGeometry {
             nominal_mm,
         })
     }
+
+    pub(super) fn corner_guides(&self, dimension: &DrawingDimension) -> [Option<[[f64; 2]; 2]>; 2] {
+        dimension.anchors.each_ref().map(|anchor| {
+            if anchor.kind != AnchorKind::RoundedCorner {
+                return None;
+            }
+            let id = TopoId::parse(&anchor.id)?;
+            Some(self.corners.get(&id)?.map(|point| self.sheet_point(point.into())))
+        })
+    }
+
+    pub(super) fn layout_corner_guides(&self, dimension: &LinearDimension, guides: [Option<[[f64; 2]; 2]>; 2], strokes: &mut Vec<Stroke<'static>>) {
+        for (to, ends) in dimension.anchors.into_iter().zip(guides) {
+            for from in ends.into_iter().flatten() {
+                strokes.push(Stroke {
+                    geometry: Geometry::Line { from, to },
+                    width_mm: self.width_mm,
+                    dash_mm: &[],
+                    dash_phase_mm: 0.0,
+                    round_caps: false,
+                });
+            }
+        }
+    }
+}
+
+/// Intersect the two straight sides beyond the points where they meet the arc.
+fn corner_id(arc: TopoId, mut sides: [TopoId; 2]) -> TopoId {
+    sides.sort_unstable();
+    TopoId::derive("drawing.rounded_corner").id(arc).id(sides[0]).id(sides[1]).finish()
+}
+
+fn rounded_corner([[a, b], [c, d]]: [[Vec2; 2]; 2]) -> Option<(Vec2, [Vec2; 2])> {
+    if b == d || parallel2d(a, b, c, d) {
+        return None;
+    }
+    let t = orient2d_det(c, d, b) / (orient2d_det(c, d, a) - orient2d_det(c, d, b));
+    let s = orient2d_det(a, b, d) / (orient2d_det(a, b, c) - orient2d_det(a, b, d));
+    let point = Vec2::new(b.x + (b.x - a.x) * t, b.y + (b.y - a.y) * t);
+    (t > 0.0 && s > 0.0 && point.x.is_finite() && point.y.is_finite()).then_some((point, [b, d]))
 }
 
 /// Marks the common ends of consecutive collinear dimensions when either span is too short for two arrows.

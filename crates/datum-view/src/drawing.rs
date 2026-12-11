@@ -6,7 +6,7 @@ use std::sync::Arc;
 use datum_brep::TopoId;
 use datum_drawing::font::FontStore;
 use datum_drawing::pdf::Geometry;
-use datum_model::drawing::dimensions::{DrawingDimension, METADATA_KEY};
+use datum_model::drawing::dimensions::{DrawingAnnotation, METADATA_KEY};
 use datum_model::drawing::{DimensionOverlay, DrawingPage};
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
@@ -70,7 +70,7 @@ pub(crate) struct DrawingView {
 
 pub(crate) enum DrawingAction<'a> {
     Select(&'a DrawingPage, TopoId),
-    AddDimension(&'a DrawingPage, DrawingDimension),
+    AddDimension(&'a DrawingPage, DrawingAnnotation),
 }
 
 pub struct Preview {
@@ -124,13 +124,17 @@ impl Preview {
                 let cursor =
                     pointer.or(hover).filter(|&at| paper.contains(at)).map(|at| (at, view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0])));
                 if let Some(mut placement) = tool.on_page(page, &painter, point, cursor, pointer.is_some()) {
-                    overlay = page.preview_dimension(&placement.dimension, &self.fonts);
+                    let (preview, position) = match &mut placement.dimension {
+                        DrawingAnnotation::Linear(dimension) => (page.preview_dimension(dimension, &self.fonts), &mut dimension.placement),
+                        DrawingAnnotation::Angular(dimension) => (page.preview_angular_dimension(dimension, &self.fonts), &mut dimension.placement),
+                    };
+                    overlay = preview;
                     if placement.confirmed
                         && let Some(overlay) = &overlay
                         && overlay.can_place(page)
-                        && let Some(position) = overlay.placement
+                        && let Some(resolved) = overlay.placement
                     {
-                        placement.dimension.placement = position;
+                        *position = resolved;
                         tool.finish();
                         pick = Some(DrawingAction::AddDimension(page, placement.dimension));
                     }

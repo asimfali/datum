@@ -689,15 +689,15 @@ const COMMANDS: &[Command] = &[
             if dimension.view != crate::drawing::dimensions::DimensionView::Flat {
                 return Err("expected a flat-pattern dimension".to_owned());
             }
-            s.add_drawing_dimension(sheet, dimension)
+            s.add_drawing_dimension(sheet, crate::drawing::dimensions::DrawingAnnotation::Linear(dimension))
         },
     },
     Command {
         name: "add_drawing_dimension",
-        description: "Place a linear dimension on a drawing view using topology IDs. Placement is in sheet-local millimetres. Omit the view for a flat pattern.",
+        description: "Place a linear or angular dimension on a drawing view using topology IDs. Angular dimensions use two straight edges. Placement is in sheet-local millimetres and selects the sector of an angle. Omit the view for a flat pattern.",
         params: || {
             json!({"type": "object", "required": ["sheet", "dimension"], "additionalProperties": false,
-            "properties": {"sheet": {"type": "string"}, "dimension": schemars::schema_for!(crate::drawing::dimensions::DrawingDimension)}})
+            "properties": {"sheet": {"type": "string"}, "dimension": schemars::schema_for!(crate::drawing::dimensions::DrawingAnnotation)}})
         },
         run: |s, p| {
             let sheet = text(p, "sheet")?;
@@ -1890,16 +1890,11 @@ impl Session {
         &self.graph
     }
 
-    fn add_drawing_dimension(&mut self, sheet: &str, dimension: crate::drawing::dimensions::DrawingDimension) -> Result<Value, String> {
+    fn add_drawing_dimension(&mut self, sheet: &str, dimension: crate::drawing::dimensions::DrawingAnnotation) -> Result<Value, String> {
         use crate::drawing::dimensions::METADATA_KEY;
         let ix = self.find(sheet)?;
         let (pages, _) = self.drawing_pages()?;
-        let resolved = pages
-            .iter()
-            .find(|page| page.name == sheet)
-            .and_then(|page| page.dimension_views.get(&dimension.view))
-            .and_then(|geometry| geometry.resolve(&dimension));
-        if resolved.is_none() {
+        if !pages.iter().find(|page| page.name == sheet).is_some_and(|page| page.dimension_resolves(&dimension)) {
             return Err(format!("drawing dimension has invalid anchors on sheet `{sheet}`"));
         }
         let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
