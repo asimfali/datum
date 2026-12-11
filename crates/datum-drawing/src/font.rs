@@ -356,7 +356,26 @@ impl FontFace {
     /// building block of [`Self::measure_width_mm`] and the PDF export.
     pub fn advance_units(&self, text: &str) -> i64 {
         let Some(face) = self.face() else { return 0 };
-        measure_units(&face, text)
+        for_each_positioned_glyph(&face, text, |_, _| {})
+    }
+
+    /// Ink bounds relative to the baseline, in millimetres before the text's rotation.
+    pub(crate) fn ink_bounds_mm(&self, text: &str, style: &TextStyle) -> Option<[[f64; 2]; 2]> {
+        let face = self.face()?;
+        let sy = self.metrics.scale_for_height(style.height_mm);
+        let sx = sy * style.width_factor;
+        let mut bounds = None::<[[f64; 2]; 2]>;
+        for_each_positioned_glyph(&face, text, |gid, x| {
+            let Some(bbox) = face.glyph_bounding_box(gid) else { return };
+            let min = [((x + i64::from(bbox.x_min)) as f64) * sx, f64::from(bbox.y_min) * sy];
+            let max = [((x + i64::from(bbox.x_max)) as f64) * sx, f64::from(bbox.y_max) * sy];
+            let [lo, hi] = bounds.get_or_insert([min, max]);
+            for axis in 0..2 {
+                lo[axis] = lo[axis].min(min[axis]);
+                hi[axis] = hi[axis].max(max[axis]);
+            }
+        });
+        bounds
     }
 
     /// Fits `text` into `max_width_mm`, compressing horizontally from `style.width_factor` down to
@@ -408,23 +427,11 @@ impl FontFace {
         let scale = self.metrics.scale_for_height(style.height_mm);
         let scale_x = scale * style.width_factor;
         let mut segments = Vec::new();
-        let mut pen_units: i64 = 0;
-        let mut prev: Option<GlyphId> = None;
-
-        for ch in text.chars() {
-            if ch.is_control() {
-                continue;
-            }
-            let gid = face.glyph_index(ch).unwrap_or(GlyphId(0));
-            if let Some(p) = prev {
-                pen_units += i64::from(kerning_units(&face, p, gid));
-            }
-            let mut builder = SegmentBuilder::new(scale_x, scale, (pen_units as f64) * scale_x);
+        let pen_units = for_each_positioned_glyph(&face, text, |gid, x| {
+            let mut builder = SegmentBuilder::new(scale_x, scale, (x as f64) * scale_x);
             let _ = face.outline_glyph(gid, &mut builder);
             segments.extend(builder.segments);
-            pen_units += i64::from(face.glyph_hor_advance(gid).unwrap_or(0));
-            prev = Some(gid);
-        }
+        });
 
         if style.angle_deg != 0.0 {
             let rad = style.angle_deg.to_radians();
@@ -557,7 +564,7 @@ fn extract_names(face: &Face<'_>, ids: &[u16]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn measure_units(face: &Face<'_>, text: &str) -> i64 {
+fn for_each_positioned_glyph(face: &Face<'_>, text: &str, mut emit: impl FnMut(GlyphId, i64)) -> i64 {
     let mut total: i64 = 0;
     let mut prev: Option<GlyphId> = None;
     for ch in text.chars() {
@@ -568,6 +575,7 @@ fn measure_units(face: &Face<'_>, text: &str) -> i64 {
         if let Some(p) = prev {
             total += i64::from(kerning_units(face, p, gid));
         }
+        emit(gid, total);
         total += i64::from(face.glyph_hor_advance(gid).unwrap_or(0));
         prev = Some(gid);
     }

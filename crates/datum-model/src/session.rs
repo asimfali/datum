@@ -676,6 +676,37 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "add_flat_dimension",
+        description: "Place a linear dimension on a flat-pattern drawing sheet. Anchors name blank topology IDs and point kinds or straight bend axes, and placement is in sheet-local millimetres.",
+        params: || {
+            json!({"type": "object", "required": ["sheet", "dimension"], "additionalProperties": false,
+            "properties": {"sheet": {"type": "string"}, "dimension": schemars::schema_for!(crate::drawing::dimensions::DrawingDimension)}})
+        },
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let dimension: crate::drawing::dimensions::DrawingDimension =
+                serde_json::from_value(p.get("dimension").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid flat dimension: {e}"))?;
+            if dimension.view != crate::drawing::dimensions::DimensionView::Flat {
+                return Err("expected a flat-pattern dimension".to_owned());
+            }
+            s.add_drawing_dimension(sheet, dimension)
+        },
+    },
+    Command {
+        name: "add_drawing_dimension",
+        description: "Place a linear dimension on a drawing view using topology IDs. Placement is in sheet-local millimetres. Omit the view for a flat pattern.",
+        params: || {
+            json!({"type": "object", "required": ["sheet", "dimension"], "additionalProperties": false,
+            "properties": {"sheet": {"type": "string"}, "dimension": schemars::schema_for!(crate::drawing::dimensions::DrawingDimension)}})
+        },
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let dimension =
+                serde_json::from_value(p.get("dimension").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid drawing dimension: {e}"))?;
+            s.add_drawing_dimension(sheet, dimension)
+        },
+    },
+    Command {
         name: "edit_metadata",
         description: "Properties of `elements` (points, lines, arcs and circles of sketch feature `name`) in one change, undone as one: `set` gives every \
                       target the property (a JSON value; null is a value, not a removal), `remove` takes the properties away. Every target \
@@ -1857,6 +1888,25 @@ impl Session {
 
     pub fn graph(&self) -> &Graph {
         &self.graph
+    }
+
+    fn add_drawing_dimension(&mut self, sheet: &str, dimension: crate::drawing::dimensions::DrawingDimension) -> Result<Value, String> {
+        use crate::drawing::dimensions::METADATA_KEY;
+        let ix = self.find(sheet)?;
+        let (pages, _) = self.drawing_pages()?;
+        let resolved = pages
+            .iter()
+            .find(|page| page.name == sheet)
+            .and_then(|page| page.dimension_views.get(&dimension.view))
+            .and_then(|geometry| geometry.resolve(&dimension));
+        if resolved.is_none() {
+            return Err(format!("drawing dimension has invalid anchors on sheet `{sheet}`"));
+        }
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        let dimensions = metadata.entry(METADATA_KEY.to_owned()).or_insert_with(|| json!([]));
+        dimensions.as_array_mut().ok_or("drawing dimensions must be an array")?.push(serde_json::to_value(dimension).map_err(|e| e.to_string())?);
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
     }
 
     /// Drawing sheets and their fonts for a preview of the current document level.

@@ -1,18 +1,20 @@
 //! Orthographic linework on the display mesh, with interval clipping for occlusion.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use datum_math::{Vec2, Vec3, orient2d_det, orient3d_det, parallel2d};
 use rayon::prelude::*;
 
-use crate::{Arc, Body, Box2, BrepError, Ix, Surface, Torus, edge_points, face_mesh, in_order, overlap};
+use crate::{Arc, Body, Box2, BrepError, Ix, Surface, TopoId, Torus, edge_points, face_mesh, in_order, overlap};
 
 type Segment = [Vec2; 2];
 
+#[derive(Clone, Copy)]
 struct Candidate {
     points: [Vec3; 2],
     incident_faces: [Option<Ix>; 2],
     meridian: bool,
+    edge: Option<Ix>,
 }
 
 struct Triangle {
@@ -21,10 +23,21 @@ struct Triangle {
     curved: bool,
 }
 
+/// Visible linework and its dimensionable model references, in model millimetres.
+pub struct OrthographicProjection {
+    pub lines: Vec<[Vec2; 2]>,
+    pub vertices: BTreeMap<TopoId, Vec2>,
+    pub arc_centers: BTreeMap<TopoId, Vec2>,
+}
+
+pub fn orthographic_views(body: &Body) -> Result<[Vec<Segment>; 3], BrepError> {
+    Ok(orthographic_projections(body)?.map(|view| view.lines))
+}
+
 /// Front (from −Y), top (from +Z), and left (from −X), in model millimetres.
 /// Each view keeps sharp boundaries and silhouettes and clips lines behind nearer faces.
 /// Curved boundaries and surfaces use the kernel's display chord tolerance.
-pub fn orthographic_views(body: &Body) -> Result<[Vec<Segment>; 3], BrepError> {
+pub fn orthographic_projections(body: &Body) -> Result<[OrthographicProjection; 3], BrepError> {
     let chord = if body.has_curves() { body.chord() } else { 0.0 };
     let meshes = in_order((0..body.faces().len() as Ix).into_par_iter().map(|face| face_mesh(body, face, false, chord)))?;
     let triangles: Vec<_> = meshes
@@ -47,11 +60,16 @@ pub fn orthographic_views(body: &Body) -> Result<[Vec<Segment>; 3], BrepError> {
             continue;
         }
         let incident_faces = faces.map(Some);
-        edges.extend(edge_points(body, index as Ix, chord).windows(2).map(|p| Candidate { points: [p[0], p[1]], incident_faces, meridian: false }));
+        edges.extend(edge_points(body, index as Ix, chord).windows(2).map(|p| Candidate {
+            points: [p[0], p[1]],
+            incident_faces,
+            meridian: false,
+            edge: Some(index as Ix),
+        }));
     }
     let sides = if body.faces().iter().any(|face| face.surface.plane().is_none()) { mesh_sides(&triangles) } else { Vec::new() };
     let sectors: Vec<_> = (0..body.faces().len() as Ix).map(|face| torus_sector(body, face)).collect();
-    let view = |project| visible_lines(&triangles, &edges, &sides, &sectors, chord, project);
+    let view = |project| visible_lines(body, &triangles, &edges, &sides, &sectors, chord, project);
     let (front, (top, left)) =
         rayon::join(|| view(|p| Vec3::new(p.x, p.z, -p.y)), || rayon::join(|| view(|p| p), || view(|p| Vec3::new(-p.y, p.z, -p.x))));
     Ok([front, top, left])
@@ -177,13 +195,14 @@ impl TorusSector {
 }
 
 fn visible_lines(
+    body: &Body,
     triangles: &[Triangle],
     edges: &[Candidate],
     sides: &[MeshSide],
     sectors: &[Option<TorusSector>],
     chord: f64,
     project: fn(Vec3) -> Vec3,
-) -> Vec<Segment> {
+) -> OrthographicProjection {
     let mut front = Vec::new();
     let mut facing = Vec::with_capacity(triangles.len());
     for tri in triangles {
@@ -195,13 +214,12 @@ fn visible_lines(
             front.push(Triangle { points, ..*tri });
         }
     }
-    let mut candidates: Vec<_> =
-        edges.iter().map(|edge| Candidate { points: edge.points.map(project), incident_faces: edge.incident_faces, meridian: false }).collect();
+    let mut candidates: Vec<_> = edges.iter().map(|edge| Candidate { points: edge.points.map(project), ..*edge }).collect();
     let mut sector_faces = vec![false; sectors.len()];
     for (face, sector) in sectors.iter().enumerate() {
         let Some(lines) = sector.and_then(|sector| sector.outline(project, chord)) else { continue };
         sector_faces[face] = true;
-        candidates.extend(lines.into_iter().map(|points| Candidate { points, incident_faces: [Some(face as Ix), None], meridian: true }));
+        candidates.extend(lines.into_iter().map(|points| Candidate { points, incident_faces: [Some(face as Ix), None], meridian: true, edge: None }));
     }
     // A shared mesh side between front and back triangles is a silhouette, including within
     // curved faces where the body has no B-rep edge.
@@ -209,13 +227,20 @@ fn visible_lines(
         let (ends, first) = group[0];
         (!sector_faces[triangles[first].face as usize]
             && group[1..].iter().any(|&(_, index)| facing[first] != facing[index] && !sector_faces[triangles[index].face as usize]))
-        .then(|| Candidate { points: ends.map(|key| project(key.map(f64::from_bits).into())), incident_faces: [None; 2], meridian: false })
+        .then(|| Candidate {
+            points: ends.map(|key| project(key.map(f64::from_bits).into())),
+            incident_faces: [None; 2],
+            meridian: false,
+            edge: None,
+        })
     }));
     candidates.retain(|edge| xy(edge.points[0]) != xy(edge.points[1]));
 
     let mut hidden = vec![Vec::new(); candidates.len()];
     clip_candidates(&candidates, &front, chord, &mut hidden);
     let mut lines = Vec::new();
+    let mut vertices = BTreeMap::new();
+    let mut visible_edges = BTreeSet::new();
     let mut seen = BTreeSet::new();
     for (edge, intervals) in candidates.iter().zip(&mut hidden) {
         intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
@@ -228,6 +253,17 @@ fn visible_lines(
                 key.sort_unstable();
                 if key[0] != key[1] && seen.insert(key) {
                     lines.push(points);
+                    if let Some(index) = edge.edge {
+                        visible_edges.insert(index);
+                        let half = &body.half_edges()[body.edges()[index as usize].half as usize];
+                        for vertex in [half.origin, body.half_edges()[half.twin as usize].origin] {
+                            let vertex = &body.vertices()[vertex as usize];
+                            let projected = project(vertex.point);
+                            if (start == 0.0 && projected == edge.points[0]) || (end == 1.0 && projected == edge.points[1]) {
+                                vertices.insert(vertex.id, xy(projected));
+                            }
+                        }
+                    }
                 }
             }
         };
@@ -238,7 +274,16 @@ fn visible_lines(
         }
         emit(cursor, 1.0);
     }
-    lines
+    let arc_centers = visible_edges
+        .into_iter()
+        .filter_map(|index| {
+            let edge = &body.edges()[index as usize];
+            let arc = body.edge_arc(edge)?;
+            let axis = project(arc.axis);
+            (axis.x == 0.0 && axis.y == 0.0).then(|| (edge.id, xy(project(arc.center))))
+        })
+        .collect();
+    OrthographicProjection { lines, vertices, arc_centers }
 }
 
 fn bounds(points: &[Vec3]) -> Box2 {
@@ -326,7 +371,7 @@ mod tests {
     #[test]
     fn clips_only_the_middle_of_a_line_behind_a_face() {
         let points = [Vec3::new(-2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)];
-        let edge = Candidate { points, incident_faces: [None; 2], meridian: false };
+        let edge = Candidate { points, incident_faces: [None; 2], meridian: false, edge: None };
         let face = Triangle { points: [Vec3::new(-1.0, -1.0, 1.0), Vec3::new(1.0, -1.0, 1.0), Vec3::new(0.0, 1.0, 1.0)], face: 0, curved: false };
         assert_eq!(hidden_interval(&edge, &face, 0.0), Some([0.375, 0.625]));
         let nearer = Candidate { points: points.map(|p| Vec3::new(p.x, p.y, 2.0)), ..edge };
@@ -336,7 +381,7 @@ mod tests {
     #[test]
     fn an_incident_rim_uses_the_mesh_chord_without_ignoring_nearer_surfaces() {
         let points = [Vec3::new(-2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)];
-        let edge = Candidate { points, incident_faces: [Some(0), None], meridian: false };
+        let edge = Candidate { points, incident_faces: [Some(0), None], meridian: false, edge: None };
         let mut face =
             Triangle { points: [Vec3::new(-1.0, -1.0, 0.25), Vec3::new(1.0, -1.0, 0.25), Vec3::new(0.0, 1.0, 0.25)], face: 0, curved: true };
         assert_eq!(hidden_interval(&edge, &face, 0.5), None);

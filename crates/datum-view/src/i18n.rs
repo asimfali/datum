@@ -187,6 +187,7 @@ mod tests {
         let sources = [
             include_str!("app.rs"),
             include_str!("app/drawing_settings.rs"),
+            include_str!("drawing/dimensions.rs"),
             include_str!("app/forms/edge_finish.rs"),
             include_str!("app/forms/metadata.rs"),
             include_str!("app/forms/rib.rs"),

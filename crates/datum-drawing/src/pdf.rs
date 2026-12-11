@@ -28,14 +28,18 @@ pub struct Page<'a> {
 
 /// A vector primitive with a line weight and an optional dash sequence.
 /// Use alternating painted and unpainted lengths for dashed or dash-dot strokes.
+#[derive(Clone, Copy)]
 pub struct Stroke<'a> {
     pub geometry: Geometry,
     pub width_mm: f64,
     pub dash_mm: &'a [f64],
+    /// Distance already traversed in the dash pattern, in millimetres.
+    pub dash_phase_mm: f64,
     /// Round ends cover the joint between adjacent contour primitives.
     pub round_caps: bool,
 }
 
+#[derive(Clone, Copy)]
 pub enum Geometry {
     /// Closed, filled triangle, such as a dimension arrowhead.
     Triangle {
@@ -171,6 +175,8 @@ fn draw_stroke(content: &mut Content, stroke: &Stroke<'_>) -> Result<(), String>
     }
     if !finite(stroke.width_mm)
         || stroke.width_mm <= 0.0
+        || !finite(stroke.dash_phase_mm)
+        || stroke.dash_phase_mm < 0.0
         || stroke.dash_mm.iter().any(|&n| !finite(n) || n < 0.0)
         || (!stroke.dash_mm.is_empty() && stroke.dash_mm.iter().all(|&n| n as f32 == 0.0))
     {
@@ -179,7 +185,7 @@ fn draw_stroke(content: &mut Content, stroke: &Stroke<'_>) -> Result<(), String>
     content
         .set_line_width(stroke.width_mm as f32)
         .set_line_cap(if stroke.round_caps { LineCapStyle::RoundCap } else { LineCapStyle::ButtCap })
-        .set_dash_pattern(stroke.dash_mm.iter().map(|&n| n as f32), 0.0);
+        .set_dash_pattern(stroke.dash_mm.iter().map(|&n| n as f32), stroke.dash_phase_mm as f32);
     match stroke.geometry {
         Geometry::Triangle { .. } => unreachable!(),
         Geometry::Line { from, to } => {
@@ -316,17 +322,25 @@ mod tests {
             hash: [0; 32],
         };
         let strokes = [
-            Stroke { geometry: Geometry::Line { from: [25.0, 40.0], to: [50.0, 40.0] }, width_mm: 0.7, dash_mm: &[], round_caps: true },
+            Stroke {
+                geometry: Geometry::Line { from: [25.0, 40.0], to: [50.0, 40.0] },
+                width_mm: 0.7,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: true,
+            },
             Stroke {
                 geometry: Geometry::Arc { center: [50.0, 50.0], radius_mm: 10.0, start_rad: 0.0, sweep_rad: std::f64::consts::TAU },
                 width_mm: 0.25,
                 dash_mm: &[8.0, 2.0, 1.0, 2.0],
+                dash_phase_mm: 0.0,
                 round_caps: false,
             },
             Stroke {
                 geometry: Geometry::Triangle { points: [[40.0, 50.0], [42.5, 49.5], [42.5, 50.5]] },
                 width_mm: 0.25,
                 dash_mm: &[],
+                dash_phase_mm: 0.0,
                 round_caps: false,
             },
         ];

@@ -12319,6 +12319,12 @@ impl Viewer {
             ui.weak(self.i18n.t("drawing-empty", "This document has no enabled drawing sheets."));
             return;
         }
+        if preview.pages.iter().any(|page| !page.dimension_views.is_empty()) {
+            doc.drawing_view.dimension_controls(ui, &self.i18n);
+        }
+        if preview.pages.iter().any(|page| !page.unresolved_dimensions.is_empty()) {
+            ui.colored_label(ui.visuals().error_fg_color, self.i18n.t("drawing-dimension-lost", "Some dimension anchors are missing (?)."));
+        }
         let active = |page: &datum_model::drawing::DrawingPage, id| {
             doc.drawing_pick == Some(id)
                 || doc.model_selection.iter().any(|value| match value {
@@ -12328,13 +12334,20 @@ impl Viewer {
                     _ => false,
                 })
         };
-        if let Some((page, id)) = preview.show(ui, &mut doc.drawing_view, active) {
-            if let Some((unfold, _)) = &page.unfold {
-                doc.flat.chosen = Some(unfold.clone());
+        match preview.show(ui, &mut doc.drawing_view, active) {
+            Some(crate::drawing::DrawingAction::Select(page, id)) => {
+                if let Some((unfold, _)) = &page.unfold {
+                    doc.flat.chosen = Some(unfold.clone());
+                }
+                let element = model.face_element(id).map(|name| ModelSelection::Element(name.to_owned()));
+                self.select_model_object(element, false);
+                self.docs[self.active].drawing_pick = Some(id);
             }
-            let element = model.face_element(id).map(|name| ModelSelection::Element(name.to_owned()));
-            self.select_model_object(element, false);
-            self.docs[self.active].drawing_pick = Some(id);
+            Some(crate::drawing::DrawingAction::AddDimension(page, dimension)) => {
+                let params = json!({"sheet": page.name, "dimension": dimension});
+                self.send(Request::Command("add_drawing_dimension", params));
+            }
+            None => {}
         }
     }
 

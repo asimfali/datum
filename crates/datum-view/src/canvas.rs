@@ -44,6 +44,11 @@ impl Canvas {
         self.adjusted = true;
     }
 
+    pub(crate) fn local(&self, rect: egui::Rect, point: egui::Pos2, origin: [f64; 2]) -> [f64; 2] {
+        let cursor = point - rect.center();
+        [self.center[0] - origin[0] + f64::from(cursor.x) / self.scale, self.center[1] - origin[1] - f64::from(cursor.y) / self.scale]
+    }
+
     pub(crate) fn screen(&self, rect: egui::Rect, point: [f64; 2]) -> egui::Pos2 {
         egui::pos2(
             rect.center().x + ((point[0] - self.center[0]) * self.scale) as f32,
