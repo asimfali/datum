@@ -1,0 +1,19 @@
+{
+  "columns_mm": [7.0, 10.0, 23.0, 15.0, 10.0, 110.0, 10.0],
+  "rows_mm": [5.0, 5.0, 5.0],
+  "thin_h": [
+    { "row": 1, "col_start": 0, "col_end": 5 }
+  ],
+  "cells": [
+    { "row": 2, "col": 0, "text": "Изм.", "height_mm": 2.5, "align": "center" },
+    { "row": 2, "col": 1, "text": "Лист", "height_mm": 2.5, "align": "center" },
+    { "row": 2, "col": 2, "text": "№ докум.", "height_mm": 2.5, "align": "center" },
+    { "row": 2, "col": 3, "text": "Подп.", "height_mm": 2.5, "align": "center" },
+    { "row": 2, "col": 4, "text": "Дата", "height_mm": 2.5, "align": "center" },
+
+    { "row": 0, "col": 5, "row_span": 3, "text": "{designation}", "height_mm": 5.0, "align": "center" },
+
+    { "row": 0, "col": 6, "text": "Лист", "height_mm": 2.5, "align": "center" },
+    { "row": 1, "col": 6, "row_span": 2, "text": "{sheet}", "height_mm": 3.5, "align": "center" }
+  ]
+}

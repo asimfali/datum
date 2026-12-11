@@ -1361,6 +1361,8 @@ pub enum SettingsSection {
     Keys,
     /// The interface's own settings and the settings file.
     Interface,
+    /// The drawing standard editor.
+    Drawings,
 }
 
 /// The header both settings tables share.
@@ -1378,6 +1380,7 @@ pub fn settings(ctx: &egui::Context, keys: &Keys, cur: &SettingsState, section: 
     match section {
         SettingsSection::Keys => settings_keys(ctx, keys, i18n),
         SettingsSection::Interface => settings_interface(cur, i18n),
+        SettingsSection::Drawings => unreachable!("the drawing standard editor has no settings table"),
     }
 }
 
@@ -1438,6 +1441,7 @@ pub fn editable_settings(section: SettingsSection, row: usize, column: usize) ->
         && match section {
             SettingsSection::Keys => (1..=ACTIONS.len()).contains(&row),
             SettingsSection::Interface => (1..=5).contains(&row),
+            SettingsSection::Drawings => false,
         }
 }
 
@@ -1492,6 +1496,7 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
         }
         let text = text.trim();
         let change = match section {
+            SettingsSection::Drawings => continue,
             SettingsSection::Keys => {
                 let Some(act) = row.checked_sub(1).and_then(|k| ACTIONS.get(k)).map(|a| a.act) else { continue };
                 let key = if text.is_empty() || text == "\u{2014}" {

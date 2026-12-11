@@ -3,12 +3,13 @@
 //! thread; the view keeps the last good model meanwhile. The 3D view is the renderer's own
 //! picture, drawn again only when the camera, the model or the view's size changes.
 
+mod drawing_settings;
 mod forms;
 mod native_windows;
 mod stamp_placement;
 mod stamp_preview;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,10 +66,17 @@ pub fn run(path: Option<PathBuf>) -> Result<(), String> {
             viewer.maximized = maximized;
             viewer.native_windows = NativeWindows::load(cc.storage);
             viewer.recent = serde_json::from_str(&kept(RECENT)).unwrap_or_default();
+            if let Some(path) = &viewer.last_opened {
+                remember(&mut viewer.recent, path.clone());
+            } else {
+                viewer.last_opened = serde_json::from_str(&kept(LAST_OPENED)).unwrap_or_else(|_| viewer.recent.first().cloned());
+            }
+            viewer.drawing_documents = serde_json::from_str(&kept(DRAWING_DOCUMENTS)).unwrap_or_default();
             viewer.recent_projects = serde_json::from_str(&kept(RECENT_PROJECTS)).unwrap_or_default();
             if let Some(layout) = cc.storage.and_then(|s| s.get_string(LAYOUT)) {
                 viewer.dock = crate::dock::from_text(&layout);
             }
+            viewer.restore_drawing();
             viewer.side_bar = crate::sidebar::SideBar::from_text(&kept(SIDE_BAR));
             viewer.touchpad = kept(TOUCHPAD) == "true";
             viewer.docs[viewer.active].camera.perspective = kept(PERSPECTIVE) == "true";
@@ -105,6 +113,8 @@ const PERSPECTIVE: &str = "datum_perspective";
 /// The models opened or saved last, the latest first: state beside the window's, not a setting.
 const RECENT: &str = "datum_recent";
 const RECENT_KEPT: usize = 10;
+const LAST_OPENED: &str = "datum_last_opened";
+const DRAWING_DOCUMENTS: &str = "datum_drawing_documents";
 
 /// The project open, and the projects opened last, the latest first.
 const PROJECT: &str = "datum_project";
@@ -152,6 +162,8 @@ pub(crate) enum Request {
     SetParameter(String, Json),
     /// Any other command of the session, with its parameters.
     Command(&'static str, Json),
+    Drawing(bool),
+    RefreshDrawing,
     /// The sketch feature edited in the window, if any: its context comes with every model.
     Editing(Option<String>),
     /// The sketch is local to the named forming component.
@@ -409,6 +421,7 @@ struct Model {
     solids: Vec<(String, datum_graph::ValueRef)>,
     /// The flat blanks of what the level worked in makes, by feature, or why there is none (D164).
     flats: Vec<(String, Result<Arc<datum_ops::Flat>, String>)>,
+    drawing: Option<crate::drawing::PreviewResult>,
     /// The flat blank of the sketch currently being edited, even if consumed by later features.
     sketch_flat: Option<Arc<datum_ops::Flat>>,
     /// The sketch being edited (left out of the scene: the window draws it) and its context.
@@ -756,6 +769,8 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
     let mut previewing: Option<(&'static str, Json)> = None;
     let mut edge_base = None;
     let mut mark = None;
+    let mut show_drawing = false;
+    let mut drawing_cache = crate::drawing::Cache::default();
     while let Ok(first) = requests.recv() {
         let mut pending = vec![first];
         pending.extend(requests.try_iter());
@@ -835,6 +850,12 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                         Err(why) => error = Some(why),
                     }
                 }
+                Request::Command("set_project", params) => {
+                    drawing_cache = crate::drawing::Cache::default();
+                    if let Err(e) = journaled(&mut session, "set_project", &params) {
+                        error = Some(e);
+                    }
+                }
                 Request::Command(command, params) => match journaled(&mut session, command, &params) {
                     Ok(reply) => {
                         note(&reply);
@@ -848,6 +869,11 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                         error = Some(e);
                     }
                 },
+                Request::Drawing(show) => {
+                    show_drawing = show;
+                    drawing_cache = crate::drawing::Cache::default();
+                }
+                Request::RefreshDrawing => drawing_cache = crate::drawing::Cache::default(),
                 Request::Editing(name) => {
                     editing = name;
                     forming_edit = None;
@@ -900,6 +926,10 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
         let rebuild_ms = start.elapsed().as_secs_f64() * 1e3;
         let start = std::time::Instant::now();
         let flats = session.flats();
+        if opened || closed || records || wrote.is_some() {
+            drawing_cache = crate::drawing::Cache::default();
+        }
+        let drawing = show_drawing.then(|| drawing_cache.update(&session));
         let picture = |session: &Session, meshes: &mut MeshCache| {
             picture_at_input(session, editing.as_deref(), using.as_deref(), show_input.as_deref(), meshes)
         };
@@ -995,6 +1025,7 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 begun,
                 solids,
                 flats,
+                drawing,
                 sketch_flat,
                 editing: context,
                 forming_edit,
@@ -1543,6 +1574,10 @@ struct Document {
     /// where; whether it opened the menu (then its release repeats nothing).
     menu: Option<Menu>,
     flat: crate::flat::FlatView,
+    drawing_open: bool,
+    drawing_page: usize,
+    drawing_view: crate::drawing::DrawingView,
+    drawing_pick: Option<datum_brep::TopoId>,
     /// A variant being named: below which variant (none: the base), of which part, and the name
     /// typed.
     new_level: Option<(Option<String>, String, String)>,
@@ -1669,6 +1704,8 @@ struct Viewer {
     /// The folder of the model last opened or saved: where the next one is opened from.
     worked_in: Option<PathBuf>,
     recent: Vec<PathBuf>,
+    last_opened: Option<PathBuf>,
+    drawing_documents: BTreeSet<PathBuf>,
     /// The project open (its folder): where a new model is saved and the dialogs look while no
     /// model file says otherwise; it stays when a model of another project is opened (D142).
     project: Option<PathBuf>,
@@ -1704,6 +1741,7 @@ struct Viewer {
     /// The settings window's tab (D377): the keys, or the interface; kept while the window is
     /// reopened in the session.
     settings_tab: crate::table::SettingsSection,
+    drawing_settings: Option<drawing_settings::DrawingSettings>,
     /// Frames drawn so far, up to two: the window is maximized once it is shown (after the
     /// first), if it was left so. Asked of the window as it is made, Windows drops it when eframe
     /// shows the window.
@@ -2687,6 +2725,10 @@ impl Document {
             forming_owner: None,
             menu: None,
             flat: crate::flat::FlatView::default(),
+            drawing_open: false,
+            drawing_page: 0,
+            drawing_view: crate::drawing::DrawingView::default(),
+            drawing_pick: None,
             new_level: None,
             new_set: None,
             hold: None,
@@ -2833,6 +2875,8 @@ impl Viewer {
             quitting_dialog: false,
             worked_in: None,
             recent: Vec::new(),
+            last_opened: None,
+            drawing_documents: BTreeSet::new(),
             project,
             recent_projects: Vec::new(),
             titled: String::new(),
@@ -2851,6 +2895,7 @@ impl Viewer {
             settings_editor: None,
             settings_capture: None,
             settings_tab: Default::default(),
+            drawing_settings: None,
             shown: 0,
             maximized: false,
             lessons: Vec::new(),
@@ -2864,6 +2909,7 @@ impl Viewer {
             spots: BTreeMap::new(),
         };
         if let Some(p) = path {
+            v.last_opened = Some(std::path::absolute(&p).unwrap_or_else(|_| p.clone()));
             v.leave();
             v.set_path(Some(p));
         } else {
@@ -2879,6 +2925,7 @@ impl Viewer {
         self.set_path(Some(path.clone()));
         self.docs[self.active].file_state = None;
         self.send(Request::Open { path, project: self.project.clone() });
+        self.restore_drawing();
     }
 
     /// The model's file, and with it the project whose library elements are listed.
@@ -2892,6 +2939,8 @@ impl Viewer {
         self.docs[self.active].path = path;
         if self.docs[self.active].path.is_none() {
             self.docs[self.active].file_state = None;
+            self.docs[self.active].drawing_view = Default::default();
+            self.restore_drawing();
         }
         self.reload_library();
     }
@@ -2901,7 +2950,7 @@ impl Viewer {
         if let Some(f) = &folder {
             remember(&mut self.recent_projects, std::path::absolute(f).unwrap_or_else(|_| f.clone()));
         }
-        // Open… looks in the project now, not where the last one was worked in.
+        // Save As for a model without a working folder uses the project.
         self.worked_in = None;
         self.project = folder;
         self.reload_library();
@@ -3051,7 +3100,7 @@ impl Viewer {
         (answer == rfd::MessageDialogResult::Yes).then_some(true)
     }
 
-    /// Where a model is opened, or saved again elsewhere, by dialog: where the engineer works —
+    /// Where a model is saved again elsewhere by dialog: where the engineer works —
     /// the folder of the model open, or of the last one opened or saved; else `part` (D121).
     fn where_working(&self) -> rfd::FileDialog {
         match self.working_folder() {
@@ -3068,7 +3117,13 @@ impl Viewer {
     /// Opens a model chosen in the file dialog (Open…, Ctrl+O): the tab that shows it, the
     /// active intact one, or a new one (D134).
     fn open_by_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(p) = self.where_working().pick_file() {
+        let last = self.last_opened.as_deref();
+        let folder = last.and_then(Path::parent).filter(|path| path.is_dir()).map(Path::to_path_buf);
+        let mut dialog = Self::models_in(folder);
+        if let Some(name) = last.filter(|path| path.is_file()).and_then(Path::file_name) {
+            dialog = dialog.set_file_name(name.to_string_lossy());
+        }
+        if let Some(p) = dialog.pick_file() {
             self.open_path(ctx, p);
         }
     }
@@ -3164,6 +3219,7 @@ impl Viewer {
             self.cancel_stamp_placement();
             self.playing = None;
             self.active = i;
+            self.restore_drawing_dock();
             self.drawn = None;
             // Its model may have brought the sketch while another tab was shown.
             self.sync_sketch(i);
@@ -3196,6 +3252,7 @@ impl Viewer {
     /// Opens `path` (D134): the tab that already shows it, the active tab while it is intact, or
     /// a new one; a changed file is reloaded there, asked about if the tab is dirty.
     fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.last_opened = Some(std::path::absolute(&path).unwrap_or_else(|_| path.clone()));
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let found =
             self.docs.iter().position(|d| d.path.as_ref().is_some_and(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canonical));
@@ -3265,6 +3322,7 @@ impl Viewer {
         if self.active >= self.docs.len() {
             self.active = self.docs.len() - 1;
         }
+        self.restore_drawing_dock();
         // The window shows another tab: a lesson on the closed one ends.
         self.playing = None;
         self.drawn = None;
@@ -5250,6 +5308,9 @@ impl Viewer {
         // The file this rebuild opened or saved: its state now, for the next Open to compare.
         if let Some(p) = &m.wrote {
             self.docs[i].file_state = file_stamp(p);
+            if !m.opened && self.docs[i].path.as_deref() == Some(p.as_path()) {
+                Self::keep_drawing(&mut self.drawing_documents, p, self.docs[i].drawing_open);
+            }
         }
         if let Some(form) = &mut self.docs[i].flange
             && let Some((group, path)) = &mut form.path
@@ -6693,6 +6754,7 @@ impl Viewer {
         let d = &mut self.docs[self.active];
         if !toggle {
             d.model_selection.clear();
+            d.drawing_pick = None;
         }
         if let Some(hit) = hit {
             if let Some(index) = d.model_selection.iter().position(|selected| *selected == hit) {
@@ -7749,8 +7811,12 @@ impl Viewer {
             self.settings_capture = None;
         }
         let title = self.i18n.t("settings-title", "Settings…");
-        let table = crate::table::settings(ctx, &self.keys, &self.settings_state(path), section, &self.i18n);
-        let width = datum_table::layout(&table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0;
+        let table =
+            (section != SettingsSection::Drawings).then(|| crate::table::settings(ctx, &self.keys, &self.settings_state(path), section, &self.i18n));
+        let width = table.as_ref().map_or(440.0, |table| datum_table::layout(table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0);
+        let project = (section == SettingsSection::Drawings).then(|| self.current_project()).flatten();
+        let drawing_settings = &mut self.drawing_settings;
+        let mut drawing_saved = false;
         let (keys, i18n) = (&self.keys, &self.i18n);
         let hover = |row: usize, column: usize| -> String {
             match row.checked_sub(1).and_then(|k| ACTIONS.get(k)) {
@@ -7791,6 +7857,7 @@ impl Viewer {
                         for (s, label) in [
                             (SettingsSection::Keys, i18n.t("settings-tab-keys", "Hotkeys")),
                             (SettingsSection::Interface, i18n.t("settings-tab-interface", "Interface")),
+                            (SettingsSection::Drawings, i18n.t("settings-tab-drawings", "Drawings")),
                         ] {
                             if ui.selectable_label(section == s, label).clicked() {
                                 tab = Some(s);
@@ -7805,7 +7872,11 @@ impl Viewer {
                                 .clicked();
                         });
                     }
-                    out = ed.show(ui, &table, &editable, self.table_zoom, &self.i18n, &extra);
+                    if let Some(table) = &table {
+                        out = ed.show(ui, table, &editable, self.table_zoom, i18n, &extra);
+                    } else {
+                        drawing_saved = drawing_settings::DrawingSettings::show(drawing_settings, ui, project.as_deref(), i18n);
+                    }
                 });
             },
         );
@@ -7819,6 +7890,11 @@ impl Viewer {
         {
             self.settings_capture = Some(row);
         }
+        if drawing_saved {
+            for index in 0..self.docs.len() {
+                self.send_to(index, Request::RefreshDrawing);
+            }
+        }
         let acted = !out.edits.is_empty() || open || create;
         if acted {
             ed.error = self.settings_commands(ctx, path, section, &out.edits, open, create);
@@ -7826,6 +7902,7 @@ impl Viewer {
         self.settings_editor = (!closed).then_some(ed);
         if closed {
             self.settings_capture = None;
+            self.drawing_settings = None;
         }
     }
 
@@ -11514,6 +11591,8 @@ impl Viewer {
             Act::Save
             | Act::SaveAs
             | Act::NewSketch
+            | Act::Drawing
+            | Act::ExportPdf
             | Act::ExportStep
             | Act::Home
             | Act::LookAt
@@ -11607,6 +11686,7 @@ impl Viewer {
             Act::SideBar => self.side_bar.visible,
             Act::SideBarRight => self.side_bar.right,
             Act::FlatPane => crate::dock::is_open(&self.dock, crate::dock::Pane::Flat),
+            Act::Drawing => crate::dock::is_open(&self.dock, crate::dock::Pane::Drawing),
             Act::LibraryPane => crate::dock::is_open(&self.dock, crate::dock::Pane::Library),
             Act::ParameterTable => self.docs[self.active].table.as_ref().is_some_and(|t| t.0 == crate::table::Source::Parameters),
             Act::Rib => self.docs[self.active].rib.is_some(),
@@ -11634,6 +11714,16 @@ impl Viewer {
             Act::Close => self.close_tab(self.active),
             Act::NextTab => self.cycle_tab(1),
             Act::PreviousTab => self.cycle_tab(-1),
+            Act::Drawing => {
+                self.set_drawing_open(!self.docs[self.active].drawing_open);
+                self.restore_drawing_dock();
+                self.remember_drawing();
+            }
+            Act::ExportPdf => {
+                if let Some(path) = self.exported("pdf", "drawing").save_file() {
+                    self.send(Request::Command("export_pdf", json!({"path": path.display().to_string()})));
+                }
+            }
             Act::ExportStep => self.export_step(),
             Act::Exit => ui.send_viewport_cmd(egui::ViewportCommand::Close),
             Act::NewProject => self.project_by_dialog(true),
@@ -11915,6 +12005,7 @@ impl Viewer {
             }
             ui.separator();
             self.item(ui, Act::ExportStep, true);
+            self.item(ui, Act::ExportPdf, true);
             ui.separator();
             self.item(ui, Act::Exit, true);
         });
@@ -11940,7 +12031,7 @@ impl Viewer {
             self.item(ui, Act::Touchpad, true);
             self.item(ui, Act::Perspective, true);
             ui.separator();
-            for act in [Act::SideBar, Act::SideBarRight, Act::FlatPane, Act::LibraryPane] {
+            for act in [Act::SideBar, Act::SideBarRight, Act::FlatPane, Act::Drawing, Act::LibraryPane] {
                 self.item(ui, act, true);
             }
             self.item(ui, Act::ResetLayout, true);
@@ -12088,6 +12179,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
                 self.v.viewport(ui, self.rs);
             }
             Pane::Flat => self.v.flat_pane(ui),
+            Pane::Drawing => self.v.drawing_pane(ui),
             Pane::Library if self.v.docs[self.v.active].sketch.is_some() => {
                 egui::ScrollArea::vertical().show(ui, |ui| self.v.palette(ui));
             }
@@ -12102,7 +12194,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
     fn scroll_bars(&self, tab: &Self::Tab) -> [bool; 2] {
         use crate::dock::Pane;
         match tab {
-            Pane::Model | Pane::Flat | Pane::Library => [false, false],
+            Pane::Model | Pane::Flat | Pane::Drawing | Pane::Library => [false, false],
         }
     }
 }
@@ -12154,6 +12246,100 @@ impl Viewer {
         self.sketch_input(ui, rect, &r, offset);
         self.sketch_menu(ui.ctx());
         self.paint_sketch(&painter, rect);
+    }
+
+    fn drawing_document_key(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    fn keep_drawing(documents: &mut BTreeSet<PathBuf>, path: &Path, open: bool) {
+        let path = Self::drawing_document_key(path);
+        if open {
+            documents.insert(path);
+        } else {
+            documents.remove(&path);
+        }
+    }
+
+    fn remember_drawing(&mut self) {
+        let doc = &self.docs[self.active];
+        if let Some(path) = &doc.path {
+            Self::keep_drawing(&mut self.drawing_documents, path, doc.drawing_open);
+        }
+    }
+
+    fn restore_drawing(&mut self) {
+        let open = self.docs[self.active].path.as_deref().is_some_and(|path| self.drawing_documents.contains(&Self::drawing_document_key(path)));
+        self.set_drawing_open(open);
+        self.restore_drawing_dock();
+    }
+
+    fn restore_drawing_dock(&mut self) {
+        use crate::dock::{Pane, close, is_open, open};
+        if self.docs[self.active].drawing_open {
+            if !is_open(&self.dock, Pane::Drawing) {
+                open(&mut self.dock, Pane::Drawing);
+            }
+        } else {
+            close(&mut self.dock, Pane::Drawing);
+        }
+    }
+
+    fn set_drawing_open(&mut self, open: bool) {
+        let doc = &mut self.docs[self.active];
+        if doc.drawing_open != open {
+            doc.drawing_open = open;
+            if !open {
+                doc.drawing_pick = None;
+            }
+            self.send(Request::Drawing(open));
+        }
+    }
+
+    fn drawing_pane(&mut self, ui: &mut egui::Ui) {
+        let doc = &mut self.docs[self.active];
+        let Some(model) = &doc.model else { return };
+        let preview = match model.drawing.as_deref() {
+            Some(Ok(preview)) => preview,
+            Some(Err(error)) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                return;
+            }
+            None => {
+                ui.weak(self.i18n.t("drawing-loading", "Loading drawing…"));
+                return;
+            }
+        };
+        if preview.pages.is_empty() {
+            ui.weak(self.i18n.t("drawing-empty", "This document has no enabled drawing sheets."));
+            return;
+        }
+        doc.drawing_page = doc.drawing_page.min(preview.pages.len() - 1);
+        if preview.pages.len() > 1 {
+            egui::ComboBox::from_id_salt("sheet").selected_text(&preview.pages[doc.drawing_page].name).show_ui(ui, |ui| {
+                for (index, page) in preview.pages.iter().enumerate() {
+                    ui.selectable_value(&mut doc.drawing_page, index, &page.name);
+                }
+            });
+        }
+        let page = &preview.pages[doc.drawing_page];
+        let active = |id| {
+            doc.drawing_pick == Some(id)
+                || doc.model_selection.iter().any(|value| match value {
+                    ModelSelection::Element(name) => model.face_element(id) == Some(name),
+                    ModelSelection::Body(name) => page.unfold.as_ref().is_some_and(|(_, body)| body == name),
+                    ModelSelection::CylinderFace(_, face) => *face == id,
+                    _ => false,
+                })
+        };
+        if let Some(id) = preview.show(ui, &mut doc.drawing_view, doc.drawing_page, active) {
+            if let Some((unfold, _)) = &page.unfold {
+                doc.flat.chosen = Some(unfold.clone());
+            }
+            let element = model.face_element(id).map(|name| ModelSelection::Element(name.to_owned()));
+            self.select_model_object(element, false);
+            self.docs[self.active].drawing_pick = Some(id);
+        }
     }
 
     /// The flat pattern pane (D161, D164): the blank of a body of what the level worked in makes
@@ -12242,7 +12428,19 @@ impl Viewer {
                     );
                     ui.colored_label(ui.visuals().warn_fg_color, text);
                 }
-                d.flat.show(ui, f);
+                let active = |id| {
+                    d.drawing_pick == Some(id)
+                        || d.model_selection.iter().any(|value| match value {
+                            ModelSelection::Element(name) => m.face_element(id) == Some(name),
+                            ModelSelection::Body(name) => name == &chosen,
+                            ModelSelection::CylinderFace(_, face) => *face == id,
+                            _ => false,
+                        })
+                };
+                if let Some(id) = d.flat.show(ui, f, active) {
+                    d.drawing_pick = Some(id);
+                    d.model_selection = m.face_element(id).map(|name| ModelSelection::Element(name.to_owned())).into_iter().collect();
+                }
             }
             Some(Err(e)) => {
                 ui.colored_label(
@@ -12290,6 +12488,8 @@ impl eframe::App for Viewer {
             storage.set_string(THEME, word.to_string());
         }
         storage.set_string(RECENT, json!(self.recent).to_string());
+        storage.set_string(LAST_OPENED, json!(self.last_opened).to_string());
+        storage.set_string(DRAWING_DOCUMENTS, json!(self.drawing_documents).to_string());
         storage.set_string(RECENT_PROJECTS, json!(self.recent_projects).to_string());
         storage.set_string(PROJECT, json!(self.project).to_string());
     }
@@ -12379,6 +12579,11 @@ impl Viewer {
             self.stamp_after_dock(ui);
             self.dock = dock;
         });
+        let drawing_open = crate::dock::is_open(&self.dock, crate::dock::Pane::Drawing);
+        if self.docs[self.active].drawing_open != drawing_open {
+            self.set_drawing_open(drawing_open);
+            self.remember_drawing();
+        }
         self.edge_finish_ui(ui.ctx());
         // The flat pattern pane closed on a sketch on the blank finishes the sketch, as Done does.
         if self.docs[self.active].sketch.as_ref().is_some_and(SketchEdit::on_blank) && !crate::dock::is_open(&self.dock, crate::dock::Pane::Flat) {
@@ -12428,6 +12633,7 @@ mod tests {
                 begun: Vec::new(),
                 solids: Vec::new(),
                 flats: Vec::new(),
+                drawing: None,
                 sketch_flat: None,
                 editing: None,
                 forming_edit: None,
@@ -12467,6 +12673,10 @@ mod tests {
             forming_owner: None,
             menu: None,
             flat: crate::flat::FlatView::default(),
+            drawing_open: false,
+            drawing_page: 0,
+            drawing_view: crate::drawing::DrawingView::default(),
+            drawing_pick: None,
             new_level: None,
             new_set: None,
             hold: None,
@@ -12555,6 +12765,8 @@ mod tests {
             quitting_dialog: false,
             worked_in: None,
             recent: Vec::new(),
+            last_opened: None,
+            drawing_documents: BTreeSet::new(),
             project: None,
             recent_projects: Vec::new(),
             titled: String::new(),
@@ -12573,6 +12785,7 @@ mod tests {
             settings_editor: None,
             settings_capture: None,
             settings_tab: Default::default(),
+            drawing_settings: None,
             shown: 0,
             maximized: false,
             lessons: Vec::new(),
@@ -16210,16 +16423,47 @@ mod tests {
         assert!(inbox.try_iter().any(|r| matches!(r, Request::Command("new", _))), "a new model");
     }
 
-    /// Open looks where the engineer works: the open model's folder, after Close the last one's;
-    /// only with neither does it fall back to `part` (D121).
+    /// Save As starts in the working folder if one is known.
     #[test]
-    fn open_looks_where_working() {
+    fn save_as_looks_where_working() {
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         assert_eq!(v.working_folder(), None, "nothing opened yet: the part folder");
         v.set_path(Some("/work/examples/bracket.json".into()));
         assert_eq!(v.working_folder(), Some("/work/examples".into()));
         v.set_path(None);
         assert_eq!(v.working_folder(), Some("/work/examples".into()), "closed: where it was");
+    }
+
+    #[test]
+    fn drawing_visibility_follows_the_file_between_tabs_and_reopens() {
+        use crate::dock::{Pane, close, is_open};
+        let (mut v, first_inbox) = viewer("symmetric_plate.json");
+        let (second, _second_inbox) = document("parametric.json");
+        let first_path = reference_model("symmetric_plate.json");
+        v.set_path(Some(first_path.clone()));
+        v.set_drawing_open(true);
+        v.restore_drawing_dock();
+        v.remember_drawing();
+        v.docs.push(second);
+        v.docs[1].path = Some(reference_model("parametric.json"));
+
+        v.activate(1);
+        assert!(!is_open(&v.dock, Pane::Drawing));
+        assert!(v.docs[0].drawing_open);
+        v.activate(0);
+        assert!(is_open(&v.dock, Pane::Drawing));
+        assert!(first_inbox.try_iter().any(|request| matches!(request, Request::Drawing(true))));
+
+        v.set_path(None);
+        assert!(!is_open(&v.dock, Pane::Drawing));
+        v.open(first_path.clone());
+        assert!(is_open(&v.dock, Pane::Drawing));
+        close(&mut v.dock, Pane::Drawing);
+        let mut harness = egui_kittest::Harness::builder().build_ui(|ui| v.window(ui, None));
+        harness.run();
+        drop(harness);
+        v.open(first_path);
+        assert!(!is_open(&v.dock, Pane::Drawing));
     }
 
     /// A sketch on a face only refers to the plate (D150): the plate stays in view beside it,
@@ -18813,7 +19057,8 @@ mod tests {
         v.open_path(&ctx, path.clone());
         assert_eq!((v.docs.len(), v.active), (1, 0), "the tab that has it is shown");
         v.docs[0].file_state = Some((SystemTime::now(), 0));
-        v.open_path(&ctx, path);
+        v.open_path(&ctx, path.clone());
+        assert_eq!(v.last_opened, Some(std::path::absolute(&path).unwrap()));
         assert_eq!((v.docs.len(), v.active), (1, 0));
         assert!(v.docs[0].busy, "reloaded in place");
     }
@@ -18928,10 +19173,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The settings window has two tabs (D377): the action keys and the interface; the file buttons
+    /// The settings window has tabs for keys, interface and drawings. The file buttons
     /// are the interface's, and the chosen tab outlives the window's reopening in the session.
     #[test]
-    fn the_settings_window_has_its_two_tabs() {
+    fn the_settings_window_has_its_tabs() {
         use crate::table::SettingsSection;
         let (mut v, _inbox) = viewer("parametric.json");
         let dir = std::env::temp_dir().join(format!("datum-settings-tabs-{}", std::process::id()));
@@ -18951,6 +19196,11 @@ mod tests {
         h.get_by_label("Hotkeys").click();
         h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Keys);
+        assert!(h.query_by_label("Create file").is_none());
+        h.get_by_label("Drawings").click();
+        h.run();
+        assert_eq!(h.state().settings_tab, SettingsSection::Drawings);
+        assert!(h.query_by_label("Save standard").is_some());
         assert!(h.query_by_label("Create file").is_none());
         // The tab stays chosen when the window is opened again in the session.
         h.get_by_label("Interface").click();

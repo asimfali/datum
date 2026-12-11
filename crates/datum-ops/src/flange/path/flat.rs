@@ -7,7 +7,7 @@ use datum_math::{Arc2, Carrier, Vec2, Vec3, crossings, segment_touches_arc};
 
 use super::{PathFlange, path_direction, unit};
 use crate::sketch::face_plane;
-use crate::unfold::{Flat, FlatPiece, arc_piece, bounds, key_points, neutral};
+use crate::unfold::{BendDirection, Flat, FlatPiece, arc_piece, bounds, neutral};
 
 #[derive(Clone, Copy)]
 struct Segment {
@@ -51,7 +51,7 @@ impl PathFlange {
                 }
                 (acc, bx)
             };
-            let y_bounds_for = |kf: f64| -> (f64, f64, Vec<f64>, Vec<f64>, Vec<f64>) {
+            let y_bounds_for = |kf: f64| {
                 let n_bot = rim.bottom.as_ref().map_or(0, |b| b.spans.len());
                 let mut bounds_y = Vec::with_capacity(n_bot + self.profile_spans.len() + 2);
                 bounds_y.push(0.0);
@@ -69,8 +69,8 @@ impl PathFlange {
                         span_lens.push(len);
                     }
                     for (&span, &len) in bot.spans.iter().rev().zip(span_lens.iter().rev()) {
-                        if matches!(span, super::profile::ProfileSpan::Bend { .. }) {
-                            bot_bend_y.push(y_sheet_0 + 0.5 * len);
+                        if let super::profile::ProfileSpan::Bend { r_top, r_bot, .. } = span {
+                            bot_bend_y.push((y_sheet_0 + 0.5 * len, r_top < r_bot));
                         }
                         y_sheet_0 += len;
                         bounds_y.push(y_sheet_0);
@@ -84,7 +84,7 @@ impl PathFlange {
                         super::profile::ProfileSpan::Bend { r_top, r_bot, angle0, angle1, .. } => {
                             let r_n = neutral(r_top.min(r_bot), r_top.max(r_bot), kf);
                             let ba = (angle1 - angle0).abs() * r_n;
-                            top_bend_y.push(y_cur + 0.5 * ba);
+                            top_bend_y.push((y_cur + 0.5 * ba, r_top < r_bot));
                             y_cur += ba;
                         }
                         super::profile::ProfileSpan::Flat { len, .. } => {
@@ -199,28 +199,32 @@ impl PathFlange {
 
             let mut guide_pieces = Vec::with_capacity(top_bend_y.len() + bot_bend_y.len() + rim.segments.len());
             let mut refs = Vec::with_capacity(top_bend_y.len() + bot_bend_y.len() + rim.segments.len());
-            for (ix, &y) in top_bend_y.iter().enumerate() {
+            let mut directions = Vec::with_capacity(guide_pieces.capacity());
+            for (ix, &(y, inner_top)) in top_bend_y.iter().enumerate() {
                 let a = Vec2::new(0.0, y);
                 let b = Vec2::new(total_x, y);
                 guide_pieces.push(FlatPiece::Line(a, b));
+                directions.push(BendDirection::from_inner_side(inner_top != back));
                 refs.push((TopoId::derive("cyl_flange.flat_bend").id(self.feature).index(ix as u64).finish(), [a, b]));
             }
             if let Some(bot) = &rim.bottom {
-                for (ix, &y) in bot_bend_y.iter().enumerate() {
+                for (ix, &(y, inner_top)) in bot_bend_y.iter().enumerate() {
                     let a = Vec2::new(0.0, y);
                     let b = Vec2::new(total_x, y);
                     guide_pieces.push(FlatPiece::Line(a, b));
+                    directions.push(BendDirection::from_inner_side(inner_top != back));
                     refs.push((TopoId::derive("cyl_flange.flat_bot_bend").id(bot.feature).index(ix as u64).finish(), [a, b]));
                 }
             }
             if rim.has_lines() {
                 for (seg_ix, seg) in rim.segments.iter().enumerate() {
-                    if matches!(seg.kind, super::RimSegKind::Arc { .. }) {
+                    if let super::RimSegKind::Arc { face_out_sign, .. } = seg.kind {
                         let x_mid = 0.5 * (x_bounds_k[seg_ix] + x_bounds_k[seg_ix + 1]);
                         let x = if back { total_x - x_mid } else { x_mid };
                         let a = Vec2::new(x, y_sheet_0);
                         let b = Vec2::new(x, y_sheet_0 + rim.height);
                         guide_pieces.push(FlatPiece::Line(a, b));
+                        directions.push(BendDirection::from_inner_side((face_out_sign < 0.0) != back));
                         refs.push((TopoId::derive("cyl_flange.flat_main_bend").id(self.feature).index(seg_ix as u64).finish(), [a, b]));
                     }
                 }
@@ -235,6 +239,7 @@ impl PathFlange {
             let mut flat = Flat::new(pieces, ids, Vec2::new(total_x, total_h), Vec::new(), Vec::new(), (outer, ends), Some((home_face, home_frame)))
                 .with_bend_curves(guide_pieces);
             flat.bend_curve_refs = refs;
+            flat.bend_curve_directions = directions;
             flat.k_factor = k;
             flat.planes.extend(flat.frame);
             return Ok(flat);
@@ -296,7 +301,7 @@ impl PathFlange {
             // The neutral mid-angle trace lies at r*sin(angle/2) from the base in plan. Use that
             // offset for its length, and the full transverse allowance for the occupied width.
             let mid = if right_angle { FRAC_1_SQRT_2 } else { libm::sin(0.5 * self.angle) } * r;
-            (vec![mid], allowance + self.height)
+            (vec![(mid, self.inner_is_selected)], allowance + self.height)
         } else {
             let mut acc = self.u_start;
             let mut mids = Vec::new();
@@ -305,7 +310,7 @@ impl PathFlange {
                     super::profile::ProfileSpan::Bend { r_top, r_bot, angle0, angle1, .. } => {
                         let theta = (angle1 - angle0).abs();
                         let rn = neutral(r_top.min(r_bot), r_top.max(r_bot), k);
-                        mids.push(acc + rn * libm::sin(0.5 * theta));
+                        mids.push((acc + rn * libm::sin(0.5 * theta), r_top < r_bot));
                         acc += theta * rn;
                     }
                     super::profile::ProfileSpan::Flat { len, .. } => {
@@ -340,7 +345,7 @@ impl PathFlange {
             .collect();
         let at = |i: usize, d: f64| stations[i].0 + stations[i].1 * d;
         let mut guide_groups: Vec<Vec<Segment>> = Vec::with_capacity(bend_offsets.len());
-        for &mid_off in &bend_offsets {
+        for &(mid_off, _) in &bend_offsets {
             let mut group = Vec::with_capacity(offsets.len());
             for (i, &h) in offsets.iter().enumerate() {
                 group.push(make(h, [at(i, mid_off), at(i + 1, mid_off)], mid_off)?);
@@ -392,9 +397,8 @@ impl PathFlange {
             replacement
         };
         let same_side = normal.dot(chosen.normal) > 0.0;
-        let mut flat_guides: Vec<Segment> = guide_groups.iter().flatten().copied().collect();
-        self.develop_panel_flanges(&mut replacement, &mut flat_guides, same_side, k);
-        let mut extra_guides: Vec<Segment> = flat_guides.drain(guide_groups.iter().map(Vec::len).sum::<usize>()..).collect();
+        let mut extra_guides = Vec::new();
+        self.develop_panel_flanges(&mut replacement, &mut extra_guides, same_side, k);
         check_loop(&replacement)?;
         let read_loop = |l| body.loop_half_edges(l).map(|h| make(h, [point(h), point(body.next(h))], 0.0)).collect::<Result<Vec<_>, _>>();
         let outline = if loop_ix == face.first_loop {
@@ -452,7 +456,7 @@ impl PathFlange {
                 ids.extend(loop_ids);
             }
         }
-        let (lo, hi) = bounds(pieces.iter().flat_map(key_points));
+        let (lo, hi) = bounds(pieces.iter().flat_map(FlatPiece::key_points));
         let shift = |p: Vec2| Vec2::new(p.x - lo.x, p.y - lo.y);
         let ends = ends.into_iter().map(|p| p.map(shift)).collect();
         let pieces = pieces.into_iter().map(|p| p.shifted(lo)).collect();
@@ -462,13 +466,16 @@ impl PathFlange {
             let d = TopoId::derive("path_flange.flat_bend").id(self.feature).id(seg_id);
             if bend_ix == 0 { d.finish() } else { d.index(bend_ix as u64).finish() }
         };
-        for (bend_ix, group) in guide_groups.iter().enumerate() {
+        let mut directions = Vec::new();
+        for (bend_ix, (group, &(_, inner_selected))) in guide_groups.iter().zip(&bend_offsets).enumerate() {
+            let direction = BendDirection::from_inner_side(inner_selected == same_side);
             let pieces_b: Vec<FlatPiece> = group.iter().map(|p| p.piece().shifted(lo)).collect();
             if let Some(whole) = crate::unfold::circle(pieces_b.iter()) {
                 let min_id = group.iter().map(|s| s.id).min().unwrap_or(self.feature);
                 let start_pt = shift(group[0].ends[0]);
                 guide_pieces.push(whole);
                 refs.push((bend_ref_id(min_id, bend_ix), [start_pt; 2]));
+                directions.push(direction);
             } else {
                 for (s, p) in group.iter().zip(pieces_b) {
                     let mut ends = s.ends.map(shift);
@@ -477,28 +484,31 @@ impl PathFlange {
                     }
                     guide_pieces.push(p);
                     refs.push((bend_ref_id(s.id, bend_ix), ends));
+                    directions.push(direction);
                 }
             }
         }
-        for s in &extra_guides {
+        for (s, direction) in &extra_guides {
             let mut ends = s.ends.map(shift);
             if s.arc.is_some_and(|(arc, _)| !arc.ccw) {
                 ends.reverse();
             }
             guide_pieces.push(s.piece().shifted(lo));
             refs.push((bend_ref_id(s.id, 0), ends));
+            directions.push(*direction);
         }
         let guides = guide_pieces;
         let home = Some((home, [origin + x * lo.x + y * lo.y, x, y, normal]));
         let mut flat =
             Flat::new(pieces, ids, Vec2::new(hi.x - lo.x, hi.y - lo.y), Vec::new(), Vec::new(), (outer, ends), home).with_bend_curves(guides);
         flat.bend_curve_refs = refs;
+        flat.bend_curve_directions = directions;
         flat.k_factor = k;
         flat.planes.extend(flat.frame);
         Ok(flat)
     }
 
-    fn develop_panel_flanges(&self, outline: &mut Vec<Segment>, guides: &mut Vec<Segment>, same_side: bool, k: f64) -> bool {
+    fn develop_panel_flanges(&self, outline: &mut Vec<Segment>, guides: &mut Vec<(Segment, BendDirection)>, same_side: bool, k: f64) -> bool {
         if !outline.iter().any(|piece| self.straight.iter().any(|f| f.edge == piece.id)) {
             return false;
         }
@@ -519,7 +529,10 @@ impl PathFlange {
             let width = allowance + f.wall;
             let far = piece.ends.map(|p| shift(p, width));
             let id = |tag, index| TopoId::derive(tag).id(f.feature).id(f.edge).index(index).finish();
-            guides.push(Segment { id: id("panel_flange.bend", 0), ends: piece.ends.map(|p| shift(p, allowance * 0.5)), arc: None });
+            guides.push((
+                Segment { id: id("panel_flange.bend", 0), ends: piece.ends.map(|p| shift(p, allowance * 0.5)), arc: None },
+                BendDirection::from_inner_side(f.inner_is_selected == same_side),
+            ));
             outline.extend([
                 Segment { id: id("panel_flange.cap", 0), ends: [a, far[0]], arc: None },
                 Segment { ends: far, ..piece },

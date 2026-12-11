@@ -124,6 +124,8 @@ pub struct DefaultText {
     pub font: String,
     #[serde(default)]
     pub slant: Slant,
+    #[serde(default)]
+    pub bold: bool,
     pub height_mm: f64,
     #[serde(default = "default_one")]
     pub width_factor: f64,
@@ -179,6 +181,15 @@ pub struct ThinHorizontal {
     pub col_end: usize,
 }
 
+/// A thin vertical run along a column boundary, between two row boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThinVertical {
+    pub col: usize,
+    pub row_start: usize,
+    pub row_end: usize,
+}
+
 /// One cell of a title block or side stamp template.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -195,6 +206,8 @@ pub struct CellTemplate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slant: Option<Slant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width_factor: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_width_factor: Option<f64>,
@@ -210,6 +223,8 @@ pub struct TableTemplate {
     pub rows_mm: Vec<f64>,
     #[serde(default)]
     pub thin_h: Vec<ThinHorizontal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thin_v: Vec<ThinVertical>,
     #[serde(default)]
     pub cells: Vec<CellTemplate>,
 }
@@ -236,6 +251,37 @@ pub struct SideStampTemplate {
     pub table: TableTemplate,
 }
 
+/// Shape of a linear dimension arrowhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DimensionArrow {
+    #[default]
+    FilledTriangle,
+    OutlineTriangle,
+}
+
+/// Appearance of linear dimensions in sheet millimetres.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct DimensionStyle {
+    pub bold: bool,
+    pub arrow_length_mm: f64,
+    pub arrow_width_mm: f64,
+    pub arrow: DimensionArrow,
+}
+
+impl DimensionStyle {
+    pub fn valid_arrow_size(self) -> bool {
+        [self.arrow_length_mm, self.arrow_width_mm].into_iter().all(|size| size.is_finite() && size > 0.0)
+    }
+}
+
+impl Default for DimensionStyle {
+    fn default() -> Self {
+        Self { bold: true, arrow_length_mm: 2.5, arrow_width_mm: 1.0, arrow: DimensionArrow::default() }
+    }
+}
+
 /// Complete JSON standard template for sheets, borders, title blocks and side stamps.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -249,6 +295,8 @@ pub struct StandardTemplate {
     pub margins_mm: Margins,
     pub strokes_mm: Strokes,
     pub text: DefaultText,
+    #[serde(default)]
+    pub dimensions: DimensionStyle,
     pub formats: BTreeMap<String, FormatSpec>,
     #[serde(default)]
     pub multiples: Option<MultiplesSpec>,
@@ -269,6 +317,9 @@ impl StandardTemplate {
     pub fn validate(&self) -> Result<(), SheetError> {
         if self.name.trim().is_empty() {
             return Err(SheetError::InvalidTemplate("template `name` must not be empty".into()));
+        }
+        if !self.dimensions.valid_arrow_size() {
+            return Err(SheetError::InvalidTemplate("dimension arrow sizes must be positive finite numbers".into()));
         }
         if !self.strokes_mm.thick.is_finite() || self.strokes_mm.thick <= 0.0 || !self.strokes_mm.thin.is_finite() || self.strokes_mm.thin <= 0.0 {
             return Err(SheetError::InvalidTemplate("stroke widths must be positive finite numbers".into()));
@@ -407,6 +458,14 @@ pub struct SheetLayout {
     pub hash: [u8; 32],
 }
 
+impl SheetLayout {
+    /// Appends view annotations and refreshes the layout hash.
+    pub fn append_texts(&mut self, texts: Vec<PlacedText>) {
+        self.texts.extend(texts);
+        self.hash = compute_sheet_hash(&self.format, self.size_mm, self.origin_x_mm, self.frame, &self.lines, &self.texts);
+    }
+}
+
 /// Merges property maps in cascade order: later layers override earlier ones (e.g. project →
 /// document/model → sheet).
 pub fn merge_properties(layers: &[&BTreeMap<String, String>]) -> BTreeMap<String, String> {
@@ -533,11 +592,46 @@ fn place_table_block(
     let [tw, th] = grid.size();
     let xform = BlockTransform::new(anchor, rotation_deg, frame, tw, th);
 
-    // Emit grid lines, classifying thin horizontal segments from `table_tpl.thin_h`.
-    for seg in &grid.lines {
-        let stroke = classify_grid_line(*seg, &grid.xs, &grid.ys, &table_tpl.thin_h);
-        let width_mm = template.strokes_mm.width_mm(stroke);
-        lines_out.push(SheetLine { from: xform.point(seg[0]), to: xform.point(seg[1]), stroke, width_mm });
+    // Split continuous grid lines where their stroke weight changes.
+    for &[start, end] in &grid.lines {
+        let [from, to] = [xform.point(start), xform.point(end)];
+        if on_frame_edge(from, to, frame) {
+            continue;
+        }
+        let horizontal = start[1] == end[1];
+        let (along, across) = if horizontal { (0, 1) } else { (1, 0) };
+        let (edges, fixed_edges) = if horizontal { (&grid.xs, &grid.ys) } else { (&grid.ys, &grid.xs) };
+        let fixed = start[across];
+        let mut thin: Vec<_> = if horizontal {
+            table_tpl.thin_h.iter().filter_map(|rule| thin_interval(edges, fixed_edges, fixed, rule.row, rule.col_start, rule.col_end)).collect()
+        } else {
+            table_tpl.thin_v.iter().filter_map(|rule| thin_interval(edges, fixed_edges, fixed, rule.col, rule.row_start, rule.row_end)).collect()
+        };
+        thin.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut emit = |lo, hi, stroke| {
+            let mut from = start;
+            let mut to = end;
+            from[along] = lo;
+            to[along] = hi;
+            lines_out.push(SheetLine { from: xform.point(from), to: xform.point(to), stroke, width_mm: template.strokes_mm.width_mm(stroke) });
+        };
+        let mut cursor = start[along];
+        let limit = end[along];
+        for (lo, hi) in thin {
+            let lo = lo.clamp(cursor, limit);
+            let hi = hi.min(limit);
+            if lo >= hi {
+                continue;
+            }
+            if cursor < lo {
+                emit(cursor, lo, StrokeKind::Thick);
+            }
+            emit(lo, hi, StrokeKind::Thin);
+            cursor = hi;
+        }
+        if cursor < limit {
+            emit(cursor, limit, StrokeKind::Thick);
+        }
     }
 
     // Emit cell text and fraction bars.
@@ -558,6 +652,7 @@ fn place_table_block(
         let base_style = TextStyle {
             font: template.text.font.clone(),
             slant,
+            bold: cell.bold.unwrap_or(template.text.bold),
             height_mm,
             width_factor: nominal_wf,
             min_width_factor: Some(min_wf),
@@ -659,22 +754,19 @@ fn fit_pieces_width(
     Ok((wf, wf < base_style.width_factor - 1e-9))
 }
 
-fn classify_grid_line(seg: [[f64; 2]; 2], xs: &[f64], ys: &[f64], thin_h: &[ThinHorizontal]) -> StrokeKind {
-    // Only horizontal segments can match `thin_h`.
-    if (seg[0][1] - seg[1][1]).abs() > 1e-9 {
-        return StrokeKind::Thick;
+// The frame already supplies the shared edge. Painting it twice darkens its antialiased pixels.
+fn on_frame_edge(from: [f64; 2], to: [f64; 2], frame: SheetRect) -> bool {
+    let x = frame.x..=frame.x + frame.w;
+    let y = frame.y..=frame.y + frame.h;
+    (from[0] == to[0] && (from[0] == *x.start() || from[0] == *x.end()) && y.contains(&from[1]) && y.contains(&to[1]))
+        || (from[1] == to[1] && (from[1] == *y.start() || from[1] == *y.end()) && x.contains(&from[0]) && x.contains(&to[0]))
+}
+
+fn thin_interval(edges: &[f64], fixed_edges: &[f64], fixed: f64, boundary: usize, start: usize, end: usize) -> Option<(f64, f64)> {
+    if *fixed_edges.get(boundary)? != fixed {
+        return None;
     }
-    let y = seg[0][1];
-    let x0 = seg[0][0].min(seg[1][0]);
-    let x1 = seg[0][0].max(seg[1][0]);
-    for rule in thin_h {
-        let Some(&ry) = ys.get(rule.row) else { continue };
-        let (Some(&rx0), Some(&rx1)) = (xs.get(rule.col_start), xs.get(rule.col_end)) else { continue };
-        if (y - ry).abs() <= 1e-9 && x0 >= rx0 - 1e-9 && x1 <= rx1 + 1e-9 {
-            return StrokeKind::Thin;
-        }
-    }
-    StrokeKind::Thick
+    Some((*edges.get(start)?, *edges.get(end)?))
 }
 
 /// Exact mapping from table-local coordinates `(tx, ty_down)` to sheet coordinates `(sx, sy_up)`
@@ -712,6 +804,25 @@ impl BlockTransform {
     }
 }
 
+/// Area available for views, after reserving the full horizontal bands used by inside stamps.
+pub fn view_area(template: &StandardTemplate, spec: &SheetSpec, frame: SheetRect) -> SheetRect {
+    let title = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
+    let mut bottom = if title.is_empty() { 0.0 } else { template.title_blocks.get(title).map_or(0.0, TableTemplate::total_height_mm) };
+    let mut top: f64 = 0.0;
+    for stamp in &template.side_stamps {
+        let height = match (stamp.rotation_deg as i32).rem_euclid(360) {
+            90 | 270 => stamp.table.total_width_mm(),
+            _ => stamp.table.total_height_mm(),
+        };
+        match stamp.anchor {
+            StampAnchor::FrameBottomRightInside => bottom = bottom.max(height),
+            StampAnchor::FrameTopLeftInside => top = top.max(height),
+            StampAnchor::FrameBottomLeftOutside => {}
+        }
+    }
+    SheetRect { y: frame.y + bottom, h: frame.h - bottom - top, ..frame }
+}
+
 fn compute_sheet_hash(format: &str, size_mm: [f64; 2], origin_x_mm: f64, frame: SheetRect, lines: &[SheetLine], texts: &[PlacedText]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"datum-drawing-sheet-v1");
@@ -746,6 +857,7 @@ fn compute_sheet_hash(format: &str, size_mm: [f64; 2], origin_x_mm: f64, frame: 
         hash_f64(&mut h, t.style.height_mm);
         hash_f64(&mut h, t.style.width_factor);
         hash_f64(&mut h, t.style.angle_deg);
+        h.update(&[u8::from(t.style.bold)]);
     }
     *h.finalize().as_bytes()
 }
@@ -768,8 +880,10 @@ mod tests {
     }
 
     fn eskd_template() -> StandardTemplate {
-        let json = std::fs::read_to_string(repo_root().join("library/drawing/eskd.json")).unwrap();
-        StandardTemplate::from_json(&json).unwrap()
+        let value = crate::standard_files::built_in_eskd().unwrap();
+        let template: StandardTemplate = serde_json::from_value(value).unwrap();
+        template.validate().unwrap();
+        template
     }
 
     fn bundled_fonts() -> FontStore {
@@ -830,6 +944,10 @@ mod tests {
             // Rotated top-left designation (180 deg) and left filing margin (90 deg) are present.
             assert!(laid.texts.iter().any(|t| t.text == "АБВГ.123456.001" && (t.style.angle_deg - 180.0).abs() < 1e-9));
             assert!(laid.texts.iter().any(|t| t.text == "Инв. № подл." && (t.style.angle_deg - 90.0).abs() < 1e-9));
+            let frame_lines: Vec<_> = laid.lines.iter().filter(|line| on_frame_edge(line.from, line.to, laid.frame)).collect();
+            assert_eq!(frame_lines.len(), 4, "{form}: each frame edge must be drawn only once");
+            assert!(frame_lines.iter().all(|line| line.stroke == StrokeKind::Thick && line.width_mm == tpl.strokes_mm.thick));
+
             // Both thick and thin lines exist.
             assert!(laid.lines.iter().any(|l| l.stroke == StrokeKind::Thick));
             assert!(laid.lines.iter().any(|l| l.stroke == StrokeKind::Thin));
@@ -844,6 +962,22 @@ mod tests {
         assert!(laid1.texts.iter().any(|t| t.text == "08пс ГОСТ 16523-97"));
         assert!(laid1.texts.iter().any(|t| t.text == "ООО «Датум»"));
         assert!(laid1.texts.iter().any(|t| t.text == "Симанов"));
+    }
+
+    #[test]
+    fn form1_uses_thin_lines_in_the_revision_grid_and_litera_cells() {
+        let template = eskd_template();
+        let fonts = bundled_fonts();
+        let spec = SheetSpec { format: "A3".into(), orientation: None, title_block: None, gap_mm: None, properties: BTreeMap::new() };
+        let sheet = layout_sheet(&template, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        let has_line = |from, to, stroke| sheet.lines.iter().any(|line| line.from == from && line.to == to && line.stroke == stroke);
+        assert!(has_line([230.0, 45.0], [295.0, 45.0], StrokeKind::Thin));
+        assert!(has_line([295.0, 45.0], [415.0, 45.0], StrokeKind::Thick));
+        assert!(has_line([230.0, 20.0], [295.0, 20.0], StrokeKind::Thin));
+        assert!(has_line([295.0, 20.0], [415.0, 20.0], StrokeKind::Thick));
+        assert!(has_line([370.0, 40.0], [370.0, 25.0], StrokeKind::Thin));
+        assert!(has_line([375.0, 40.0], [375.0, 25.0], StrokeKind::Thin));
+        assert!(has_line([385.0, 25.0], [385.0, 20.0], StrokeKind::Thin));
     }
 
     #[test]

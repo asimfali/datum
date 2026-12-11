@@ -24,6 +24,7 @@ const USAGE: &str = "usage:
                                                         flat blank of an unfold feature as DXF (R2000);
                                                         --approximate: curves with no exact entity
                                                         (a trim's cut) as polylines (D147, D211)
+  datum pdf <model.json> --out <file.pdf>                enabled drawing sheets as vector PDF
   datum determinism-check <model.json|dir>...           same result on 1, 4 and 16 threads (C4)
   datum view <model.json>                               window: the model in 3D, parameters to edit
   datum <model.json>                                    the same (a model dropped on datum.exe)
@@ -33,7 +34,7 @@ const USAGE: &str = "usage:
   datum bench-view <model.json> [--size WxH] [--frames N] [--set name=value]...
                                                         GPU time per frame, whole model and close up
   datum mcp                                             MCP server on stdin/stdout
---level <name>: build, dxf, snapshot and bench-view take that variant of a part (D169)
+--level <name>: build, dxf, pdf, snapshot and bench-view take that variant of a part (D169)
 threads: RAYON_NUM_THREADS (default: all cores)";
 
 fn main() -> ExitCode {
@@ -91,6 +92,14 @@ fn run(args: &[String]) -> Result<(), String> {
     let level = level.as_deref();
     match args.split_first() {
         Some((cmd, rest)) if cmd == "build" => cmd_build(rest, level),
+        Some((cmd, [model, flag, output])) if cmd == "pdf" && flag == "--out" => {
+            let model = Path::new(model);
+            let graph = load(model, level)?;
+            let project = datum_model::workspace::project_root(model);
+            let evaluation = Evaluator::default().evaluate(&graph);
+            datum_model::drawing::write_pdf(&graph, &evaluation, project.as_deref(), Path::new(output))?;
+            Ok(())
+        }
         Some((cmd, rest)) if cmd == "dxf" => cmd_dxf(rest, level),
         Some((cmd, rest)) if cmd == "determinism-check" => cmd_determinism(rest),
         Some((cmd, rest)) if cmd == "snapshot" => cmd_snapshot(rest, level),

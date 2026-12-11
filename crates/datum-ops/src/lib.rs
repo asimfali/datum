@@ -58,8 +58,8 @@ pub use sketch::{
     face_plane, open_curves, parallel, place, profile_curves, profile_regions,
 };
 pub use unfold::{
-    DxfCurveMode, Flat, FlatPiece, LineCut, POLYLINE_DEVIATION, SketchDxf, SketchDxfOptions, dxf_from_layers, dxf_from_pieces, sheet_sides,
-    sketch_dxf, sketch_dxf_with, unfold, unfold_side,
+    BendCenter, BendDirection, DxfCurveMode, Flat, FlatPiece, LineCut, POLYLINE_DEVIATION, SketchDxf, SketchDxfOptions, dxf_from_layers,
+    dxf_from_pieces, sheet_sides, sketch_dxf, sketch_dxf_with, unfold, unfold_side,
 };
 
 /// Live source data resolved by the graph before evaluating a sheet pattern.
@@ -96,8 +96,8 @@ pub enum Op {
     /// A drawing sheet in the document graph (D378, D379): references a JSON standard template
     /// (`standard`, e.g. `"ESKD"`), format (`"A4"`, `"A3"`, `"A4x3"`, …), optional orientation,
     /// title block form (`"form1"`, `"form2"`, `"form2a"`, or `""` for none), optional chain gap
-    /// on the X canvas, and per-sheet property overrides. Zero inputs, or one optional input: the
-    /// previous sheet in the horizontal chain.
+    /// on the X canvas, and per-sheet property overrides. The previous sheet in the horizontal
+    /// chain and an unfold to display are both optional. If both are used, the sheet comes first.
     DrawingSheet {
         standard: String,
         format: String,
@@ -1198,7 +1198,7 @@ impl Op {
     /// Allowed numbers of inputs.
     pub fn arity(&self) -> RangeInclusive<usize> {
         match self {
-            Self::DrawingSheet { .. } => 0..=1,
+            Self::DrawingSheet { .. } => 0..=2,
             Self::Prism { .. } | Self::Terrain { .. } => 0..=0,
             Self::Sketch { .. } => 0..=usize::MAX,
             Self::FeatureGroup { edges } if !edges.is_empty() => 1..=1,
@@ -1648,16 +1648,14 @@ impl Op {
             {
                 return Err(BrepError::Invalid("drawing sheet `gap_mm` must be non-negative".into()));
             }
-            if let [prev] = values
-                && !matches!(prev, Value::DrawingSheet(_))
-            {
-                return Err(BrepError::Invalid("a drawing sheet may only chain from another drawing sheet".into()));
+            if !matches!(values, [] | [Value::DrawingSheet(_) | Value::Flat(_)] | [Value::DrawingSheet(_), Value::Flat(_)]) {
+                return Err(BrepError::Invalid("a drawing sheet takes an optional previous sheet followed by an optional unfold".into()));
             }
             let mut h = blake3::Hasher::new();
             h.update(b"drawing_sheet_value");
             self.hash_params(&mut h);
-            if let [prev] = values {
-                h.update(&prev.hash());
+            for input in values {
+                h.update(&input.hash());
             }
             return Ok(Value::DrawingSheet(Box::new(DrawingSheetValue {
                 standard: standard.clone(),

@@ -93,6 +93,35 @@ impl FlatPiece {
         pts
     }
 
+    /// Endpoints and axis extrema of the piece, for the blank's bounding box.
+    pub fn key_points(&self) -> Vec<Vec2> {
+        let on = |c: Vec2, r: f64, x: f64, y: f64| Vec2::new(c.x + r * x, c.y + r * y);
+        match *self {
+            FlatPiece::Line(a, b) => vec![a, b],
+            FlatPiece::Arc { center, radius, start, end } => {
+                use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+                let at = |a| {
+                    let (s, c) = libm::sincos(a);
+                    on(center, radius, c, s)
+                };
+                let sweep = (end - start).rem_euclid(TAU);
+                let mut points = vec![at(start), at(end)];
+                for (angle, x, y) in [(0.0, 1.0, 0.0), (FRAC_PI_2, 0.0, 1.0), (PI, -1.0, 0.0), (-FRAC_PI_2, 0.0, -1.0)] {
+                    if (angle - start).rem_euclid(TAU) <= sweep {
+                        points.push(on(center, radius, x, y));
+                    }
+                }
+                points
+            }
+            FlatPiece::Circle { center, radius } => {
+                [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)].map(|(x, y)| on(center, radius, x, y)).to_vec()
+            }
+            FlatPiece::Spline { ref control_points, .. } => control_points.clone(),
+            FlatPiece::Polyline(ref pts) => pts.clone(),
+        }
+    }
+
     /// The same piece moved by `-lo`.
     pub(crate) fn shifted(&self, lo: Vec2) -> Self {
         let s = |p: Vec2| Vec2::new(p.x - lo.x, p.y - lo.y);
@@ -108,6 +137,27 @@ impl FlatPiece {
     }
 }
 
+/// Bend direction as seen from the side developed onto the drawing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BendDirection {
+    Up,
+    Down,
+}
+
+impl BendDirection {
+    pub(crate) fn from_inner_side(inner: bool) -> Self {
+        if inner { Self::Up } else { Self::Down }
+    }
+}
+
+/// A press-brake axis at the middle of the developed bend allowance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BendCenter {
+    pub ends: [Vec2; 2],
+    pub face: TopoId,
+    pub direction: BendDirection,
+}
+
 /// A flat blank: the value of an unfold feature.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Flat {
@@ -120,8 +170,10 @@ pub struct Flat {
     pub ids: Vec<TopoId>,
     /// The bend lines (both tangent lines of each bend): guides on the blank, not in its DXF.
     pub bends: Vec<[Vec2; 2]>,
+    pub bend_centers: Vec<BendCenter>,
     /// The center guides of bends along a path, exported on the DXF's BEND layer.
     pub bend_curves: Vec<FlatPiece>,
+    pub bend_curve_directions: Vec<BendDirection>,
     /// Stable references and exact endpoints of bend curves made from a path.
     pub(crate) bend_curve_refs: Vec<(TopoId, [Vec2; 2])>,
     /// The name of each bend line: from the two strips of the sheet it lies between, on the side
@@ -300,6 +352,8 @@ impl Flat {
             overlaps: self.overlaps,
             planes: self.planes,
             plane_faces: self.plane_faces,
+            bend_centers: self.bend_centers,
+            bend_curve_directions: self.bend_curve_directions,
             bend_curve_refs: self.bend_curve_refs,
             ..Self::new(self.pieces, self.ids, self.size, self.bends, self.bend_ids, (self.outer, self.ends), self.home.zip(self.frame))
         }
@@ -450,6 +504,8 @@ impl Flat {
             overlaps: self.overlaps.clone(),
             planes: self.planes.clone(),
             plane_faces: self.plane_faces.clone(),
+            bend_centers: self.bend_centers.clone(),
+            bend_curve_directions: self.bend_curve_directions.clone(),
             bend_curve_refs: self.bend_curve_refs.clone(),
             ..Self::new(pieces, ids, self.size, self.bends.clone(), self.bend_ids.clone(), (range, ends), home)
         }
@@ -1106,7 +1162,18 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
     let mut holes: Vec<(FlatPiece, TopoId)> = Vec::new();
     // Every piece around the metal with the strip it is of and the ends its loop gives it.
     let mut rims: Vec<(usize, FlatPiece, [Vec2; 2])> = Vec::new();
+    let mut bend_centers = Vec::new();
     for &(node, x, ref l) in &laid {
+        let face = &body.faces()[x as usize];
+        let center_axis = match (*l, face.surface) {
+            (Lay::Bend { o, u, v, span, neutral, .. }, Surface::Cylinder(c)) if nodes.len() > 1 => {
+                let a = 0.5 * span * neutral;
+                let from = Vec2::new(o.x + a * u.x, o.y + a * u.y);
+                Some((from, v, BendDirection::from_inner_side(!c.convex)))
+            }
+            _ => None,
+        };
+        let mut limits = [f64::INFINITY, f64::NEG_INFINITY];
         for lp in body.face_loops(x) {
             // A hole with a strip going on from it (a flange on its edge) is part of the outline.
             let outline = lp == body.faces()[x as usize].first_loop || body.loop_half_edges(lp).any(|h| in_tree.contains(&face_of(he(h).twin)));
@@ -1117,6 +1184,11 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
                     continue;
                 }
                 let p = piece(x, l, h)?;
+                if let Some((from, axis, _)) = center_axis
+                    && lp == face.first_loop
+                {
+                    extend_bend_center(&p, from, axis, &mut limits);
+                }
                 rims.push((node, p.clone(), [at[&he(h).origin], at[&he(body.next(h)).origin]]));
                 if outline {
                     edges.insert(he(h).origin, (he(body.next(h)).origin, p, beside));
@@ -1131,6 +1203,11 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
                 Some(c) => holes.push((c, run_name(pieces.iter().map(|p| p.1)))),
                 None => holes.extend(pieces),
             }
+        }
+        if let Some((from, axis, direction)) = center_axis
+            && limits[0] < limits[1]
+        {
+            bend_centers.push(BendCenter { ends: limits.map(|s| Vec2::new(from.x + axis.x * s, from.y + axis.y * s)), face: face.id, direction });
         }
     }
     let mut outline: Vec<(FlatPiece, TopoId, [Vec2; 2])> = Vec::new();
@@ -1151,14 +1228,17 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
         cycles.push(begin..outline.len());
     }
     // The corner of the outline at the origin.
-    let (lo, hi) = bounds(outline.iter().flat_map(|(p, ..)| key_points(p)));
+    let (lo, hi) = bounds(outline.iter().flat_map(|(p, ..)| p.key_points()));
     // The outer cycle holds the others: the one with the largest box.
     let area = |r: &Range<usize>| {
-        let (lo, hi) = bounds(outline[r.clone()].iter().flat_map(|(p, ..)| key_points(p)));
+        let (lo, hi) = bounds(outline[r.clone()].iter().flat_map(|(p, ..)| p.key_points()));
         (hi.x - lo.x) * (hi.y - lo.y)
     };
     let outer = cycles.iter().max_by(|p, q| area(p).total_cmp(&area(q))).cloned().unwrap_or(0..0);
     let shift = |p: Vec2| Vec2::new(p.x - lo.x, p.y - lo.y);
+    for center in &mut bend_centers {
+        center.ends = center.ends.map(shift);
+    }
     // Each tangency between strips is a bend line. Named by the strips in the order X grows across it, or else from
     // the strip it is laid off, so a name stays when the tree is rooted elsewhere. Those across X
     // first, by X, then the others by Y.
@@ -1227,11 +1307,52 @@ fn unfold_face(body: &Body, f: Ix, k: f64) -> Result<Flat, BrepError> {
     }
     Ok(Flat {
         k_factor: k,
+        bend_centers,
         overlaps,
         planes,
         plane_faces,
         ..Flat::new(pieces, ids, Vec2::new(hi.x - lo.x, hi.y - lo.y), bends, bend_ids, (outer, ends), home)
     })
+}
+
+/// Extend the axial range with points where the developed outer rim meets the bend center.
+fn extend_bend_center(piece: &FlatPiece, from: Vec2, axis: Vec2, limits: &mut [f64; 2]) {
+    let to = Vec2::new(from.x + axis.x, from.y + axis.y);
+    let carrier = Carrier::Line(from, to);
+    let mut extend = |p: Vec2| {
+        let s = (p.x - from.x) * axis.x + (p.y - from.y) * axis.y;
+        limits[0] = limits[0].min(s);
+        limits[1] = limits[1].max(s);
+    };
+    let mut segment = |a: Vec2, b: Vec2| {
+        let side_a = orient2d(from, to, a);
+        let side_b = orient2d(from, to, b);
+        if side_a == Sign::Zero {
+            extend(a);
+        }
+        if side_b == Sign::Zero {
+            extend(b);
+        }
+        if side_a != Sign::Zero && side_b != Sign::Zero && side_a != side_b {
+            crossings(carrier, Carrier::Line(a, b)).into_iter().for_each(&mut extend);
+        }
+    };
+    match piece {
+        FlatPiece::Line(a, b) => segment(*a, *b),
+        FlatPiece::Polyline(points) => points.windows(2).for_each(|w| segment(w[0], w[1])),
+        FlatPiece::Spline { degree, control_points, .. } => {
+            FlatPiece::sample_spline(*degree, control_points, 12).windows(2).for_each(|w| segment(w[0], w[1]));
+        }
+        FlatPiece::Circle { center, radius } => crossings(carrier, Carrier::Circle(*center, *radius)).into_iter().for_each(extend),
+        FlatPiece::Arc { center, radius, start, end } => {
+            for p in crossings(carrier, Carrier::Circle(*center, *radius)) {
+                let angle = libm::atan2(p.y - center.y, p.x - center.x);
+                if (angle - start).rem_euclid(TAU) <= (end - start).rem_euclid(TAU) {
+                    extend(p);
+                }
+            }
+        }
+    }
 }
 
 /// The middle of the laid vertices of the outlines of `faces`.
@@ -1361,33 +1482,6 @@ fn chords_of(p: &FlatPiece, [from, to]: [Vec2; 2]) -> Vec<[Vec2; 2]> {
     };
     let points: Vec<Vec2> = std::iter::once(from).chain(inner).chain([to]).collect();
     points.windows(2).map(|w| [w[0], w[1]]).collect()
-}
-
-/// Endpoints and axis extrema of the piece, for the blank's bounding box.
-pub(crate) fn key_points(p: &FlatPiece) -> Vec<Vec2> {
-    let on = |c: Vec2, r: f64, x: f64, y: f64| Vec2::new(c.x + r * x, c.y + r * y);
-    match *p {
-        FlatPiece::Line(a, b) => vec![a, b],
-        FlatPiece::Arc { center, radius, start, end } => {
-            use std::f64::consts::{FRAC_PI_2, PI, TAU};
-
-            let at = |a| {
-                let (s, c) = libm::sincos(a);
-                on(center, radius, c, s)
-            };
-            let sweep = (end - start).rem_euclid(TAU);
-            let mut points = vec![at(start), at(end)];
-            for (angle, x, y) in [(0.0, 1.0, 0.0), (FRAC_PI_2, 0.0, 1.0), (PI, -1.0, 0.0), (-FRAC_PI_2, 0.0, -1.0)] {
-                if (angle - start).rem_euclid(TAU) <= sweep {
-                    points.push(on(center, radius, x, y));
-                }
-            }
-            points
-        }
-        FlatPiece::Circle { center, radius } => vec![on(center, radius, -1.0, -1.0), on(center, radius, 1.0, 1.0)],
-        FlatPiece::Spline { ref control_points, .. } => control_points.clone(),
-        FlatPiece::Polyline(ref pts) => pts.clone(),
-    }
 }
 
 /// The lowest and highest corners of the box around `points`.
@@ -1524,7 +1618,9 @@ impl Flat {
             ids,
             size,
             bends,
+            bend_centers: Vec::new(),
             bend_curves: Vec::new(),
+            bend_curve_directions: Vec::new(),
             bend_curve_refs: Vec::new(),
             bend_ids,
             outer,
@@ -1543,6 +1639,11 @@ impl Flat {
     pub fn bend_geometry(&self) -> impl Iterator<Item = (TopoId, FlatPiece, [Vec2; 2])> + '_ {
         let lines = self.bends.iter().zip(&self.bend_ids).map(|(&ends, &id)| (id, FlatPiece::Line(ends[0], ends[1]), ends));
         lines.chain(self.bend_curves.iter().zip(&self.bend_curve_refs).map(|(piece, &(id, ends))| (id, piece.clone(), ends)))
+    }
+
+    /// Stable model reference of a bend center guide, when it has one.
+    pub fn bend_curve_id(&self, index: usize) -> Option<TopoId> {
+        self.bend_curve_refs.get(index).map(|&(id, _)| id)
     }
 
     /// Replace the bend center guides, updating the hash of the exported geometry.

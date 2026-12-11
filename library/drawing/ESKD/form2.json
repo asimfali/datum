@@ -1,0 +1,63 @@
+{
+  "columns_mm": [7.0, 10.0, 23.0, 15.0, 10.0, 70.0, 5.0, 5.0, 5.0, 15.0, 20.0],
+  "rows_mm": [5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0],
+  "thin_h": [
+    { "row": 3, "col_start": 0, "col_end": 5 },
+    { "row": 4, "col_start": 0, "col_end": 5 },
+    { "row": 5, "col_start": 0, "col_end": 5 },
+    { "row": 6, "col_start": 0, "col_end": 5 },
+    { "row": 7, "col_start": 0, "col_end": 5 }
+  ],
+  "cells": [
+    { "row": 1, "col": 0, "text": "Изм.", "height_mm": 2.5, "align": "center" },
+    { "row": 1, "col": 1, "text": "Лист", "height_mm": 2.5, "align": "center" },
+    { "row": 1, "col": 2, "text": "№ докум.", "height_mm": 2.5, "align": "center" },
+    { "row": 1, "col": 3, "text": "Подп.", "height_mm": 2.5, "align": "center" },
+    { "row": 1, "col": 4, "text": "Дата", "height_mm": 2.5, "align": "center" },
+
+    { "row": 2, "col": 0, "col_span": 2, "text": "Разраб.", "height_mm": 2.5 },
+    { "row": 2, "col": 2, "text": "{roles.developer}", "height_mm": 3.5 },
+    { "row": 2, "col": 3, "text": "{roles.developer_sign}", "height_mm": 2.5 },
+    { "row": 2, "col": 4, "text": "{roles.developer_date}", "height_mm": 2.5, "align": "center" },
+
+    { "row": 3, "col": 0, "col_span": 2, "text": "Пров.", "height_mm": 2.5 },
+    { "row": 3, "col": 2, "text": "{roles.checker}", "height_mm": 3.5 },
+    { "row": 3, "col": 3, "text": "{roles.checker_sign}", "height_mm": 2.5 },
+    { "row": 3, "col": 4, "text": "{roles.checker_date}", "height_mm": 2.5, "align": "center" },
+
+    { "row": 4, "col": 0, "col_span": 2, "text": "{roles.extra_role}", "height_mm": 2.5 },
+    { "row": 4, "col": 2, "text": "{roles.extra}", "height_mm": 3.5 },
+    { "row": 4, "col": 3, "text": "{roles.extra_sign}", "height_mm": 2.5 },
+    { "row": 4, "col": 4, "text": "{roles.extra_date}", "height_mm": 2.5, "align": "center" },
+
+    { "row": 5, "col": 0, "col_span": 2, "text": "{roles.extra2_role}", "height_mm": 2.5 },
+    { "row": 5, "col": 2, "text": "{roles.extra2}", "height_mm": 3.5 },
+    { "row": 5, "col": 3, "text": "{roles.extra2_sign}", "height_mm": 2.5 },
+    { "row": 5, "col": 4, "text": "{roles.extra2_date}", "height_mm": 2.5, "align": "center" },
+
+    { "row": 6, "col": 0, "col_span": 2, "text": "Н.контр.", "height_mm": 2.5 },
+    { "row": 6, "col": 2, "text": "{roles.n_control}", "height_mm": 3.5 },
+    { "row": 6, "col": 3, "text": "{roles.n_control_sign}", "height_mm": 2.5 },
+    { "row": 6, "col": 4, "text": "{roles.n_control_date}", "height_mm": 2.5, "align": "center" },
+
+    { "row": 7, "col": 0, "col_span": 2, "text": "Утв.", "height_mm": 2.5 },
+    { "row": 7, "col": 2, "text": "{roles.approver}", "height_mm": 3.5 },
+    { "row": 7, "col": 3, "text": "{roles.approver_sign}", "height_mm": 2.5 },
+    { "row": 7, "col": 4, "text": "{roles.approver_date}", "height_mm": 2.5, "align": "center" },
+
+    { "row": 0, "col": 5, "row_span": 2, "col_span": 6, "text": "{designation}", "height_mm": 5.0, "align": "center" },
+    { "row": 2, "col": 5, "row_span": 6, "text": "{title}", "height_mm": 5.0, "align": "center" },
+
+    { "row": 2, "col": 6, "col_span": 3, "text": "Лит.", "height_mm": 2.5, "align": "center" },
+    { "row": 2, "col": 9, "text": "Лист", "height_mm": 2.5, "align": "center" },
+    { "row": 2, "col": 10, "text": "Листов", "height_mm": 2.5, "align": "center" },
+
+    { "row": 3, "col": 6, "row_span": 2, "text": "{litera}", "height_mm": 3.5, "align": "center" },
+    { "row": 3, "col": 7, "row_span": 2, "text": "{litera_2}", "height_mm": 3.5, "align": "center" },
+    { "row": 3, "col": 8, "row_span": 2, "text": "{litera_3}", "height_mm": 3.5, "align": "center" },
+    { "row": 3, "col": 9, "row_span": 2, "text": "{sheet}", "height_mm": 3.5, "align": "center" },
+    { "row": 3, "col": 10, "row_span": 2, "text": "{sheets}", "height_mm": 3.5, "align": "center" },
+
+    { "row": 5, "col": 6, "row_span": 3, "col_span": 5, "text": "{org}", "height_mm": 3.5, "align": "center" }
+  ]
+}

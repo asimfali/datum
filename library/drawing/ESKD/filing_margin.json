@@ -1,0 +1,90 @@
+{
+  "name": "filing_margin",
+  "anchor": "frame_bottom_left_outside",
+  "rotation_deg": 90.0,
+  "table": {
+    "columns_mm": [
+      25.0,
+      35.0,
+      25.0,
+      25.0,
+      35.0
+    ],
+    "rows_mm": [
+      5.0,
+      7.0
+    ],
+    "cells": [
+      {
+        "row": 0,
+        "col": 0,
+        "text": "Инв. № подл.",
+        "height_mm": 2.5,
+        "align": "center"
+      },
+      {
+        "row": 0,
+        "col": 1,
+        "text": "Подп. и дата",
+        "height_mm": 2.5,
+        "align": "center"
+      },
+      {
+        "row": 0,
+        "col": 2,
+        "text": "Взам. инв. №",
+        "height_mm": 2.5,
+        "align": "center"
+      },
+      {
+        "row": 0,
+        "col": 3,
+        "text": "Инв. № дубл.",
+        "height_mm": 2.5,
+        "align": "center"
+      },
+      {
+        "row": 0,
+        "col": 4,
+        "text": "Подп. и дата",
+        "height_mm": 2.5,
+        "align": "center"
+      },
+      {
+        "row": 1,
+        "col": 0,
+        "text": "{inv_orig}",
+        "height_mm": 3.5,
+        "align": "center"
+      },
+      {
+        "row": 1,
+        "col": 1,
+        "text": "{inv_orig_sign}",
+        "height_mm": 2.5,
+        "align": "center"
+      },
+      {
+        "row": 1,
+        "col": 2,
+        "text": "{inv_replaced}",
+        "height_mm": 3.5,
+        "align": "center"
+      },
+      {
+        "row": 1,
+        "col": 3,
+        "text": "{inv_dup}",
+        "height_mm": 3.5,
+        "align": "center"
+      },
+      {
+        "row": 1,
+        "col": 4,
+        "text": "{inv_dup_sign}",
+        "height_mm": 2.5,
+        "align": "center"
+      }
+    ]
+  }
+}
