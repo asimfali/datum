@@ -1,4 +1,4 @@
-//! Linear dimension geometry shared by drawing preview and PDF export.
+//! Dimension geometry shared by drawing preview and PDF export.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,15 @@ pub struct LinearDimension {
     pub direction: LinearDirection,
     pub placement: [f64; 2],
     pub nominal_mm: f64,
+}
+
+/// A selected sector between two straight edges, in sheet millimetres and radians.
+pub struct AngularLine {
+    pub center: [f64; 2],
+    pub radius_mm: f64,
+    pub start_rad: f64,
+    pub sweep_rad: f64,
+    pub extensions_from: [f64; 2],
 }
 
 pub fn extension_overrun_mm(text_height_mm: f64) -> f64 {
@@ -152,7 +161,6 @@ impl DimensionLine {
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let gap = text_gap_mm(text_style.height_mm);
         let angle_deg = libm::atan2(along[1], along[0]).to_degrees();
-        let half_width = style.arrow_width_mm / 2.0;
         let mut arrows = [None; 2];
         for (i, ((end, tip), base)) in ends.into_iter().zip(tips).zip(bases).enumerate() {
             match end {
@@ -169,26 +177,7 @@ impl DimensionLine {
                 DimensionEnd::SharedDot => continue,
                 DimensionEnd::Arrow => {}
             }
-            let points = [tip, offset(base, 0.0, -half_width), offset(base, 0.0, half_width)];
-            let run = signs[i] * inset;
-            let padding = width_mm / 2.0;
-            arrows[i] = Some(ArrowClearance(SheetClearance {
-                anchor: tip,
-                cos: along[0],
-                sin: along[1],
-                bounds: [[run.min(0.0) - padding, -half_width - padding], [run.max(0.0) + padding, half_width + padding]],
-            }));
-            match style.arrow {
-                DimensionArrow::FilledTriangle => {
-                    strokes.push(Stroke { geometry: Geometry::Triangle { points }, width_mm, dash_mm: &[], dash_phase_mm: 0.0, round_caps: false });
-                }
-                DimensionArrow::OutlineTriangle => {
-                    let [tip, left, right] = points;
-                    for (from, to) in [(tip, left), (left, right), (right, tip)] {
-                        line_segment(strokes, from, to, width_mm);
-                    }
-                }
-            }
+            arrows[i] = Some(draw_arrow(strokes, tip, base, along, signs[i] * inset, style, width_mm));
         }
 
         let number = DimensionNumber {
@@ -204,9 +193,145 @@ impl DimensionLine {
             along,
             span,
             stagger_side: 0.0,
+            angular: false,
         };
         DimensionLayout { number, extension_lines, arrows }
     }
+}
+
+fn draw_arrow(
+    strokes: &mut Vec<Stroke<'static>>,
+    tip: [f64; 2],
+    base: [f64; 2],
+    along: [f64; 2],
+    run: f64,
+    style: DimensionStyle,
+    width_mm: f64,
+) -> ArrowClearance {
+    let half_width = style.arrow_width_mm / 2.0;
+    let [x, y] = along;
+    let [bx, by] = base;
+    let points = [tip, [bx - y * -half_width, by + x * -half_width], [bx - y * half_width, by + x * half_width]];
+    match style.arrow {
+        DimensionArrow::FilledTriangle => {
+            strokes.push(Stroke { geometry: Geometry::Triangle { points }, width_mm, dash_mm: &[], dash_phase_mm: 0.0, round_caps: false });
+        }
+        DimensionArrow::OutlineTriangle => {
+            let [tip, left, right] = points;
+            for (from, to) in [(tip, left), (left, right), (right, tip)] {
+                line_segment(strokes, from, to, width_mm);
+            }
+        }
+    }
+    let padding = width_mm / 2.0;
+    ArrowClearance(SheetClearance {
+        anchor: tip,
+        cos: x,
+        sin: y,
+        bounds: [[run.min(0.0) - padding, -half_width - padding], [run.max(0.0) + padding, half_width + padding]],
+    })
+}
+
+impl AngularLine {
+    pub fn layout(
+        &self,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
+        let Self { center, radius_mm, start_rad, sweep_rad, extensions_from } = *self;
+        let point = |angle, radius| {
+            let (sin, cos) = libm::sincos(angle);
+            [center[0] + radius * cos, center[1] + radius * sin]
+        };
+        let angles = [start_rad, start_rad + sweep_rad];
+        let overrun = extension_overrun_mm(text_style.height_mm);
+        let mut extension_lines = 0;
+        for (angle, from) in angles.into_iter().zip(extensions_from) {
+            let to = radius_mm + if from > radius_mm { -overrun } else { overrun };
+            if from != to {
+                line_segment(strokes, point(angle, from), point(angle, to.max(0.0)), width_mm);
+                extension_lines += 1;
+            }
+        }
+        let span = radius_mm * sweep_rad;
+        let length = style.arrow_length_mm;
+        let outside = span <= 2.0 * length;
+        let trim = if outside { 0.0 } else { length / radius_mm };
+        strokes.push(Stroke {
+            geometry: Geometry::Arc { center, radius_mm, start_rad: start_rad + trim, sweep_rad: sweep_rad - 2.0 * trim },
+            width_mm,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: false,
+        });
+        let arrows = std::array::from_fn(|index| {
+            let angle = angles[index];
+            let tip = point(angle, radius_mm);
+            let inward = if index == 0 { 1.0 } else { -1.0 };
+            let (base, along, run) = if outside {
+                let (sin, cos) = libm::sincos(angle);
+                let along = [sin * inward, -cos * inward];
+                let at = |distance| std::array::from_fn(|i| tip[i] + along[i] * distance);
+                line_segment(strokes, tip, at(1.5 * length), width_mm);
+                (at(length), along, length)
+            } else {
+                let base = point(angle + inward * trim, radius_mm);
+                let delta = (base[0] - tip[0], base[1] - tip[1]);
+                let run = libm::hypot(delta.0, delta.1);
+                let (sin, cos) = libm::sincos(angle + inward * trim / 2.0);
+                (base, [-sin * inward, cos * inward], run)
+            };
+            Some(draw_arrow(strokes, tip, base, along, run, style, width_mm))
+        });
+
+        let middle_angle = start_rad + sweep_rad / 2.0;
+        let middle = point(middle_angle, radius_mm);
+        let (sin, cos) = libm::sincos(middle_angle);
+        let along = if sin >= 0.0 { [sin, -cos] } else { [-sin, cos] };
+        let text = angle_text(sweep_rad);
+        let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+        let gap = text_gap_mm(text_style.height_mm);
+        let number = DimensionNumber {
+            label: PlacedText {
+                text,
+                anchor: [middle[0] - along[0] * width / 2.0 - along[1] * gap, middle[1] - along[1] * width / 2.0 + along[0] * gap],
+                width_mm: width,
+                style: TextStyle { angle_deg: libm::atan2(along[1], along[0]).to_degrees(), ..text_style.clone() },
+                align: Align::Center,
+                compressed: false,
+            },
+            middle,
+            along,
+            span,
+            stagger_side: 0.0,
+            angular: true,
+        };
+        DimensionLayout { number, extension_lines, arrows }
+    }
+}
+
+fn angle_text(sweep_rad: f64) -> String {
+    let total = (sweep_rad.to_degrees() * 3600.0).round() as u32;
+    let (degrees, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+    if seconds != 0 {
+        format!("{degrees}°{minutes}'{seconds}\"")
+    } else if minutes != 0 {
+        format!("{degrees}°{minutes}'")
+    } else {
+        format!("{degrees}°")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn angular_numbers_round_to_seconds_and_carry_units() {
+    let radians = |d: f64, m: f64, s: f64| (d + m / 60.0 + s / 3600.0).to_radians();
+    assert_eq!(angle_text(radians(12.0, 45.0, 30.0)), "12°45'30\"");
+    assert_eq!(angle_text(radians(0.0, 17.0, 59.8)), "0°18'");
+    assert_eq!(angle_text(radians(89.0, 59.0, 59.8)), "90°");
 }
 
 pub struct DimensionLayout {
@@ -223,6 +348,7 @@ pub struct DimensionNumber {
     along: [f64; 2],
     span: f64,
     stagger_side: f64,
+    angular: bool,
 }
 
 impl DimensionNumber {
@@ -241,7 +367,7 @@ impl DimensionNumber {
         annotations: &mut Vec<Stroke<'static>>,
         masks: &mut Vec<SheetClearance>,
     ) -> Option<PlacedText> {
-        let Self { mut label, middle, along, span, stagger_side } = self;
+        let Self { mut label, middle, along, span, stagger_side, angular } = self;
         let gap = text_gap_mm(label.style.height_mm);
         let mask = SheetClearance::for_text(&label, face)?;
         let normal = [-along[1], along[0]];
@@ -260,8 +386,9 @@ impl DimensionNumber {
         let step = gap.max(diameter / 512.0);
         let room = (span - label.width_mm) / 2.0 - gap;
         // GOST 2.307-2011, figures 32, 33 and 36.
-        if room >= 0.0 && !(-90.0..=-60.0).contains(&label.style.angle_deg) {
-            let limit = room.min(diameter);
+        let in_shelf_zone = if angular { label.style.angle_deg.abs() >= 60.0 } else { (-90.0..=-60.0).contains(&label.style.angle_deg) };
+        if room >= 0.0 && !in_shelf_zone {
+            let limit = if angular { 0.0 } else { room.min(diameter) };
             let preferred = (label.width_mm / 2.0 + gap).min(limit) * stagger_side;
             let stagger = (preferred != 0.0).then_some(preferred);
             for offset in stagger.into_iter().chain(offsets(limit, step)) {
@@ -278,7 +405,7 @@ impl DimensionNumber {
         label.style.angle_deg = 0.0;
         let mask = SheetClearance { sin: 0.0, cos: 1.0, ..mask };
         let rise = label.style.height_mm;
-        let max_offset = (span / 2.0).min(diameter);
+        let max_offset = if angular { 0.0 } else { (span / 2.0).min(diameter) };
         let shelf_length = label.width_mm + 2.0 * gap;
         for level in [1.0, 2.0, 3.0, -1.0, -2.0, -3.0] {
             for offset in offsets(max_offset, step) {

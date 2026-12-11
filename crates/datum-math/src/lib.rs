@@ -29,6 +29,8 @@ pub struct Vec2 {
 }
 
 impl Vec2 {
+    pub const CARDINALS: [Self; 4] = [Self::new(-1.0, 0.0), Self::new(1.0, 0.0), Self::new(0.0, -1.0), Self::new(0.0, 1.0)];
+
     pub const fn new(x: f64, y: f64) -> Self {
         Self { x, y }
     }

@@ -62,6 +62,24 @@ pub enum FlatPiece {
 pub const POLYLINE_DEVIATION: f64 = 1e-3;
 
 impl FlatPiece {
+    /// Circular extrema along the drawing axes, in left, right, bottom, top order.
+    pub fn circular_extrema(&self) -> [Option<Vec2>; 4] {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+        match *self {
+            Self::Arc { center, radius, start, end } => {
+                let sweep = (end - start).rem_euclid(TAU);
+                std::array::from_fn(|index| {
+                    let angle = [PI, 0.0, -FRAC_PI_2, FRAC_PI_2][index];
+                    let Vec2 { x, y } = Vec2::CARDINALS[index];
+                    ((angle - start).rem_euclid(TAU) <= sweep).then(|| Vec2::new(center.x + x * radius, center.y + y * radius))
+                })
+            }
+            Self::Circle { center, radius } => Vec2::CARDINALS.map(|Vec2 { x, y }| Some(Vec2::new(center.x + x * radius, center.y + y * radius))),
+            _ => [None; 4],
+        }
+    }
+
     /// Sample a clamped Bezier `Spline` (degree 2 or 3) into points for preview/bounds.
     pub fn sample_spline(degree: u8, control_points: &[Vec2], steps: usize) -> Vec<Vec2> {
         if control_points.is_empty() {
@@ -99,18 +117,14 @@ impl FlatPiece {
         match *self {
             FlatPiece::Line(a, b) => vec![a, b],
             FlatPiece::Arc { center, radius, start, end } => {
-                use std::f64::consts::{FRAC_PI_2, PI, TAU};
-
                 let at = |a| {
                     let (s, c) = libm::sincos(a);
                     on(center, radius, c, s)
                 };
-                let sweep = (end - start).rem_euclid(TAU);
                 let mut points = vec![at(start), at(end)];
-                for (angle, x, y) in [(0.0, 1.0, 0.0), (FRAC_PI_2, 0.0, 1.0), (PI, -1.0, 0.0), (-FRAC_PI_2, 0.0, -1.0)] {
-                    if (angle - start).rem_euclid(TAU) <= sweep {
-                        points.push(on(center, radius, x, y));
-                    }
+                let [left, right, bottom, top] = self.circular_extrema();
+                for point in [right, top, left, bottom].into_iter().flatten() {
+                    points.push(point);
                 }
                 points
             }
