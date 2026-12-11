@@ -312,6 +312,21 @@ pub fn available_fonts() -> Vec<String> {
     seen.into_values().collect()
 }
 
+/// Chooses an available regular-weight font for a new sketch text block.
+pub fn default_font() -> Option<String> {
+    let fonts = available_fonts();
+    for name in &fonts {
+        if let Ok(bytes) = load_font_bytes(name)
+            && let Ok(face) = Face::parse(&bytes, 0)
+            && !face.is_bold()
+            && face.weight().to_number() < 700
+        {
+            return Some(name.clone());
+        }
+    }
+    fonts.into_iter().next()
+}
+
 fn collect_font_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();

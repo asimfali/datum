@@ -4,7 +4,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use datum_brep::{Body, TopoId, orthographic_views};
+#[cfg(test)]
+use datum_brep::orthographic_views;
+use datum_brep::{Body, TopoId, orthographic_projections};
+use datum_drawing::dimension::{
+    ArrowClearance, DimensionLayout, LinearDimension, LinearDirection, break_around_arrows, break_centerline, extension_overrun_mm, text_gap_mm,
+};
 use datum_drawing::font::{FontStore, TextStyle};
 use datum_drawing::pdf::{Geometry, Stroke};
 use datum_drawing::sheet::{
@@ -17,6 +22,9 @@ use datum_ops::{BendDirection, DrawingOrientation, Flat, FlatPiece, Op, Value as
 use serde_json::Value;
 
 use crate::{library, workspace};
+
+pub mod dimensions;
+use dimensions::{DimensionGeometry, DimensionView, DrawingDimension, METADATA_KEY, chain_ends, stagger_sides};
 
 /// Loads a drawing standard template by `name` (e.g. `"ESKD"`) from the `library/drawing` cascade
 /// (project → program → built-in).
@@ -68,6 +76,7 @@ fn flatten_properties(prefix: &str, obj: &serde_json::Map<String, Value>, out: &
 
 /// A sheet and the vector primitives of its optional drawing views.
 pub struct DrawingPage {
+    dimensions: DimensionLayers,
     pub name: String,
     pub sheet: SheetLayout,
     pub strokes: Vec<Stroke<'static>>,
@@ -75,6 +84,174 @@ pub struct DrawingPage {
     pub unfold: Option<(String, String)>,
     /// Source topology per outline stroke. Annotation strokes have no source.
     pub sources: Vec<Option<TopoId>>,
+    pub dimension_views: BTreeMap<DimensionView, DimensionGeometry>,
+    /// Sheet positions of manual dimensions whose geometry no longer resolves.
+    pub unresolved_dimensions: Vec<[f64; 2]>,
+}
+
+#[derive(Default)]
+struct DimensionLayers {
+    dimensions: Vec<(DimensionView, LinearDimension)>,
+    contours: Vec<(Stroke<'static>, Option<TopoId>)>,
+    contour_views: Vec<(DimensionView, std::ops::Range<usize>)>,
+    masked_lines: Vec<(Stroke<'static>, Option<TopoId>)>,
+    legend: std::ops::Range<usize>,
+    texts_at: usize,
+    blocked: Vec<[f64; 2]>,
+}
+
+#[derive(Default)]
+pub struct DimensionOverlay {
+    strokes: Vec<Stroke<'static>>,
+    texts: Vec<PlacedText>,
+    contour: Vec<Stroke<'static>>,
+    contour_sources: Vec<Option<TopoId>>,
+    masked_lines: Vec<(Stroke<'static>, Option<TopoId>)>,
+    pub blocked: Vec<[f64; 2]>,
+    /// Paper position to save when the previewed dimension is confirmed.
+    pub placement: Option<[f64; 2]>,
+    preview_strokes: std::ops::Range<usize>,
+    preview_shelf: std::ops::Range<usize>,
+    preview_text: Option<usize>,
+}
+
+impl DimensionOverlay {
+    pub fn can_place(&self, page: &DrawingPage) -> bool {
+        self.preview_text.is_some()
+            && self.blocked.len() <= page.blocked_dimensions().len()
+            && self.blocked.iter().all(|position| page.blocked_dimensions().contains(position))
+    }
+}
+
+impl DrawingPage {
+    fn layout_dimension_layers(&self, extra: Option<(DimensionView, LinearDimension)>, fonts: &FontStore) -> Result<DimensionOverlay, String> {
+        let layers = &self.dimensions;
+        let mut overlay = DimensionOverlay::default();
+        let Some(geometry) = self.dimension_views.values().next() else { return Ok(overlay) };
+        let face = fonts.resolve_style(geometry.text_style()).map_err(|e| e.to_string())?;
+        let mut placements = Vec::new();
+        let mut lines = Vec::new();
+        for (index, (view, dimension)) in layers.dimensions.iter().chain(extra.iter()).enumerate() {
+            if let Some(line) = dimension.line() {
+                lines.push((*view, line));
+                placements.push((dimension.placement, index == layers.dimensions.len()));
+            }
+        }
+        let marks = chain_ends(&lines, geometry.arrow_length_mm());
+        let sides = stagger_sides(&lines, geometry.text_style().height_mm);
+        let mut arrow_masks: BTreeMap<_, Vec<ArrowClearance>> = BTreeMap::new();
+        let mut strokes = Vec::new();
+        let mut numbers = Vec::with_capacity(lines.len());
+        for (((view, line), ends), ((placement, preview), side)) in lines.iter().zip(marks).zip(placements.into_iter().zip(sides)) {
+            let start = strokes.len();
+            let DimensionLayout { number, extension_lines, arrows } = geometry.layout_lines(line, ends, face, &mut strokes);
+            arrow_masks.entry(*view).or_default().extend(arrows.into_iter().flatten());
+            numbers.push((number.with_stagger(side), placement, preview, *view, start..strokes.len(), extension_lines));
+        }
+
+        let arrows = |view| arrow_masks.get(&view).map_or(&[][..], Vec::as_slice);
+        let mut spans = Vec::new();
+        for (view, range) in &layers.contour_views {
+            for &(stroke, source) in &layers.contours[range.clone()] {
+                break_around_arrows(stroke, arrows(*view), &mut spans, |fragment| {
+                    overlay.contour.push(fragment);
+                    overlay.contour_sources.push(source);
+                });
+            }
+        }
+        for (_, _, preview, view, range, extensions) in &numbers {
+            let start = overlay.strokes.len();
+            let (extensions, marks) = strokes[range.clone()].split_at(*extensions);
+            for &stroke in extensions {
+                break_around_arrows(stroke, arrows(*view), &mut spans, |fragment| overlay.strokes.push(fragment));
+            }
+            overlay.strokes.extend_from_slice(marks);
+            if *preview {
+                overlay.preview_strokes = start..overlay.strokes.len();
+            }
+        }
+        let mut masks = Vec::with_capacity(numbers.len());
+        for (number, placement, preview, ..) in numbers {
+            let shelf = overlay.strokes.len();
+            if let Some(label) = number.place(face, geometry.width_mm(), self.sheet.frame, &overlay.contour, &mut overlay.strokes, &mut masks) {
+                if preview {
+                    overlay.preview_shelf = shelf..overlay.strokes.len();
+                    overlay.preview_text = Some(overlay.texts.len());
+                }
+                overlay.texts.push(label);
+            } else {
+                overlay.blocked.push(placement);
+            }
+        }
+        for &(stroke, source) in &layers.masked_lines {
+            break_centerline(stroke, &masks, &mut spans, |fragment| overlay.masked_lines.push((fragment, source)));
+        }
+        Ok(overlay)
+    }
+
+    pub fn preview_dimension(&self, dimension: &DrawingDimension, fonts: &FontStore) -> Option<DimensionOverlay> {
+        let geometry = self.dimension_views.get(&dimension.view)?;
+        let resolved = geometry.resolve(dimension)?;
+        let original = resolved.line()?;
+        let mut distance = geometry.width_mm() * 3.0;
+        let mut snapped = None;
+        // Snap only an adjoining interval on the same view, within three line widths on paper.
+        for (_, neighbor) in self.dimensions.dimensions.iter().filter(|(view, _)| *view == dimension.view) {
+            let mut candidate = dimension.clone();
+            match dimension.direction {
+                LinearDirection::Horizontal => candidate.placement[1] = neighbor.placement[1],
+                LinearDirection::Vertical => candidate.placement[0] = neighbor.placement[0],
+                LinearDirection::Aligned => candidate.placement = neighbor.placement,
+            }
+            let Some(candidate) = geometry.resolve(&candidate) else { continue };
+            let (Some(line), Some(neighbor)) = (candidate.line(), neighbor.line()) else { continue };
+            let [start, end] = line.tips;
+            let [other_start, other_end] = neighbor.tips;
+            if line.along == neighbor.along && (start == other_end || end == other_start) {
+                let gap = libm::hypot(start[0] - original.tips[0][0], start[1] - original.tips[0][1]);
+                if gap < distance {
+                    distance = gap;
+                    snapped = Some(candidate);
+                }
+            }
+        }
+        let extra = snapped.unwrap_or(resolved);
+        let placement = extra.placement;
+        let mut overlay = self.layout_dimension_layers(Some((dimension.view, extra)), fonts).ok()?;
+        overlay.placement = Some(placement);
+        Some(overlay)
+    }
+
+    pub fn preview_strokes<'a>(&'a self, preview: &'a DimensionOverlay) -> impl Iterator<Item = (Stroke<'static>, Option<TopoId>, bool)> + 'a {
+        let layers = &self.dimensions;
+        let legend = layers.legend.clone();
+        preview
+            .contour
+            .iter()
+            .copied()
+            .zip(preview.contour_sources.iter().copied())
+            .chain(preview.masked_lines.iter().copied())
+            .chain(self.strokes[legend.clone()].iter().copied().zip(self.sources[legend].iter().copied()))
+            .map(|(stroke, source)| (stroke, source, false))
+            .chain(
+                preview
+                    .strokes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &stroke)| (stroke, None, preview.preview_strokes.contains(&i) || preview.preview_shelf.contains(&i))),
+            )
+    }
+
+    pub fn preview_texts<'a>(&'a self, preview: &'a DimensionOverlay) -> impl Iterator<Item = (&'a PlacedText, bool)> + 'a {
+        self.sheet.texts[..self.dimensions.texts_at]
+            .iter()
+            .map(|text| (text, false))
+            .chain(preview.texts.iter().enumerate().map(|(i, text)| (text, preview.preview_text == Some(i))))
+    }
+
+    pub fn blocked_dimensions(&self) -> &[[f64; 2]] {
+        &self.dimensions.blocked
+    }
 }
 
 /// Lays out all enabled `Op::DrawingSheet` nodes in `graph` along the horizontal X canvas (D379).
@@ -129,14 +306,28 @@ pub fn layout_graph_sheets(
             gap_mm: *gap_mm,
             properties: properties.clone(),
         };
-        let mut laid = layout_sheet(template, &spec, &merged, fonts, cursor_x).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+        let laid = layout_sheet(template, &spec, &merged, fonts, cursor_x).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
         let gap = spec.gap_mm.unwrap_or(template.chain_gap_mm);
         cursor_x += laid.size_mm[0];
         if idx + 1 < total {
             cursor_x += gap;
         }
-        let mut strokes = Vec::new();
-        let mut sources = Vec::new();
+        let dimensions: Vec<DrawingDimension> = node
+            .metadata
+            .get(METADATA_KEY)
+            .map(|value| serde_json::from_value(value.clone()).map_err(|e| format!("sheet `{}`: {e}", node.name)))
+            .transpose()?
+            .unwrap_or_default();
+        let mut page = DrawingPage {
+            dimensions: DimensionLayers::default(),
+            name: node.name.clone(),
+            sheet: laid,
+            strokes: Vec::new(),
+            unfold: None,
+            sources: Vec::new(),
+            dimension_views: BTreeMap::new(),
+            unresolved_dimensions: Vec::new(),
+        };
         let (previous, drawing_source) = match node.inputs.as_slice() {
             [] => (None, None),
             [first] if matches!(graph.nodes()[*first as usize].op, Op::DrawingSheet { .. }) => (Some(*first), None),
@@ -147,26 +338,48 @@ pub fn layout_graph_sheets(
         if previous.is_some_and(|ix| !matches!(graph.nodes()[ix as usize].op, Op::DrawingSheet { .. })) {
             return Err(format!("sheet `{}`: the first input must be the previous sheet", node.name));
         }
-        let mut unfold_names = None;
         if let Some(ix) = drawing_source {
             let source = &graph.nodes()[ix as usize];
             let value = evaluation.results[ix as usize].as_ref().map_err(|e| format!("sheet `{}`, source `{}`: {e}", node.name, source.name))?;
-            let area = view_area(template, &spec, laid.frame);
+            let area = view_area(template, &spec, page.sheet.frame);
             let result = match (&source.op, value.as_ref()) {
                 (Op::Unfold { .. }, Feature::Flat(flat)) => {
-                    unfold_names = source.inputs.first().map(|&body| (source.name.clone(), graph.nodes()[body as usize].name.clone()));
-                    layout_flat(flat, area, template, fonts, &mut laid, &mut strokes, &mut sources)
+                    page.unfold = source.inputs.first().map(|&body| (source.name.clone(), graph.nodes()[body as usize].name.clone()));
+                    layout_flat(flat, area, template, fonts, &mut page)
                 }
                 (_, value) => {
                     let body =
                         value.body().ok_or_else(|| format!("sheet `{}`: input `{}` must be a body or enabled unfold", node.name, source.name))?;
-                    layout_body(body, area, template, fonts, &mut laid, &mut strokes)
+                    layout_body(body, area, template, fonts, &mut page)
                 }
             };
             result.map_err(|e| format!("sheet `{}`: {e}", node.name))?;
         }
-        sources.resize(strokes.len(), None);
-        out.push(DrawingPage { name: node.name.clone(), sheet: laid, strokes, unfold: unfold_names, sources });
+        for dimension in &dimensions {
+            let resolved = page.dimension_views.get(&dimension.view).and_then(|geometry| geometry.resolve(dimension));
+            if let Some(resolved) = resolved {
+                page.dimensions.dimensions.push((dimension.view, resolved));
+            } else {
+                page.unresolved_dimensions.push(dimension.placement);
+            }
+        }
+        page.dimensions.texts_at = page.sheet.texts.len();
+        let DimensionOverlay { strokes, texts, contour, contour_sources, masked_lines, blocked, .. } = page.layout_dimension_layers(None, fonts)?;
+        let legend = std::mem::take(&mut page.strokes);
+        page.strokes = contour;
+        page.sources = contour_sources;
+        for (stroke, source) in masked_lines {
+            page.strokes.push(stroke);
+            page.sources.push(source);
+        }
+        let legend_start = page.strokes.len();
+        page.strokes.extend(legend);
+        page.dimensions.legend = legend_start..page.strokes.len();
+        page.strokes.extend(strokes);
+        page.sheet.append_texts(texts);
+        page.sources.resize(page.strokes.len(), None);
+        page.dimensions.blocked = blocked;
+        out.push(page);
     }
     Ok(out)
 }
@@ -192,14 +405,7 @@ fn scale_label(scale: f64) -> String {
     format!("1:{}", scale.to_string().replace('.', ","))
 }
 
-fn layout_body(
-    body: &Body,
-    area: SheetRect,
-    template: &StandardTemplate,
-    fonts: &FontStore,
-    sheet: &mut SheetLayout,
-    strokes: &mut Vec<Stroke<'static>>,
-) -> Result<(), String> {
+fn layout_body(body: &Body, area: SheetRect, template: &StandardTemplate, fonts: &FontStore, page: &mut DrawingPage) -> Result<(), String> {
     let (lo, hi) = body.bounds();
     let size = hi - lo;
     let style = view_text_style(template);
@@ -219,37 +425,45 @@ fn layout_body(
     // First-angle projection: top below the front, left to its right.
     let origins = [[x, upper], [x, y + text], [x + size.x / scale + gap, upper]];
     let minima = [Vec2::new(lo.x, lo.z), Vec2::new(lo.x, lo.y), Vec2::new(-hi.y, lo.z)];
-    let views = orthographic_views(body).map_err(|e| e.to_string())?;
-    for ((view, [x, y]), min) in views.into_iter().zip(origins).zip(minima) {
+    let views = orthographic_projections(body).map_err(|e| e.to_string())?;
+    for (((view, projection), [x, y]), min) in
+        [DimensionView::Front, DimensionView::Top, DimensionView::Left].into_iter().zip(views).zip(origins).zip(minima)
+    {
         let point = |p: Vec2| [x + (p.x - min.x) / scale, y + (p.y - min.y) / scale];
-        strokes.extend(view.into_iter().map(|[a, b]| Stroke {
-            geometry: Geometry::Line { from: point(a), to: point(b) },
-            width_mm: template.strokes_mm.thick,
-            dash_mm: &[],
-            round_caps: true,
+        page.dimension_views.insert(view, DimensionGeometry::orthographic(&projection, [x, y], min, scale, template, style.clone()));
+        page.dimensions.masked_lines.extend(
+            circle_centerlines(projection.circles.into_iter().map(|(center, radius)| (point(center), radius / scale)), template.strokes_mm.thin)
+                .map(|stroke| (stroke, None)),
+        );
+        let start = page.dimensions.contours.len();
+        page.dimensions.contours.extend(projection.lines.into_iter().map(|[a, b]| {
+            (
+                Stroke {
+                    geometry: Geometry::Line { from: point(a), to: point(b) },
+                    width_mm: template.strokes_mm.thick,
+                    dash_mm: &[],
+                    dash_phase_mm: 0.0,
+                    round_caps: true,
+                },
+                None,
+            )
         }));
+        page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
     }
     let text = scale_label(scale);
     let face = fonts.resolve_style(&style).map_err(|e| e.to_string())?;
     let width_mm = face.measure_width_mm(&text, style.height_mm, style.width_factor);
-    sheet.texts.push(PlacedText { text, anchor: [x + (w - width_mm) / 2.0, y], width_mm, style, align: Align::Center, compressed: false });
+    page.sheet.texts.push(PlacedText { text, anchor: [x + (w - width_mm) / 2.0, y], width_mm, style, align: Align::Center, compressed: false });
     Ok(())
 }
 
-fn layout_flat(
-    flat: &Flat,
-    area: SheetRect,
-    template: &StandardTemplate,
-    fonts: &FontStore,
-    sheet: &mut SheetLayout,
-    strokes: &mut Vec<Stroke<'static>>,
-    sources: &mut Vec<Option<TopoId>>,
-) -> Result<(), String> {
+fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts: &FontStore, page: &mut DrawingPage) -> Result<(), String> {
+    let DrawingPage { sheet, strokes, dimension_views, dimensions, .. } = page;
     // GOST 2.307-2011, 5.10 and 5.11: extension overrun and contour-to-dimension clearance.
     let text_height = template.text.height_mm;
     let offset = (2.0 * text_height).max(10.0);
-    let overrun = (text_height / 2.0).clamp(1.0, 5.0);
-    let text_gap = text_height / 3.0;
+    let overrun = extension_overrun_mm(text_height);
+    let text_gap = text_gap_mm(text_height);
     let gutter = (4.0 * text_height).max(offset + overrun.max(text_gap + text_height)).max(1.5 * template.dimensions.arrow_length_mm);
     let available = [area.w - 2.0 * gutter, area.h - 2.0 * gutter];
     let scale = SCALE_DENOMINATORS
@@ -261,63 +475,62 @@ fn layout_flat(
     let x = area.x + (area.w - w) / 2.0;
     let y = area.y + (area.h - h) / 2.0;
     let point = |p: Vec2| [x + p.x / scale, y + p.y / scale];
+    let mut piece_strokes = Vec::new();
     for (index, piece) in flat.pieces.iter().enumerate() {
-        flat_strokes(piece, point, scale, template.strokes_mm.thick, &[], strokes);
-        sources.resize(strokes.len(), flat.ids.get(index).copied());
+        flat_strokes(piece, point, scale, template.strokes_mm.thick, &[], &mut piece_strokes);
+        dimensions.contours.extend(piece_strokes.drain(..).map(|stroke| (stroke, flat.ids.get(index).copied())));
     }
-    let mut used = [false; BEND_STYLES.len()];
+    let circles = flat.pieces.iter().filter_map(|piece| match piece {
+        FlatPiece::Circle { center, radius } => Some((point(*center), radius / scale)),
+        _ => None,
+    });
+    dimensions.masked_lines.extend(circle_centerlines(circles, template.strokes_mm.thin).map(|stroke| (stroke, None)));
+    dimensions.contour_views.push((DimensionView::Flat, 0..dimensions.contours.len()));
+    let mut used = [false; 2];
     let mut bend_dash = |direction| {
         let index = usize::from(direction == BendDirection::Down);
         used[index] = true;
         BEND_STYLES[index].1
     };
     for center in &flat.bend_centers {
-        let [from, to] = center.ends.map(point);
-        strokes.push(Stroke {
-            geometry: Geometry::Line { from, to },
-            width_mm: template.strokes_mm.thin,
-            dash_mm: bend_dash(center.direction),
-            round_caps: false,
-        });
-        sources.push(Some(center.face));
+        dimensions.masked_lines.push((
+            Stroke {
+                geometry: Geometry::Line { from: point(center.ends[0]), to: point(center.ends[1]) },
+                width_mm: template.strokes_mm.thin,
+                dash_mm: bend_dash(center.direction),
+                dash_phase_mm: 0.0,
+                round_caps: false,
+            },
+            Some(center.face),
+        ));
     }
     for (index, (piece, &direction)) in flat.bend_curves.iter().zip(&flat.bend_curve_directions).enumerate() {
-        flat_strokes(piece, point, scale, template.strokes_mm.thin, bend_dash(direction), strokes);
-        sources.resize(strokes.len(), flat.bend_curve_id(index));
+        flat_strokes(piece, point, scale, template.strokes_mm.thin, bend_dash(direction), &mut piece_strokes);
+        dimensions.masked_lines.extend(piece_strokes.drain(..).map(|stroke| (stroke, flat.bend_curve_id(index))));
     }
     let style = view_text_style(template);
     let face = fonts.resolve_style(&style).map_err(|e| e.to_string())?;
-    let mut labels = Vec::new();
-    let mut label = |text: String, center: [f64; 2], angle_deg: f64, bold| {
-        let width_mm = face.measure_width_mm(&text, style.height_mm, style.width_factor);
-        let mut anchor = center;
-        anchor[usize::from(angle_deg != 0.0)] -= width_mm / 2.0;
-        labels.push(PlacedText {
-            text,
-            anchor,
-            width_mm,
-            style: TextStyle { angle_deg, bold, ..style.clone() },
-            align: Align::Center,
-            compressed: false,
-        });
-    };
-    let dx = x + w + offset;
-    let dy = y + h + offset;
-    let width_mm = template.strokes_mm.thin;
-    let mut line = |from, to| strokes.push(Stroke { geometry: Geometry::Line { from, to }, width_mm, dash_mm: &[], round_caps: false });
     let [left, right, bottom, top] = dimension_anchors(&flat.pieces).ok_or("unfold has no outline")?.map(point);
-    for anchor in [left, right] {
-        line(anchor, [anchor[0], dy + overrun]);
-    }
-    for anchor in [bottom, top] {
-        line(anchor, [dx + overrun, anchor[1]]);
-    }
-    dimension_arrows(strokes, [left[0], dy], [right[0], dy], 0, template.dimensions, width_mm);
-    dimension_arrows(strokes, [dx, bottom[1]], [dx, top[1]], 1, template.dimensions, width_mm);
-    let measure = |value: f64| format!("{value:.2}").trim_end_matches('0').trim_end_matches('.').replace('.', ",");
-    label(measure(flat.size.x), [x + w / 2.0, dy + text_gap], 0.0, template.dimensions.bold);
-    label(measure(flat.size.y), [dx - text_gap, y + h / 2.0], 90.0, template.dimensions.bold);
-    label(scale_label(scale), [x + w / 2.0, y - 2.0 * text_height], 0.0, style.bold);
+    dimensions.dimensions.extend(
+        [
+            LinearDimension {
+                anchors: [left, right],
+                direction: LinearDirection::Horizontal,
+                placement: [x, y + h + offset],
+                nominal_mm: flat.size.x,
+            },
+            LinearDimension { anchors: [bottom, top], direction: LinearDirection::Vertical, placement: [x + w + offset, y], nominal_mm: flat.size.y },
+        ]
+        .map(|dimension| (DimensionView::Flat, dimension)),
+    );
+    dimension_views.insert(DimensionView::Flat, DimensionGeometry::flat(flat, [x, y], scale, template, style.clone()));
+
+    let mut labels = Vec::new();
+    let mut label = |text: String, x: f64, y: f64| {
+        let width_mm = face.measure_width_mm(&text, style.height_mm, style.width_factor);
+        labels.push(PlacedText { text, anchor: [x - width_mm / 2.0, y], width_mm, style: style.clone(), align: Align::Center, compressed: false });
+    };
+    label(scale_label(scale), x + w / 2.0, y - 2.0 * text_height);
     let legend_y = y - 4.0 * style.height_mm;
     let sample_length = 18.0;
     let gap = style.height_mm;
@@ -334,13 +547,53 @@ fn layout_flat(
             geometry: Geometry::Line { from: [left, line_y], to: [left + sample_length, line_y] },
             width_mm: template.strokes_mm.thin,
             dash_mm: dash,
+            dash_phase_mm: 0.0,
             round_caps: false,
         });
-        label(text.to_owned(), [left + sample_length + gap + width / 2.0, legend_y], 0.0, style.bold);
+        label(text.to_owned(), left + sample_length + gap + width / 2.0, legend_y);
         left += sample_length + 2.0 * gap + width;
     }
     sheet.append_texts(labels);
     Ok(())
+}
+
+fn circle_centerlines(circles: impl Iterator<Item = ([f64; 2], f64)>, width_mm: f64) -> impl Iterator<Item = Stroke<'static>> {
+    const DASH: [f64; 4] = [5.0, 1.0, 1.0, 1.0];
+    const PERIOD: f64 = DASH[0] + DASH[1] + DASH[2] + DASH[3];
+    const MID_DASH: f64 = DASH[0] / 2.0;
+
+    let mut outer_radii = BTreeMap::<_, f64>::new();
+    for (center, radius) in circles {
+        let key = center.map(|coordinate| (coordinate + 0.0).to_bits());
+        let outer = outer_radii.entry(key).or_insert(radius);
+        *outer = outer.max(radius);
+    }
+
+    outer_radii.into_iter().flat_map(move |(center, radius)| {
+        let [x, y] = center.map(f64::from_bits);
+        let mut end = radius + 2.0;
+        // GOST 2.303-68: small circles use solid centre lines. For larger circles the
+        // two long dashes cross at the centre and both ends terminate in ink.
+        let (dash_mm, dash_phase_mm): (&[f64], f64) = if radius < 6.0 {
+            (&[], 0.0)
+        } else {
+            let at_end = (MID_DASH + end).rem_euclid(PERIOD);
+            let short_end = DASH[0] + DASH[1] + DASH[2];
+            if at_end >= short_end {
+                end -= at_end - short_end;
+            } else if (DASH[0]..=DASH[0] + DASH[1]).contains(&at_end) {
+                end -= at_end - DASH[0];
+            }
+            (&DASH, (MID_DASH - end).rem_euclid(PERIOD))
+        };
+        [Geometry::Line { from: [x - end, y], to: [x + end, y] }, Geometry::Line { from: [x, y - end], to: [x, y + end] }].map(|geometry| Stroke {
+            geometry,
+            width_mm,
+            dash_mm,
+            dash_phase_mm,
+            round_caps: false,
+        })
+    })
 }
 
 fn dimension_anchors(pieces: &[FlatPiece]) -> Option<[Vec2; 4]> {
@@ -360,56 +613,6 @@ fn dimension_anchors(pieces: &[FlatPiece]) -> Option<[Vec2; 4]> {
     Some(anchors)
 }
 
-fn dimension_arrows(
-    strokes: &mut Vec<Stroke<'static>>,
-    from: [f64; 2],
-    to: [f64; 2],
-    axis: usize,
-    style: datum_drawing::sheet::DimensionStyle,
-    width_mm: f64,
-) {
-    let outside = to[axis] - from[axis] < 2.0 * style.arrow_length_mm;
-    let direction = if outside { -1.0 } else { 1.0 };
-    let mut from_base = from;
-    let mut to_base = to;
-    from_base[axis] += direction * style.arrow_length_mm;
-    to_base[axis] -= direction * style.arrow_length_mm;
-
-    let mut line = |from, to| {
-        if from != to {
-            strokes.push(Stroke { geometry: Geometry::Line { from, to }, width_mm, dash_mm: &[], round_caps: false });
-        }
-    };
-    if outside {
-        let mut from_tail = from_base;
-        let mut to_tail = to_base;
-        from_tail[axis] -= style.arrow_length_mm / 2.0;
-        to_tail[axis] += style.arrow_length_mm / 2.0;
-        line(from, to);
-        line(from_tail, from_base);
-        line(to_base, to_tail);
-    } else {
-        line(from_base, to_base);
-    }
-
-    for (tip, base) in [(from, from_base), (to, to_base)] {
-        let mut left = base;
-        let mut right = base;
-        left[1 - axis] -= style.arrow_width_mm / 2.0;
-        right[1 - axis] += style.arrow_width_mm / 2.0;
-        match style.arrow {
-            datum_drawing::sheet::DimensionArrow::FilledTriangle => {
-                strokes.push(Stroke { geometry: Geometry::Triangle { points: [tip, left, right] }, width_mm, dash_mm: &[], round_caps: false });
-            }
-            datum_drawing::sheet::DimensionArrow::OutlineTriangle => {
-                for (from, to) in [(tip, left), (left, right), (right, tip)] {
-                    strokes.push(Stroke { geometry: Geometry::Line { from, to }, width_mm, dash_mm: &[], round_caps: false });
-                }
-            }
-        }
-    }
-}
-
 fn flat_strokes(
     piece: &FlatPiece,
     point: impl Fn(Vec2) -> [f64; 2],
@@ -420,7 +623,7 @@ fn flat_strokes(
 ) {
     use std::f64::consts::TAU;
 
-    let mut push = |geometry| out.push(Stroke { geometry, width_mm, dash_mm, round_caps: dash_mm.is_empty() });
+    let mut push = |geometry| out.push(Stroke { geometry, width_mm, dash_mm, dash_phase_mm: 0.0, round_caps: dash_mm.is_empty() });
     let line = |a, b| Geometry::Line { from: point(a), to: point(b) };
     match *piece {
         FlatPiece::Line(a, b) => push(line(a, b)),
@@ -464,7 +667,11 @@ pub fn write_pdf_rows(
     let mut layouts = Vec::new();
     for row in rows {
         let (graph, evaluation) = row?;
-        layouts.extend(layout_graph_sheets(graph.borrow(), evaluation.borrow(), project, &BTreeMap::new(), &fonts)?);
+        let pages = layout_graph_sheets(graph.borrow(), evaluation.borrow(), project, &BTreeMap::new(), &fonts)?;
+        if let Some(page) = pages.iter().find(|page| !page.blocked_dimensions().is_empty()) {
+            return Err(format!("sheet `{}`: no clearance for {} dimension number(s)", page.name, page.blocked_dimensions().len()));
+        }
+        layouts.extend(pages);
     }
     let sheets: Vec<_> = layouts.iter().map(|page| datum_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }).collect();
     let bytes = datum_drawing::pdf::export(&sheets, &fonts)?;
@@ -517,6 +724,375 @@ mod tests {
         }
         let pdf = || datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
         assert_eq!(pdf(), pdf());
+    }
+
+    #[test]
+    fn adjacent_short_dimensions_share_dots_and_preview_snaps_to_the_chain() {
+        use dimensions::{Anchor, AnchorKind};
+        use serde_json::json;
+
+        let mut graph = crate::parse(
+            r#"{
+            "format":"datum/1",
+            "features":[
+                {"name":"part","op":"prism","polygon":[[0,0],[72,0],[72,12],[39,12],[39,20],[35,20],[35,15],[32,15],[32,23],[0,23]],"z0":0,"z1":10},
+                {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"landscape"}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let evaluator = Evaluator::default();
+        let fonts = repo_fonts();
+        let pages = |graph: &Graph| layout_graph_sheets(graph, &evaluator.evaluate(graph), None, &BTreeMap::new(), &fonts).unwrap();
+        let original = pages(&graph);
+        let geometry = &original[0].dimension_views[&DimensionView::Top];
+        let targets: Vec<_> = geometry.targets(LinearDirection::Horizontal).collect();
+        let minimum = targets.iter().map(|(_, _, [point, _])| point[0]).min_by(f64::total_cmp).unwrap();
+        let y = targets.iter().map(|(_, _, [point, _])| point[1]).max_by(f64::total_cmp).unwrap() + 12.0;
+        let anchor = |x: f64| {
+            let (id, kind, _) = targets
+                .iter()
+                .filter(|(_, kind, [point, _])| *kind == AnchorKind::Vertex && point[0] == minimum + x)
+                .max_by(|a, b| a.2[0][1].total_cmp(&b.2[0][1]))
+                .unwrap();
+            Anchor { id: format!("{id:?}"), kind: *kind }
+        };
+        let dimension = |a, b, y| DrawingDimension {
+            view: DimensionView::Top,
+            anchors: [anchor(a), anchor(b)],
+            direction: LinearDirection::Horizontal,
+            placement: [0.0, y],
+        };
+        let set = |graph: &mut Graph, dimensions: Value| {
+            graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), dimensions)]));
+        };
+        set(&mut graph, json!([dimension(35.0, 39.0, y)]));
+        let single = pages(&graph);
+        let dot = |stroke: &Stroke<'_>| match stroke.geometry {
+            Geometry::Line { from, to } if from == to && stroke.round_caps => Some(from),
+            _ => None,
+        };
+        assert!(single[0].strokes.iter().all(|stroke| dot(stroke).is_none()));
+        assert_eq!(single[0].strokes.iter().filter(|stroke| matches!(stroke.geometry, Geometry::Triangle { .. })).count(), 2);
+
+        set(&mut graph, json!([dimension(0.0, 32.0, y), dimension(32.0, 35.0, y), dimension(35.0, 39.0, y)]));
+        let partial = pages(&graph);
+        let preview = partial[0].preview_dimension(&dimension(39.0, 72.0, y + 0.2), &fonts).unwrap();
+        assert_eq!(preview.placement, Some([0.0, y]));
+        assert!(preview.can_place(&partial[0]));
+
+        let dimensions = json!([dimension(0.0, 32.0, y), dimension(32.0, 35.0, y), dimension(35.0, 39.0, y), dimension(39.0, 72.0, y)]);
+        set(&mut graph, dimensions);
+        let complete = pages(&graph);
+        let dots: Vec<_> = complete[0].strokes.iter().filter_map(dot).collect();
+        assert_eq!(dots, [[minimum + 32.0, y], [minimum + 35.0, y], [minimum + 39.0, y]]);
+        assert_eq!(complete[0].strokes.iter().filter(|stroke| matches!(stroke.geometry, Geometry::Triangle { .. })).count(), 2);
+        let preview_dots: Vec<_> = partial[0].preview_strokes(&preview).filter_map(|(stroke, _, _)| dot(&stroke)).collect();
+        assert_eq!(preview_dots, dots);
+    }
+
+    #[test]
+    fn dimension_arrows_break_obstructing_contours_and_extension_lines() {
+        use dimensions::{Anchor, AnchorKind};
+
+        let mut graph = crate::parse(
+            r#"{
+            "format":"datum/1",
+            "features":[
+                {"name":"part","op":"prism","polygon":[[0,0],[40,0],[40,30],[38.5,30],[38.5,12],[3,12],[3,18],
+                    [1.5,18],[1.5,30],[0,30]],"z0":0,"z1":10},
+                {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"landscape"}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let evaluator = Evaluator::default();
+        let fonts = repo_fonts();
+        let pages = |graph: &Graph| layout_graph_sheets(graph, &evaluator.evaluate(graph), None, &BTreeMap::new(), &fonts).unwrap();
+        let original = pages(&graph);
+        let geom = &original[0].dimension_views[&DimensionView::Top];
+        let targets: Vec<_> = geom.targets(LinearDirection::Horizontal).collect();
+        let left = targets.iter().map(|entry| entry.2[0][0]).min_by(f64::total_cmp).unwrap();
+        let top = targets.iter().map(|entry| entry.2[0][1]).max_by(f64::total_cmp).unwrap();
+        let anchor = |x: f64| {
+            let (id, kind, _) = targets
+                .iter()
+                .filter(|(_, kind, [point, _])| *kind == AnchorKind::Vertex && point[0] == left + x)
+                .max_by(|a, b| a.2[0][1].total_cmp(&b.2[0][1]))
+                .unwrap();
+            Anchor { id: format!("{id:?}"), kind: *kind }
+        };
+        let dimension = |from, to, y| DrawingDimension {
+            view: DimensionView::Top,
+            anchors: [anchor(from), anchor(to)],
+            direction: LinearDirection::Horizontal,
+            placement: [0.0, y],
+        };
+        let set = |graph: &mut Graph, dims: &[DrawingDimension]| {
+            let metadata = BTreeMap::from([(METADATA_KEY.to_owned(), serde_json::to_value(dims).unwrap())]);
+            graph.set_metadata(graph.find("drawing").unwrap(), metadata);
+        };
+        let vertical = |strokes: &[Stroke<'_>], x: f64, width: f64| {
+            let mut segments: Vec<_> = strokes
+                .iter()
+                .filter_map(|stroke| match stroke.geometry {
+                    Geometry::Line { from: [a, y0], to: [b, y1] } if a == x && b == x && stroke.width_mm == width => Some([y0.min(y1), y0.max(y1)]),
+                    _ => None,
+                })
+                .collect();
+            segments.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            segments
+        };
+
+        let level = top - 8.0;
+        let across = dimension(0.0, 40.0, level);
+        let preview = original[0].preview_dimension(&across, &fonts).unwrap();
+        assert!(preview.can_place(&original[0]));
+        set(&mut graph, &[across]);
+        let placed = pages(&graph);
+        let page = &placed[0];
+        let preview_strokes: Vec<_> = original[0].preview_strokes(&preview).map(|(stroke, _, _)| stroke).collect();
+        let as_pdf = |strokes| datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &page.sheet, strokes }], &fonts).unwrap();
+        assert_eq!(as_pdf(&preview_strokes), as_pdf(&page.strokes));
+        let contour_width = original[0].strokes[0].width_mm;
+        for x in [left + 1.5, left + 38.5] {
+            let segments = vertical(&page.strokes, x, contour_width);
+            assert!(segments.iter().any(|&[lo, hi]| lo < level - 2.0 && hi < level && hi > level - 2.0));
+            assert!(segments.iter().any(|&[lo, hi]| hi > level + 2.0 && lo > level && lo < level + 2.0));
+            assert!(!segments.iter().any(|&[lo, hi]| lo <= level && level <= hi));
+        }
+        assert_eq!(vertical(&page.strokes, left, contour_width), vertical(&original[0].strokes, left, contour_width));
+        assert_eq!(page.strokes.iter().filter(|s| matches!(s.geometry, Geometry::Triangle { .. })).count(), 2);
+
+        let level = top + 35.0;
+        let short = dimension(0.0, 1.5, level);
+        let wide = dimension(3.0, 40.0, level + 8.0);
+        set(&mut graph, &[short, wide]);
+        let placed = pages(&graph);
+        let segments = vertical(&placed[0].strokes, left + 3.0, geom.width_mm());
+        let [lower, upper] = segments.as_slice() else { panic!("expected one gap in the extension line: {segments:?}") };
+        assert!(lower[1] < level && upper[0] > level);
+        assert!(placed[0].blocked_dimensions().is_empty());
+    }
+
+    #[test]
+    fn close_parallel_dimension_numbers_stagger_in_preview_and_on_the_sheet() {
+        use dimensions::{Anchor, AnchorKind};
+
+        let mut graph = crate::parse(
+            r#"{
+            "format":"datum/1",
+            "features":[
+                {"name":"part","op":"prism","polygon":[[0,0],[72,0],[72,10],[62,10],[62,15],[52,15],[52,20],
+                    [20,20],[20,15],[10,15],[10,10],[0,10]],"z0":0,"z1":10},
+                {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"landscape"}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let evaluator = Evaluator::default();
+        let fonts = repo_fonts();
+        let pages = |graph: &Graph| layout_graph_sheets(graph, &evaluator.evaluate(graph), None, &BTreeMap::new(), &fonts).unwrap();
+        let original = pages(&graph);
+        let geometry = &original[0].dimension_views[&DimensionView::Top];
+        let targets: Vec<_> = geometry.targets(LinearDirection::Horizontal).collect();
+        let left = targets.iter().map(|entry| entry.2[0][0]).min_by(f64::total_cmp).unwrap();
+        let top = targets.iter().map(|entry| entry.2[0][1]).max_by(f64::total_cmp).unwrap();
+        let anchor = |x: f64| {
+            let (id, kind, _) = targets
+                .iter()
+                .filter(|(_, kind, [point, _])| *kind == AnchorKind::Vertex && point[0] == left + x)
+                .max_by(|a, b| a.2[0][1].total_cmp(&b.2[0][1]))
+                .unwrap();
+            Anchor { id: format!("{id:?}"), kind: *kind }
+        };
+        let dimension = |inset: f64, height: f64| DrawingDimension {
+            view: DimensionView::Top,
+            anchors: [anchor(inset), anchor(72.0 - inset)],
+            direction: LinearDirection::Horizontal,
+            placement: [0.0, top + height],
+        };
+        let set = |graph: &mut Graph, dimensions: &[DrawingDimension]| {
+            let metadata = BTreeMap::from([(METADATA_KEY.to_owned(), serde_json::to_value(dimensions).unwrap())]);
+            graph.set_metadata(graph.find("drawing").unwrap(), metadata);
+        };
+        // Insertion order differs from the order across the lines.
+        let upper = dimension(0.0, 50.0);
+        let lower = dimension(20.0, 34.0);
+        let isolated = dimension(0.0, 65.0);
+        let middle = dimension(10.0, 42.0);
+        set(&mut graph, &[upper.clone(), lower.clone(), isolated.clone()]);
+        let partial = pages(&graph);
+        let preview = partial[0].preview_dimension(&middle, &fonts).unwrap();
+        assert!(preview.can_place(&partial[0]));
+
+        set(&mut graph, &[upper, lower, isolated, middle]);
+        let complete = pages(&graph);
+        let texts = &complete[0].sheet.texts;
+        assert!(partial[0].preview_texts(&preview).map(|(text, _)| text).eq(texts));
+        let midpoint = left + 36.0;
+        let offset = |text: &PlacedText| text.anchor[0] + text.width_mm / 2.0 - midpoint;
+        let numbers = &texts[texts.len() - 4..];
+        assert_eq!(numbers.iter().map(|text| text.text.as_str()).collect::<Vec<_>>(), ["72", "32", "72", "52"]);
+        assert!(offset(&numbers[0]) < -1.0);
+        assert!(offset(&numbers[1]) < -1.0);
+        assert!(offset(&numbers[2]).abs() < 1e-9);
+        assert!(offset(&numbers[3]) > 1.0);
+    }
+
+    #[test]
+    fn a_number_masks_the_hole_centerline_in_preview_and_pdf() {
+        use dimensions::{Anchor, AnchorKind};
+        use serde_json::json;
+
+        let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/projected_hole.json")).unwrap();
+        let height = model["features"][0]["sketch"]["constraints"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|constraint| constraint["type"] == "vertical_distance")
+            .unwrap();
+        height["value"] = json!(40.0);
+        let hole = model["features"].as_array_mut().unwrap().iter_mut().find(|feature| feature["sketch"]["circles"]["hole"].is_object()).unwrap();
+        hole["sketch"]["circles"]["hole"]["diameter"] = json!(12.0);
+        hole["sketch"]["constraints"][0]["value"] = json!(20.0);
+        model["features"].as_array_mut().unwrap().push(json!({
+            "name": "drawing", "op": "drawing_sheet", "inputs": ["drilled"], "standard": "ESKD", "format": "A4"
+        }));
+        let mut graph = crate::parse(&model.to_string()).unwrap();
+        let evaluator = Evaluator::default();
+        let fonts = repo_fonts();
+        let pages = |graph: &Graph| layout_graph_sheets(graph, &evaluator.evaluate(graph), None, &BTreeMap::new(), &fonts).unwrap();
+        let original = pages(&graph);
+        let page = &original[0];
+        let geometry = &page.dimension_views[&DimensionView::Top];
+        let targets: Vec<_> = geometry.targets(LinearDirection::Horizontal).collect();
+        let (_, _, [center, _]) = targets.iter().find(|(_, kind, _)| *kind == AnchorKind::Center).unwrap();
+        let vertices = || targets.iter().filter(|(_, kind, _)| *kind == AnchorKind::Vertex);
+        let x_cmp = |a: &&(TopoId, AnchorKind, [[f64; 2]; 2]), b: &&(TopoId, AnchorKind, [[f64; 2]; 2])| a.2[0][0].total_cmp(&b.2[0][0]);
+        let anchor = |&(id, kind, _): &(TopoId, AnchorKind, [[f64; 2]; 2])| Anchor { id: format!("{id:?}"), kind };
+        let dimension = DrawingDimension {
+            view: DimensionView::Top,
+            anchors: [anchor(vertices().min_by(x_cmp).unwrap()), anchor(vertices().max_by(x_cmp).unwrap())],
+            direction: LinearDirection::Horizontal,
+            placement: [0.0, center[1] + 6.25],
+        };
+        let preview = page.preview_dimension(&dimension, &fonts).unwrap();
+        assert!(preview.can_place(page));
+        let original_lines: Vec<_> = page.strokes.iter().filter(|stroke| stroke.dash_mm.len() == 4).collect();
+        assert_eq!(original_lines.len(), 2);
+        let axis_span = |strokes: &[Stroke<'_>]| {
+            strokes
+                .iter()
+                .filter_map(|stroke| match stroke.geometry {
+                    Geometry::Line { from, to } if stroke.dash_mm.len() == 4 && from[0] == to[0] => Some([from[1], to[1]]),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let preview_strokes: Vec<_> = page.preview_strokes(&preview).map(|(stroke, _, _)| stroke).collect();
+        let before = axis_span(&page.strokes);
+        let after = axis_span(&preview_strokes);
+        assert_eq!(before.len(), 1);
+        assert_eq!(after.len(), 1);
+        assert_eq!(before[0][0], after[0][0]);
+        assert!(
+            center[1] + 6.0 < after[0][1] && after[0][1] < before[0][1],
+            "center={center:?} before={before:?} after={after:?} placed={:?}",
+            preview.texts
+        );
+
+        graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), json!([dimension]))]));
+        let annotated = pages(&graph);
+        let page = &annotated[0];
+        let pdf = |strokes| datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &page.sheet, strokes }], &fonts).unwrap();
+        assert_eq!(pdf(&preview_strokes), pdf(&page.strokes));
+    }
+
+    #[test]
+    fn the_flat_pattern_marks_small_circles_with_solid_thin_lines() {
+        use serde_json::json;
+
+        let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/sheet_panel.json")).unwrap();
+        model["features"].as_array_mut().unwrap().push(json!({
+            "name": "drawing", "op": "drawing_sheet", "inputs": ["blank"], "standard": "ESKD", "format": "A4"
+        }));
+        let graph = crate::parse(&model.to_string()).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let pages = layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &repo_fonts()).unwrap();
+        let page = &pages[0];
+        let geometry = &page.dimension_views[&DimensionView::Flat];
+        let centers: Vec<_> = geometry.targets(LinearDirection::Horizontal).filter(|(_, kind, _)| *kind == dimensions::AnchorKind::Center).collect();
+        assert!(!centers.is_empty());
+        let lines: Vec<_> = page
+            .strokes
+            .iter()
+            .zip(&page.sources)
+            .filter(|(stroke, source)| {
+                source.is_none()
+                    && stroke.width_mm == geometry.width_mm()
+                    && stroke.dash_mm.is_empty()
+                    && matches!(stroke.geometry, Geometry::Line { from, to } if centers.iter().any(|(_, _, [center, _])|
+                    from.iter().zip(to).zip(center).all(|((&a, b), &c)| ((a + b) / 2.0 - c).abs() < 1e-10)))
+            })
+            .collect();
+        assert!(lines.len() >= 2);
+    }
+
+    #[test]
+    fn orthographic_dimension_from_a_hole_center_survives_reopening_and_resizing() {
+        use dimensions::{Anchor, AnchorKind};
+        use serde_json::json;
+
+        let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/projected_hole.json")).unwrap();
+        model["features"].as_array_mut().unwrap().push(json!({
+            "name": "drawing", "op": "drawing_sheet", "inputs": ["drilled"], "standard": "ESKD", "format": "A4"
+        }));
+        let dir = std::env::temp_dir().join(format!("datum-orthographic-dimension-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model_path = dir.join("model.json");
+        let pdf_path = dir.join("drawing.pdf");
+        std::fs::write(&model_path, model.to_string()).unwrap();
+
+        let mut session = crate::Session::default();
+        session.execute("open", &json!({"path": model_path})).unwrap();
+        let (pages, _) = session.drawing_pages().unwrap();
+        let initial_texts = pages[0].sheet.texts.len();
+        let top = &pages[0].dimension_views[&DimensionView::Top];
+        let targets: Vec<_> = top.targets(LinearDirection::Horizontal).collect();
+        let anchor = |&(id, kind, _): &(TopoId, AnchorKind, [[f64; 2]; 2])| Anchor { id: format!("{id:?}"), kind };
+        let center = targets.iter().find(|(_, kind, _)| *kind == AnchorKind::Center).unwrap();
+        let corner = targets.iter().filter(|(_, kind, _)| *kind == AnchorKind::Vertex).max_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0])).unwrap();
+        let dimension = DrawingDimension {
+            view: DimensionView::Top,
+            anchors: [anchor(center), anchor(corner)],
+            direction: LinearDirection::Horizontal,
+            placement: [90.0, 95.0],
+        };
+        let original = top.resolve(&dimension).unwrap();
+        assert!(original.nominal_mm > 0.0 && original.nominal_mm < 40.0);
+        assert!(pages[0].dimension_views[&DimensionView::Front].resolve(&dimension).is_none());
+
+        session.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": dimension})).unwrap();
+        session.execute("save", &json!({})).unwrap();
+        session.execute("open", &json!({"path": model_path})).unwrap();
+        let (pages, _) = session.drawing_pages().unwrap();
+        assert_eq!(pages[0].sheet.texts.len(), initial_texts + 1);
+        session.execute("set_parameter", &json!({"name": "w", "value": 400})).unwrap();
+        let (pages, _) = session.drawing_pages().unwrap();
+        let resized = pages[0].dimension_views[&DimensionView::Top].resolve(&dimension).unwrap();
+        assert!(resized.nominal_mm > original.nominal_mm);
+        let paper_span = |dimension: &LinearDimension| (dimension.anchors[1][0] - dimension.anchors[0][0]).abs();
+        assert!((paper_span(&original) - original.nominal_mm).abs() < 1e-9);
+        assert!(paper_span(&resized) < resized.nominal_mm);
+        assert_eq!(resized.placement, dimension.placement);
+        assert!(pages[0].unresolved_dimensions.is_empty());
+        assert_eq!(session.execute("export_pdf", &json!({"path": pdf_path})).unwrap()["pages"], 1);
+        let pdf = std::fs::read(&pdf_path).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        session.execute("export_pdf", &json!({"path": pdf_path})).unwrap();
+        assert_eq!(std::fs::read(&pdf_path).unwrap(), pdf);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -645,25 +1221,6 @@ mod tests {
     }
 
     #[test]
-    fn short_dimensions_put_the_arrow_bases_outside_the_extension_lines() {
-        let mut strokes = Vec::new();
-        dimension_arrows(&mut strokes, [12.0, 10.0], [12.0, 14.0], 1, Default::default(), 0.35);
-        assert!(matches!(strokes[0].geometry, Geometry::Line { from: [12.0, 10.0], to: [12.0, 14.0] }));
-        assert!(matches!(strokes[1].geometry, Geometry::Line { from: [12.0, 6.25], to: [12.0, 7.5] }));
-        assert!(matches!(strokes[2].geometry, Geometry::Line { from: [12.0, 16.5], to: [12.0, 17.75] }));
-        assert!(matches!(strokes[3].geometry, Geometry::Triangle { points: [[12.0, 10.0], [11.5, 7.5], [12.5, 7.5]] }));
-        assert!(matches!(strokes[4].geometry, Geometry::Triangle { points: [[12.0, 14.0], [11.5, 16.5], [12.5, 16.5]] }));
-    }
-
-    #[test]
-    fn the_dimension_line_stops_at_the_inner_arrow_bases() {
-        let mut strokes = Vec::new();
-        dimension_arrows(&mut strokes, [10.0, 12.0], [18.0, 12.0], 0, Default::default(), 0.35);
-        assert_eq!(strokes.len(), 3);
-        assert!(matches!(strokes[0].geometry, Geometry::Line { from: [12.5, 12.0], to: [15.5, 12.0] }));
-    }
-
-    #[test]
     fn a_drawing_distinguishes_opposite_bends_on_the_same_blank() {
         let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/sheet_bmt.json")).unwrap();
         let features = model["features"].as_array_mut().unwrap();
@@ -682,6 +1239,141 @@ mod tests {
             let plotted = page.strokes.iter().zip(&page.sources).filter(|(stroke, source)| stroke.dash_mm == dash && source.is_some()).count();
             assert_eq!(plotted, 4, "one axis per bend in direction {legend}");
         }
+    }
+
+    #[test]
+    fn the_flat_pattern_breaks_a_bend_axis_under_a_dimension_number() {
+        use dimensions::{Anchor, AnchorKind};
+        use serde_json::json;
+
+        let mut graph = crate::parse(include_str!("../../../examples/sheet_drawing_a4.json")).unwrap();
+        let evaluator = Evaluator::default();
+        let fonts = repo_fonts();
+        let pages = |graph: &Graph| layout_graph_sheets(graph, &evaluator.evaluate(graph), None, &BTreeMap::new(), &fonts).unwrap();
+        let original = pages(&graph);
+        let flat = &original[1];
+        let geometry = &flat.dimension_views[&DimensionView::Flat];
+        let (bend, _, [a, _]) = geometry
+            .targets(LinearDirection::Horizontal)
+            .filter(|(_, kind, _)| *kind == AnchorKind::Bend)
+            .max_by(|(_, _, [a, b]), (_, _, [c, d])| (b[1] - a[1]).abs().total_cmp(&(d[1] - c[1]).abs()))
+            .unwrap();
+        let points: Vec<_> = geometry.targets(LinearDirection::Vertical).filter(|(_, kind, _)| *kind != AnchorKind::Bend).collect();
+        let y_order = |a: &&(TopoId, AnchorKind, [[f64; 2]; 2]), b: &&(TopoId, AnchorKind, [[f64; 2]; 2])| a.2[0][1].total_cmp(&b.2[0][1]);
+        let anchor = |&(id, kind, _): &(TopoId, AnchorKind, [[f64; 2]; 2])| Anchor { id: format!("{id:?}"), kind };
+        let text_height = geometry.text_style().height_mm;
+        let dimension = DrawingDimension {
+            view: DimensionView::Flat,
+            anchors: [anchor(points.iter().min_by(y_order).unwrap()), anchor(points.iter().max_by(y_order).unwrap())],
+            direction: LinearDirection::Vertical,
+            placement: [a[0] + text_gap_mm(text_height) + text_height / 2.0, a[1]],
+        };
+        graph.set_metadata(graph.find("unfold").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), json!([dimension]))]));
+
+        let annotated = pages(&graph);
+        let preview = flat.preview_dimension(&dimension, &fonts).unwrap();
+        assert!(preview.can_place(flat));
+        assert!(flat.preview_texts(&preview).map(|(text, _)| text).eq(annotated[1].sheet.texts.iter()));
+
+        let fragments = |page: &DrawingPage| {
+            page.strokes
+                .iter()
+                .zip(&page.sources)
+                .filter_map(|(stroke, &source)| (source == Some(bend) && !stroke.dash_mm.is_empty()).then_some(*stroke))
+                .collect::<Vec<_>>()
+        };
+        let [before] = fragments(flat).try_into().unwrap_or_else(|_| panic!("expected one unbroken bend"));
+        let [first, last] =
+            fragments(&annotated[1]).try_into().unwrap_or_else(|fragments: Vec<_>| panic!("expected two bend fragments, got {}", fragments.len()));
+        let Geometry::Line { from: a, to: b } = before.geometry else { panic!("expected a straight bend axis") };
+        let Geometry::Line { from: start, to: gap_start } = first.geometry else { panic!("expected a straight fragment") };
+        let Geometry::Line { from: gap_end, to: end } = last.geometry else { panic!("expected a straight fragment") };
+        assert_eq!([start, end], [a, b]);
+        assert!((gap_start[1] - a[1]).abs() < (gap_end[1] - a[1]).abs());
+        assert_eq!(first.dash_mm, last.dash_mm);
+        let phase = (gap_end[1] - a[1]).abs().rem_euclid(last.dash_mm.iter().sum::<f64>());
+        assert!((last.dash_phase_mm - phase).abs() < 1e-10);
+        let contour_hits = |page: &DrawingPage| {
+            page.strokes.iter().zip(&page.sources).filter(|(stroke, source)| stroke.dash_mm.is_empty() && source.is_some()).count()
+        };
+        assert_eq!(contour_hits(flat), contour_hits(&annotated[1]));
+        assert_eq!(flat.preview_strokes(&preview).filter(|(stroke, source, _)| !stroke.dash_mm.is_empty() && *source == Some(bend)).count(), 2);
+        assert_ne!(flat.sheet.hash, annotated[1].sheet.hash);
+    }
+
+    #[test]
+    fn manual_flat_dimensions_follow_the_model_after_save_and_reopen() {
+        use dimensions::{Anchor, AnchorKind};
+        use serde_json::json;
+
+        let mut model: Value = serde_json::from_str(include_str!("../../../examples/sheet_drawing_a4.json")).unwrap();
+        model["parameters"] = json!({"length": 800});
+        model["features"][1]["z1"] = json!("length");
+        let dir = std::env::temp_dir().join(format!("datum-flat-dimensions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("model.json");
+        let output = dir.join("drawing.pdf");
+        std::fs::write(&input, model.to_string()).unwrap();
+        let mut session = crate::Session::default();
+        session.execute("open", &json!({"path": input})).unwrap();
+
+        let (pages, _) = session.drawing_pages().unwrap();
+        let geometry = pages[1].dimension_views.get(&DimensionView::Flat).unwrap();
+        let points: Vec<_> = geometry.targets(LinearDirection::Vertical).filter(|(_, kind, _)| *kind != AnchorKind::Bend).collect();
+        let y_order = |a: &&(TopoId, AnchorKind, [[f64; 2]; 2]), b: &&(TopoId, AnchorKind, [[f64; 2]; 2])| a.2[0][1].total_cmp(&b.2[0][1]);
+        let anchor = |&(id, kind, _): &(TopoId, AnchorKind, [[f64; 2]; 2])| Anchor { id: format!("{id:?}"), kind };
+        let dimension = DrawingDimension {
+            view: DimensionView::Flat,
+            anchors: [anchor(points.iter().min_by(y_order).unwrap()), anchor(points.iter().max_by(y_order).unwrap())],
+            direction: LinearDirection::Vertical,
+            placement: [30.0, 48.0],
+        };
+        let nominal = geometry.resolve(&dimension).unwrap().nominal_mm;
+        let bends: Vec<_> = geometry.targets(LinearDirection::Vertical).filter(|(_, kind, _)| *kind == AnchorKind::Bend).collect();
+        let bend_dimension = DrawingDimension {
+            view: DimensionView::Flat,
+            anchors: [anchor(bends.first().unwrap()), anchor(bends.last().unwrap())],
+            direction: LinearDirection::Vertical,
+            placement: [220.0, 90.0],
+        };
+        assert!(geometry.resolve(&bend_dimension).unwrap().nominal_mm > 0.0);
+        let initial_texts = pages[1].sheet.texts.len();
+        for dimension in [&dimension, &bend_dimension] {
+            session.execute("add_flat_dimension", &json!({"sheet": "unfold", "dimension": dimension})).unwrap();
+        }
+        session.execute("undo", &json!({})).unwrap();
+        assert_eq!(session.drawing_pages().unwrap().0[1].sheet.texts.len(), initial_texts + 1);
+        session.execute("redo", &json!({})).unwrap();
+        session.execute("save", &json!({})).unwrap();
+        session.execute("open", &json!({"path": input})).unwrap();
+        let (before, _) = session.drawing_pages().unwrap();
+        assert_eq!(before[1].sheet.texts.len(), initial_texts + 2);
+        session.execute("set_parameter", &json!({"name": "length", "value": 600})).unwrap();
+
+        let (after, _) = session.drawing_pages().unwrap();
+        let resized = after[1].dimension_views.get(&DimensionView::Flat).unwrap().resolve(&dimension).unwrap();
+        assert!((resized.nominal_mm - (nominal - 200.0)).abs() < 1e-9, "{nominal} -> {}", resized.nominal_mm);
+        assert_eq!(resized.placement, dimension.placement);
+        assert_eq!(after[1].sheet.texts.len(), initial_texts + 2);
+        assert!(after[1].unresolved_dimensions.is_empty());
+        assert_eq!(session.execute("export_pdf", &json!({"path": output})).unwrap()["pages"], 2);
+        assert!(std::fs::read(output).unwrap().starts_with(b"%PDF-"));
+
+        let mut lost = dimension;
+        lost.anchors[0].id = "0".into();
+        assert!(session.execute("add_flat_dimension", &json!({"sheet": "unfold", "dimension": lost})).is_err());
+        session
+            .execute(
+                "edit_metadata",
+                &json!({
+                    "name": "unfold", "target": "feature", "set": { (METADATA_KEY): [lost, bend_dimension] }
+                }),
+            )
+            .unwrap();
+        let (pages, _) = session.drawing_pages().unwrap();
+        assert_eq!(pages[1].unresolved_dimensions, [lost.placement]);
+        assert_eq!(pages[1].sheet.texts.len(), initial_texts + 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

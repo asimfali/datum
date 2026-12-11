@@ -6,10 +6,14 @@ use std::sync::Arc;
 use datum_brep::TopoId;
 use datum_drawing::font::FontStore;
 use datum_drawing::pdf::Geometry;
-use datum_model::drawing::DrawingPage;
+use datum_model::drawing::dimensions::{DrawingDimension, METADATA_KEY};
+use datum_model::drawing::{DimensionOverlay, DrawingPage};
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
 use crate::canvas::Canvas;
+
+mod dimensions;
+use dimensions::DimensionTool;
 
 const INK: Color32 = Color32::from_rgb(26, 30, 35);
 pub(crate) const SELECTED: Color32 = Color32::from_rgb(225, 106, 32);
@@ -19,7 +23,7 @@ pub type PreviewResult = Arc<Result<Preview, String>>;
 /// The evaluated drawing nodes and their inputs used by the current preview.
 #[derive(Default)]
 pub struct Cache {
-    values: Vec<(TopoId, Option<datum_graph::ValueRef>)>,
+    values: Vec<(TopoId, Option<datum_graph::ValueRef>, Option<serde_json::Value>)>,
     preview: Option<PreviewResult>,
 }
 
@@ -32,14 +36,15 @@ impl Cache {
             .enumerate()
             .filter(|(_, node)| matches!(node.op, datum_ops::Op::DrawingSheet { .. }))
             .flat_map(|(index, node)| std::iter::once(index).chain(node.inputs.iter().map(|&input| input as usize)))
-            .map(|index| (nodes[index].id, evaluated[index].as_ref().ok().cloned()))
+            .map(|index| (nodes[index].id, evaluated[index].as_ref().ok().cloned(), nodes[index].metadata.get(METADATA_KEY).cloned()))
             .collect();
         if let Some(preview) = &self.preview
             && preview.is_ok()
-            && values.iter().all(|(_, value)| value.is_some())
+            && values.iter().all(|(_, value, _)| value.is_some())
             && values.len() == self.values.len()
-            && values.iter().zip(&self.values).all(|((id, value), (old_id, old_value))| {
+            && values.iter().zip(&self.values).all(|((id, value, dimensions), (old_id, old_value, old_dimensions))| {
                 id == old_id
+                    && dimensions == old_dimensions
                     && match (value, old_value) {
                         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                         (None, None) => true,
@@ -60,6 +65,12 @@ impl Cache {
 pub(crate) struct DrawingView {
     canvas: Canvas,
     cap_texture: Option<egui::TextureHandle>,
+    dimension: Option<DimensionTool>,
+}
+
+pub(crate) enum DrawingAction<'a> {
+    Select(&'a DrawingPage, TopoId),
+    AddDimension(&'a DrawingPage, DrawingDimension),
 }
 
 pub struct Preview {
@@ -74,20 +85,27 @@ impl Preview {
     }
 
     /// Paints the visible sheets on one canvas and reports the sheet and source picked.
-    pub fn show(&self, ui: &mut egui::Ui, view: &mut DrawingView, selected: impl Fn(&DrawingPage, TopoId) -> bool) -> Option<(&DrawingPage, TopoId)> {
+    pub(crate) fn show(
+        &self,
+        ui: &mut egui::Ui,
+        view: &mut DrawingView,
+        selected: impl Fn(&DrawingPage, TopoId) -> bool,
+    ) -> Option<DrawingAction<'_>> {
         let size = self
             .pages
             .iter()
             .fold([0.0_f64; 2], |size, page| [size[0].max(page.sheet.origin_x_mm + page.sheet.size_mm[0]), size[1].max(page.sheet.size_mm[1])]);
         let (rect, response) = ui.allocate_exact_size(ui.available_size().max(Vec2::splat(1.0)), egui::Sense::click_and_drag());
-        if !view.canvas.adjusted || response.double_clicked() {
+        if !view.canvas.adjusted || view.dimension.is_none() && response.double_clicked() {
             view.canvas.fit(size, rect);
         }
         let fit = view.canvas.fit_scale;
         view.canvas.navigate(ui, &response, fit / 16.0..=fit * 32.0);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
-        let pointer = (response.clicked() && !response.double_clicked()).then(|| response.interact_pointer_pos()).flatten();
+        let pointer =
+            (response.clicked() && (view.dimension.is_some() || !response.double_clicked())).then(|| response.interact_pointer_pos()).flatten();
+        let hover = response.hover_pos();
         let mut pick = None;
         for page in &self.pages {
             let point = |[x, y]: [f64; 2]| view.canvas.screen(rect, [x + page.sheet.origin_x_mm, y]);
@@ -100,8 +118,32 @@ impl Preview {
             let painter = painter.with_clip_rect(paper);
             let pointer = pointer.filter(|&at| paper.contains(at));
             let scale = view.canvas.scale as f32;
-            if let Some(id) = self.paint_page(page, &painter, &mut view.cap_texture, point, scale, pointer, |id| selected(page, id)) {
-                pick = Some((page, id));
+            let select_pointer = pointer.filter(|_| view.dimension.is_none());
+            let mut overlay = None;
+            if let Some(tool) = &mut view.dimension {
+                let cursor =
+                    pointer.or(hover).filter(|&at| paper.contains(at)).map(|at| (at, view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0])));
+                if let Some(mut placement) = tool.on_page(page, &painter, point, cursor, pointer.is_some()) {
+                    overlay = page.preview_dimension(&placement.dimension, &self.fonts);
+                    if placement.confirmed
+                        && let Some(overlay) = &overlay
+                        && overlay.can_place(page)
+                        && let Some(position) = overlay.placement
+                    {
+                        placement.dimension.placement = position;
+                        tool.finish();
+                        pick = Some(DrawingAction::AddDimension(page, placement.dimension));
+                    }
+                }
+            }
+            if let Some(id) =
+                self.paint_page(page, overlay.as_ref(), &painter, &mut view.cap_texture, point, scale, select_pointer, |id| selected(page, id))
+            {
+                pick = Some(DrawingAction::Select(page, id));
+            }
+            let blocked = overlay.as_ref().map_or_else(|| page.blocked_dimensions(), |overlay| overlay.blocked.as_slice());
+            for &placement in page.unresolved_dimensions.iter().chain(blocked) {
+                painter.text(point(placement), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(16.0), ui.visuals().error_fg_color);
             }
         }
         pick
@@ -111,6 +153,7 @@ impl Preview {
     fn paint_page(
         &self,
         page: &DrawingPage,
+        preview: Option<&DimensionOverlay>,
         painter: &egui::Painter,
         cap: &mut Option<egui::TextureHandle>,
         point: impl Fn([f64; 2]) -> Pos2,
@@ -135,11 +178,12 @@ impl Preview {
         let mut cap_points = HashSet::new();
         // epaint uses its font atlas up to this physical radius.
         let small_cap_radius = 8.0 / libm::powf(2.0, 0.25) / pixels_per_point;
-        for (index, stroke) in page.strokes.iter().enumerate() {
+        let placed = page.strokes.iter().copied().zip(&page.sources).map(|(stroke, &source)| (stroke, source, false));
+        let strokes = preview.into_iter().flat_map(|preview| page.preview_strokes(preview)).chain(placed.filter(|_| preview.is_none()));
+        for (stroke, source, active) in strokes {
             let width = stroke.width_mm as f32 * scale;
             let stroke_clip = clip.expand((width + pixel).max(if pointer.is_some() { 6.0 } else { 0.0 }));
-            let source = page.sources.get(index).copied().flatten();
-            let ink = || if source.is_some_and(&selected) { SELECTED } else { INK };
+            let ink = || if active || source.is_some_and(&selected) { SELECTED } else { INK };
             let points = match stroke.geometry {
                 Geometry::Triangle { points } => {
                     let points = points.map(&point);
@@ -152,6 +196,10 @@ impl Preview {
                 Geometry::Line { from, to } => {
                     let [from, to] = [point(from), point(to)];
                     if !stroke_clip.intersects(Rect::from_two_pos(from, to)) {
+                        continue;
+                    }
+                    if stroke.round_caps && from == to {
+                        painter.circle_filled(from, width / 2.0, ink());
                         continue;
                     }
                     vec![from, to]
@@ -173,7 +221,9 @@ impl Preview {
                     distance = near;
                 }
             }
-            if stroke.dash_mm.is_empty() {
+            if active && let [from, to] = points.as_slice() {
+                painter.line_segment([*from, *to], pen);
+            } else if stroke.dash_mm.is_empty() {
                 if stroke.round_caps {
                     let radius = pen.width / 2.0;
                     let cap_clip = clip.expand(radius + pixel);
@@ -190,7 +240,7 @@ impl Preview {
                 }
                 painter.add(egui::Shape::line(points, pen));
             } else {
-                dash(painter, &points, pen, stroke.dash_mm, scale);
+                dash(painter, &points, pen, stroke.dash_mm, stroke.dash_phase_mm, scale);
             }
         }
         if !caps.is_empty() {
@@ -198,11 +248,13 @@ impl Preview {
             painter.set(caps_slot, caps);
         }
         let mut families = BTreeMap::new();
-        for text in &page.sheet.texts {
+        let placed = page.sheet.texts.iter().map(|text| (text, false));
+        let texts = preview.into_iter().flat_map(|preview| page.preview_texts(preview)).chain(placed.filter(|_| preview.is_none()));
+        for (text, active) in texts {
             let Ok(face) = self.fonts.resolve_style(&text.style) else { continue };
             let family = families.entry(face.hash().0).or_insert_with(|| crate::fonts::project_family(painter.ctx(), face));
             if let Some(family) = family {
-                crate::fonts::paint_placed(painter, face, family.clone(), text, point(text.anchor), scale, INK);
+                crate::fonts::paint_placed(painter, face, family.clone(), text, point(text.anchor), scale, if active { SELECTED } else { INK });
             }
         }
         pick
@@ -233,9 +285,15 @@ fn add_cap(mesh: &mut egui::Mesh, center: Pos2, radius: f32, ink: Color32) {
     mesh.add_rect_with_uv(Rect::from_center_size(center, Vec2::splat(side)), uv, ink);
 }
 
-fn dash(painter: &egui::Painter, points: &[Pos2], pen: Stroke, pattern: &[f64], scale: f32) {
+fn dash(painter: &egui::Painter, points: &[Pos2], pen: Stroke, pattern: &[f64], phase_mm: f64, scale: f32) {
+    let count = if pattern.len().is_multiple_of(2) { pattern.len() } else { 2 * pattern.len() };
+    let mut phase = phase_mm;
     let mut index = 0;
-    let mut remaining = pattern[0] as f32 * scale;
+    while phase >= pattern[index % pattern.len()] {
+        phase -= pattern[index % pattern.len()];
+        index = (index + 1) % count;
+    }
+    let mut remaining = (pattern[index % pattern.len()] - phase) as f32 * scale;
     for pair in points.windows(2) {
         let segment = pair[1] - pair[0];
         let length = segment.length();
@@ -248,8 +306,8 @@ fn dash(painter: &egui::Painter, points: &[Pos2], pen: Stroke, pattern: &[f64], 
             at += step;
             remaining -= step;
             if remaining <= 0.0 {
-                index = (index + 1) % pattern.len();
-                remaining = pattern[index] as f32 * scale;
+                index = (index + 1) % count;
+                remaining = pattern[index % pattern.len()] as f32 * scale;
             }
         }
     }
