@@ -28,6 +28,8 @@ pub struct OrthographicProjection {
     pub lines: Vec<[Vec2; 2]>,
     pub vertices: BTreeMap<TopoId, Vec2>,
     pub arc_centers: BTreeMap<TopoId, Vec2>,
+    /// Circular contours seen along their axis, in model millimetres.
+    pub circles: Vec<(Vec2, f64)>,
 }
 
 pub fn orthographic_views(body: &Body) -> Result<[Vec<Segment>; 3], BrepError> {
@@ -274,16 +276,36 @@ fn visible_lines(
         }
         emit(cursor, 1.0);
     }
-    let arc_centers = visible_edges
-        .into_iter()
-        .filter_map(|index| {
-            let edge = &body.edges()[index as usize];
-            let arc = body.edge_arc(edge)?;
-            let axis = project(arc.axis);
-            (axis.x == 0.0 && axis.y == 0.0).then(|| (edge.id, xy(project(arc.center))))
-        })
-        .collect();
-    OrthographicProjection { lines, vertices, arc_centers }
+    let mut arc_centers = BTreeMap::new();
+    let mut checked_loops = BTreeSet::new();
+    let mut circles = Vec::new();
+    for &index in &visible_edges {
+        let edge = &body.edges()[index as usize];
+        let Some(arc) = body.edge_arc(edge) else { continue };
+        let axis = project(arc.axis);
+        if axis.x != 0.0 || axis.y != 0.0 {
+            continue;
+        }
+        let center = xy(project(arc.center));
+        arc_centers.insert(edge.id, center);
+        let half = &body.half_edges()[edge.half as usize];
+        for loop_ix in [half.loop_ix, body.half_edges()[half.twin as usize].loop_ix] {
+            if !checked_loops.insert(loop_ix) {
+                continue;
+            }
+            // The loop closes the arcs by topology. Its radii can differ by rounding.
+            let radius = body.loop_half_edges(loop_ix).try_fold(arc.radius, |radius, i| {
+                let index = body.half_edges()[i as usize].edge;
+                let part = body.edge_arc(&body.edges()[index as usize])?;
+                let axis = project(part.axis);
+                (part.center == arc.center && axis.x == 0.0 && axis.y == 0.0 && visible_edges.contains(&index)).then_some(radius.max(part.radius))
+            });
+            if let Some(radius) = radius {
+                circles.push((center, radius));
+            }
+        }
+    }
+    OrthographicProjection { lines, vertices, arc_centers, circles }
 }
 
 fn bounds(points: &[Vec3]) -> Box2 {

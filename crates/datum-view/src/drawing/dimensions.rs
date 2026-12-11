@@ -60,6 +60,10 @@ impl DrawingView {
 }
 
 impl DimensionTool {
+    pub(super) fn finish(&mut self) {
+        self.step = Step::First;
+    }
+
     pub(super) fn on_page(
         &mut self,
         page: &DrawingPage,
@@ -132,9 +136,6 @@ impl DimensionTool {
             }
             Step::Place { view, anchors, .. } => {
                 let dimension = DrawingDimension { view: *view, anchors: anchors.clone(), direction: self.direction, placement };
-                if clicked {
-                    self.step = Step::First;
-                }
                 return Some(Placement { dimension, confirmed: clicked });
             }
             _ => {}
@@ -183,6 +184,7 @@ mod tests {
             };
             assert_eq!(dimension.anchors.map(|anchor| anchor.kind), [AnchorKind::Bend; 2]);
             assert_eq!(dimension.placement, placement);
+            tool.finish();
             assert!(matches!(tool.step, Step::First));
         });
         output.textures_delta.clear();

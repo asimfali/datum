@@ -252,24 +252,16 @@ pub fn paint_placed(
     let (sin, cos) = libm::sincos(angle);
     let offset = egui::vec2(-(sin as f32), cos as f32) * (baseline(&galley) * scaling);
     let mut drawn = egui::epaint::TextShape::new(Pos2::ZERO, galley, color).with_angle(angle as f32);
-    let radius = if text.style.bold { text.style.bold_stroke_mm() as f32 * px_per_mm / 2.0 } else { 0.0 };
     let position = anchor - offset;
     let bounds = drawn.visual_bounding_rect();
     let bounds = Rect::from_min_max(position + scaling * bounds.min.to_vec2(), position + scaling * bounds.max.to_vec2());
-    if !painter.clip_rect().expand(radius + pixels_per_point.recip()).intersects(bounds) {
+    if !painter.clip_rect().expand(pixels_per_point.recip()).intersects(bounds) {
         return;
     }
     if scaling != 1.0 {
         drawn.transform(egui::emath::TSTransform::from_scaling(scaling));
     }
     drawn.pos = position;
-    if text.style.bold {
-        for direction in [egui::Vec2::X, -egui::Vec2::X, egui::Vec2::Y, -egui::Vec2::Y] {
-            let mut bold = drawn.clone();
-            bold.pos += radius * direction;
-            painter.add(bold);
-        }
-    }
     painter.add(drawn);
 }
 
@@ -371,7 +363,7 @@ mod tests {
             assert_eq!(face(slant).slant(), slant);
         }
         let store = store().unwrap();
-        assert_eq!(store.faces().len(), 2);
+        assert_eq!(store.faces().len(), 4);
     }
 
     #[test]

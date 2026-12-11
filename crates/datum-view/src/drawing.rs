@@ -6,8 +6,8 @@ use std::sync::Arc;
 use datum_brep::TopoId;
 use datum_drawing::font::FontStore;
 use datum_drawing::pdf::Geometry;
-use datum_model::drawing::DrawingPage;
 use datum_model::drawing::dimensions::{DrawingDimension, METADATA_KEY};
+use datum_model::drawing::{DimensionOverlay, DrawingPage};
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
 use crate::canvas::Canvas;
@@ -119,58 +119,41 @@ impl Preview {
             let pointer = pointer.filter(|&at| paper.contains(at));
             let scale = view.canvas.scale as f32;
             let select_pointer = pointer.filter(|_| view.dimension.is_none());
-            if let Some(id) = self.paint_page(page, &painter, &mut view.cap_texture, point, scale, select_pointer, |id| selected(page, id)) {
-                pick = Some(DrawingAction::Select(page, id));
-            }
-            for &placement in &page.unresolved_dimensions {
-                painter.text(point(placement), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(16.0), ui.visuals().error_fg_color);
-            }
+            let mut overlay = None;
             if let Some(tool) = &mut view.dimension {
                 let cursor =
                     pointer.or(hover).filter(|&at| paper.contains(at)).map(|at| (at, view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0])));
-                if let Some(placement) = tool.on_page(page, &painter, point, cursor, pointer.is_some()) {
-                    self.paint_dimension_preview(page, &placement.dimension, &painter, point, scale);
-                    if placement.confirmed {
+                if let Some(mut placement) = tool.on_page(page, &painter, point, cursor, pointer.is_some()) {
+                    overlay = page.preview_dimension(&placement.dimension, &self.fonts);
+                    if placement.confirmed
+                        && let Some(overlay) = &overlay
+                        && overlay.can_place(page)
+                        && let Some(position) = overlay.placement
+                    {
+                        placement.dimension.placement = position;
+                        tool.finish();
                         pick = Some(DrawingAction::AddDimension(page, placement.dimension));
                     }
                 }
             }
-        }
-        pick
-    }
-
-    fn paint_dimension_preview(
-        &self,
-        page: &DrawingPage,
-        dimension: &DrawingDimension,
-        painter: &egui::Painter,
-        point: impl Fn([f64; 2]) -> Pos2,
-        scale: f32,
-    ) {
-        let Some(geometry) = page.dimension_views.get(&dimension.view) else { return };
-        let Ok(face) = self.fonts.resolve_style(geometry.text_style()) else { return };
-        let mut strokes = Vec::new();
-        let Some(text) = geometry.layout(dimension, face, &mut strokes) else { return };
-        for stroke in strokes {
-            match stroke.geometry {
-                Geometry::Line { from, to } => {
-                    painter.line_segment([point(from), point(to)], Stroke::new(stroke.width_mm as f32 * scale, SELECTED));
-                }
-                Geometry::Triangle { points } => {
-                    painter.add(egui::Shape::convex_polygon(points.map(&point).to_vec(), SELECTED, Stroke::NONE));
-                }
-                Geometry::Arc { .. } => unreachable!("linear dimensions contain only lines and arrowheads"),
+            if let Some(id) =
+                self.paint_page(page, overlay.as_ref(), &painter, &mut view.cap_texture, point, scale, select_pointer, |id| selected(page, id))
+            {
+                pick = Some(DrawingAction::Select(page, id));
+            }
+            let blocked = overlay.as_ref().map_or_else(|| page.blocked_dimensions(), |overlay| overlay.blocked.as_slice());
+            for &placement in page.unresolved_dimensions.iter().chain(blocked) {
+                painter.text(point(placement), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(16.0), ui.visuals().error_fg_color);
             }
         }
-        if let Some(family) = crate::fonts::project_family(painter.ctx(), face) {
-            crate::fonts::paint_placed(painter, face, family, &text, point(text.anchor), scale, SELECTED);
-        }
+        pick
     }
 
     #[allow(clippy::too_many_arguments)]
     fn paint_page(
         &self,
         page: &DrawingPage,
+        preview: Option<&DimensionOverlay>,
         painter: &egui::Painter,
         cap: &mut Option<egui::TextureHandle>,
         point: impl Fn([f64; 2]) -> Pos2,
@@ -195,11 +178,12 @@ impl Preview {
         let mut cap_points = HashSet::new();
         // epaint uses its font atlas up to this physical radius.
         let small_cap_radius = 8.0 / libm::powf(2.0, 0.25) / pixels_per_point;
-        for (index, stroke) in page.strokes.iter().enumerate() {
+        let placed = page.strokes.iter().copied().zip(&page.sources).map(|(stroke, &source)| (stroke, source, false));
+        let strokes = preview.into_iter().flat_map(|preview| page.preview_strokes(preview)).chain(placed.filter(|_| preview.is_none()));
+        for (stroke, source, active) in strokes {
             let width = stroke.width_mm as f32 * scale;
             let stroke_clip = clip.expand((width + pixel).max(if pointer.is_some() { 6.0 } else { 0.0 }));
-            let source = page.sources.get(index).copied().flatten();
-            let ink = || if source.is_some_and(&selected) { SELECTED } else { INK };
+            let ink = || if active || source.is_some_and(&selected) { SELECTED } else { INK };
             let points = match stroke.geometry {
                 Geometry::Triangle { points } => {
                     let points = points.map(&point);
@@ -212,6 +196,10 @@ impl Preview {
                 Geometry::Line { from, to } => {
                     let [from, to] = [point(from), point(to)];
                     if !stroke_clip.intersects(Rect::from_two_pos(from, to)) {
+                        continue;
+                    }
+                    if stroke.round_caps && from == to {
+                        painter.circle_filled(from, width / 2.0, ink());
                         continue;
                     }
                     vec![from, to]
@@ -233,7 +221,9 @@ impl Preview {
                     distance = near;
                 }
             }
-            if stroke.dash_mm.is_empty() {
+            if active && let [from, to] = points.as_slice() {
+                painter.line_segment([*from, *to], pen);
+            } else if stroke.dash_mm.is_empty() {
                 if stroke.round_caps {
                     let radius = pen.width / 2.0;
                     let cap_clip = clip.expand(radius + pixel);
@@ -258,11 +248,13 @@ impl Preview {
             painter.set(caps_slot, caps);
         }
         let mut families = BTreeMap::new();
-        for text in &page.sheet.texts {
+        let placed = page.sheet.texts.iter().map(|text| (text, false));
+        let texts = preview.into_iter().flat_map(|preview| page.preview_texts(preview)).chain(placed.filter(|_| preview.is_none()));
+        for (text, active) in texts {
             let Ok(face) = self.fonts.resolve_style(&text.style) else { continue };
             let family = families.entry(face.hash().0).or_insert_with(|| crate::fonts::project_family(painter.ctx(), face));
             if let Some(family) = family {
-                crate::fonts::paint_placed(painter, face, family.clone(), text, point(text.anchor), scale, INK);
+                crate::fonts::paint_placed(painter, face, family.clone(), text, point(text.anchor), scale, if active { SELECTED } else { INK });
             }
         }
         pick

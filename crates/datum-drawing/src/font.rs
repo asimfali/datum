@@ -46,7 +46,7 @@ pub struct TextStyle {
     /// Upright (`regular`) or slanted (`slanted`) face.
     #[serde(default)]
     pub slant: Slant,
-    /// Embolden the existing outlines without changing the text advance.
+    /// Select the bold face of the font family.
     #[serde(default)]
     pub bold: bool,
     /// Capital letter height `h` in millimetres (GOST 2.304-81).
@@ -79,11 +79,6 @@ impl TextStyle {
     /// Upright GOST 2.304-81 Type B style at `height_mm`.
     pub fn gost_regular(height_mm: f64) -> Self {
         Self { slant: Slant::Regular, ..Self::gost(height_mm) }
-    }
-
-    /// Width of the centered stroke used to embolden a glyph outline.
-    pub fn bold_stroke_mm(&self) -> f64 {
-        if self.bold { self.height_mm * 0.05 } else { 0.0 }
     }
 
     pub fn with_width_factor(mut self, width_factor: f64) -> Self {
@@ -258,6 +253,7 @@ pub struct FontFace {
     family_names: Vec<String>,
     postscript_name: Option<String>,
     slant: Slant,
+    bold: bool,
     hash: FontHash,
     metrics: FontMetrics,
 }
@@ -280,12 +276,13 @@ impl FontFace {
             .ok_or_else(|| FontError::InvalidMetrics { path: path.clone(), message: "cannot determine positive CapHeight".to_string() })?;
         let metrics = FontMetrics { units_per_em, cap_height, ascender: face.ascender(), descender: face.descender(), line_gap: face.line_gap() };
         let slant = if face.is_italic() || face.is_oblique() || face.italic_angle().abs() > 0.0 { Slant::Slanted } else { Slant::Regular };
+        let bold = face.is_bold() || face.weight().to_number() >= 700;
         let family_names = extract_names(&face, &[name_id::TYPOGRAPHIC_FAMILY, name_id::FAMILY]);
         let postscript_name = extract_names(&face, &[name_id::POST_SCRIPT_NAME]).into_iter().next();
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
         let hash = FontHash::of(&bytes);
 
-        Ok(Self { bytes: Arc::from(bytes), path, file_name, family_names, postscript_name, slant, hash, metrics })
+        Ok(Self { bytes: Arc::from(bytes), path, file_name, family_names, postscript_name, slant, bold, hash, metrics })
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -451,7 +448,7 @@ impl FontFace {
 pub struct FontStore {
     faces: Vec<Arc<FontFace>>,
     by_file: BTreeMap<String, usize>,
-    by_family: BTreeMap<(String, Slant), usize>,
+    by_family: BTreeMap<String, BTreeMap<(Slant, bool), usize>>,
     by_postscript: BTreeMap<String, usize>,
 }
 
@@ -461,7 +458,7 @@ impl FontStore {
     }
 
     /// Loads all `.ttf` and `.otf` files from `dirs` in priority order (earlier directories win
-    /// on filename or family+slant collisions). Never searches OS system font folders.
+    /// on filename or family, slant and weight collisions). Never searches OS system font folders.
     pub fn load_dirs(dirs: &[PathBuf]) -> Result<Self, FontError> {
         let mut store = Self::new();
         let mut seen_files: BTreeSet<String> = BTreeSet::new();
@@ -490,7 +487,7 @@ impl FontStore {
         self.faces.push(Arc::clone(&face));
         self.by_file.entry(face.file_name().to_ascii_lowercase()).or_insert(idx);
         for family in face.family_names() {
-            self.by_family.entry((family.to_lowercase(), face.slant())).or_insert(idx);
+            self.by_family.entry(family.to_lowercase()).or_default().entry((face.slant(), face.bold)).or_insert(idx);
         }
         if let Some(ps) = face.postscript_name() {
             self.by_postscript.entry(ps.to_ascii_lowercase()).or_insert(idx);
@@ -501,25 +498,42 @@ impl FontStore {
     /// Resolves a font by file name, family + slant, or PostScript name. Returns
     /// [`FontError::NotFound`] if unavailable (no silent fallback to another font).
     pub fn resolve(&self, font: &str, slant: Slant) -> Result<&FontFace, FontError> {
+        self.resolve_face(font, slant, false)
+    }
+
+    /// Resolves the font face referenced by `style`, using the available weight if the requested one is absent.
+    pub fn resolve_style(&self, style: &TextStyle) -> Result<&FontFace, FontError> {
+        style.validate()?;
+        self.resolve_face(&style.font, style.slant, style.bold)
+    }
+
+    fn resolve_face(&self, font: &str, slant: Slant, bold: bool) -> Result<&FontFace, FontError> {
         let trimmed = font.trim();
         let lower_ascii = trimmed.to_ascii_lowercase();
         if let Some(&idx) = self.by_file.get(&lower_ascii) {
-            return Ok(&self.faces[idx]);
+            return Ok(self.with_bold(idx, bold));
         }
-        let lower_unicode = trimmed.to_lowercase();
-        if let Some(&idx) = self.by_family.get(&(lower_unicode, slant)) {
+        if let Some(faces) = self.by_family.get(&trimmed.to_lowercase())
+            && let Some(&idx) = faces.get(&(slant, bold)).or_else(|| faces.get(&(slant, !bold)))
+        {
             return Ok(&self.faces[idx]);
         }
         if let Some(&idx) = self.by_postscript.get(&lower_ascii) {
-            return Ok(&self.faces[idx]);
+            return Ok(self.with_bold(idx, bold));
         }
         Err(FontError::NotFound { font: font.to_string(), slant })
     }
 
-    /// Resolves the font face referenced by `style`.
-    pub fn resolve_style(&self, style: &TextStyle) -> Result<&FontFace, FontError> {
-        style.validate()?;
-        self.resolve(&style.font, style.slant)
+    fn with_bold(&self, idx: usize, bold: bool) -> &FontFace {
+        let face = &self.faces[idx];
+        if bold && !face.bold {
+            for family in face.family_names() {
+                if let Some(&idx) = self.by_family.get(&family.to_lowercase()).and_then(|faces| faces.get(&(face.slant(), true))) {
+                    return &self.faces[idx];
+                }
+            }
+        }
+        face
     }
 
     pub fn faces(&self) -> &[Arc<FontFace>] {
@@ -695,9 +709,9 @@ mod tests {
     }
 
     #[test]
-    fn loads_both_gost_type_b_faces_and_resolves_by_family_and_file() {
+    fn resolves_all_four_gost_type_b_faces_by_family_and_file() {
         let store = load_bundled_store();
-        assert_eq!(store.faces().len(), 2);
+        assert_eq!(store.faces().len(), 4);
 
         let reg = store.resolve(DEFAULT_FONT_FAMILY, Slant::Regular).unwrap();
         let sl = store.resolve(DEFAULT_FONT_FAMILY, Slant::Slanted).unwrap();
@@ -708,11 +722,40 @@ mod tests {
         assert_ne!(reg.hash(), sl.hash());
         assert_eq!(reg.hash().to_hex().len(), 64);
 
+        for (regular, bold_file) in [(reg, "GOST2.304-81TypeB-Bold.ttf"), (sl, "GOST2.304-81TypeB-BoldSlanted.ttf")] {
+            let style = TextStyle { slant: regular.slant(), bold: true, ..TextStyle::gost(3.5) };
+            let bold = store.resolve_style(&style).unwrap();
+            assert_eq!(bold.file_name(), bold_file);
+            assert_eq!(bold.slant(), regular.slant());
+            assert_ne!(bold.hash(), regular.hash());
+            let filename = TextStyle { font: regular.file_name().into(), ..style.clone() };
+            assert_eq!(store.resolve_style(&filename).unwrap().hash(), bold.hash());
+            let localized = TextStyle { font: "ГОСТ 2.304-81 Тип Б".into(), ..style };
+            assert_eq!(store.resolve_style(&localized).unwrap().hash(), bold.hash());
+        }
+
         // Localized Russian family name and direct file name resolve to the same faces.
         assert_eq!(store.resolve("ГОСТ 2.304-81 Тип Б", Slant::Regular).unwrap().hash(), reg.hash());
         assert_eq!(store.resolve("ГОСТ 2.304-81 Тип Б", Slant::Slanted).unwrap().hash(), sl.hash());
         assert_eq!(store.resolve(DEFAULT_REGULAR_FILE, Slant::Slanted).unwrap().hash(), reg.hash());
         assert_eq!(store.resolve(DEFAULT_SLANTED_FILE, Slant::Regular).unwrap().hash(), sl.hash());
+    }
+
+    #[test]
+    fn a_slanted_type_b_face_preserves_upright_drawing_symbols() {
+        let store = load_bundled_store();
+        for bold in [false, true] {
+            let regular = store.resolve_style(&TextStyle { bold, ..TextStyle::gost_regular(3.5) }).unwrap().face().unwrap();
+            let slanted = store.resolve_style(&TextStyle { bold, ..TextStyle::gost(3.5) }).unwrap().face().unwrap();
+            let bounds = |font: &Face<'_>, c| font.glyph_bounding_box(font.glyph_index(c).unwrap()).unwrap();
+            for c in ['⌀', '⌖', '⟂'] {
+                let upright = bounds(&regular, c);
+                let slanted = bounds(&slanted, c);
+                assert_eq!(upright.width(), slanted.width(), "{c}");
+                assert_eq!([upright.y_min, upright.y_max], [slanted.y_min, slanted.y_max], "{c}");
+            }
+            assert!(bounds(&regular, '0').width() < bounds(&slanted, '0').width());
+        }
     }
 
     #[test]

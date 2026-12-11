@@ -673,7 +673,7 @@ fn place_table_block(
             min_width_factor: Some(min_wf),
             angle_deg: rotation_deg,
         };
-        let face = fonts.resolve(&base_style.font, base_style.slant)?;
+        let face = fonts.resolve_style(&base_style)?;
 
         let cell_pieces = pieces(trimmed);
         let pad = datum_table::PAD.min(rect.w * 0.15);

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use flate2::{Compression, write::ZlibEncoder};
-use pdf_writer::types::{CidFontType, FontFlags, LineCapStyle, SystemInfo, TextRenderingMode, UnicodeCmap};
+use pdf_writer::types::{CidFontType, FontFlags, LineCapStyle, SystemInfo, UnicodeCmap};
 use pdf_writer::{Content, Filter, Name, Pdf, Rect, Ref, Str};
 
 use crate::font::{FontFace, FontStore, kerning_units};
@@ -123,13 +123,7 @@ pub fn export(sheets: &[Page<'_>], fonts: &FontStore) -> Result<Vec<u8>, String>
             let parsed = face.face().ok_or_else(|| format!("invalid font {}", face.file_name()))?;
             let rad = text.style.angle_deg.to_radians();
             let (sin, cos) = (libm::sin(rad) as f32, libm::cos(rad) as f32);
-            if text.style.bold {
-                content.save_state().set_line_width(text.style.bold_stroke_mm() as f32);
-            }
             content.begin_text();
-            if text.style.bold {
-                content.set_text_rendering_mode(TextRenderingMode::FillStroke);
-            }
             content
                 .set_font(Name(font.name.as_bytes()), face.metrics().em_size_mm(text.style.height_mm) as f32)
                 .set_horizontal_scaling((100.0 * text.style.width_factor) as f32)
@@ -155,9 +149,6 @@ pub fn export(sheets: &[Page<'_>], fonts: &FontStore) -> Result<Vec<u8>, String>
                 }
             }
             content.end_text();
-            if text.style.bold {
-                content.restore_state();
-            }
         }
         pdf.stream(stream, &content.finish());
     }
@@ -297,14 +288,13 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::font::{DEFAULT_REGULAR_FILE, TextStyle};
+    use crate::font::TextStyle;
     use crate::sheet::{Align, PlacedText, SheetRect};
 
     #[test]
     fn embeds_searchable_text_and_writes_deterministic_vector_pages() {
-        let mut fonts = FontStore::new();
         let fonts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts");
-        fonts.load_file(&fonts_dir.join(DEFAULT_REGULAR_FILE)).unwrap();
+        let fonts = FontStore::load_dirs(&[fonts_dir]).unwrap();
         let sheet = SheetLayout {
             format: "A4".into(),
             size_mm: [210.0, 297.0],
@@ -348,9 +338,21 @@ mod tests {
         let pdf = export(&pages, &fonts).unwrap();
         assert_eq!(pdf, export(&pages, &fonts).unwrap());
         let syntax = String::from_utf8_lossy(&pdf);
-        for token in ["/Count 2", "/ToUnicode", "/FontFile2", "/FlateDecode", "75 Tz", "25 30 Tm", "<041B>", "[8 2 1 2] 0 d", "2 Tr", "42.5 50.5 l"] {
+        for token in [
+            "/Count 2",
+            "/ToUnicode",
+            "/FontFile2",
+            "/FlateDecode",
+            "75 Tz",
+            "25 30 Tm",
+            "<041B>",
+            "[8 2 1 2] 0 d",
+            "/BaseFont /GOST2.304-81TypeB-Bold",
+            "42.5 50.5 l",
+        ] {
             assert!(syntax.contains(token), "missing PDF token {token}");
         }
+        assert!(!syntax.lines().any(|line| line.ends_with(" Tr")));
         assert!(syntax.contains("1 J\n[] 0 d\n25 40 m\n50 40 l"));
         assert!(syntax.contains("0 J\n[8 2 1 2] 0 d"));
         assert_eq!(syntax.lines().filter(|line| line.ends_with(" c")).count(), 4);

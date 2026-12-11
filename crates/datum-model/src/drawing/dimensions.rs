@@ -3,10 +3,10 @@
 use std::collections::BTreeMap;
 
 use datum_brep::{OrthographicProjection, TopoId};
-use datum_drawing::dimension::{LinearDimension, LinearDirection};
+use datum_drawing::dimension::{DimensionEnd, DimensionLayout, DimensionLine, LinearDimension, LinearDirection};
 use datum_drawing::font::{FontFace, TextStyle};
 use datum_drawing::pdf::Stroke;
-use datum_drawing::sheet::{DimensionStyle, PlacedText, StandardTemplate};
+use datum_drawing::sheet::{DimensionStyle, StandardTemplate};
 use datum_ops::{Flat, FlatPiece};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -95,7 +95,15 @@ impl DimensionGeometry {
             }
         }
         let targets = targets.into_iter().filter_map(|(key, points)| Some((key, points?))).collect();
-        Self { targets, origin, minimum: [0.0; 2], scale, style: template.dimensions, width_mm: template.strokes_mm.thin, text_style }
+        Self {
+            targets,
+            origin,
+            minimum: [0.0; 2],
+            scale,
+            style: template.dimensions,
+            width_mm: template.strokes_mm.thin,
+            text_style: TextStyle { bold: template.dimensions.bold, ..text_style },
+        }
     }
 
     pub(super) fn orthographic(
@@ -113,15 +121,37 @@ impl DimensionGeometry {
             .chain(projection.arc_centers.iter().map(|(id, p)| (id, AnchorKind::Center, p)))
             .map(|(&id, kind, &point)| ((id, kind), [point.into(); 2]))
             .collect();
-        Self { targets, origin, minimum: minimum.into(), scale, style: template.dimensions, width_mm: template.strokes_mm.thin, text_style }
+        Self {
+            targets,
+            origin,
+            minimum: minimum.into(),
+            scale,
+            style: template.dimensions,
+            width_mm: template.strokes_mm.thin,
+            text_style: TextStyle { bold: template.dimensions.bold, ..text_style },
+        }
     }
 
     pub fn text_style(&self) -> &TextStyle {
         &self.text_style
     }
 
-    pub fn layout(&self, dimension: &DrawingDimension, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> Option<PlacedText> {
-        self.resolve(dimension)?.layout(self.style, self.width_mm, &self.text_style, face, strokes)
+    pub(super) fn width_mm(&self) -> f64 {
+        self.width_mm
+    }
+
+    pub(super) fn arrow_length_mm(&self) -> f64 {
+        self.style.arrow_length_mm
+    }
+
+    pub(super) fn layout_lines(
+        &self,
+        line: &DimensionLine,
+        ends: [DimensionEnd; 2],
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
+        line.layout(ends, self.style, self.width_mm, &self.text_style, face, strokes)
     }
 
     fn sheet_point(&self, [x, y]: [f64; 2]) -> [f64; 2] {
@@ -173,6 +203,61 @@ impl DimensionGeometry {
             nominal_mm,
         })
     }
+}
+
+/// Marks the common ends of consecutive collinear dimensions when either span is too short for two arrows.
+pub(super) fn chain_ends(lines: &[(DimensionView, DimensionLine)], arrow_length_mm: f64) -> Vec<[DimensionEnd; 2]> {
+    let key = |point: [f64; 2]| point.map(|coordinate| if coordinate == 0.0 { 0 } else { coordinate.to_bits() });
+    let mut junctions = Vec::with_capacity(2 * lines.len());
+    for (index, (view, line)) in lines.iter().enumerate() {
+        for (end, tip) in line.tips.into_iter().enumerate() {
+            junctions.push(((*view, key(line.along), key(tip)), end, index));
+        }
+    }
+    junctions.sort_unstable();
+
+    let mut ends = vec![[DimensionEnd::Arrow; 2]; lines.len()];
+    for matching in junctions.chunk_by(|a, b| a.0 == b.0) {
+        if let [(_, 0, following), (_, 1, preceding)] = matching
+            && lines[*preceding].1.span.min(lines[*following].1.span) < 2.0 * arrow_length_mm
+        {
+            ends[*preceding][1] = DimensionEnd::Dot;
+            ends[*following][0] = DimensionEnd::SharedDot;
+        }
+    }
+    ends
+}
+
+/// Preferred sides of the midpoint for nearby parallel numbers (GOST 2.307-2011, figure 31).
+pub(super) fn stagger_sides(lines: &[(DimensionView, DimensionLine)], text_height_mm: f64) -> Vec<f64> {
+    let mut positions: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .map(|(index, (view, line))| {
+            let [dx, dy] = line.along;
+            let [x, y] = line.tips[0];
+            let start = x * dx + y * dy;
+            (*view, x * -dy + y * dx, start, start + line.span, index)
+        })
+        .collect();
+    positions.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2)).then(a.4.cmp(&b.4)));
+
+    let max_gap = 3.0 * text_height_mm;
+    let mut sides = vec![0.0; lines.len()];
+    for (position, &(view, level, start, end, index)) in positions.iter().enumerate() {
+        let neighbor = positions[..position]
+            .iter()
+            .rev()
+            .take_while(|other| other.0 == view && level - other.1 <= max_gap)
+            .find(|other| other.1 < level && other.2 < end && start < other.3 && lines[other.4].1.along == lines[index].1.along);
+        if let Some(&(_, _, _, _, neighbor)) = neighbor {
+            if sides[neighbor] == 0.0 {
+                sides[neighbor] = -1.0;
+            }
+            sides[index] = -sides[neighbor];
+        }
+    }
+    sides
 }
 
 fn supports(kind: AnchorKind, [from, to]: [[f64; 2]; 2], direction: LinearDirection) -> bool {
