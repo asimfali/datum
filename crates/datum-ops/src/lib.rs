@@ -1648,8 +1648,15 @@ impl Op {
             {
                 return Err(BrepError::Invalid("drawing sheet `gap_mm` must be non-negative".into()));
             }
-            if !matches!(values, [] | [Value::DrawingSheet(_) | Value::Flat(_)] | [Value::DrawingSheet(_), Value::Flat(_)]) {
-                return Err(BrepError::Invalid("a drawing sheet takes an optional previous sheet followed by an optional unfold".into()));
+            let source = match values {
+                [Value::DrawingSheet(_), source] | [source] if !matches!(source, Value::DrawingSheet(_)) => Some(source),
+                [] | [Value::DrawingSheet(_)] => None,
+                _ => {
+                    return Err(BrepError::Invalid("a drawing sheet takes an optional previous sheet followed by an optional body or unfold".into()));
+                }
+            };
+            if source.is_some_and(|value| !matches!(value, Value::Flat(_)) && value.body().is_none()) {
+                return Err(BrepError::Invalid("the drawing source must be a body or unfold".into()));
             }
             let mut h = blake3::Hasher::new();
             h.update(b"drawing_sheet_value");

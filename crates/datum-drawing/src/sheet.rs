@@ -425,6 +425,21 @@ pub struct SheetLine {
     pub width_mm: f64,
 }
 
+impl SheetLine {
+    /// Endpoints for a butt-capped stroke with square ends at the sheet's joints.
+    pub fn stroke_endpoints(&self) -> [[f64; 2]; 2] {
+        let dx = self.to[0] - self.from[0];
+        let dy = self.to[1] - self.from[1];
+        let length = libm::hypot(dx, dy);
+        if length == 0.0 {
+            return [self.from, self.to];
+        }
+        let half = self.width_mm * 0.5;
+        let offset = [dx / length * half, dy / length * half];
+        [[self.from[0] - offset[0], self.from[1] - offset[1]], [self.to[0] + offset[0], self.to[1] + offset[1]]]
+    }
+}
+
 /// A text fragment placed on a sheet (mm, `+Y` up) with its resolved style and effective
 /// compression (`style.width_factor`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -664,8 +679,8 @@ fn place_table_block(
         let pad = datum_table::PAD.min(rect.w * 0.15);
         let available_w = (rect.w - 2.0 * pad).max(0.1);
 
-        let (effective_wf, compressed) = fit_pieces_width(face, &cell_pieces, &base_style, available_w)?;
-        let style = TextStyle { width_factor: effective_wf, ..base_style };
+        let style = fit_cell_text(face, &cell_pieces, base_style, available_w)?;
+        let compressed = style.width_factor < nominal_wf - 1e-9;
         let small_style = TextStyle { height_mm: style.height_mm * datum_table::STACK, ..style.clone() };
 
         let measure = |text: &str, h: f64| -> f64 { face.measure_width_mm(text, h, style.width_factor) };
@@ -720,38 +735,49 @@ fn place_table_block(
     Ok(())
 }
 
-/// Computes the effective `width_factor` for `cell_pieces` so they fit inside `available_w`,
-/// compressing down to `base_style.min_width_factor` if needed.
-fn fit_pieces_width(
-    face: &crate::font::FontFace,
-    cell_pieces: &[Piece],
-    base_style: &TextStyle,
-    available_w: f64,
-) -> Result<(f64, bool), SheetError> {
-    if let [Piece::Text(single)] = cell_pieces {
-        let fit = face.fit_width(single, base_style, available_w)?;
-        let compressed = fit.width_factor < base_style.width_factor - 1e-9;
-        return Ok((fit.width_factor, compressed));
-    }
-    let small_h = base_style.height_mm * datum_table::STACK;
-    let mut nominal_w = 0.0;
-    for piece in cell_pieces {
-        match piece {
-            Piece::Text(t) => nominal_w += face.measure_width_mm(t, base_style.height_mm, base_style.width_factor),
-            Piece::Fraction { over, under } => {
-                let ow = face.measure_width_mm(over, small_h, base_style.width_factor);
-                let uw = face.measure_width_mm(under, small_h, base_style.width_factor);
-                nominal_w += ow.max(uw).max(base_style.height_mm);
+/// Compresses the cell text horizontally, then reduces its height if it still overflows.
+fn fit_cell_text(face: &crate::font::FontFace, cell_pieces: &[Piece], mut style: TextStyle, available_w: f64) -> Result<TextStyle, SheetError> {
+    let width = if let [Piece::Text(single)] = cell_pieces {
+        let fit = face.fit_width(single, &style, available_w)?;
+        style.width_factor = fit.width_factor;
+        fit.width_mm
+    } else {
+        style.validate()?;
+        let small_h = style.height_mm * datum_table::STACK;
+        let advances: Vec<_> = cell_pieces
+            .iter()
+            .map(|piece| match piece {
+                Piece::Text(text) => (face.measure_width_mm(text, style.height_mm, 1.0), 0.0),
+                Piece::Fraction { over, under } => {
+                    let width = face.measure_width_mm(over, small_h, 1.0).max(face.measure_width_mm(under, small_h, 1.0));
+                    (width, style.height_mm)
+                }
+            })
+            .collect();
+        let width_at = |factor: f64| advances.iter().map(|&(advance, minimum)| (advance * factor).max(minimum)).sum::<f64>();
+        let min_factor = style.min_width_factor.unwrap_or(style.width_factor);
+        if width_at(style.width_factor) > available_w {
+            if width_at(min_factor) >= available_w {
+                style.width_factor = min_factor;
+            } else {
+                let (mut fits, mut overflows) = (min_factor, style.width_factor);
+                for _ in 0..32 {
+                    let factor = (fits + overflows) / 2.0;
+                    if width_at(factor) <= available_w {
+                        fits = factor;
+                    } else {
+                        overflows = factor;
+                    }
+                }
+                style.width_factor = fits;
             }
         }
+        width_at(style.width_factor)
+    };
+    if width > available_w {
+        style.height_mm *= available_w / width;
     }
-    if nominal_w <= available_w || nominal_w <= 0.0 {
-        return Ok((base_style.width_factor, false));
-    }
-    let min_wf = base_style.min_width_factor.unwrap_or(base_style.width_factor);
-    let needed = base_style.width_factor * (available_w / nominal_w);
-    let wf = needed.clamp(min_wf, base_style.width_factor);
-    Ok((wf, wf < base_style.width_factor - 1e-9))
+    Ok(style)
 }
 
 // The frame already supplies the shared edge. Painting it twice darkens its antialiased pixels.
@@ -994,7 +1020,36 @@ mod tests {
         let desig = laid.texts.iter().find(|t| t.text == props["designation"] && t.style.angle_deg == 0.0).unwrap();
         assert!(desig.compressed);
         assert!(desig.style.width_factor < 1.0);
-        assert!(desig.style.width_factor >= tpl.text.min_width_factor - 1e-9);
+        assert_eq!(desig.style.width_factor, tpl.text.min_width_factor);
+        let cell = tpl.title_blocks["form1"].cells.iter().find(|cell| cell.text == "{designation}").unwrap();
+        assert!(desig.style.height_mm < cell.height_mm.unwrap());
+        assert!(desig.anchor[0] + desig.width_mm <= laid.frame.x + laid.frame.w - datum_table::PAD + 1e-9);
+    }
+
+    #[test]
+    fn fits_mixed_material_text_at_its_fraction_minimum_width() {
+        let fonts = bundled_fonts();
+        let style = TextStyle::gost(3.5).with_min_width_factor(0.65);
+        let face = fonts.resolve_style(&style).unwrap();
+        let material = [Piece::Text("Лист ".into()), Piece::Fraction { over: "А".into(), under: "Б".into() }];
+        let layout_width = |style: &TextStyle| {
+            let cell = datum_table::Rect { x: 0.0, y: 0.0, w: 100.0, h: 10.0 };
+            let line = place(&material, cell, style.height_mm, &|text, height| face.measure_width_mm(text, height, style.width_factor));
+            let last = line.boxes.last().unwrap().rect;
+            last.x + last.w - datum_table::PAD
+        };
+        let minimum = layout_width(&style.clone().with_width_factor(0.65));
+        for target in [minimum * 0.8, (minimum + layout_width(&style)) / 2.0] {
+            let fitted = fit_cell_text(face, &material, style.clone(), target).unwrap();
+            assert!((layout_width(&fitted) - target).abs() < 1e-8);
+            if target < minimum {
+                assert_eq!(fitted.width_factor, 0.65);
+                assert!(fitted.height_mm < style.height_mm);
+            } else {
+                assert!(fitted.width_factor > 0.65);
+                assert_eq!(fitted.height_mm, style.height_mm);
+            }
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use flate2::{Compression, write::ZlibEncoder};
-use pdf_writer::types::{CidFontType, FontFlags, SystemInfo, TextRenderingMode, UnicodeCmap};
+use pdf_writer::types::{CidFontType, FontFlags, LineCapStyle, SystemInfo, TextRenderingMode, UnicodeCmap};
 use pdf_writer::{Content, Filter, Name, Pdf, Rect, Ref, Str};
 
 use crate::font::{FontFace, FontStore, kerning_units};
@@ -32,6 +32,8 @@ pub struct Stroke<'a> {
     pub geometry: Geometry,
     pub width_mm: f64,
     pub dash_mm: &'a [f64],
+    /// Round ends cover the joint between adjacent contour primitives.
+    pub round_caps: bool,
 }
 
 pub enum Geometry {
@@ -101,11 +103,8 @@ pub fn export(sheets: &[Page<'_>], fonts: &FontStore) -> Result<Vec<u8>, String>
         let mut content = Content::new();
         content.transform([PT_PER_MM, 0.0, 0.0, PT_PER_MM, 0.0, 0.0]);
         for line in &sheet.lines {
-            content
-                .set_line_width(line.width_mm as f32)
-                .move_to(line.from[0] as f32, line.from[1] as f32)
-                .line_to(line.to[0] as f32, line.to[1] as f32)
-                .stroke();
+            let [from, to] = line.stroke_endpoints();
+            content.set_line_width(line.width_mm as f32).move_to(from[0] as f32, from[1] as f32).line_to(to[0] as f32, to[1] as f32).stroke();
         }
         if !page.strokes.is_empty() {
             content.save_state();
@@ -177,7 +176,10 @@ fn draw_stroke(content: &mut Content, stroke: &Stroke<'_>) -> Result<(), String>
     {
         return Err("invalid drawing stroke".into());
     }
-    content.set_line_width(stroke.width_mm as f32).set_dash_pattern(stroke.dash_mm.iter().map(|&n| n as f32), 0.0);
+    content
+        .set_line_width(stroke.width_mm as f32)
+        .set_line_cap(if stroke.round_caps { LineCapStyle::RoundCap } else { LineCapStyle::ButtCap })
+        .set_dash_pattern(stroke.dash_mm.iter().map(|&n| n as f32), 0.0);
     match stroke.geometry {
         Geometry::Triangle { .. } => unreachable!(),
         Geometry::Line { from, to } => {
@@ -314,12 +316,19 @@ mod tests {
             hash: [0; 32],
         };
         let strokes = [
+            Stroke { geometry: Geometry::Line { from: [25.0, 40.0], to: [50.0, 40.0] }, width_mm: 0.7, dash_mm: &[], round_caps: true },
             Stroke {
                 geometry: Geometry::Arc { center: [50.0, 50.0], radius_mm: 10.0, start_rad: 0.0, sweep_rad: std::f64::consts::TAU },
                 width_mm: 0.25,
                 dash_mm: &[8.0, 2.0, 1.0, 2.0],
+                round_caps: false,
             },
-            Stroke { geometry: Geometry::Triangle { points: [[40.0, 50.0], [42.5, 49.5], [42.5, 50.5]] }, width_mm: 0.25, dash_mm: &[] },
+            Stroke {
+                geometry: Geometry::Triangle { points: [[40.0, 50.0], [42.5, 49.5], [42.5, 50.5]] },
+                width_mm: 0.25,
+                dash_mm: &[],
+                round_caps: false,
+            },
         ];
         let pages = [Page { sheet: &sheet, strokes: &strokes }, Page { sheet: &sheet, strokes: &[] }];
         let pdf = export(&pages, &fonts).unwrap();
@@ -328,6 +337,8 @@ mod tests {
         for token in ["/Count 2", "/ToUnicode", "/FontFile2", "/FlateDecode", "75 Tz", "25 30 Tm", "<041B>", "[8 2 1 2] 0 d", "2 Tr", "42.5 50.5 l"] {
             assert!(syntax.contains(token), "missing PDF token {token}");
         }
+        assert!(syntax.contains("1 J\n[] 0 d\n25 40 m\n50 40 l"));
+        assert!(syntax.contains("0 J\n[8 2 1 2] 0 d"));
         assert_eq!(syntax.lines().filter(|line| line.ends_with(" c")).count(), 4);
         assert!(syntax.lines().any(|line| line.trim() == "f"));
     }

@@ -252,15 +252,25 @@ impl Sign {
 /// Exact orientation of `d` relative to the plane through `a, b, c`, on plain coordinates, with the
 /// convention of [`orient3d`]. Nothing moves: a contact is `Zero`.
 pub fn orient3d_coords(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Sign {
+    Sign::of(orient3d_det(a, b, c, d))
+}
+
+/// Oriented volume determinant. Its sign is exact; its magnitude is used for interpolation.
+pub fn orient3d_det(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> f64 {
     let p = |v: Vec3| robust::Coord3D { x: v.x, y: v.y, z: v.z };
-    Sign::of(robust::orient3d(p(a), p(b), p(c), p(d)))
+    robust::orient3d(p(a), p(b), p(c), p(d))
 }
 
 /// Exact orientation of `c` relative to the directed line `a → b`: `Positive` when `a, b, c` turn
 /// counterclockwise, `Zero` when collinear.
 pub fn orient2d(a: Vec2, b: Vec2, c: Vec2) -> Sign {
+    Sign::of(orient2d_det(a, b, c))
+}
+
+/// Oriented area determinant. Its sign is exact; its magnitude is used for interpolation.
+pub fn orient2d_det(a: Vec2, b: Vec2, c: Vec2) -> f64 {
     let p = |v: Vec2| robust::Coord { x: v.x, y: v.y };
-    Sign::of(robust::orient2d(p(a), p(b), p(c)))
+    robust::orient2d(p(a), p(b), p(c))
 }
 
 /// Whether the directions `b − a` and `d − c` are parallel, exactly: their cross product is zero.

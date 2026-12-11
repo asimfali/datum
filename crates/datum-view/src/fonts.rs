@@ -12,13 +12,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use datum_drawing::font::{DEFAULT_FONT_FAMILY, FontFace, FontStore, Slant, TextStyle};
 use egui::text::{ByteIndex, LayoutJob, LayoutSection};
-use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Galley, Painter, Rect};
+use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Galley, Painter, Pos2, Rect};
 
 /// egui family of the upright GOST 2.304-81 Type B face.
 pub const REGULAR_FAMILY: &str = "GOST 2.304-81 Type B";
 
 /// egui family of the slanted GOST 2.304-81 Type B face.
 pub const SLANTED_FAMILY: &str = "GOST 2.304-81 Type B Slanted";
+
+const SETTINGS_FAMILY: &str = "Settings GOST";
 
 /// The bundled fonts, loaded once; `None` when `fonts/` is missing or broken: the window then
 /// keeps its ordinary font (one warning is written to the log).
@@ -118,7 +120,30 @@ pub fn register(ctx: &egui::Context) {
         definitions.font_data.insert(name.to_owned(), Arc::new(FontData::from_owned(face.bytes().to_vec())));
         definitions.families.insert(egui_family(slant), vec![name.to_owned()]);
     }
+    if definitions.font_data.contains_key(SLANTED_FAMILY) {
+        let mut fonts = vec![SLANTED_FAMILY.to_owned()];
+        fonts.extend(definitions.families[&FontFamily::Proportional].iter().cloned());
+        definitions.families.insert(FontFamily::Name(SETTINGS_FAMILY.into()), fonts);
+    }
     ctx.set_fonts(definitions);
+}
+
+/// Applies the table's slanted face to the settings controls, with fallback for missing glyphs.
+pub fn style_settings(ctx: &egui::Context) -> Option<Arc<egui::Style>> {
+    let metrics = default_face()?.metrics();
+    let family = FontFamily::Name(SETTINGS_FAMILY.into());
+    if !ctx.fonts_mut(|fonts| fonts.families().contains(&family)) {
+        return None;
+    }
+    let previous = ctx.global_style();
+    ctx.global_style_mut(|style| {
+        for font in style.text_styles.values_mut() {
+            // egui sizes the em square. Use the actual capital height for settings text.
+            font.size = metrics.em_size_mm(f64::from(font.size.max(14.0))) as f32;
+            font.family = family.clone();
+        }
+    });
+    Some(previous)
 }
 
 /// The layout job of `text` drawn one character at a time, coloured by [`TextShape`]'s fallback
@@ -150,8 +175,7 @@ fn em_px(face: &FontFace, height_mm: f64, px_per_mm: f32) -> Option<f32> {
 }
 
 /// The galley of `text` laid out in `style`'s face at its size for `px_per_mm` on screen.
-fn shape(face: &FontFace, painter: &Painter, style: &TextStyle, px_per_mm: f32, text: &str, family: FontFamily) -> Option<Arc<Galley>> {
-    let em_px = em_px(face, style.height_mm, px_per_mm)?;
+fn shape(painter: &Painter, em_px: f32, width_factor: f64, text: &str, family: FontFamily) -> Option<Arc<Galley>> {
     if text.is_empty() {
         return None;
     }
@@ -160,7 +184,7 @@ fn shape(face: &FontFace, painter: &Painter, style: &TextStyle, px_per_mm: f32, 
         return None;
     }
     let mut galley = galley;
-    compress(&mut galley, style.width_factor as f32);
+    compress(&mut galley, width_factor as f32);
     Some(galley)
 }
 
@@ -216,18 +240,37 @@ pub fn paint_placed(
     px_per_mm: f32,
     color: Color32,
 ) {
-    let Some(galley) = shape(face, painter, &text.style, px_per_mm, &text.text, family) else { return };
+    let Some(em) = em_px(face, text.style.height_mm, px_per_mm) else { return };
+    // At high zoom, rasterize at a few stable resolutions and scale the glyph mesh to the exact
+    // size. Otherwise every scroll tick inserts another set of large glyphs into the font atlas.
+    let pixels_per_point = painter.pixels_per_point();
+    let physical_em = em * pixels_per_point;
+    let raster_em = if physical_em > 48.0 { (physical_em.ceil().min(256.0) as u32).next_power_of_two() as f32 / pixels_per_point } else { em };
+    let Some(galley) = shape(painter, raster_em, text.style.width_factor, &text.text, family) else { return };
+    let scaling = em / raster_em;
     let angle = -text.style.angle_deg.to_radians();
     let (sin, cos) = libm::sincos(angle);
-    let offset = egui::vec2(-(sin as f32), cos as f32) * baseline(&galley);
+    let offset = egui::vec2(-(sin as f32), cos as f32) * (baseline(&galley) * scaling);
+    let mut drawn = egui::epaint::TextShape::new(Pos2::ZERO, galley, color).with_angle(angle as f32);
+    let radius = if text.style.bold { text.style.bold_stroke_mm() as f32 * px_per_mm / 2.0 } else { 0.0 };
     let position = anchor - offset;
+    let bounds = drawn.visual_bounding_rect();
+    let bounds = Rect::from_min_max(position + scaling * bounds.min.to_vec2(), position + scaling * bounds.max.to_vec2());
+    if !painter.clip_rect().expand(radius + pixels_per_point.recip()).intersects(bounds) {
+        return;
+    }
+    if scaling != 1.0 {
+        drawn.transform(egui::emath::TSTransform::from_scaling(scaling));
+    }
+    drawn.pos = position;
     if text.style.bold {
-        let radius = text.style.bold_stroke_mm() as f32 * px_per_mm / 2.0;
         for direction in [egui::Vec2::X, -egui::Vec2::X, egui::Vec2::Y, -egui::Vec2::Y] {
-            painter.add(egui::epaint::TextShape::new(position + radius * direction, galley.clone(), color).with_angle(angle as f32));
+            let mut bold = drawn.clone();
+            bold.pos += radius * direction;
+            painter.add(bold);
         }
     }
-    painter.add(egui::epaint::TextShape::new(position, galley, color).with_angle(angle as f32));
+    painter.add(drawn);
 }
 
 /// The galleys of the drawing text, built once per distinct (text, pixel size) and reused every
@@ -255,7 +298,7 @@ impl TextPainter {
         let galley = match self.galleys.get(&key) {
             Some(galley) => galley.clone(),
             None => {
-                let galley = shape(face, painter, &drawing_style(height_mm), px_per_mm, text, egui_family(Slant::Slanted))?;
+                let galley = shape(painter, em_px, drawing_style(height_mm).width_factor, text, egui_family(Slant::Slanted))?;
                 self.galleys.insert(key, galley.clone());
                 galley
             }

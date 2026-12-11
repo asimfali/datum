@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use datum_brep::TopoId;
+use datum_brep::{Body, TopoId, orthographic_views};
 use datum_drawing::font::{FontStore, TextStyle};
 use datum_drawing::pdf::{Geometry, Stroke};
 use datum_drawing::sheet::{
@@ -66,7 +66,7 @@ fn flatten_properties(prefix: &str, obj: &serde_json::Map<String, Value>, out: &
     }
 }
 
-/// A sheet and the vector primitives of its optional unfold view.
+/// A sheet and the vector primitives of its optional drawing views.
 pub struct DrawingPage {
     pub name: String,
     pub sheet: SheetLayout,
@@ -137,27 +137,35 @@ pub fn layout_graph_sheets(
         }
         let mut strokes = Vec::new();
         let mut sources = Vec::new();
-        let (previous, unfold) = match node.inputs.as_slice() {
+        let (previous, drawing_source) = match node.inputs.as_slice() {
             [] => (None, None),
             [first] if matches!(graph.nodes()[*first as usize].op, Op::DrawingSheet { .. }) => (Some(*first), None),
-            [unfold] => (None, Some(*unfold)),
-            [previous, unfold] => (Some(*previous), Some(*unfold)),
+            [source] => (None, Some(*source)),
+            [previous, source] => (Some(*previous), Some(*source)),
             _ => return Err(format!("sheet `{}`: too many inputs", node.name)),
         };
         if previous.is_some_and(|ix| !matches!(graph.nodes()[ix as usize].op, Op::DrawingSheet { .. })) {
             return Err(format!("sheet `{}`: the first input must be the previous sheet", node.name));
         }
         let mut unfold_names = None;
-        if let Some(ix) = unfold {
+        if let Some(ix) = drawing_source {
             let source = &graph.nodes()[ix as usize];
-            let value = evaluation.results[ix as usize].as_ref().map_err(|e| format!("sheet `{}`, unfold `{}`: {e}", node.name, source.name))?;
-            let (Op::Unfold { .. }, Feature::Flat(flat)) = (&source.op, value.as_ref()) else {
-                return Err(format!("sheet `{}`: input `{}` must be an enabled unfold", node.name, source.name));
-            };
+            let value = evaluation.results[ix as usize].as_ref().map_err(|e| format!("sheet `{}`, source `{}`: {e}", node.name, source.name))?;
             let area = view_area(template, &spec, laid.frame);
-            unfold_names = source.inputs.first().map(|&body| (source.name.clone(), graph.nodes()[body as usize].name.clone()));
-            layout_flat(flat, area, template, fonts, &mut laid, &mut strokes, &mut sources).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+            let result = match (&source.op, value.as_ref()) {
+                (Op::Unfold { .. }, Feature::Flat(flat)) => {
+                    unfold_names = source.inputs.first().map(|&body| (source.name.clone(), graph.nodes()[body as usize].name.clone()));
+                    layout_flat(flat, area, template, fonts, &mut laid, &mut strokes, &mut sources)
+                }
+                (_, value) => {
+                    let body =
+                        value.body().ok_or_else(|| format!("sheet `{}`: input `{}` must be a body or enabled unfold", node.name, source.name))?;
+                    layout_body(body, area, template, fonts, &mut laid, &mut strokes)
+                }
+            };
+            result.map_err(|e| format!("sheet `{}`: {e}", node.name))?;
         }
+        sources.resize(strokes.len(), None);
         out.push(DrawingPage { name: node.name.clone(), sheet: laid, strokes, unfold: unfold_names, sources });
     }
     Ok(out)
@@ -167,6 +175,66 @@ pub fn layout_graph_sheets(
 const SCALE_DENOMINATORS: [f64; 14] = [1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 15.0, 20.0, 25.0, 40.0, 50.0, 75.0, 100.0, 200.0];
 const BEND_STYLES: [(BendDirection, &[f64], &str); 2] =
     [(BendDirection::Up, &[3.0, 0.8, 0.55, 0.8], "Гиб вверх"), (BendDirection::Down, &[1.1, 0.7], "Гиб вниз")];
+
+fn view_text_style(template: &StandardTemplate) -> TextStyle {
+    TextStyle {
+        font: template.text.font.clone(),
+        slant: template.text.slant,
+        bold: template.text.bold,
+        height_mm: template.text.height_mm,
+        width_factor: template.text.width_factor,
+        min_width_factor: None,
+        angle_deg: 0.0,
+    }
+}
+
+fn scale_label(scale: f64) -> String {
+    format!("1:{}", scale.to_string().replace('.', ","))
+}
+
+fn layout_body(
+    body: &Body,
+    area: SheetRect,
+    template: &StandardTemplate,
+    fonts: &FontStore,
+    sheet: &mut SheetLayout,
+    strokes: &mut Vec<Stroke<'static>>,
+) -> Result<(), String> {
+    let (lo, hi) = body.bounds();
+    let size = hi - lo;
+    let style = view_text_style(template);
+    let margin = 2.0 * style.height_mm;
+    let gap = 3.0 * style.height_mm;
+    let text = 2.0 * style.height_mm;
+    let scale = SCALE_DENOMINATORS
+        .into_iter()
+        .find(|&d| (size.x + size.y) / d + gap + 2.0 * margin <= area.w && (size.z + size.y) / d + gap + text + 2.0 * margin <= area.h)
+        .ok_or("orthographic views do not fit in the drawing frame at the supported scales")?;
+    let w = (size.x + size.y) / scale + gap;
+    let h = (size.z + size.y) / scale + gap + text;
+    let x = area.x + (area.w - w) / 2.0;
+    let y = area.y + (area.h - h) / 2.0;
+    let upper = y + text + size.y / scale + gap;
+
+    // First-angle projection: top below the front, left to its right.
+    let origins = [[x, upper], [x, y + text], [x + size.x / scale + gap, upper]];
+    let minima = [Vec2::new(lo.x, lo.z), Vec2::new(lo.x, lo.y), Vec2::new(-hi.y, lo.z)];
+    let views = orthographic_views(body).map_err(|e| e.to_string())?;
+    for ((view, [x, y]), min) in views.into_iter().zip(origins).zip(minima) {
+        let point = |p: Vec2| [x + (p.x - min.x) / scale, y + (p.y - min.y) / scale];
+        strokes.extend(view.into_iter().map(|[a, b]| Stroke {
+            geometry: Geometry::Line { from: point(a), to: point(b) },
+            width_mm: template.strokes_mm.thick,
+            dash_mm: &[],
+            round_caps: true,
+        }));
+    }
+    let text = scale_label(scale);
+    let face = fonts.resolve_style(&style).map_err(|e| e.to_string())?;
+    let width_mm = face.measure_width_mm(&text, style.height_mm, style.width_factor);
+    sheet.texts.push(PlacedText { text, anchor: [x + (w - width_mm) / 2.0, y], width_mm, style, align: Align::Center, compressed: false });
+    Ok(())
+}
 
 fn layout_flat(
     flat: &Flat,
@@ -205,22 +273,19 @@ fn layout_flat(
     };
     for center in &flat.bend_centers {
         let [from, to] = center.ends.map(point);
-        strokes.push(Stroke { geometry: Geometry::Line { from, to }, width_mm: template.strokes_mm.thin, dash_mm: bend_dash(center.direction) });
+        strokes.push(Stroke {
+            geometry: Geometry::Line { from, to },
+            width_mm: template.strokes_mm.thin,
+            dash_mm: bend_dash(center.direction),
+            round_caps: false,
+        });
         sources.push(Some(center.face));
     }
     for (index, (piece, &direction)) in flat.bend_curves.iter().zip(&flat.bend_curve_directions).enumerate() {
         flat_strokes(piece, point, scale, template.strokes_mm.thin, bend_dash(direction), strokes);
         sources.resize(strokes.len(), flat.bend_curve_id(index));
     }
-    let style = TextStyle {
-        font: template.text.font.clone(),
-        slant: template.text.slant,
-        bold: template.text.bold,
-        height_mm: template.text.height_mm,
-        width_factor: template.text.width_factor,
-        min_width_factor: None,
-        angle_deg: 0.0,
-    };
+    let style = view_text_style(template);
     let face = fonts.resolve_style(&style).map_err(|e| e.to_string())?;
     let mut labels = Vec::new();
     let mut label = |text: String, center: [f64; 2], angle_deg: f64, bold| {
@@ -239,7 +304,7 @@ fn layout_flat(
     let dx = x + w + offset;
     let dy = y + h + offset;
     let width_mm = template.strokes_mm.thin;
-    let mut line = |from, to| strokes.push(Stroke { geometry: Geometry::Line { from, to }, width_mm, dash_mm: &[] });
+    let mut line = |from, to| strokes.push(Stroke { geometry: Geometry::Line { from, to }, width_mm, dash_mm: &[], round_caps: false });
     let [left, right, bottom, top] = dimension_anchors(&flat.pieces).ok_or("unfold has no outline")?.map(point);
     for anchor in [left, right] {
         line(anchor, [anchor[0], dy + overrun]);
@@ -252,7 +317,7 @@ fn layout_flat(
     let measure = |value: f64| format!("{value:.2}").trim_end_matches('0').trim_end_matches('.').replace('.', ",");
     label(measure(flat.size.x), [x + w / 2.0, dy + text_gap], 0.0, template.dimensions.bold);
     label(measure(flat.size.y), [dx - text_gap, y + h / 2.0], 90.0, template.dimensions.bold);
-    label(format!("1:{}", scale.to_string().replace('.', ",")), [x + w / 2.0, y - 2.0 * text_height], 0.0, style.bold);
+    label(scale_label(scale), [x + w / 2.0, y - 2.0 * text_height], 0.0, style.bold);
     let legend_y = y - 4.0 * style.height_mm;
     let sample_length = 18.0;
     let gap = style.height_mm;
@@ -269,6 +334,7 @@ fn layout_flat(
             geometry: Geometry::Line { from: [left, line_y], to: [left + sample_length, line_y] },
             width_mm: template.strokes_mm.thin,
             dash_mm: dash,
+            round_caps: false,
         });
         label(text.to_owned(), [left + sample_length + gap + width / 2.0, legend_y], 0.0, style.bold);
         left += sample_length + 2.0 * gap + width;
@@ -311,7 +377,7 @@ fn dimension_arrows(
 
     let mut line = |from, to| {
         if from != to {
-            strokes.push(Stroke { geometry: Geometry::Line { from, to }, width_mm, dash_mm: &[] });
+            strokes.push(Stroke { geometry: Geometry::Line { from, to }, width_mm, dash_mm: &[], round_caps: false });
         }
     };
     if outside {
@@ -333,11 +399,11 @@ fn dimension_arrows(
         right[1 - axis] += style.arrow_width_mm / 2.0;
         match style.arrow {
             datum_drawing::sheet::DimensionArrow::FilledTriangle => {
-                strokes.push(Stroke { geometry: Geometry::Triangle { points: [tip, left, right] }, width_mm, dash_mm: &[] });
+                strokes.push(Stroke { geometry: Geometry::Triangle { points: [tip, left, right] }, width_mm, dash_mm: &[], round_caps: false });
             }
             datum_drawing::sheet::DimensionArrow::OutlineTriangle => {
                 for (from, to) in [(tip, left), (left, right), (right, tip)] {
-                    strokes.push(Stroke { geometry: Geometry::Line { from, to }, width_mm, dash_mm: &[] });
+                    strokes.push(Stroke { geometry: Geometry::Line { from, to }, width_mm, dash_mm: &[], round_caps: false });
                 }
             }
         }
@@ -354,7 +420,7 @@ fn flat_strokes(
 ) {
     use std::f64::consts::TAU;
 
-    let mut push = |geometry| out.push(Stroke { geometry, width_mm, dash_mm });
+    let mut push = |geometry| out.push(Stroke { geometry, width_mm, dash_mm, round_caps: dash_mm.is_empty() });
     let line = |a, b| Geometry::Line { from: point(a), to: point(b) };
     match *piece {
         FlatPiece::Line(a, b) => push(line(a, b)),
@@ -385,7 +451,21 @@ pub(crate) fn document_pages(graph: &Graph, evaluation: &Evaluation, project: Op
 
 /// Exports all enabled drawing sheets of the current graph in document order.
 pub fn write_pdf(graph: &Graph, evaluation: &Evaluation, project: Option<&Path>, path: &Path) -> Result<usize, String> {
-    let (layouts, fonts) = document_pages(graph, evaluation, project)?;
+    write_pdf_rows(std::iter::once(Ok((graph, evaluation))), project, path)
+}
+
+/// Exports drawing rows in the supplied top-to-bottom order, reading each row left to right.
+pub fn write_pdf_rows(
+    rows: impl IntoIterator<Item = Result<(impl std::borrow::Borrow<Graph>, impl std::borrow::Borrow<Evaluation>), String>>,
+    project: Option<&Path>,
+    path: &Path,
+) -> Result<usize, String> {
+    let fonts = FontStore::load_dirs(&workspace::font_dirs(project)?).map_err(|e| e.to_string())?;
+    let mut layouts = Vec::new();
+    for row in rows {
+        let (graph, evaluation) = row?;
+        layouts.extend(layout_graph_sheets(graph.borrow(), evaluation.borrow(), project, &BTreeMap::new(), &fonts)?);
+    }
     let sheets: Vec<_> = layouts.iter().map(|page| datum_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }).collect();
     let bytes = datum_drawing::pdf::export(&sheets, &fonts)?;
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -404,6 +484,100 @@ mod tests {
     fn repo_fonts() -> FontStore {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
         FontStore::load_dirs(&[root.join("fonts")]).unwrap()
+    }
+
+    #[test]
+    fn plots_orthographic_views_without_consuming_the_body() {
+        let source = r#"{
+          "format":"datum/1",
+          "features":[
+            {"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10},
+            {"name":"drawing","op":"drawing_sheet","inputs":["box"],"standard":"ESKD","format":"A4"}
+          ]
+        }"#;
+        let graph = crate::parse(source).unwrap();
+        let evaluator = Evaluator::default();
+        let evaluation = evaluator.evaluate(&graph);
+        assert!(evaluation.results.iter().all(Result::is_ok));
+        assert!(evaluation.final_values(&graph).iter().any(|v| v.body().is_some()));
+        let fonts = repo_fonts();
+        let pages = layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap();
+        let [page] = pages.as_slice() else { panic!("expected one drawing sheet") };
+        assert_eq!(page.strokes.len(), 12, "three rectangles without rear edges or triangle diagonals");
+        let lengths: Vec<_> = page
+            .strokes
+            .iter()
+            .map(|stroke| {
+                let Geometry::Line { from, to } = stroke.geometry else { panic!("expected a straight edge") };
+                (from[0] - to[0]).abs() + (from[1] - to[1]).abs()
+            })
+            .collect();
+        for length in [10.0, 20.0, 30.0] {
+            assert_eq!(lengths.iter().filter(|&&value| value == length).count(), 4);
+        }
+        let pdf = || datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        assert_eq!(pdf(), pdf());
+    }
+
+    #[test]
+    fn projects_a_smooth_ball_without_brep_edges() {
+        let graph = crate::parse(include_str!("../../../tests/models/revolve_ball.json")).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let ball = evaluation.final_values(&graph).into_iter().find_map(|v| v.body()).unwrap();
+        let [front, top, left] = orthographic_views(ball).unwrap();
+        for view in [front, top, left] {
+            assert!(view.len() > 30, "expected a curved silhouette");
+        }
+    }
+
+    #[test]
+    fn projects_the_groove_as_a_continuous_meridian() {
+        let graph = crate::parse(include_str!("../../../tests/models/revolve_groove.json")).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let body = evaluation.final_values(&graph).into_iter().find_map(|value| value.body()).unwrap();
+        let [front, top, _] = orthographic_views(body).unwrap();
+
+        for view in [front, top] {
+            for sign in [-1.0, 1.0] {
+                let mut groove: Vec<_> = view
+                    .iter()
+                    .filter_map(|&[a, b]| {
+                        let mut ends = [a, b];
+                        ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+                        (ends[0].x >= 28.0 && ends[1].x <= 40.0 && ends[0].x < ends[1].x && ends.iter().all(|p| sign * p.y > 22.0)).then_some(ends)
+                    })
+                    .collect();
+                groove.sort_by(|a, b| a[0].x.total_cmp(&b[0].x));
+                let mut previous = (28.0, 30.0 * sign);
+                for [a, b] in groove {
+                    assert!((a.x - previous.0).abs() < 1e-10 && (a.y - previous.1).abs() < 1e-10, "{previous:?} -> {a:?} -> {b:?}");
+                    for p in [a, b] {
+                        let radius_squared = (p.x - 34.0).powi(2) + (p.y - 30.0 * sign).powi(2);
+                        assert!((radius_squared - 36.0).abs() < 1e-10);
+                    }
+                    previous = (b.x, b.y);
+                }
+                assert!((previous.0 - 40.0).abs() < 1e-10 && (previous.1 - 30.0 * sign).abs() < 1e-10);
+            }
+        }
+    }
+
+    #[test]
+    fn lays_out_the_a4_sheet_metal_example_in_order() {
+        let graph = crate::parse(include_str!("../../../examples/sheet_drawing_a4.json")).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        assert!(evaluation.results.iter().all(Result::is_ok));
+        let pages = layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &repo_fonts()).unwrap();
+        let [views, flat] = pages.as_slice() else { panic!("expected two drawing sheets") };
+        assert_eq!(views.name, "views");
+        assert_eq!(flat.name, "unfold");
+        for page in [views, flat] {
+            assert_eq!(page.sheet.size_mm, [297.0, 210.0]);
+            assert!(!page.strokes.is_empty());
+        }
+        assert!(views.unfold.is_none());
+        assert_eq!(flat.unfold.as_ref().unwrap().0, "blank");
+        assert_eq!(flat.sheet.origin_x_mm, views.sheet.origin_x_mm + views.sheet.size_mm[0]);
     }
 
     #[test]
@@ -579,7 +753,7 @@ mod tests {
 
         assert_eq!(laid[1].name, "sheet2");
         assert_eq!(laid[1].sheet.size_mm, [420.0, 297.0]);
-        assert_eq!(laid[1].sheet.origin_x_mm, 230.0);
+        assert_eq!(laid[1].sheet.origin_x_mm, 210.0);
         assert!(laid[1].sheet.texts.iter().any(|t| t.text == "2"));
 
         // Round-trip through to_json -> parse preserves drawing_sheet nodes identically.
