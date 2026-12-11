@@ -24,7 +24,8 @@ const USAGE: &str = "usage:
                                                         flat blank of an unfold feature as DXF (R2000);
                                                         --approximate: curves with no exact entity
                                                         (a trim's cut) as polylines (D147, D211)
-  datum pdf <model.json> --out <file.pdf>                enabled drawing sheets as vector PDF
+  datum pdf <model.json>... --out <file.pdf>             vector PDF, one drawing row per model
+                                                        in the supplied top-to-bottom order
   datum determinism-check <model.json|dir>...           same result on 1, 4 and 16 threads (C4)
   datum view <model.json>                               window: the model in 3D, parameters to edit
   datum <model.json>                                    the same (a model dropped on datum.exe)
@@ -92,12 +93,19 @@ fn run(args: &[String]) -> Result<(), String> {
     let level = level.as_deref();
     match args.split_first() {
         Some((cmd, rest)) if cmd == "build" => cmd_build(rest, level),
-        Some((cmd, [model, flag, output])) if cmd == "pdf" && flag == "--out" => {
-            let model = Path::new(model);
-            let graph = load(model, level)?;
-            let project = datum_model::workspace::project_root(model);
-            let evaluation = Evaluator::default().evaluate(&graph);
-            datum_model::drawing::write_pdf(&graph, &evaluation, project.as_deref(), Path::new(output))?;
+        Some((cmd, [models @ .., flag, output])) if cmd == "pdf" && flag == "--out" && !models.is_empty() => {
+            let project = datum_model::workspace::project_root(Path::new(&models[0]));
+            let evaluator = Evaluator::default();
+            let rows = models.iter().map(|model| {
+                let path = Path::new(model);
+                if datum_model::workspace::project_root(path) != project {
+                    return Err(format!("{model}: all PDF rows must belong to the same project"));
+                }
+                let graph = load(path, level)?;
+                let evaluation = evaluator.evaluate(&graph);
+                Ok((graph, evaluation))
+            });
+            datum_model::drawing::write_pdf_rows(rows, project.as_deref(), Path::new(output))?;
             Ok(())
         }
         Some((cmd, rest)) if cmd == "dxf" => cmd_dxf(rest, level),

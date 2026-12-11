@@ -1,13 +1,13 @@
 //! Paper preview of the same laid-out drawing exported to PDF.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use datum_brep::TopoId;
 use datum_drawing::font::FontStore;
 use datum_drawing::pdf::Geometry;
 use datum_model::drawing::DrawingPage;
-use egui::{Color32, Pos2, Stroke};
+use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
 use crate::canvas::Canvas;
 
@@ -59,7 +59,7 @@ impl Cache {
 #[derive(Default)]
 pub(crate) struct DrawingView {
     canvas: Canvas,
-    sheet: Option<(usize, [f64; 2])>,
+    cap_texture: Option<egui::TextureHandle>,
 }
 
 pub struct Preview {
@@ -73,40 +73,99 @@ impl Preview {
         Ok(Self { pages, fonts })
     }
 
-    /// Paints a sheet and reports a click on a contour's source topology.
-    pub fn show(&self, ui: &mut egui::Ui, view: &mut DrawingView, index: usize, selected: impl Fn(TopoId) -> bool) -> Option<TopoId> {
-        let page = &self.pages[index];
-        let size = page.sheet.size_mm;
-        let (rect, response) = ui.allocate_exact_size(ui.available_size().max(egui::Vec2::splat(1.0)), egui::Sense::click_and_drag());
-        if view.sheet != Some((index, size)) || !view.canvas.adjusted || response.double_clicked() {
+    /// Paints the visible sheets on one canvas and reports the sheet and source picked.
+    pub fn show(&self, ui: &mut egui::Ui, view: &mut DrawingView, selected: impl Fn(&DrawingPage, TopoId) -> bool) -> Option<(&DrawingPage, TopoId)> {
+        let size = self
+            .pages
+            .iter()
+            .fold([0.0_f64; 2], |size, page| [size[0].max(page.sheet.origin_x_mm + page.sheet.size_mm[0]), size[1].max(page.sheet.size_mm[1])]);
+        let (rect, response) = ui.allocate_exact_size(ui.available_size().max(Vec2::splat(1.0)), egui::Sense::click_and_drag());
+        if !view.canvas.adjusted || response.double_clicked() {
             view.canvas.fit(size, rect);
-            view.sheet = Some((index, size));
         }
         let fit = view.canvas.fit_scale;
         view.canvas.navigate(ui, &response, fit / 16.0..=fit * 32.0);
-        let scale = view.canvas.scale as f32;
-        let point = |p| view.canvas.screen(rect, p);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
-        painter.rect_filled(egui::Rect::from_two_pos(point([0.0, 0.0]), point(size)), 0.0, Color32::WHITE);
         let pointer = (response.clicked() && !response.double_clicked()).then(|| response.interact_pointer_pos()).flatten();
         let mut pick = None;
-        let mut distance = 6.0_f32.powi(2);
-        for line in &page.sheet.lines {
-            painter.line_segment([point(line.from), point(line.to)], Stroke::new(line.width_mm as f32 * scale, INK));
+        for page in &self.pages {
+            let point = |[x, y]: [f64; 2]| view.canvas.screen(rect, [x + page.sheet.origin_x_mm, y]);
+            let paper = Rect::from_two_pos(point([0.0, 0.0]), point(page.sheet.size_mm));
+            if !painter.clip_rect().intersects(paper) {
+                continue;
+            }
+            let pixel = ui.pixels_per_point().recip();
+            painter.rect(paper, 0.0, Color32::WHITE, Stroke::new(pixel, Color32::from_gray(128)), egui::StrokeKind::Inside);
+            let painter = painter.with_clip_rect(paper);
+            let pointer = pointer.filter(|&at| paper.contains(at));
+            let scale = view.canvas.scale as f32;
+            if let Some(id) = self.paint_page(page, &painter, &mut view.cap_texture, point, scale, pointer, |id| selected(page, id)) {
+                pick = Some((page, id));
+            }
         }
+        pick
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_page(
+        &self,
+        page: &DrawingPage,
+        painter: &egui::Painter,
+        cap: &mut Option<egui::TextureHandle>,
+        point: impl Fn([f64; 2]) -> Pos2,
+        scale: f32,
+        pointer: Option<Pos2>,
+        selected: impl Fn(TopoId) -> bool,
+    ) -> Option<TopoId> {
+        let pixels_per_point = painter.ctx().pixels_per_point();
+        let pixel = pixels_per_point.recip();
+        let mut pick = None;
+        let mut distance = 6.0_f32.powi(2);
+        let clip = painter.clip_rect();
+        for line in &page.sheet.lines {
+            let [from, to] = line.stroke_endpoints().map(&point);
+            let width = line.width_mm as f32 * scale;
+            if clip.expand(width + pixel).intersects(Rect::from_two_pos(from, to)) {
+                painter.line_segment([from, to], Stroke::new(width, INK));
+            }
+        }
+        let caps_slot = painter.add(egui::Shape::Noop);
+        let mut caps = egui::Mesh::default();
+        let mut cap_points = HashSet::new();
+        // epaint uses its font atlas up to this physical radius.
+        let small_cap_radius = 8.0 / libm::powf(2.0, 0.25) / pixels_per_point;
         for (index, stroke) in page.strokes.iter().enumerate() {
+            let width = stroke.width_mm as f32 * scale;
+            let stroke_clip = clip.expand((width + pixel).max(if pointer.is_some() { 6.0 } else { 0.0 }));
             let source = page.sources.get(index).copied().flatten();
-            let ink = if source.is_some_and(&selected) { SELECTED } else { INK };
-            let pen = Stroke::new(stroke.width_mm as f32 * scale, ink);
+            let ink = || if source.is_some_and(&selected) { SELECTED } else { INK };
             let points = match stroke.geometry {
                 Geometry::Triangle { points } => {
-                    painter.add(egui::Shape::convex_polygon(points.map(point).to_vec(), ink, Stroke::NONE));
+                    let points = points.map(&point);
+                    let bounds = Rect::from_two_pos(points[0], points[1]).union(Rect::from_min_max(points[2], points[2]));
+                    if stroke_clip.intersects(bounds) {
+                        painter.add(egui::Shape::convex_polygon(points.to_vec(), ink(), Stroke::NONE));
+                    }
                     continue;
                 }
-                Geometry::Line { from, to } => vec![point(from), point(to)],
-                Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => arc_points(center, radius_mm, start_rad, sweep_rad, point),
+                Geometry::Line { from, to } => {
+                    let [from, to] = [point(from), point(to)];
+                    if !stroke_clip.intersects(Rect::from_two_pos(from, to)) {
+                        continue;
+                    }
+                    vec![from, to]
+                }
+                Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                    let bounds = Rect::from_center_size(point(center), Vec2::splat(2.0 * radius_mm as f32 * scale));
+                    if !stroke_clip.intersects(bounds) {
+                        continue;
+                    }
+                    arc_points(center, radius_mm, start_rad, sweep_rad, &point)
+                }
             };
+            let ink = ink();
+            let pen = Stroke::new(width, ink);
             if let (Some(pointer), Some(id)) = (pointer, source) {
                 let near = path_distance_sq(pointer, &points);
                 if near < distance {
@@ -115,21 +174,63 @@ impl Preview {
                 }
             }
             if stroke.dash_mm.is_empty() {
+                if stroke.round_caps {
+                    let radius = pen.width / 2.0;
+                    let cap_clip = clip.expand(radius + pixel);
+                    for center in [points[0], points[points.len() - 1]] {
+                        if !cap_clip.contains(center) {
+                            continue;
+                        }
+                        if radius <= small_cap_radius {
+                            painter.circle_filled(center, radius, ink);
+                        } else if cap_points.insert((center.x.to_bits(), center.y.to_bits(), radius.to_bits(), ink)) {
+                            add_cap(&mut caps, center, radius, ink);
+                        }
+                    }
+                }
                 painter.add(egui::Shape::line(points, pen));
             } else {
-                dash(&painter, &points, pen, stroke.dash_mm, scale);
+                dash(painter, &points, pen, stroke.dash_mm, scale);
             }
+        }
+        if !caps.is_empty() {
+            caps.texture_id = cap.get_or_insert_with(|| cap_texture(painter.ctx())).id();
+            painter.set(caps_slot, caps);
         }
         let mut families = BTreeMap::new();
         for text in &page.sheet.texts {
             let Ok(face) = self.fonts.resolve_style(&text.style) else { continue };
-            let family = families.entry(face.hash().0).or_insert_with(|| crate::fonts::project_family(ui.ctx(), face));
+            let family = families.entry(face.hash().0).or_insert_with(|| crate::fonts::project_family(painter.ctx(), face));
             if let Some(family) = family {
-                crate::fonts::paint_placed(&painter, face, family.clone(), text, point(text.anchor), scale, INK);
+                crate::fonts::paint_placed(painter, face, family.clone(), text, point(text.anchor), scale, INK);
             }
         }
         pick
     }
+}
+
+// One reusable mask keeps large caps at two triangles throughout the zoom range.
+const CAP_TEXTURE_SIZE: usize = 128;
+const CAP_TEXTURE_RADIUS: f32 = CAP_TEXTURE_SIZE as f32 / 2.0 - 1.0;
+
+fn cap_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let mut image = egui::ColorImage::filled([CAP_TEXTURE_SIZE; 2], Color32::TRANSPARENT);
+    let center = CAP_TEXTURE_SIZE as f32 / 2.0 - 0.5;
+    for y in 0..CAP_TEXTURE_SIZE {
+        for x in 0..CAP_TEXTURE_SIZE {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let coverage = (CAP_TEXTURE_RADIUS + 0.5 - libm::sqrtf(dx * dx + dy * dy)).clamp(0.0, 1.0);
+            image[(x, y)] = Color32::from_white_alpha((255.0 * coverage).round() as u8);
+        }
+    }
+    ctx.load_texture("drawing contour end", image, egui::TextureOptions::LINEAR)
+}
+
+fn add_cap(mesh: &mut egui::Mesh, center: Pos2, radius: f32, ink: Color32) {
+    let side = radius * CAP_TEXTURE_SIZE as f32 / CAP_TEXTURE_RADIUS;
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    mesh.add_rect_with_uv(Rect::from_center_size(center, Vec2::splat(side)), uv, ink);
 }
 
 fn dash(painter: &egui::Painter, points: &[Pos2], pen: Stroke, pattern: &[f64], scale: f32) {
@@ -174,4 +275,37 @@ pub(crate) fn path_distance_sq(at: Pos2, path: &[Pos2]) -> f32 {
             at.distance_sq(p[0] + t * segment)
         })
         .fold(f32::INFINITY, f32::min)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paints_both_a4_sheets_side_by_side_in_one_frame() {
+        let graph = datum_model::parse(include_str!("../../../examples/sheet_drawing_a4.json")).unwrap();
+        let evaluation = datum_graph::Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let pages = datum_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap();
+        let preview = Preview { pages, fonts };
+        let context = egui::Context::default();
+        let mut view = DrawingView::default();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))), ..Default::default() };
+        let mut output = context.run_ui(input, |ui| {
+            preview.show(ui, &mut view, |_, _| false);
+        });
+        output.textures_delta.clear();
+        let papers: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == Color32::WHITE => Some(rect.rect),
+                _ => None,
+            })
+            .collect();
+        let [views, unfold] = papers.as_slice() else { panic!("expected two visible sheets") };
+        assert_eq!(views.right(), unfold.left());
+        assert_eq!(views.bottom(), unfold.bottom());
+        assert!((views.width() - unfold.width()).abs() < 0.001);
+    }
 }

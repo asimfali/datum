@@ -1575,7 +1575,6 @@ struct Document {
     menu: Option<Menu>,
     flat: crate::flat::FlatView,
     drawing_open: bool,
-    drawing_page: usize,
     drawing_view: crate::drawing::DrawingView,
     drawing_pick: Option<datum_brep::TopoId>,
     /// A variant being named: below which variant (none: the base), of which part, and the name
@@ -2726,7 +2725,6 @@ impl Document {
             menu: None,
             flat: crate::flat::FlatView::default(),
             drawing_open: false,
-            drawing_page: 0,
             drawing_view: crate::drawing::DrawingView::default(),
             drawing_pick: None,
             new_level: None,
@@ -7813,7 +7811,7 @@ impl Viewer {
         let title = self.i18n.t("settings-title", "Settings…");
         let table =
             (section != SettingsSection::Drawings).then(|| crate::table::settings(ctx, &self.keys, &self.settings_state(path), section, &self.i18n));
-        let width = table.as_ref().map_or(440.0, |table| datum_table::layout(table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0);
+        let width = table.as_ref().map_or(520.0, |table| datum_table::layout(table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0);
         let project = (section == SettingsSection::Drawings).then(|| self.current_project()).flatten();
         let drawing_settings = &mut self.drawing_settings;
         let mut drawing_saved = false;
@@ -7852,6 +7850,10 @@ impl Viewer {
             title,
             egui::vec2(width, 500.0),
             |ui| {
+                let previous_style = crate::fonts::style_settings(ui.ctx());
+                if previous_style.is_some() {
+                    ui.set_style(ui.ctx().global_style());
+                }
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for (s, label) in [
@@ -7878,6 +7880,9 @@ impl Viewer {
                         drawing_saved = drawing_settings::DrawingSettings::show(drawing_settings, ui, project.as_deref(), i18n);
                     }
                 });
+                if let Some(style) = previous_style {
+                    ui.ctx().set_global_style(style);
+                }
             },
         );
         if let Some(section) = tab {
@@ -12314,16 +12319,7 @@ impl Viewer {
             ui.weak(self.i18n.t("drawing-empty", "This document has no enabled drawing sheets."));
             return;
         }
-        doc.drawing_page = doc.drawing_page.min(preview.pages.len() - 1);
-        if preview.pages.len() > 1 {
-            egui::ComboBox::from_id_salt("sheet").selected_text(&preview.pages[doc.drawing_page].name).show_ui(ui, |ui| {
-                for (index, page) in preview.pages.iter().enumerate() {
-                    ui.selectable_value(&mut doc.drawing_page, index, &page.name);
-                }
-            });
-        }
-        let page = &preview.pages[doc.drawing_page];
-        let active = |id| {
+        let active = |page: &datum_model::drawing::DrawingPage, id| {
             doc.drawing_pick == Some(id)
                 || doc.model_selection.iter().any(|value| match value {
                     ModelSelection::Element(name) => model.face_element(id) == Some(name),
@@ -12332,7 +12328,7 @@ impl Viewer {
                     _ => false,
                 })
         };
-        if let Some(id) = preview.show(ui, &mut doc.drawing_view, doc.drawing_page, active) {
+        if let Some((page, id)) = preview.show(ui, &mut doc.drawing_view, active) {
             if let Some((unfold, _)) = &page.unfold {
                 doc.flat.chosen = Some(unfold.clone());
             }
@@ -12674,7 +12670,6 @@ mod tests {
             menu: None,
             flat: crate::flat::FlatView::default(),
             drawing_open: false,
-            drawing_page: 0,
             drawing_view: crate::drawing::DrawingView::default(),
             drawing_pick: None,
             new_level: None,
