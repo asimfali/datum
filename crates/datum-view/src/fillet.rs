@@ -304,6 +304,15 @@ fn make(sk: &Sketch, corners: &[Corner], size: &Size, chamfer: bool, second: Opt
     let (mut gone, mut added) = (Vec::new(), Vec::new());
     let mut first_arc: Option<String> = None;
     for (c, d) in corners.iter().zip(&done) {
+        // Seed the virtual sharp in the same solved frame as the new cut points.
+        // The stored drawing can still be the small rectangle before dimensioning.
+        let drawn = &sk.json()["points"][&c.at];
+        if drawn.is_array() {
+            let v = sk.at(&c.at)?;
+            if [drawn[0].as_f64()?, drawn[1].as_f64()?] != v {
+                patch.set("points", &c.at, json!(v));
+            }
+        }
         let mut ends = Vec::new();
         let mut corner_gone = Vec::new();
         for (k, e) in c.ends.iter().enumerate() {
@@ -378,6 +387,16 @@ fn make(sk: &Sketch, corners: &[Corner], size: &Size, chamfer: bool, second: Opt
             }
         }
     }
+    // A driving length describes the original span between virtual sharps.
+    for (constraint, raw) in sk.typed.iter().zip(&sk.raw) {
+        if let datum_sketch::Constraint::Length { line, .. } = constraint
+            && cuts.contains_key(line)
+        {
+            let original = &sk.p.lines[line];
+            patch.unconstrain(raw.clone());
+            patch.constrain(json!({"type":"distance","points":[original.from,original.to],"value":raw["value"]}));
+        }
+    }
     for ((key, n), v) in curves {
         patch.set(key, &n, v);
     }
@@ -386,7 +405,7 @@ fn make(sk: &Sketch, corners: &[Corner], size: &Size, chamfer: bool, second: Opt
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::{Value as Json, json};
 
     use crate::draw::Tool;
@@ -570,6 +589,49 @@ mod tests {
         for d in &distances {
             assert_eq!((d["points"][0].as_str(), &d["value"]), (Some("b"), &json!(2)), "{d}");
         }
+    }
+
+    pub(crate) fn dimensioned_rectangle() -> SketchEdit {
+        let mut e = editor(
+            json!({
+                "points":{"p1":[0.,0.],"p2":[4.596273291925466,0.],"p3":[4.596273291925466,4.513457556935818],"p4":[0.,4.513457556935818]},
+                "lines":{"l1":{"from":"p1","to":"p2"},"l2":{"from":"p4","to":"p1"},"l3":{"from":"p2","to":"p3"},"l4":{"from":"p3","to":"p4"}},
+                "constraints":[{"type":"coincident","points":["p1","origin"]},
+                    {"type":"horizontal","line":"l1"},{"type":"vertical","line":"l3"},{"type":"horizontal","line":"l4"},{"type":"vertical","line":"l2"},
+                    {"type":"length","line":"l2","value":50.},{"type":"length","line":"l1","value":70.}]
+            }),
+            false,
+        );
+        e.json.as_object_mut().unwrap().remove("plane");
+        e.solve();
+        assert_eq!(at(&e, "p3"), [70., 50.]);
+        e.draft.tool = Tool::Fillet;
+        e.draft.chamfer = true;
+        e.draft.fillet = Some((json!(2.), 2.));
+        e.draft.second = Some(super::Second { number: 30., angle: true, value: json!(30.) });
+        e
+    }
+
+    #[test]
+    fn chamfer_keeps_the_dimensioned_rectangle() {
+        let mut e = dimensioned_rectangle();
+        let before = e.json.clone();
+        for corner in [[0., 0.], [70., 0.], [0., 50.], [70., 50.]] {
+            click_at(&mut e, corner, false).unwrap();
+            assert!(e.placed.is_ok(), "{corner:?}: {:?}", e.placed.as_ref().err());
+            assert_eq!(at(&e, "p3"), [70., 50.]);
+            e.json = before.clone();
+            e.solve();
+        }
+        click_at(&mut e, [35., 25.], false).unwrap();
+        assert!(e.placed.is_ok(), "{:?}", e.placed.as_ref().err());
+        assert_eq!(at(&e, "p3"), [70., 50.]);
+        assert_eq!(ends(&e, "lines", "l1"), [[2., 0.], [68., 0.]]);
+        assert_eq!(ends(&e, "lines", "l2"), [[0., 48.845299], [0., 1.154701]]);
+        assert_eq!(constraints(&e, "angle").len(), 4);
+        let reopened = SketchEdit::new(e.feature.clone(), e.context.clone(), e.json.clone(), e.params.clone(), None);
+        assert_eq!(at(&reopened, "p3"), [70., 50.]);
+        assert!(!reopened.fill.is_empty());
     }
 
     #[test]

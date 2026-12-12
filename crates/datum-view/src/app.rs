@@ -11020,8 +11020,16 @@ impl Viewer {
             if let Some((x, y)) = offset {
                 draft.track(sk, x, y, h, free);
             }
-            let placing =
-                r.clicked() || (draft.tangent && r.drag_stopped_by(egui::PointerButton::Primary)) || (field_done.0 && draft.typed.is_some());
+            let confirm_finish = draft.tool == Tool::Fillet
+                && !typing_field
+                && !typing
+                && offset.is_some()
+                && draft.plan.is_some()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            let placing = r.clicked()
+                || confirm_finish
+                || (draft.tangent && r.drag_stopped_by(egui::PointerButton::Primary))
+                || (field_done.0 && draft.typed.is_some());
             if draft.tool == Tool::Measure {
                 if r.clicked()
                     && let Some((x, y)) = offset
@@ -11123,7 +11131,22 @@ impl Viewer {
                     }
                 }
             } else if placing && let Some(patch) = draft.click(sk) {
-                sent.push(Request::Command("edit_sketch", sk.apply(patch)));
+                let params = if draft.tool == Tool::Fillet {
+                    match sk.try_apply(patch, false) {
+                        Ok(p) => {
+                            sk.conflict = None;
+                            p
+                        }
+                        Err(why) => {
+                            sk.conflict = Some(crate::dims::Conflict { constraint: Json::Null, why });
+                            sk.draft = draft;
+                            return;
+                        }
+                    }
+                } else {
+                    sk.apply(patch)
+                };
+                sent.push(Request::Command("edit_sketch", params));
                 // A circle placed untyped: its diameter's field opens at the click, the value
                 // selected (D286); Esc keeps the circle unsized, digits give the real size. The
                 // draft is taken out of `sk` while the click runs, so it comes from the local one.
@@ -16134,6 +16157,54 @@ mod tests {
         assert!(sk.placed.is_ok(), "{:?}", sk.placed.as_ref().err());
         let kept = sk.json["sketch"]["constraints"].as_array().unwrap();
         assert!(kept.iter().any(|c| c["type"] == "horizontal_distance" && c["points"] == json!(["o", "a"])));
+    }
+
+    #[test]
+    fn enter_applies_the_chamfer_preview_on_a_dimensioned_contour() {
+        for conflict in [false, true] {
+            let (mut v, inbox) = sketching();
+            let _ = inbox.try_iter().count();
+            let mut sk = crate::fillet::tests::dimensioned_rectangle();
+            if conflict {
+                // The trimmed side cannot stay equal to the original full-width span.
+                sk.json["sketch"]["lines"]["span"] = json!({"from":"p1","to":"p2","construction":true});
+                sk.json["sketch"]["constraints"].as_array_mut().unwrap().push(json!({"type":"equal","lines":["l1","span"]}));
+                sk.solve();
+                assert!(sk.placed.is_ok());
+            }
+            let before = sk.json.clone();
+            sk.camera.center = [35., 25.];
+            sk.camera.half_height = 40.;
+            v.docs[v.active].sketch = Some(sk);
+            let mut h = egui_kittest::Harness::builder().with_size([600., 400.]).build_ui_state(
+                |ui, v: &mut Viewer| {
+                    let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                    let offset = r.hover_pos().map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
+                    v.sketch_input(ui, rect, &r, offset);
+                },
+                v,
+            );
+            h.hover_at(egui::pos2(300., 200.));
+            h.run();
+            let v = h.state();
+            let preview = v.docs[v.active].sketch.as_ref().unwrap().draft.plan.as_ref().unwrap().patch.clone();
+            h.key_press(egui::Key::Enter);
+            h.run();
+            let v = h.state();
+            let sk = v.docs[v.active].sketch.as_ref().unwrap();
+            assert!(sk.placed.is_ok() && !sk.fill.is_empty());
+            let edits: Vec<_> = inbox.try_iter().filter_map(|r| if let Request::Command("edit_sketch", p) = r { Some(p) } else { None }).collect();
+            if conflict {
+                assert!(sk.conflict.is_some());
+                assert!(edits.is_empty());
+                assert_eq!(sk.json, before);
+                continue;
+            }
+            assert_eq!(edits.len(), 1);
+            for (key, value) in preview {
+                assert_eq!(edits[0][key], value);
+            }
+        }
     }
 
     /// The fillet tool's presets (D283) by the arrows: up the next larger, down the next smaller,
