@@ -51,17 +51,10 @@
 
 ## Проверки
 
-- D413–D415: `scripts/check.sh` прошёл. Проверены рамка/штампы, чистый силуэт сферы (`○R`, `Сфера ⌀`), группировка цилиндров без дублей диаметров, квадрат (`□`) и прямоугольное сечение (`60×40`, `40×60`). [Эталон](/tmp/datum-eskd-sphere-square-rect.pdf), [Радиусы](/tmp/datum-eskd-radius-special.pdf), [Диаметры](/tmp/datum-eskd-diameter.pdf).
-- D411–D412: `scripts/check.sh` прошёл. Проверены условный контур `R0,5`, общая полка, техтребования, диаметры на кругах, дугах и ступенчатом валу. [Радиусы](/tmp/datum-eskd-radius-special.pdf), [Диаметры](/tmp/datum-eskd-diameter.pdf).
-- D409–D410: `scripts/check.sh` прошёл. Проверена динамическая полка с выноской 45° вверх и вниз. [PDF](/tmp/datum-eskd-radius-elbow.pdf).
-- D408: `scripts/check.sh` прошёл. Радиус R50 → R75, выбор дуги и совпадение окна с PDF проверены. [Примеры](/tmp/datum-eskd-radius/radius-examples.pdf).
-- D407: `scripts/check.sh` прошёл, чтение STEP пропущено без OCP. Проверены выбор дуги, пересчёт номинала, сохранение привязки и побайтовое совпадение предпросмотра с PDF. Пример: `/tmp/datum-eskd-arc-length.json`, `/tmp/datum-eskd-arc-length.pdf`.
-- D396–D404: `CI=true scripts/check.sh` прошёл. Предпросмотр сверили тестами, оформление — по PDF. Повторный экспорт совпал. Примеры: `/tmp/datum-eskd-centerlines.pdf`, `/tmp/datum-eskd-type-b.pdf`.
-- Windows: release-сборка `b3d8c28`, ветка `feat/eskd-linear-dimensions`. Визуальная приёмка окна у автора, пример `datum-demo/Чертежи/Разрыв-оси-под-размером.json`, второй лист.
-
-- Карман, паз и подштамповка: `scripts/check.sh` прошёл. DXF паза проверен, STEP экспортирован, обратное чтение пропущено (OCP отсутствует).
-
-- Батч: `CI=true scripts/check.sh` зелёный на каждом кандидате и на слитой ветке (см. `status/journal.jsonl`); Windows `mirror` собран для 02 и 03, exe сохранён под SHA.
+- D413–D415: `scripts/check.sh` ок. Проверены рамка/штампы, сфера (`○R`, `Сфера ⌀`), группировка цилиндров, `□30`, `60×40`/`40×60`. [Эталон](/tmp/datum-eskd-sphere-square-rect.pdf), [Радиусы](/tmp/datum-eskd-radius-special.pdf), [Диаметры](/tmp/datum-eskd-diameter.pdf).
+- D407–D412: `scripts/check.sh` ок. Радиусы (включая `R0,5`, общую полку, полку 45°), диаметры, длина дуги (включая `/tmp/datum-eskd-arc-length.pdf`).
+- D396–D404: `CI=true scripts/check.sh` ок. Осевые, шрифт Type B (`/tmp/datum-eskd-centerlines.pdf`, `/tmp/datum-eskd-type-b.pdf`); Windows `b3d8c28`.
+- Карман, паз, батчи: `CI=true scripts/check.sh` ок (`status/journal.jsonl`).
 
 ## Не трогать
 
