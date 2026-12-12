@@ -656,8 +656,16 @@ mod tests {
                     if format == SlopeFormat::Taper {
                         assert!(pick(second).is_none());
                     }
+                    let start = if direct {
+                        let hover = tool.on_page(page, ui.painter(), screen, Some((screen(first), first)), false).unwrap();
+                        let preview = page.preview_annotation(&hover.dimension, &fonts).unwrap();
+                        let (label, _) = page.preview_texts(&preview).find(|(_, active)| *active).unwrap();
+                        Some(label.anchor)
+                    } else {
+                        None
+                    };
                     let cursor = if direct { [first[0] + 2.0, first[1]] } else { [first[0] + 10.0, first[1] + 10.0] };
-                    let placement = pick(cursor).unwrap();
+                    let placement = tool.on_page(page, ui.painter(), screen, Some((screen(cursor), cursor)), true).unwrap();
                     assert!(placement.confirmed);
                     let json = serde_json::to_string(&placement.dimension).unwrap();
                     let dimension: DrawingAnnotation = serde_json::from_str(&json).unwrap();
@@ -666,6 +674,10 @@ mod tests {
                     assert_eq!(slope.placement, cursor);
                     let preview = page.preview_annotation(&dimension, &fonts).unwrap();
                     let (label, _) = page.preview_texts(&preview).find(|(t, active)| *active && t.text == text).unwrap();
+                    if let Some(start) = start {
+                        assert!(label.anchor[0] > start[0]);
+                        assert_eq!(label.anchor[1] == start[1], format == SlopeFormat::Taper);
+                    }
                     if direct && format != SlopeFormat::Taper {
                         assert_eq!(format!("{:.2}", label.style.angle_deg), "-2.86");
                     } else {
@@ -686,6 +698,30 @@ mod tests {
             }
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn switch_chamfer_and_slope_modes_in_the_toolbar() {
+        use egui_kittest::kittest::Queryable;
+        let i18n = crate::i18n::I18n::of("en");
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([900., 400.])
+            .build_ui_state(|ui, view: &mut DrawingView| view.dimension_controls(ui, &i18n), DrawingView::default());
+        for (label, enabled) in [
+            ("Chamfer 45°", false),
+            ("Omit chamfer (leg ≤ 1 mm on paper)", true),
+            ("Omit chamfer (leg ≤ 1 mm on paper)", false),
+            ("Slope", false),
+            ("At surface", true),
+            ("On shelf", false),
+            ("Taper", false),
+            ("Above axis", true),
+        ] {
+            h.get_by_label(label).click();
+            h.run();
+            let tool = h.state().dimension.as_ref().unwrap();
+            assert_eq!(if tool.mode == Mode::Chamfer { tool.omitted } else { tool.direct }, enabled);
+        }
     }
 
     #[test]
@@ -723,8 +759,11 @@ mod tests {
         let center = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
         let screen = |[x, y]: [f64; 2]| egui::pos2((x * 10.) as f32, (y * 10.) as f32);
         let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
-            let cursors =
-                if omitted { &[[center[0] - 10., center[1] - 10.]][..] } else { &[[center[0] + 15., center[1]], [center[0], center[1] + 15.]][..] };
+            let cursors = if omitted {
+                &[[center[0] - 10., center[1] - 10.], [center[0] - 20., center[1] - 15.]][..]
+            } else {
+                &[[center[0] + 15., center[1]], [center[0], center[1] + 15.]][..]
+            };
             for &cursor in cursors {
                 let mut tool = DimensionTool::new(Mode::Chamfer);
                 tool.omitted = omitted;

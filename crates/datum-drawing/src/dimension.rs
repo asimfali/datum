@@ -274,7 +274,7 @@ impl DimensionLine {
         }
 
         let length = style.arrow_length_mm;
-        let outside = span < 2.0 * length;
+        let outside = span < style.min_inside_span_mm();
         let inset = if outside { -length } else { length };
         let signs = [1.0, -1.0];
         let bases: [_; 2] = std::array::from_fn(|i| offset(tips[i], signs[i] * inset, 0.0));
@@ -859,7 +859,7 @@ impl DiameterLine {
                 let tip_neg = std::array::from_fn(|i| center[i] - along[i] * radius_mm);
                 let tip_pos = std::array::from_fn(|i| center[i] + along[i] * radius_mm);
                 let span = 2.0 * radius_mm;
-                let outside_arrows = span < 2.0 * arrow_length;
+                let outside_arrows = span < style.min_inside_span_mm();
                 let mut arrows = Vec::with_capacity(2);
                 if outside_arrows {
                     line_segment(strokes, tip_neg, tip_pos, width_mm);
@@ -1067,7 +1067,7 @@ impl DimensionArc {
         let middle = point(middle_angle, radius_mm);
         let span = radius_mm * sweep_rad;
         let length = style.arrow_length_mm;
-        let outside = span <= 2.0 * length;
+        let outside = span < style.min_inside_span_mm();
         let trim = if outside { 0.0 } else { length / radius_mm };
         strokes.push(Stroke {
             geometry: Geometry::Arc { center, radius_mm, start_rad: start_rad + trim, sweep_rad: sweep_rad - 2.0 * trim },
@@ -1811,6 +1811,27 @@ mod tests {
         let label = number.place(face, 0.35, frame, &contour, &[], 0..usize::MAX, &mut strokes, &mut Vec::new()).unwrap();
         assert!(label.anchor[1] != original[1]);
         assert_eq!(strokes.len(), 7);
+    }
+
+    #[test]
+    fn inside_arrows_need_a_clear_gap_on_paper() {
+        for (span, outside) in [(5., true), (5.5, true), (6., false)] {
+            let (strokes, _) = layout(LinearDimension {
+                anchors: [[8., 10.], [9., 10. + span]],
+                direction: LinearDirection::Vertical,
+                placement: [12., 0.],
+                nominal_mm: 5.,
+                mark: LinearMark::Plain,
+            });
+            let bases: Vec<_> = strokes
+                .iter()
+                .filter_map(|stroke| match stroke.geometry {
+                    Geometry::Triangle { points } => Some(points[1][1]),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(bases, if outside { [7.5, 12.5 + span] } else { [12.5, 13.5] });
+        }
     }
 
     #[test]

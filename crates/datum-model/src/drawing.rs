@@ -247,7 +247,7 @@ impl DrawingPage {
             })
             .collect();
         let (indices, lines): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
-        let marks = chain_ends(&lines, geometry.arrow_length_mm());
+        let marks = chain_ends(&lines, geometry.min_inside_span_mm());
         let sides = stagger_sides(&lines, geometry.text_style().height_mm);
         let mut linear_layouts = indices.into_iter().zip(lines.into_iter().zip(marks).zip(sides)).peekable();
         let view_bounds: BTreeMap<DimensionView, SheetRect> = layers
@@ -1757,6 +1757,68 @@ mod tests {
     }
 
     #[test]
+    fn asymmetric_chamfer_dimensions_follow_edits() {
+        use LinearDirection::{Horizontal, Vertical};
+        use dimensions::{Anchor, AnchorKind, AngularDimension};
+        use serde_json::json;
+        let fonts = repo_fonts();
+        let pages = |graph: &Graph| {
+            let evaluation = Evaluator::default().evaluate(graph);
+            layout_graph_sheets(graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap()
+        };
+        for (body, reference) in [("pair", None), ("angled", Some(Horizontal)), ("angled", Some(Vertical))] {
+            let mut model: serde_json::Value = serde_json::from_str(include_str!("../../../tests/models/asymmetric-chamfer.json")).unwrap();
+            model["features"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"drawing","op":"drawing_sheet","inputs":[body],"standard":"ESKD","format":"A4"}));
+            let mut graph = crate::parse(&model.to_string()).unwrap();
+            let initial = pages(&graph);
+            let view = DimensionView::Top;
+            let g = &initial[0].dimension_views[&view];
+            let (edge, mut ends) = g.angular_targets().find(|(_, [a, b])| a[0] != b[0] && a[1] != b[1]).unwrap();
+            ends.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let [[x, _], [_, y]] = ends;
+            let anchors = ends.map(|p| {
+                let (id, kind, _) = g.targets(Horizontal).find(|(_, kind, [q, _])| *kind == AnchorKind::Vertex && *q == p).unwrap();
+                Anchor { id: format!("{id:?}"), kind }
+            });
+            let linear = |direction, placement| {
+                DrawingAnnotation::Linear(DrawingDimension { view, anchors: anchors.clone(), direction, placement, square: false })
+            };
+            let horizontal = linear(Horizontal, [x - 8., y - 13.]);
+            let vertical = linear(Vertical, [x - 14., y - 8.]);
+            let angle = |i: usize, placement| {
+                let (side, _) = g.angular_targets().find(|(id, points)| *id != edge && points.contains(&ends[i])).unwrap();
+                DrawingAnnotation::Angular(AngularDimension { view, edges: [format!("{edge:?}"), format!("{side:?}")], placement })
+            };
+            let (annotations, param, new, labels) = match reference {
+                None => ([horizontal, vertical], "leg", 6., [["2", "5"], ["2", "6"]]),
+                Some(Horizontal) => ([horizontal, angle(1, [x - 26., y + 7.])], "slope", 40., [["3", "30°"], ["3", "40°"]]),
+                _ => ([horizontal, angle(0, [x + 12., y - 22.])], "slope", 40., [["3", "60°"], ["3", "50°"]]),
+            };
+            graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), json!(annotations))]));
+            for (i, expected) in labels.into_iter().enumerate() {
+                if i == 1 {
+                    graph.set_parameter(param, datum_math::expr::Num::Value(new)).unwrap();
+                }
+                let pages = pages(&graph);
+                let page = &pages[0];
+                assert!(page.unresolved_dimensions.is_empty());
+                let pdf = datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+                assert!(pdf.starts_with(b"%PDF-"));
+                for label in expected {
+                    assert!(
+                        page.sheet.texts.iter().any(|t| t.text == label),
+                        "{body} {label} {:?}",
+                        page.sheet.texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_angular_dimension_follows_the_sector_and_exports_the_preview() {
         use dimensions::AngularDimension;
         use serde_json::json;
@@ -1986,6 +2048,130 @@ mod tests {
         assert_eq!(dimension_anchors(&pieces), Some([point(0.0, 3.0), point(4.0, 1.0), point(3.0, 0.0), point(2.0, 5.0)]));
         let circle = FlatPiece::Circle { center: point(2.0, 2.0), radius: 2.0 };
         assert_eq!(dimension_anchors(&[circle]), Some([point(0.0, 2.0), point(4.0, 2.0), point(2.0, 0.0), point(2.0, 4.0)]));
+    }
+
+    #[test]
+    fn bend_angle_on_the_end_view() {
+        use serde_json::json;
+        let fonts = repo_fonts();
+        let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/bend.json")).unwrap();
+        let features = model["features"].as_array_mut().unwrap();
+        features.truncate(3);
+        features[2]["sketch"]["points"] = json!({"p1":[25.,0.],"p2":[25.,40.]});
+        features.extend([
+            json!({"name":"fold","op":"bend","inputs":["plate1","sketch2"],"line":"l1","angle":60,"radius":2,"thickness":2,"k_factor":0.44}),
+            json!({"name":"drawing","op":"drawing_sheet","inputs":["fold"],"standard":"ESKD","format":"A4"}),
+        ]);
+        let mut graph = crate::parse(&model.to_string()).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let pages = layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap();
+        let view = DimensionView::Front;
+        let g = &pages[0].dimension_views[&view];
+        // The two long edges describe the flanges in true profile.
+        let (base, _) = g.angular_targets().filter(|(_, [a, b])| a[1] == b[1]).min_by(|a, b| a.1[0][1].total_cmp(&b.1[0][1])).unwrap();
+        let (wall, _) = g.angular_targets().find(|(_, [a, b])| (a[1] - b[1]).abs() > (a[0] - b[0]).abs() && a[0] != b[0]).unwrap();
+        // The bend operation measures the turn, not the included angle.
+        check_sectors(&mut graph, &fonts, &pages[0], view, [base, wall], &[([49., 207.], "60°", 0.), ([92., 224.], "120°", -30.)]);
+    }
+
+    #[test]
+    fn flat_angle_on_the_blank() {
+        use serde_json::json;
+        let fonts = repo_fonts();
+        let model = json!({"format":"datum/1","features":[
+            {"name":"sketch1","op":"sketch","sketch":{"points":{"a":[0,0],"b":[60,0],"c":[30,30],"d":[0,30]},"lines":{"ab":{"from":"a","to":"b"},"bc":{"from":"b","to":"c"},"cd":{"from":"c","to":"d"},"da":{"from":"d","to":"a"}}}},
+            {"name":"plate1","op":"plate","inputs":["sketch1"],"thickness":2},
+            {"name":"flat","op":"unfold","inputs":["plate1"],"face":"38be82401c2aee62fb8866e88be8ce1e","k_factor":0.44},
+            {"name":"drawing","op":"drawing_sheet","inputs":["flat"],"standard":"ESKD","format":"A4"}
+        ]});
+        let mut graph = crate::parse(&model.to_string()).unwrap();
+        let pages = layout_graph_sheets(&graph, &Evaluator::default().evaluate(&graph), None, &BTreeMap::new(), &fonts).unwrap();
+        let view = DimensionView::Flat;
+        let g = &pages[0].dimension_views[&view];
+        let (base, _) = g.angular_targets().find(|(_, [a, b])| (a[0] - b[0]).abs() == 60.).unwrap();
+        let (wall, _) = g.angular_targets().find(|(_, [a, b])| a[1] != b[1] && a[0] != b[0]).unwrap();
+        check_sectors(
+            &mut graph,
+            &fonts,
+            &pages[0],
+            view,
+            [base, wall],
+            &[
+                ([120., 164.], "45°", 0.),
+                ([165., 144.], "45°", 0.),
+                ([175., 193.], "135°", -22.5),
+                ([125., 117.], "135°", -22.5),
+                ([150., 151.], "45°", 0.),
+            ],
+        );
+    }
+
+    fn check_sectors(
+        graph: &mut Graph,
+        fonts: &FontStore,
+        original: &DrawingPage,
+        view: DimensionView,
+        edges: [TopoId; 2],
+        cases: &[([f64; 2], &str, f64)],
+    ) {
+        let mut dim = DrawingAnnotation::Angular(dimensions::AngularDimension { view, edges: edges.map(|id| format!("{id:?}")), placement: [0.; 2] });
+        for &(placement, expected, rotation) in cases {
+            dim.set_placement(placement);
+            let angle = check_annotation(graph, fonts, original, &dim, expected);
+            assert_eq!(format!("{angle:.1}"), format!("{rotation:.1}"));
+        }
+    }
+
+    fn check_annotation(graph: &mut Graph, fonts: &FontStore, original: &DrawingPage, dim: &DrawingAnnotation, expected: &str) -> f64 {
+        let placement = dim.placement();
+        let preview = original.preview_annotation(dim, fonts).unwrap();
+        assert!(preview.can_place(original), "{placement:?}");
+        graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.into(), serde_json::json!([dim]))]));
+        let reopened = crate::parse(&crate::to_json(graph)).unwrap();
+        let saved = layout_graph_sheets(&reopened, &Evaluator::default().evaluate(&reopened), None, &BTreeMap::new(), fonts).unwrap();
+        let page = &saved[0];
+        assert!(page.unresolved_dimensions.is_empty());
+        let (label, _) = original.preview_texts(&preview).find(|(t, active)| *active && t.text == expected).unwrap();
+        assert!(page.sheet.texts.contains(label));
+        let strokes: Vec<_> = original.preview_strokes(&preview).map(|(s, _, _)| s).collect();
+        let pdf = |strokes| datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &page.sheet, strokes }], fonts).unwrap();
+        assert_eq!(pdf(&strokes), pdf(&page.strokes));
+        label.style.angle_deg
+    }
+
+    #[test]
+    fn semicircles_between_parallel_edges_can_be_dimensioned_independently() {
+        use serde_json::json;
+        let mut model = radius_example_model();
+        model["features"][0]["sketch"] = json!({
+            "points":{"a":[0,0],"b":[40,0],"c":[40,20],"d":[0,20],"left":[0,10],"right":[40,10]},
+            "lines":{"ab":{"from":"a","to":"b"},"cd":{"from":"c","to":"d"}},
+            "arcs":{"bc":{"from":"b","to":"c","center":"right"},"ad":{"from":"a","to":"d","center":"left"}}
+        });
+        let fonts = repo_fonts();
+        let mut graph = crate::parse(&model.to_string()).unwrap();
+        let pages = layout_graph_sheets(&graph, &Evaluator::default().evaluate(&graph), None, &BTreeMap::new(), &fonts).unwrap();
+        let original = &pages[0];
+        let view = DimensionView::Top;
+        let g = &original.dimension_views[&view];
+        assert!(!original.sheet.texts.iter().any(|t| t.text == "R10"));
+        let ids = g.arc_targets().map(|(id, _)| id).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids.len(), 2);
+        for id in ids {
+            let mut radius = dimensions::RadiusDimension {
+                view,
+                arc: format!("{id:?}"),
+                fraction: 0.5,
+                placement: [0.; 2],
+                line_style: Default::default(),
+                shared_arcs: Vec::new(),
+                sphere: SpherePrefix::None,
+            };
+            let [x, y] = g.resolve_radius(&radius).unwrap().center;
+            radius.placement = [x + 24., y + 8.];
+            let dim = DrawingAnnotation::Radius(radius);
+            check_annotation(&mut graph, &fonts, original, &dim, "R10");
+        }
     }
 
     #[test]
