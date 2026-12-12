@@ -188,6 +188,15 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         exclude_edges: Vec<String>,
         size: Num,
+        /// Second setback along the other face. Mutually exclusive with angle_deg.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        second: Option<Num>,
+        /// Angle at the end of the first setback, in degrees.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        angle_deg: Option<Num>,
+        /// For each asymmetric chamfer, edge ID to the adjacent face carrying size.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        base_faces: BTreeMap<String, String>,
         #[serde(default)]
         mode: EdgeMode,
     },
@@ -776,9 +785,11 @@ pub struct SheetGroupSource<'a> {
 
 struct GroupFinish {
     source: TopoId,
+    /// For an asymmetric chamfer the pair follows the half-edge of its reference face.
     edges: Vec<[TopoId; 2]>,
     size: f64,
     mode: EdgeMode,
+    second: Option<edge_finish::Second>,
 }
 
 fn resolve_circular_axis(spec: &CircularPattern, support: &Value) -> Result<WorkAxis, BrepError> {
@@ -956,20 +967,34 @@ pub fn repeat_sheet_group(
                 }
                 profiles.push(bent::PatternProfile { sketch, rings, grow: *mode == Mode::Join });
             }
-            Op::EdgeFinish { edge, edges, face, faces, exclude_edges, size, mode } => {
+            Op::EdgeFinish { edge, edges, face, faces, exclude_edges, size, mode, second, angle_deg, base_faces } => {
                 let before = source.before.body().ok_or_else(|| BrepError::Sketch("a sheet group finish needs a body".into()))?;
-                let edges = edge_finish::edge_finish_targets(before, edge, edges, face, faces, exclude_edges)?
+                let targets = edge_finish::edge_finish_targets(before, edge, edges, face, faces, exclude_edges)?;
+                let extra = edge_finish::asymmetric(
+                    *mode,
+                    second.as_ref().map(num).transpose()?,
+                    angle_deg.as_ref().map(num).transpose()?,
+                    base_faces,
+                    &targets,
+                )?;
+                let edges = targets
                     .into_iter()
                     .map(|id| {
                         let lost = || BrepError::LostReference(format!("sheet group: edge {id:?} must come from a selected profile"));
-                        let edge = before.edges().binary_search_by_key(&id, |edge| edge.id).ok().map(|ix| &before.edges()[ix]).ok_or_else(lost)?;
-                        let half = before.half_edges()[edge.half as usize];
-                        let twin = before.half_edges()[half.twin as usize];
-                        let vertex = |ix| vertices.get(&before.vertices()[ix as usize].id).copied().ok_or_else(lost);
-                        Ok([vertex(half.origin)?, vertex(twin.origin)?])
+                        let mut sides = bent::edge_sides(before, id).ok_or_else(lost)?;
+                        if let Some((_, bases)) = &extra {
+                            let base = bases[&id];
+                            if sides[1].1 == base {
+                                sides.swap(0, 1);
+                            } else if sides[0].1 != base {
+                                return Err(BrepError::LostReference(format!("sheet group: face {base:?} is not adjacent to edge {id:?}")));
+                            }
+                        }
+                        let vertex = |id| vertices.get(&id).copied().ok_or_else(lost);
+                        Ok([vertex(sides[0].0)?, vertex(sides[1].0)?])
                     })
                     .collect::<Result<_, BrepError>>()?;
-                finishes.push(GroupFinish { source: source.id, edges, size: num(size)?, mode: *mode });
+                finishes.push(GroupFinish { source: source.id, edges, size: num(size)?, mode: *mode, second: extra.map(|(second, _)| second) });
             }
             _ => return Err(BrepError::Unsupported("a sheet group repeats through profiles followed by edge finishes".into())),
         }
@@ -1329,12 +1354,15 @@ impl Op {
                 symmetric: *symmetric,
                 profiles: profiles.clone(),
             },
-            Self::EdgeFinish { edge, edges, faces, face, exclude_edges, size, mode } => Self::EdgeFinish {
+            Self::EdgeFinish { edge, edges, faces, face, exclude_edges, size, mode, second, angle_deg, base_faces } => Self::EdgeFinish {
                 edge: edge.clone(),
                 edges: edges.clone(),
                 faces: faces.clone(),
                 face: face.clone(),
                 exclude_edges: exclude_edges.clone(),
+                second: second.as_ref().map(|v| r(v, "second")).transpose()?,
+                angle_deg: angle_deg.as_ref().map(|v| r(v, "angle_deg")).transpose()?,
+                base_faces: base_faces.clone(),
                 size: r(size, "size")?,
                 mode: *mode,
             },
@@ -1912,9 +1940,16 @@ impl Op {
         }
         let body = match self {
             Self::Prism { polygon, z0, z1 } => prism(feature, polygon, num(z0)?, num(z1)?)?,
-            Self::EdgeFinish { edge, edges, faces, face, exclude_edges, size, mode } => {
+            Self::EdgeFinish { edge, edges, faces, face, exclude_edges, size, mode, second, angle_deg, base_faces } => {
                 let targets = edge_finish::edge_finish_targets(inputs[0], edge, edges, face, faces, exclude_edges)?;
-                edge_finish::finish_many(feature, inputs[0], &targets, num(size)?, *mode)?
+                let extra = edge_finish::asymmetric(
+                    *mode,
+                    second.as_ref().map(num).transpose()?,
+                    angle_deg.as_ref().map(num).transpose()?,
+                    base_faces,
+                    &targets,
+                )?;
+                edge_finish::finish_set(feature, inputs[0], &targets, num(size)?, *mode, extra.as_ref().map(|(dim, bases)| (*dim, bases)))?
             }
             Self::Transform { translate, axis, angle_deg } => {
                 let angle = num(angle_deg)?;

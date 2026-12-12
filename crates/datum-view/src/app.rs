@@ -6983,6 +6983,7 @@ impl Viewer {
         }
         let edge_lines =
             self.edge_finish_selection().into_iter().flatten().map(|line| (line, egui::Stroke::new(2.0, egui::Color32::from_rgb(235, 110, 20))));
+        let guides = self.edge_finish_guides().into_iter().map(|line| (line, egui::Stroke::new(4., egui::Color32::from_rgb(0, 165, 195))));
         let hover_lines = edge_hover.into_iter().flatten().map(|line| (line, egui::Stroke::new(3.0, crate::draw::DRAFT)));
         let model_edges = document
             .model_selection
@@ -7004,7 +7005,7 @@ impl Viewer {
             })
             .flat_map(|(body, edges)| edges.filter_map(move |id| m.edge_segments(body, id)).flatten().copied())
             .map(|line| (line, egui::Stroke::new(3.0, egui::Color32::from_rgb(235, 110, 20))));
-        for ([a, b], stroke) in edge_lines.chain(hover_lines).chain(model_edges).chain(selected_group_edges) {
+        for ([a, b], stroke) in edge_lines.chain(hover_lines).chain(model_edges).chain(selected_group_edges).chain(guides) {
             if let (Some(a), Some(b)) = (on_screen(&view_projection, a - anchor, rect), on_screen(&view_projection, b - anchor, rect)) {
                 painter.line_segment([a, b], stroke);
             }
@@ -9195,7 +9196,7 @@ impl Viewer {
             ));
         }
 
-        let forms::EdgeHover::Edge { body, id, ends } = self.edge_target_at(rect, cursor, &m.scene.bodies, forms::EdgeTargets::Straight)? else {
+        let forms::EdgeHover::Edge { body, id, ends, .. } = self.edge_target_at(rect, cursor, &m.scene.bodies, forms::EdgeTargets::Straight)? else {
             return None;
         };
         Some((PatternAxis { feature: m.bodies.get(body)?.clone(), edge: Some(format!("{id:?}")), face: None }, ends))
@@ -10983,12 +10984,7 @@ impl Viewer {
                 if draft.chamfer {
                     let presets = &draft.chamfer_presets;
                     let now = current.map(|a| (a, draft.second.as_ref().map(crate::presets::Dimension::from_input)));
-                    let next = if up {
-                        presets.iter().find(|p| Some(**p) > now).or(presets.first())
-                    } else {
-                        presets.iter().rev().find(|p| Some(**p) < now).or(presets.last())
-                    };
-                    if let Some(&(a, b)) = next {
+                    if let Some((a, b)) = crate::presets::step(presets, now, up) {
                         draft.fillet = Some((json!(a), a));
                         draft.second = b.map(crate::presets::Dimension::input);
                     }
@@ -11652,6 +11648,9 @@ impl Viewer {
             return;
         }
         for a in &ACTIONS {
+            if self.docs[self.active].edge_finish.is_some() && matches!(a.act, Act::Mirror | Act::MirrorPart) {
+                continue;
+            }
             if let Some(key) = self.keys.get(a.act).copied()
                 && self.available(a)
                 && ui.input_mut(|i| crate::actions::pressed(i, &key))

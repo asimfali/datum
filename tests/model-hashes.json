@@ -1,4 +1,15 @@
 {
+  "asymmetric-chamfer.json": {
+    "acute": "bca5407e7c5c8e285d8be51352ceb29ca2e93990401edcda350aeb1739f18ea1",
+    "angle_box": "e3510eb2795fa6d2dfb1bd32e867d984275dd81fdaa166435b5f076d25079c55",
+    "angled": "9bf559a89e0aa93c82106f4e26800fdae6bd110fce2dbe3f17f5ba7b5227ec5b",
+    "box": "bff338a990352f5f54eded919c6a63dbf3958d6e13d65db76e181decefad3a98",
+    "oblique": "680638b45028cda3a77d735a0a1c8ee49f72f7c1c658150da33ca446126634d6",
+    "outline": "9abf4f329182c4c4f346df40e1fb43e535bff8423f68fe3d7411b515157f7ccb",
+    "pair": "171e439d4a1a4de46c7f434570408e073ac4e78accb95cdaee69b37b78d12c75",
+    "swap_box": "535c9125484810a429fcc0b6c053bd8995afc3169a49cd9db5f3cc1982f0fa97",
+    "swapped": "b8eed120db31da3b60116c79a6fecc163be9f5a9428474040ce3201ccda2d43e"
+  },
   "bend.json": {
     "bend1": "3cca0bdcf44709a9492917d1130eef2b8b8ba3b7f21257c45249dc9bda230ea3",
     "extrude1": "33f8ad51d8f2394736cf7fb8f076f062a2d4683a10b287105655b27273bdd16f",

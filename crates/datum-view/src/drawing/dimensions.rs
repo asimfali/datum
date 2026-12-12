@@ -765,6 +765,23 @@ mod tests {
                 assert_eq!(export(&strokes), export(&saved.strokes));
             }
         });
+        // The cap edge keeps its ID across edits. The annotation must disappear
+        // for unequal offsets and reattach on return to 45°, including at 1 mm.
+        if leg == 1.0 {
+            let ix = graph.find("chamfer").unwrap();
+            for (distance, angle, valid) in [(Some(2.), None, false), (Some(leg), None, true), (None, Some(30.), false), (None, Some(45.), true)] {
+                let mut op = graph.nodes()[ix as usize].op.clone();
+                let datum_ops::Op::EdgeFinish { edge, second, angle_deg, base_faces, .. } = &mut op else { unreachable!() };
+                base_faces.insert(edge.clone(), "41f252b3b4add083b31c6912273e650b".into());
+                *second = distance.map(datum_math::expr::Num::Value);
+                *angle_deg = angle.map(datum_math::expr::Num::Value);
+                graph.set_op(ix, op).unwrap();
+                let evaluation = datum_graph::Evaluator::default().evaluate(&graph);
+                let sheets = datum_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+                assert_eq!(sheets[0].unresolved_dimensions.is_empty(), valid);
+                assert_eq!(sheets[0].sheet.texts.iter().any(|t| t.text == text), valid);
+            }
+        }
         output.textures_delta.clear();
     }
 

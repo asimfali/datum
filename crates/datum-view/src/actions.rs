@@ -298,7 +298,7 @@ pub const ACTIONS: [Action; 71] = [
         Act::EdgeFinish,
         "model.edge_finish",
         "Edge",
-        "Pick a straight edge and enter the size. Tab switches between fillet and chamfer. Up and Down select a preset",
+        "Pick edges or a flat end face. Tab switches between fillet and chamfer. Enter 2×5 or 2×30d, use M or Space to swap sides and Up or Down to select a preset",
         plain(Key::F),
         Model,
     ),

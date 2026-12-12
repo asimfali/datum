@@ -3,7 +3,7 @@
 //! before rounding to `f32` (D24): a site ten thousand kilometres from the origin draws as
 //! steadily as a bolt.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::TAU;
 use std::ops::Range;
 use std::sync::Arc;
@@ -48,6 +48,9 @@ pub(crate) struct FinishEdge {
     pub id: TopoId,
     pub ends: [Vec3; 2],
     pub normals: [Vec3; 2],
+    pub faces: [TopoId; 2],
+    /// Cross-section edge leaving each half-edge tip on its own face.
+    sides: [Vec3; 2],
 }
 
 /// An edge of the triangles of spheres and tori: drawn only while one of its two triangles faces
@@ -135,6 +138,48 @@ impl BodyMesh {
         }
         mesh
     }
+    pub(crate) fn chamfer_bases(
+        &self,
+        targets: &BTreeSet<TopoId>,
+        size: f64,
+        second: &crate::fillet::Second,
+        swap: bool,
+        saved: &BTreeMap<TopoId, TopoId>,
+    ) -> BTreeMap<TopoId, TopoId> {
+        self.finish_edges
+            .iter()
+            .filter(|e| targets.contains(&e.id))
+            .map(|e| {
+                let base = if let Some(&face) = saved.get(&e.id) {
+                    // Keep a stale ID so the kernel reports a lost reference.
+                    face
+                } else {
+                    let [a, b] = e.sides;
+                    let shorter = second.first_is_shorter(size, || {
+                        let cross = a.cross(b);
+                        libm::atan2(libm::sqrt(cross.dot(cross)), a.dot(b))
+                    });
+                    let rank = |v: Vec3| (v.dot(v), v.x.abs(), v.y.abs(), v.x * v.y, v.x * v.z, v.y * v.z);
+                    e.faces[usize::from((rank(a) < rank(b)) != shorter)]
+                };
+                let other = if swap { e.faces.iter().position(|&id| id == base).map(|i| e.faces[1 - i]) } else { None };
+                (e.id, other.unwrap_or(base))
+            })
+            .collect()
+    }
+
+    pub(crate) fn chamfer_guides(&self, bases: &BTreeMap<TopoId, TopoId>) -> Vec<[Vec3; 2]> {
+        let mut lines = Vec::with_capacity(2 * bases.len());
+        for edge in &self.finish_edges {
+            if let Some(face) = bases.get(&edge.id)
+                && let Some(i) = edge.faces.iter().position(|id| id == face)
+            {
+                // A short stripe on the reference face at both ends of the edge.
+                lines.extend(edge.ends.map(|p| [p, p + edge.sides[i] * 0.25]));
+            }
+        }
+        lines
+    }
 }
 
 /// The box shown when a smooth body has no visible edges of its own.
@@ -157,23 +202,28 @@ pub(crate) fn body_outline(body: &Body, formed: bool) -> Vec<[Vec3; 2]> {
 /// Edges along sharp turns and the boundaries between flat and curved faces.
 /// Seams between nearly coplanar faces and the tangent seams of formed surfaces stay hidden.
 fn drawn_body_edges(body: &Body, formed: bool, chord: f64) -> impl Iterator<Item = (TopoId, Vec<Vec3>, Option<(FinishEdge, bool)>)> + '_ {
-    let surface = |h: Ix| {
-        let face = body.loops()[body.half_edges()[h as usize].loop_ix as usize].face;
-        &body.faces()[face as usize].surface
-    };
+    let face = |h: Ix| &body.faces()[body.loops()[body.half_edges()[h as usize].loop_ix as usize].face as usize];
     let flat = |s: &Surface| matches!(s, Surface::Plane(_));
     let round = |s: &Surface| matches!(s, Surface::Torus(_));
     body.edges().iter().enumerate().filter_map(move |(e, edge)| {
         let points = edge_points(body, e as Ix, chord);
         let p = points[0];
-        let (a, b) = (surface(edge.half), surface(body.half_edges()[edge.half as usize].twin));
+        let halves = [edge.half, body.half_edges()[edge.half as usize].twin];
+        let [a, b] = halves.map(|h| &face(h).surface);
         let normals = [a.normal_at(p), b.normal_at(p)];
         let visible = flat(a) != flat(b) || (!formed && (round(a) || round(b)) && a != b) || normals[0].dot(normals[1]) < SHARP;
         if !visible {
             return None;
         }
-        let straight =
-            body.edge_curve(edge).is_none().then(|| (FinishEdge { id: edge.id, ends: [points[0], points[1]], normals }, flat(a) && flat(b)));
+        let straight = body.edge_curve(edge).is_none().then(|| {
+            let faces = halves.map(|h| face(h).id);
+            let sides = halves.map(|h| {
+                let n = body.next(h);
+                let at = |ix: Ix| body.point(body.half_edges()[ix as usize].origin);
+                at(body.next(n)) - at(n)
+            });
+            (FinishEdge { id: edge.id, ends: [points[0], points[1]], normals, faces, sides }, flat(a) && flat(b))
+        });
         Some((edge.id, points, straight))
     })
 }

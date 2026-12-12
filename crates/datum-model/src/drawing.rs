@@ -650,15 +650,19 @@ pub fn layout_graph_sheets(
             };
             result.map_err(|e| format!("sheet `{}`: {e}", node.name))?;
             let mut feature = source;
-            while let (Op::EdgeFinish { edge, edges, face, faces, exclude_edges, size, mode }, &[before]) = (&feature.op, feature.inputs.as_slice()) {
+            while let (Op::EdgeFinish { edge, edges, face, faces, exclude_edges, size, mode, second, angle_deg, .. }, &[before]) =
+                (&feature.op, feature.inputs.as_slice())
+            {
                 if matches!(mode, datum_ops::EdgeMode::Chamfer)
                     && let Ok(leg) = size.resolve(&lookup)
                     && let Some(body) = evaluation.results[before as usize].as_ref().ok().and_then(|v| v.body())
                     && let Ok(targets) = datum_ops::edge_finish_targets(body, edge, edges, face, faces, exclude_edges)
                 {
+                    let equal = second.as_ref().is_none_or(|n| n.resolve(&lookup).ok() == Some(leg))
+                        && angle_deg.as_ref().is_none_or(|n| n.resolve(&lookup).ok() == Some(45.));
                     for id in datum_ops::edge_finish_cap_edges(feature.id, &targets) {
                         for geometry in page.dimension_views.values_mut() {
-                            geometry.record_chamfer(id, leg);
+                            geometry.record_chamfer(id, equal.then_some(leg));
                         }
                     }
                 }

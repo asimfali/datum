@@ -121,6 +121,51 @@ fn edge_finish_builds_circular_fillet_and_planar_chamfer() {
 }
 
 #[test]
+fn asymmetric_chamfer_follows_its_face_on_both_caps_and_after_parameter_edits() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/asymmetric-chamfer.json");
+    let mut s = Session::default();
+    run(&mut s, "open", json!({"path": path}));
+    let check = |s: &Session, name: &str, x: f64, other: [f64; 2]| {
+        let ix = s.graph().find(name).unwrap() as usize;
+        let node = &s.graph().nodes()[ix];
+        let datum_ops::Op::EdgeFinish { edge, .. } = &node.op else { panic!("{name}") };
+        let target = datum_brep::TopoId::parse(edge).unwrap();
+        let body = s.evaluation().results[ix].as_ref().unwrap().body().unwrap();
+        let mut heights = Vec::new();
+        for id in datum_ops::edge_finish_cap_edges(node.id, &[target]) {
+            let edge = body.edges().iter().find(|e| e.id == id).unwrap();
+            let half = body.half_edges()[edge.half as usize];
+            let mut tips = [half, body.half_edges()[half.twin as usize]].map(|h| body.point(h.origin));
+            tips.sort_by(|a, b| a.y.total_cmp(&b.y));
+            close(tips[0].x, x);
+            close(tips[0].y, 0.0);
+            close(tips[1].x, other[0]);
+            close(tips[1].y, other[1]);
+            close(tips[0].z, tips[1].z);
+            heights.push(tips[0].z);
+        }
+        heights.sort_by(f64::total_cmp);
+        assert_eq!(heights, [0.0, 10.0]);
+    };
+    check(&s, "pair", 2.0, [0.0, 5.0]);
+    check(&s, "swapped", 35.0, [30.0, 2.0]);
+    check(&s, "angled", 63.0, [60.0, libm::sqrt(3.0)]);
+    // The 45-degree side y = x - 90 meets the cut y = (93 - x) / sqrt(3).
+    let y = 3.0 / (1.0 + libm::sqrt(3.0));
+    check(&s, "acute", 93.0, [90.0 + y, y]);
+    run(&mut s, "set_parameter", json!({"name":"leg","value":4}));
+    check(&s, "pair", 2.0, [0.0, 4.0]);
+    check(&s, "swapped", 34.0, [30.0, 2.0]);
+    run(&mut s, "set_parameter", json!({"name":"slope","value":45}));
+    check(&s, "angled", 63.0, [60.0, 3.0]);
+    check(&s, "acute", 93.0, [91.5, 1.5]);
+
+    // Losing the reference must not quietly switch to the other side.
+    let reply = run(&mut s, "edit", json!({"name":"pair","base_faces":{}}));
+    assert!(reply["failed"][0]["error"].as_str().unwrap().contains("lost reference"), "{reply}");
+}
+
+#[test]
 fn edge_finish_size_edit_preserves_untouched_topology_ids() {
     let mut s = session();
     let edge = corner_edge(&mut s, "box");

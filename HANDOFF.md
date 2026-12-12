@@ -6,7 +6,7 @@
 
 ## Задача
 
-**[Несимметричные фаски](status/asymmetric-chamfer.md), D420–D423.** Эскиз, угол или контур из отрезков, `2x5`, `3x30d` или `3×30°`, зеркало M и Пробел. Код в `edge_finish.rs`, `fillet.rs`, `draw.rs`, `app.rs`. Для контура больший отступ на длинной стороне. Угловые пресеты в `presets.rs`, `settings.rs`, `table.rs`. Далее «Кромка», D419 и ЕСКД рис. 58. Проверка `scripts/check.sh` прошла с `target/debug/deps/fonts → ../../../fonts`. ОК сверяет запись с диском. Windows — проверить Enter на `champher.json` 70×50, 2×30°.
+**[Несимметричные фаски](status/asymmetric-chamfer.md), D420–D424.** Эскиз принят в Windows. «Кромка» на теле, F → Tab, `2x5` или `3x30d`, M или Пробел меняет стороны. На торце длинный катет вдоль длинной стороны. Опоры в `base_faces`, код в `edge_finish.rs`, `scene.rs`, эталон `asymmetric-chamfer.json`. Далее Windows на теле, правка и отмена в эскизе, ЕСКД рис. 58. Проверки scripts/check.sh прошли без OCP. Для тестов шрифтов `target/debug/deps/fonts → ../../../fonts`.
 
 **ЕСКД D418–D419**, `feat/eskd-chamfer`. Показанная фаска 45° принята по PDF. Для катета на листе ≤ 1 мм добавлена выноска непоказанной фаски. Остались приёмка D419 (`/tmp/datum-eskd-06.pdf`) и Windows D417–D419. `scripts/check.sh` прошёл, OCP отсутствует.
 

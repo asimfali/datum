@@ -4,6 +4,16 @@ use crate::i18n::I18n;
 pub type ChamferPreset = (f64, Option<Dimension>);
 pub type Presets = (Vec<f64>, Vec<ChamferPreset>);
 
+/// Walk the sorted list in either direction, including both types of second dimension.
+pub fn step(presets: &[ChamferPreset], current: Option<ChamferPreset>, up: bool) -> Option<ChamferPreset> {
+    if up {
+        presets.iter().find(|p| Some(**p) > current).or(presets.first())
+    } else {
+        presets.iter().rev().find(|p| Some(**p) < current).or(presets.last())
+    }
+    .copied()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub enum Dimension {
     Length(f64),

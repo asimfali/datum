@@ -28,6 +28,13 @@ pub struct Second {
     pub angle: bool,
 }
 
+impl Second {
+    /// The longer side of the cut triangle faces the larger angle.
+    pub fn first_is_shorter(&self, first: f64, beta: impl FnOnce() -> f64) -> bool {
+        if self.angle { self.number.to_radians() > (std::f64::consts::PI - beta()) * 0.5 } else { first < self.number }
+    }
+}
+
 type Size = (Json, f64);
 
 pub fn parse(text: &str, resolve: impl Fn(&str) -> Option<Size>) -> Option<(Size, Option<Second>)> {
@@ -93,13 +100,7 @@ fn contour_base_is_second(sk: &Sketch, c: &Corner, first: f64, second: &Second) 
     };
     let (a, u) = side(&c.ends[0])?;
     let (b, v) = side(&c.ends[1])?;
-    let first_is_shorter = if second.angle {
-        // The longer side of the cut triangle faces the larger angle.
-        let beta = libm::atan2(cross(u, v).abs(), dot(u, v));
-        second.number.to_radians() > (std::f64::consts::PI - beta) * 0.5
-    } else {
-        first < second.number
-    };
+    let first_is_shorter = second.first_is_shorter(first, || libm::atan2(cross(u, v).abs(), dot(u, v)));
     Some((a < b) != first_is_shorter)
 }
 
