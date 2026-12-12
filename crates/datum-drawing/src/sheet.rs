@@ -271,6 +271,11 @@ pub struct DimensionStyle {
 }
 
 impl DimensionStyle {
+    /// Leave one arrow width of visible dimension line between the bases.
+    pub fn min_inside_span_mm(self) -> f64 {
+        2.0 * self.arrow_length_mm + self.arrow_width_mm
+    }
+
     pub fn valid_arrow_size(self) -> bool {
         [self.arrow_length_mm, self.arrow_width_mm].into_iter().all(|size| size.is_finite() && size > 0.0)
     }

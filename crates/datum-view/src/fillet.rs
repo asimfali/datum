@@ -442,6 +442,31 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn asymmetric_chamfer_on_an_acute_corner_is_independent_of_winding() {
+        for reverse in [false, true] {
+            let mut e = rectangle();
+            e.json["sketch"]["points"]["c"] = json!([10, 10]);
+            if reverse {
+                for line in e.json["sketch"]["lines"].as_object_mut().unwrap().values_mut() {
+                    *line = json!({"from":line["to"],"to":line["from"]});
+                }
+            }
+            e.solve();
+            e.draft.chamfer = true;
+            e.draft.second = Some(super::Second { number: 30., angle: true, value: json!(30.) });
+            let before = e.json["sketch"].clone();
+            click_at(&mut e, [20., 0.], false).unwrap();
+            let lines = new_ones(&e, "lines", &before);
+            let reopened = SketchEdit::new(e.feature.clone(), e.context.clone(), e.json.clone(), e.params.clone(), None);
+            assert!(!reopened.fill.is_empty());
+            let mut tips = ends(&reopened, "lines", &lines[0]);
+            tips.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            // A 3 mm base and a 30 degree cut meet the 45 degree side.
+            assert_eq!(tips, [[17., 0.], [18.901924, 1.098076]]);
+        }
+    }
+
     /// A 20 x 10 rectangle held by its corner `a` and two dimensions.
     fn rectangle() -> SketchEdit {
         sized_rectangle(20, 10)
@@ -633,6 +658,52 @@ pub(crate) mod tests {
         let reopened = SketchEdit::new(e.feature.clone(), e.context.clone(), e.json.clone(), e.params.clone(), None);
         assert_eq!(at(&reopened, "p3"), [70., 50.]);
         assert!(!reopened.fill.is_empty());
+    }
+
+    #[test]
+    fn asymmetric_chamfer_edits_survive_history() {
+        for angle in [false, true] {
+            let mut e = dimensioned_rectangle();
+            if !angle {
+                e.draft.second = Some(super::Second { number: 5., angle, value: json!(5.) });
+            }
+            let mut session = datum_model::Session::default();
+            session.execute("add", &e.json).unwrap();
+            let cut = click_at(&mut e, [35., 25.], false).unwrap();
+            session.execute("edit_sketch", &cut).unwrap();
+            let mut history = Vec::new();
+            for (kind, old, new) in [("distance", 70., "80"), ("distance", 2., "3"), if angle { ("angle", 30., "45") } else { ("distance", 5., "4") }]
+            {
+                let index = e.json["sketch"]["constraints"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .position(|c| c["type"] == kind && (c["value"] == old || c["degrees"] == old))
+                    .unwrap();
+                e.edit_label(&crate::sketch::Pick::Constraint(index), [0., 0.]);
+                e.field.as_mut().unwrap().text = new.into();
+                let patch = e.commit_field().unwrap();
+                session.execute("edit_sketch", &patch).unwrap();
+                assert_eq!(at(&e, "p1"), [0., 0.]);
+                assert_eq!(at(&e, "p3"), [80., 50.]);
+                history.push(session.inspect()["features"][0]["sketch"].clone());
+            }
+            let offsets = if angle { [[2., 1.154701], [3., 1.732051], [3., 3.]] } else { [[5., 2.], [5., 3.], [4., 3.]] };
+            for (cmd, index) in [("undo", 1), ("undo", 0), ("redo", 1), ("redo", 2)] {
+                session.execute(cmd, &json!({})).unwrap();
+                let saved = session.inspect()["features"][0]["sketch"].clone();
+                assert_eq!(saved, history[index]);
+                let mut feature = e.json.clone();
+                feature["sketch"] = saved;
+                let reopened = SketchEdit::new(e.feature.clone(), e.context.clone(), feature, e.params.clone(), None);
+                assert!(!reopened.fill.is_empty());
+                let [x, y] = offsets[index];
+                assert_eq!(at(&reopened, "p1"), [0., 0.]);
+                assert_eq!(at(&reopened, "p3"), [80., 50.]);
+                assert_eq!(ends(&reopened, "lines", "l1")[0], [x, 0.]);
+                assert_eq!(ends(&reopened, "lines", "l2")[1], [0., y]);
+            }
+        }
     }
 
     #[test]

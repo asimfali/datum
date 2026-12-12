@@ -408,8 +408,8 @@ impl DimensionGeometry {
         self.width_mm
     }
 
-    pub(super) fn arrow_length_mm(&self) -> f64 {
-        self.style.arrow_length_mm
+    pub(super) fn min_inside_span_mm(&self) -> f64 {
+        self.style.min_inside_span_mm()
     }
 
     pub(super) fn layout_lines(
@@ -1162,7 +1162,7 @@ fn rounded_corner([[a, b], [c, d]]: [[Vec2; 2]; 2]) -> Option<(Vec2, [Vec2; 2])>
 }
 
 /// Marks the common ends of consecutive collinear dimensions when either span is too short for two arrows.
-pub(super) fn chain_ends(lines: &[(DimensionView, DimensionLine)], arrow_length_mm: f64) -> Vec<[DimensionEnd; 2]> {
+pub(super) fn chain_ends(lines: &[(DimensionView, DimensionLine)], min_inside_span_mm: f64) -> Vec<[DimensionEnd; 2]> {
     let key = |point: [f64; 2]| point.map(|coordinate| if coordinate == 0.0 { 0 } else { coordinate.to_bits() });
     let mut junctions = Vec::with_capacity(2 * lines.len());
     for (index, (view, line)) in lines.iter().enumerate() {
@@ -1175,7 +1175,7 @@ pub(super) fn chain_ends(lines: &[(DimensionView, DimensionLine)], arrow_length_
     let mut ends = vec![[DimensionEnd::Arrow; 2]; lines.len()];
     for matching in junctions.chunk_by(|a, b| a.0 == b.0) {
         if let [(_, 0, following), (_, 1, preceding)] = matching
-            && lines[*preceding].1.span.min(lines[*following].1.span) < 2.0 * arrow_length_mm
+            && lines[*preceding].1.span.min(lines[*following].1.span) < min_inside_span_mm
         {
             ends[*preceding][1] = DimensionEnd::Dot;
             ends[*following][0] = DimensionEnd::SharedDot;
