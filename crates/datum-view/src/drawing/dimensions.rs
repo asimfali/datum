@@ -1,9 +1,10 @@
 use datum_brep::TopoId;
-use datum_drawing::dimension::{LinearDirection, RadiusStyle};
+use datum_drawing::dimension::{DiameterStyle, LinearDirection, RadiusStyle, SpherePrefix};
 use datum_drawing::pdf::Geometry;
 use datum_model::drawing::DrawingPage;
 use datum_model::drawing::dimensions::{
-    Anchor, AnchorKind, AngularDimension, ArcLengthDimension, DimensionView, DrawingAnnotation, DrawingDimension, RadiusDimension,
+    Anchor, AnchorKind, AngularDimension, ArcLengthDimension, DiameterDimension, DimensionView, DrawingAnnotation, DrawingDimension, RadiusAnchor,
+    RadiusDimension, RectSectionDimension,
 };
 use egui::Pos2;
 
@@ -17,6 +18,9 @@ enum Mode {
     Angular,
     ArcLength,
     Radius(RadiusStyle),
+    SharedRadius,
+    Diameter(DiameterStyle),
+    RectSection,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,19 +28,26 @@ enum Target {
     Anchor(TopoId, AnchorKind),
     Edge(TopoId),
     Arc(TopoId),
+    Diameter(TopoId),
+    RectEdge(TopoId),
 }
 
 impl Target {
     fn is_segment(self) -> bool {
-        matches!(self, Self::Edge(_) | Self::Arc(_) | Self::Anchor(_, AnchorKind::Bend))
+        matches!(self, Self::Edge(_) | Self::Arc(_) | Self::Diameter(_) | Self::RectEdge(_) | Self::Anchor(_, AnchorKind::Bend))
     }
 }
 
 enum Step {
     First,
     Second { sheet: String, view: DimensionView, first: Target },
+    SecondRadius { sheet: String, view: DimensionView, arc: TopoId, fraction: f64 },
+    SecondRect { sheet: String, view: DimensionView, first_edge: TopoId, fraction: f64 },
     Place { sheet: String, view: DimensionView, first: Target, second: Option<Target> },
     PlaceRadius { sheet: String, view: DimensionView, arc: TopoId, fraction: f64 },
+    PlaceSharedRadius { sheet: String, view: DimensionView, first: (TopoId, f64), second: (TopoId, f64) },
+    PlaceDiameter { sheet: String, view: DimensionView, target: TopoId, fraction: f64 },
+    PlaceRect { sheet: String, view: DimensionView, edges: [TopoId; 2], fraction: f64 },
 }
 
 pub(super) struct Placement {
@@ -48,6 +59,14 @@ pub(super) struct DimensionTool {
     mode: Mode,
     step: Step,
     invalid_pair: bool,
+    square: bool,
+    sphere: SpherePrefix,
+}
+
+impl DimensionTool {
+    fn new(mode: Mode) -> Self {
+        Self { mode, step: Step::First, invalid_pair: false, square: false, sphere: SpherePrefix::None }
+    }
 }
 
 impl DrawingView {
@@ -63,24 +82,73 @@ impl DrawingView {
                 (Mode::Angular, i18n.t("drawing-dimension-angular", "Angular dimension")),
                 (Mode::ArcLength, i18n.t("drawing-dimension-arc-length", "Arc length")),
                 (Mode::Radius(RadiusStyle::Short), i18n.t("drawing-dimension-radius", "Radius")),
+                (Mode::Diameter(DiameterStyle::Inside), i18n.t("drawing-dimension-diameter", "Diameter")),
+                (Mode::RectSection, i18n.t("drawing-dimension-rect-section", "Rectangle")),
             ] {
-                let active =
-                    self.dimension.as_ref().is_some_and(|tool| tool.mode == mode || matches!((tool.mode, mode), (Mode::Radius(_), Mode::Radius(_))));
+                let active = self.dimension.as_ref().is_some_and(|tool| {
+                    tool.mode == mode
+                        || matches!((tool.mode, mode), (Mode::Radius(_) | Mode::SharedRadius, Mode::Radius(_)))
+                        || matches!((tool.mode, mode), (Mode::Diameter(_), Mode::Diameter(_)))
+                });
                 if ui.selectable_label(active, label).clicked() {
-                    self.dimension = (!active).then_some(DimensionTool { mode, step: Step::First, invalid_pair: false });
+                    self.dimension = (!active).then(|| DimensionTool::new(mode));
                 }
             }
         });
         if let Some(tool) = &mut self.dimension {
-            if let Mode::Radius(style) = &mut tool.mode {
+            if matches!(tool.mode, Mode::Linear(_)) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut tool.square, i18n.t("drawing-dimension-square", "Square"));
+                });
+            } else if matches!(tool.mode, Mode::Radius(_) | Mode::SharedRadius) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(i18n.t("drawing-radius-style", "Radius line"));
                     for (variant, label) in [
-                        (RadiusStyle::Short, i18n.t("drawing-radius-short", "Short")),
-                        (RadiusStyle::Center, i18n.t("drawing-radius-center", "To centre")),
-                        (RadiusStyle::Jogged, i18n.t("drawing-radius-jog", "Jogged")),
+                        (Mode::Radius(RadiusStyle::Short), i18n.t("drawing-radius-short", "Short")),
+                        (Mode::Radius(RadiusStyle::Center), i18n.t("drawing-radius-center", "To centre")),
+                        (Mode::Radius(RadiusStyle::Jogged), i18n.t("drawing-radius-jog", "Jogged")),
+                        (Mode::SharedRadius, i18n.t("drawing-radius-shared", "Shared shelf")),
                     ] {
-                        ui.selectable_value(style, variant, label);
+                        if ui.selectable_label(tool.mode == variant, label).clicked() && tool.mode != variant {
+                            tool.mode = variant;
+                            tool.step = Step::First;
+                            tool.invalid_pair = false;
+                        }
+                    }
+                    if matches!(tool.mode, Mode::Radius(_)) {
+                        ui.separator();
+                        ui.label(i18n.t("drawing-sphere-prefix", "Sphere"));
+                        for (prefix, label) in [
+                            (SpherePrefix::None, i18n.t("drawing-sphere-none", "None")),
+                            (SpherePrefix::Word, i18n.t("drawing-sphere-word", "Sphere")),
+                            (SpherePrefix::Symbol, i18n.t("drawing-sphere-symbol", "○")),
+                        ] {
+                            ui.selectable_value(&mut tool.sphere, prefix, label);
+                        }
+                    }
+                });
+            } else if let Mode::Diameter(style) = &mut tool.mode {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(i18n.t("drawing-diameter-style", "Diameter style"));
+                    for (variant, label) in [
+                        (DiameterStyle::Inside, i18n.t("drawing-diameter-inside", "Inside")),
+                        (DiameterStyle::Outside, i18n.t("drawing-diameter-outside", "Outside")),
+                        (DiameterStyle::Broken, i18n.t("drawing-diameter-broken", "Broken")),
+                        (DiameterStyle::Stepped, i18n.t("drawing-diameter-stepped", "Stepped")),
+                    ] {
+                        if ui.selectable_value(style, variant, label).changed() {
+                            tool.step = Step::First;
+                            tool.invalid_pair = false;
+                        }
+                    }
+                    ui.separator();
+                    ui.label(i18n.t("drawing-sphere-prefix", "Sphere"));
+                    for (prefix, label) in [
+                        (SpherePrefix::None, i18n.t("drawing-sphere-none", "None")),
+                        (SpherePrefix::Word, i18n.t("drawing-sphere-word", "Sphere")),
+                        (SpherePrefix::Symbol, i18n.t("drawing-sphere-symbol", "○")),
+                    ] {
+                        ui.selectable_value(&mut tool.sphere, prefix, label);
                     }
                 });
             }
@@ -89,9 +157,22 @@ impl DrawingView {
                     i18n.t("drawing-dimension-first-point", "Click an orange point on a drawing view.")
                 }
                 Step::First if matches!(tool.mode, Mode::Radius(_)) => i18n.t("drawing-radius-first", "Click the arc where the arrow should point."),
+                Step::First if tool.mode == Mode::SharedRadius => i18n.t("drawing-radius-shared-first", "Click the first circular arc."),
+                Step::First if matches!(tool.mode, Mode::Diameter(_)) => i18n.t("drawing-diameter-first", "Click a circle, arc, or cylinder edge."),
+                Step::First if tool.mode == Mode::RectSection => {
+                    i18n.t("drawing-rect-first", "Click the first side of the rectangular cross-section.")
+                }
                 Step::First if tool.mode == Mode::ArcLength => i18n.t("drawing-arc-length-first", "Click a visible circular arc."),
                 Step::First if tool.mode == Mode::Angular => i18n.t("drawing-angle-first", "Click a straight edge on a drawing view."),
                 Step::First => i18n.t("drawing-dimension-first", "Click an orange point or a bend axis that highlights on hover."),
+                Step::SecondRadius { .. } if tool.invalid_pair => {
+                    i18n.t("drawing-radius-shared-invalid", "Choose a different arc with the same radius.")
+                }
+                Step::SecondRadius { .. } => i18n.t("drawing-radius-shared-second", "Click a second arc of equal radius on the same view."),
+                Step::SecondRect { .. } if tool.invalid_pair => {
+                    i18n.t("drawing-rect-invalid", "Choose a perpendicular straight edge on the same view.")
+                }
+                Step::SecondRect { .. } => i18n.t("drawing-rect-second", "Click the perpendicular side of the rectangle."),
                 Step::Second { .. } if tool.mode == Mode::Angular => {
                     i18n.t("drawing-angle-second", "Click a nonparallel straight edge on the same view.")
                 }
@@ -99,7 +180,11 @@ impl DrawingView {
                     i18n.t("drawing-dimension-invalid", "Choose a different second anchor for this direction.")
                 }
                 Step::Second { .. } => i18n.t("drawing-dimension-second", "Click a second anchor on the same view."),
-                Step::PlaceRadius { .. } => i18n.t("drawing-radius-place", "Position the radius label and click to place it."),
+                Step::PlaceRadius { .. } | Step::PlaceSharedRadius { .. } => {
+                    i18n.t("drawing-radius-place", "Position the radius label and click to place it.")
+                }
+                Step::PlaceDiameter { .. } => i18n.t("drawing-diameter-place", "Move the pointer to position the diameter and click to place it."),
+                Step::PlaceRect { .. } => i18n.t("drawing-rect-place", "Position the callout shelf and click to place it."),
                 Step::Place { .. } if tool.mode == Mode::ArcLength => {
                     i18n.t("drawing-arc-length-place", "Move the pointer to set the dimension arc radius, then click to place it.")
                 }
@@ -123,7 +208,7 @@ impl DimensionTool {
         match (self.mode, first, second) {
             (Mode::Linear(direction), Target::Anchor(a, a_kind), Some(Target::Anchor(b, b_kind))) => {
                 let anchors = [Anchor { id: format!("{a:?}"), kind: a_kind }, Anchor { id: format!("{b:?}"), kind: b_kind }];
-                Some(DrawingAnnotation::Linear(DrawingDimension { view, anchors, direction, placement }))
+                Some(DrawingAnnotation::Linear(DrawingDimension { view, anchors, direction, placement, square: self.square }))
             }
             (Mode::Angular, Target::Edge(a), Some(Target::Edge(b))) => {
                 Some(DrawingAnnotation::Angular(AngularDimension { view, edges: [format!("{a:?}"), format!("{b:?}")], placement }))
@@ -146,13 +231,25 @@ impl DimensionTool {
         let (active_view, selected) = match &self.step {
             Step::First => (None, [None, None]),
             Step::Second { sheet, view, first } if *sheet == page.name => (Some(*view), [Some(*first), None]),
+            Step::SecondRadius { sheet, view, arc, .. } if *sheet == page.name => (Some(*view), [Some(Target::Arc(*arc)), None]),
+            Step::SecondRect { sheet, view, first_edge, .. } if *sheet == page.name => (Some(*view), [Some(Target::RectEdge(*first_edge)), None]),
             Step::Place { sheet, view, first, second } if *sheet == page.name => (Some(*view), [Some(*first), *second]),
             Step::PlaceRadius { sheet, view, arc, .. } if *sheet == page.name => (Some(*view), [Some(Target::Arc(*arc)), None]),
+            Step::PlaceSharedRadius { sheet, view, first, second } if *sheet == page.name => {
+                (Some(*view), [Some(Target::Arc(first.0)), Some(Target::Arc(second.0))])
+            }
+            Step::PlaceDiameter { sheet, view, target, .. } if *sheet == page.name => (Some(*view), [Some(Target::Diameter(*target)), None]),
+            Step::PlaceRect { sheet, view, edges, .. } if *sheet == page.name => {
+                (Some(*view), [Some(Target::RectEdge(edges[0])), Some(Target::RectEdge(edges[1]))])
+            }
             _ => return None,
         };
         let mut nearest = None;
         let mut score = (true, PICK_RADIUS_SQ);
-        let placing = matches!(self.step, Step::Place { .. } | Step::PlaceRadius { .. });
+        let placing = matches!(
+            self.step,
+            Step::Place { .. } | Step::PlaceRadius { .. } | Step::PlaceSharedRadius { .. } | Step::PlaceDiameter { .. } | Step::PlaceRect { .. }
+        );
         let mut target_at = |view, target: Target, path: &[Pos2]| {
             let from = path[0];
             let is_segment = target.is_segment();
@@ -190,13 +287,34 @@ impl DimensionTool {
                         target_at(view, Target::Edge(id), &positions.map(&screen));
                     }
                 }
-                Mode::ArcLength | Mode::Radius(_) => {
+                Mode::RectSection => {
+                    for (id, positions) in geometry.angular_targets() {
+                        target_at(view, Target::RectEdge(id), &positions.map(&screen));
+                    }
+                }
+                Mode::ArcLength | Mode::Radius(_) | Mode::SharedRadius => {
                     for (id, arc) in geometry.arc_targets() {
                         let target = Target::Arc(id);
                         if placing && !selected.contains(&Some(target)) {
                             continue;
                         }
                         match arc {
+                            Geometry::Line { from, to } => target_at(view, target, &[screen(from), screen(to)]),
+                            Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                                let path = arc_points(center, radius_mm, start_rad, sweep_rad, &screen);
+                                target_at(view, target, &path);
+                            }
+                            Geometry::Triangle { .. } => {}
+                        }
+                    }
+                }
+                Mode::Diameter(style) => {
+                    for (id, shape) in geometry.diameter_targets(style) {
+                        let target = Target::Diameter(id);
+                        if placing && !selected.contains(&Some(target)) {
+                            continue;
+                        }
+                        match shape {
                             Geometry::Line { from, to } => target_at(view, target, &[screen(from), screen(to)]),
                             Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
                                 let path = arc_points(center, radius_mm, start_rad, sweep_rad, &screen);
@@ -227,9 +345,47 @@ impl DimensionTool {
                         let fraction = page.dimension_views[&view].radius_fraction(arc, placement)?;
                         Step::PlaceRadius { sheet, view, arc, fraction }
                     }
+                    (Mode::SharedRadius, Target::Arc(arc)) => {
+                        let fraction = page.dimension_views[&view].radius_fraction(arc, placement)?;
+                        Step::SecondRadius { sheet, view, arc, fraction }
+                    }
+                    (Mode::Diameter(style), Target::Diameter(id)) => {
+                        let fraction = page.dimension_views[&view].diameter_fraction(id, style, placement)?;
+                        Step::PlaceDiameter { sheet, view, target: id, fraction }
+                    }
+                    (Mode::RectSection, Target::RectEdge(first_edge)) => {
+                        let fraction = page.dimension_views[&view].edge_fraction(first_edge, placement)?;
+                        Step::SecondRect { sheet, view, first_edge, fraction }
+                    }
                     (Mode::ArcLength, _) => Step::Place { sheet, view, first, second: None },
                     _ => Step::Second { sheet, view, first },
                 };
+            }
+            Step::SecondRect { view, first_edge, fraction, .. } if clicked => {
+                let (picked_view, Target::RectEdge(second_edge)) = target()? else { return None };
+                let geometry = &page.dimension_views[&picked_view];
+                let pair = [format!("{first_edge:?}"), format!("{second_edge:?}")];
+                self.invalid_pair = picked_view != *view || second_edge == *first_edge || !geometry.rect_section_pair(&pair);
+                if !self.invalid_pair {
+                    self.step = Step::PlaceRect { sheet: page.name.clone(), view: *view, edges: [*first_edge, second_edge], fraction: *fraction };
+                }
+            }
+            Step::SecondRadius { view, arc: first_arc, fraction: first_fraction, .. } if clicked => {
+                let (picked_view, Target::Arc(second_arc)) = target()? else { return None };
+                let geometry = &page.dimension_views[&picked_view];
+                let r1 = geometry.arc_radius(*first_arc);
+                let r2 = geometry.arc_radius(second_arc);
+                self.invalid_pair =
+                    picked_view != *view || second_arc == *first_arc || !matches!((r1, r2), (Some(a), Some(b)) if (a - b).abs() <= 1e-6 * a.max(1.0));
+                if !self.invalid_pair {
+                    let second_fraction = geometry.radius_fraction(second_arc, placement)?;
+                    self.step = Step::PlaceSharedRadius {
+                        sheet: page.name.clone(),
+                        view: *view,
+                        first: (*first_arc, *first_fraction),
+                        second: (second_arc, second_fraction),
+                    };
+                }
             }
             Step::Second { first, .. } if clicked => {
                 let (view, second) = target()?;
@@ -239,7 +395,10 @@ impl DimensionTool {
                 self.invalid_pair = match &dimension {
                     DrawingAnnotation::Linear(dimension) => geometry.resolve(dimension).is_none(),
                     DrawingAnnotation::Angular(dimension) => !geometry.angular_pair(&dimension.edges),
-                    DrawingAnnotation::ArcLength(_) | DrawingAnnotation::Radius(_) => return None,
+                    DrawingAnnotation::ArcLength(_)
+                    | DrawingAnnotation::Radius(_)
+                    | DrawingAnnotation::Diameter(_)
+                    | DrawingAnnotation::RectSection(_) => return None,
                 };
                 if !self.invalid_pair {
                     self.step = Step::Place { sheet: page.name.clone(), view, first: *first, second };
@@ -248,8 +407,48 @@ impl DimensionTool {
             }
             Step::PlaceRadius { view, arc, fraction, .. } => {
                 let Mode::Radius(line_style) = self.mode else { return None };
-                let dimension =
-                    DrawingAnnotation::Radius(RadiusDimension { view: *view, arc: format!("{arc:?}"), fraction: *fraction, placement, line_style });
+                let dimension = DrawingAnnotation::Radius(RadiusDimension {
+                    view: *view,
+                    arc: format!("{arc:?}"),
+                    fraction: *fraction,
+                    placement,
+                    line_style,
+                    shared_arcs: Vec::new(),
+                    sphere: self.sphere,
+                });
+                return Some(Placement { dimension, confirmed: clicked });
+            }
+            Step::PlaceSharedRadius { view, first, second, .. } => {
+                let dimension = DrawingAnnotation::Radius(RadiusDimension {
+                    view: *view,
+                    arc: format!("{:?}", first.0),
+                    fraction: first.1,
+                    placement,
+                    line_style: RadiusStyle::Short,
+                    shared_arcs: vec![RadiusAnchor { arc: format!("{:?}", second.0), fraction: second.1 }],
+                    sphere: SpherePrefix::None,
+                });
+                return Some(Placement { dimension, confirmed: clicked });
+            }
+            Step::PlaceDiameter { view, target: id, fraction, .. } => {
+                let Mode::Diameter(diameter_style) = self.mode else { return None };
+                let dimension = DrawingAnnotation::Diameter(DiameterDimension {
+                    view: *view,
+                    diameter_target: format!("{id:?}"),
+                    fraction: *fraction,
+                    placement,
+                    diameter_style,
+                    sphere: self.sphere,
+                });
+                return Some(Placement { dimension, confirmed: clicked });
+            }
+            Step::PlaceRect { view, edges, fraction, .. } => {
+                let dimension = DrawingAnnotation::RectSection(RectSectionDimension {
+                    view: *view,
+                    rect_edges: edges.map(|id| format!("{id:?}")),
+                    fraction: *fraction,
+                    placement,
+                });
                 return Some(Placement { dimension, confirmed: clicked });
             }
             Step::Place { view, first, second, .. } => {
@@ -294,7 +493,7 @@ mod tests {
         let second = *axes.last().unwrap();
         let placement = [220.0, 100.0];
 
-        let mut tool = DimensionTool { mode: Mode::Linear(LinearDirection::Vertical), step: Step::First, invalid_pair: false };
+        let mut tool = DimensionTool::new(Mode::Linear(LinearDirection::Vertical));
         let screen = |[x, y]: [f64; 2]| egui::pos2((x * 10.0) as f32, (y * 10.0) as f32);
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -336,7 +535,7 @@ mod tests {
         let (first, second) = (middle(horizontal), middle(vertical));
         let other_view = middle(page.dimension_views[&DimensionView::Front].angular_targets().next().unwrap().1);
         let placement = [85.0, 74.0];
-        let mut tool = DimensionTool { mode: Mode::Angular, step: Step::First, invalid_pair: false };
+        let mut tool = DimensionTool::new(Mode::Angular);
         let screen = |[x, y]: [f64; 2]| egui::pos2((x * 10.0) as f32, (y * 10.0) as f32);
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -387,7 +586,7 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for (mode, placement) in [(Mode::ArcLength, point.map(|coordinate| coordinate + 12.0)), (Mode::Radius(RadiusStyle::Center), radius_label)]
             {
-                let mut tool = DimensionTool { mode, step: Step::First, invalid_pair: false };
+                let mut tool = DimensionTool::new(mode);
                 let mut pick = |at, clicked| tool.on_page(page, ui.painter(), screen, Some((screen(at), at)), clicked);
                 assert!(pick(point, false).is_none());
                 assert!(pick(point, true).is_none());
@@ -448,10 +647,7 @@ mod tests {
             .collect::<Vec<_>>();
         points.sort_by(|a, b| a[0].total_cmp(&b[0]));
 
-        let mut view = DrawingView {
-            dimension: Some(DimensionTool { mode: Mode::Linear(LinearDirection::Horizontal), step: Step::First, invalid_pair: false }),
-            ..DrawingView::default()
-        };
+        let mut view = DrawingView { dimension: Some(DimensionTool::new(Mode::Linear(LinearDirection::Horizontal))), ..DrawingView::default() };
         let ctx = egui::Context::default();
         let bounds = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 650.0));
         let input = |events| egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() };
@@ -530,5 +726,35 @@ mod tests {
         assert_eq!(target.name, page.name);
         assert_eq!(dimension.direction, LinearDirection::Horizontal);
         assert!((dimension.placement[1] - placement[1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn diameter_and_shared_radius_tools_place_annotations() {
+        let graph = datum_model::parse(include_str!("../../../../examples/sheet_drawing_a4.json")).unwrap();
+        let evaluation = datum_graph::Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let pages = datum_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+        let page = &pages[1];
+        let view = DimensionView::Flat;
+        let geometry = &page.dimension_views[&view];
+        let screen = |[x, y]: [f64; 2]| egui::pos2((x * 10.0) as f32, (y * 10.0) as f32);
+        let ctx = egui::Context::default();
+
+        if let Some((circle_id, Geometry::Arc { center, radius_mm, .. })) = geometry.diameter_targets(DiameterStyle::Inside).into_iter().next() {
+            let pick_pt = [center[0] + radius_mm, center[1]];
+            let place_pt = [center[0] + radius_mm + 10.0, center[1]];
+            let mut tool = DimensionTool::new(Mode::Diameter(DiameterStyle::Inside));
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(tool.on_page(page, ui.painter(), screen, Some((screen(pick_pt), pick_pt)), true).is_none());
+                let Some(Placement { dimension: DrawingAnnotation::Diameter(dim), confirmed: true }) =
+                    tool.on_page(page, ui.painter(), screen, Some((screen(place_pt), place_pt)), true)
+                else {
+                    panic!("expected confirmed diameter");
+                };
+                assert_eq!(dim.diameter_target, format!("{circle_id:?}"));
+                assert_eq!(dim.diameter_style, DiameterStyle::Inside);
+            });
+            output.textures_delta.clear();
+        }
     }
 }

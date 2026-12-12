@@ -694,7 +694,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "add_drawing_dimension",
-        description: "Place a linear, angular, arc length, or radius dimension on a drawing view using topology IDs. Angular dimensions use two straight edges. Arc length and radius dimensions use one circular edge. For a radius, fraction locates the arrow from 0 to 1 along the edge and line_style selects the termination. Placement is in sheet-local millimetres. Omit the view for a flat pattern.",
+        description: "Place a linear (optionally square), angular, arc length, radius, shared radius, diameter (with optional sphere prefix), or rectangular section dimension on a drawing view using topology IDs. Placement is in sheet-local millimetres. Omit the view for a flat pattern.",
         params: || {
             json!({"type": "object", "required": ["sheet", "dimension"], "additionalProperties": false,
             "properties": {"sheet": {"type": "string"}, "dimension": schemars::schema_for!(crate::drawing::dimensions::DrawingAnnotation)}})
@@ -704,6 +704,20 @@ const COMMANDS: &[Command] = &[
             let dimension =
                 serde_json::from_value(p.get("dimension").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid drawing dimension: {e}"))?;
             s.add_drawing_dimension(sheet, dimension)
+        },
+    },
+    Command {
+        name: "set_technical_requirements",
+        description: "Set technical requirement lines (GOST 2.316) on a drawing sheet above the title block.",
+        params: || {
+            json!({"type": "object", "required": ["sheet", "lines"], "additionalProperties": false,
+            "properties": {"sheet": {"type": "string"}, "lines": {"type": "array", "items": {"type": "string"}}}})
+        },
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let lines: Vec<String> = serde_json::from_value(p.get("lines").cloned().unwrap_or(Value::Null))
+                .map_err(|e| format!("invalid technical requirement lines: {e}"))?;
+            s.set_technical_requirements(sheet, lines)
         },
     },
     Command {
@@ -1900,6 +1914,23 @@ impl Session {
         let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
         let dimensions = metadata.entry(METADATA_KEY.to_owned()).or_insert_with(|| json!([]));
         dimensions.as_array_mut().ok_or("drawing dimensions must be an array")?.push(serde_json::to_value(dimension).map_err(|e| e.to_string())?);
+        self.graph.set_metadata(ix, metadata);
+        Ok(self.rebuild())
+    }
+
+    fn set_technical_requirements(&mut self, sheet: &str, lines: Vec<String>) -> Result<Value, String> {
+        use crate::drawing::dimensions::TECHNICAL_REQUIREMENTS_KEY;
+        let ix = self.find(sheet)?;
+        if !matches!(self.graph.nodes()[ix as usize].op, datum_ops::Op::DrawingSheet { .. }) {
+            return Err(format!("`{sheet}` is not a drawing sheet"));
+        }
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        let cleaned: Vec<String> = lines.into_iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+        if cleaned.is_empty() {
+            metadata.remove(TECHNICAL_REQUIREMENTS_KEY);
+        } else {
+            metadata.insert(TECHNICAL_REQUIREMENTS_KEY.to_owned(), serde_json::to_value(cleaned).map_err(|e| e.to_string())?);
+        }
         self.graph.set_metadata(ix, metadata);
         Ok(self.rebuild())
     }

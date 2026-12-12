@@ -14,7 +14,7 @@ use datum_table::{Piece, Span, Table, layout_merged, pieces, place};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::font::{FontError, FontStore, Slant, TextStyle};
+use crate::font::{FontError, FontFace, FontStore, Slant, TextStyle};
 
 /// A rectangle in sheet coordinates (mm, origin at bottom-left, `+Y` up).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -849,6 +849,67 @@ pub fn view_area(template: &StandardTemplate, spec: &SheetSpec, frame: SheetRect
     SheetRect { y: frame.y + bottom, h: frame.h - bottom - top, ..frame }
 }
 
+/// Rectangles inside `frame` occupied by the title block and inside side stamps.
+pub fn reserved_rects(template: &StandardTemplate, spec: &SheetSpec, frame: SheetRect) -> Vec<SheetRect> {
+    let mut rects = Vec::new();
+    let block_rect = |table: &TableTemplate, anchor: StampAnchor, rotation_deg: f64| {
+        let (tw, th) = (table.total_width_mm(), table.total_height_mm());
+        let rot = (rotation_deg as i32).rem_euclid(360);
+        let (bw, bh) = match rot {
+            90 | 270 => (th, tw),
+            _ => (tw, th),
+        };
+        let xform = BlockTransform::new(anchor, rotation_deg, frame, tw, th);
+        SheetRect { x: xform.origin[0], y: xform.origin[1], w: bw, h: bh }
+    };
+    let title = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
+    if !title.is_empty()
+        && let Some(tb) = template.title_blocks.get(title)
+    {
+        rects.push(block_rect(tb, StampAnchor::FrameBottomRightInside, 0.0));
+    }
+    for stamp in &template.side_stamps {
+        match stamp.anchor {
+            StampAnchor::FrameBottomRightInside | StampAnchor::FrameTopLeftInside => {
+                rects.push(block_rect(&stamp.table, stamp.anchor, stamp.rotation_deg));
+            }
+            StampAnchor::FrameBottomLeftOutside => {}
+        }
+    }
+    rects
+}
+
+/// Lays out technical requirement items above the bottom-right title block (GOST 2.316).
+pub fn layout_technical_requirements(
+    lines: &[String],
+    frame: SheetRect,
+    title_width_mm: f64,
+    view_bottom_y: f64,
+    text_style: &TextStyle,
+    face: &FontFace,
+) -> Vec<PlacedText> {
+    let items: Vec<&str> = lines.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let single = items.len() == 1;
+    let x = frame.x + frame.w - title_width_mm.min(frame.w) + 5.0;
+    let y0 = view_bottom_y + 10.0;
+    let step = 1.5 * text_style.height_mm;
+    let count = items.len();
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let formatted =
+                if single || item.starts_with(|c: char| c.is_ascii_digit() || c == '*') { item.to_string() } else { format!("{} {item}", index + 1) };
+            let width_mm = face.measure_width_mm(&formatted, text_style.height_mm, text_style.width_factor);
+            let y = y0 + (count - 1 - index) as f64 * step;
+            PlacedText { text: formatted, anchor: [x, y], width_mm, style: text_style.clone(), align: Align::Left, compressed: false }
+        })
+        .collect()
+}
+
 fn compute_sheet_hash(format: &str, size_mm: [f64; 2], origin_x_mm: f64, frame: SheetRect, lines: &[SheetLine], texts: &[PlacedText]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"datum-drawing-sheet-v1");
@@ -1075,5 +1136,26 @@ mod tests {
         let chain_b2 = layout_sheet_chain(&tpl, &[(&s1_a3, &props1), (&s2, &props2)], &fonts).unwrap();
         assert_eq!(chain_b[0].hash, chain_b2[0].hash);
         assert_eq!(chain_b[1].hash, chain_b2[1].hash);
+    }
+
+    #[test]
+    fn technical_requirements_format_single_and_numbered_items_above_title_block() {
+        let fonts = FontStore::load_dirs(&[repo_root().join("fonts")]).unwrap();
+        let style = TextStyle::gost(3.5);
+        let face = fonts.resolve_style(&style).unwrap();
+        let frame = SheetRect { x: 20.0, y: 5.0, w: 185.0, h: 287.0 };
+
+        let single = layout_technical_requirements(&["Неуказанные радиусы 4 мм".into()], frame, 185.0, 60.0, &style, face);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].text, "Неуказанные радиусы 4 мм");
+        assert_eq!(single[0].anchor, [25.0, 70.0]);
+
+        let multi =
+            layout_technical_requirements(&["Неуказанные радиусы 4 мм".into(), "* Размеры для справок.".into()], frame, 185.0, 60.0, &style, face);
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].text, "1 Неуказанные радиусы 4 мм");
+        assert_eq!(multi[1].text, "* Размеры для справок.");
+        assert!(multi[0].anchor[1] > multi[1].anchor[1]);
+        assert_eq!(multi[1].anchor[1], 70.0);
     }
 }

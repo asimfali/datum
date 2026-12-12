@@ -20,7 +20,6 @@ pub(crate) const SELECTED: Color32 = Color32::from_rgb(225, 106, 32);
 
 pub type PreviewResult = Arc<Result<Preview, String>>;
 
-/// The evaluated drawing nodes and their inputs used by the current preview.
 #[derive(Default)]
 pub struct Cache {
     values: Vec<(TopoId, Option<datum_graph::ValueRef>, Option<serde_json::Value>)>,
