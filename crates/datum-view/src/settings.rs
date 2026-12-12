@@ -19,7 +19,7 @@
 //! said, never dropped silently. Section `metadata_presets` (D277) is read by the presets'
 //! command, not here: it only names sets of properties the metadata editor offers. Sections
 //! `fillet_presets` and `chamfer_presets` (D283) are the sizes the fillet tool offers: radiuses,
-//! and chamfer sizes (one size, the same both ways, so `2` is the 2x2 bevel).
+//! and chamfers (one length, two lengths, or a length and an angle).
 
 use std::path::PathBuf;
 
@@ -86,8 +86,8 @@ pub struct Settings {
     /// The fillet tool's presets (D283): the radiuses, sorted, without repeats; empty: none.
     pub fillet_presets: Vec<f64>,
     /// The chamfers' presets of the same tool (D283): the sizes, sorted, without repeats. A pair
-    /// (D284) holds a second size the geometry does not use yet: the first one works.
-    pub chamfer_presets: Vec<(f64, Option<f64>)>,
+    /// (D420) specifies two lengths or a length and an angle.
+    pub chamfer_presets: Vec<crate::presets::ChamferPreset>,
     pub problems: Vec<String>,
 }
 
@@ -141,7 +141,6 @@ fn parse(text: &str) -> Settings {
         Some(None) => settings.problems.push(ZOOM_PROBLEM.into()),
     }
     // The fillet tool's presets (D283): positive numbers; what is not one is said, what is, stays.
-    // A chamfer's entry (D284) is a number, or a pair of two (the second waits for the geometry).
     match sections.get("fillet_presets") {
         None | Some(Json::Null) => {}
         Some(Json::Array(v)) => {
@@ -186,11 +185,18 @@ fn parse(text: &str) -> Settings {
     settings
 }
 
-/// A chamfer preset's entry (D284): a number, or a pair `[first, second]` of positive numbers.
-fn chamfer_size(size: &Json) -> Option<(f64, Option<f64>)> {
+/// A chamfer preset's entry (D284): a length, two lengths, or a pair like `[2,"30d"]`.
+fn chamfer_size(size: &Json) -> Option<crate::presets::ChamferPreset> {
     let one = |v: &Json| v.as_f64().filter(|r| r.is_finite() && *r > 0.0);
     if let Some([x, y]) = size.as_array().map(|a| a.as_slice()) {
-        return Some((one(x)?, Some(one(y)?)));
+        let second = match y.as_str() {
+            Some(text) => {
+                let angle @ crate::presets::Dimension::Angle(_) = crate::presets::Dimension::parse(text)? else { return None };
+                angle
+            }
+            None => crate::presets::Dimension::Length(one(y)?),
+        };
+        return Some((one(x)?, Some(second)));
     }
     Some((one(size)?, None))
 }
@@ -203,16 +209,10 @@ pub(crate) fn sorted_fillet(mut presets: Vec<f64>) -> Vec<f64> {
 }
 
 /// The chamfer presets sorted, without repeats.
-pub(crate) fn sorted_chamfer(mut presets: Vec<(f64, Option<f64>)>) -> Vec<(f64, Option<f64>)> {
-    presets.sort_by(|a, b| {
-        a.0.total_cmp(&b.0).then_with(|| match (a.1, b.1) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (Some(x), Some(y)) => x.total_cmp(&y),
-        })
-    });
-    presets.dedup_by(|a, b| a.0.total_cmp(&b.0) == std::cmp::Ordering::Equal && a.1 == b.1);
+pub(crate) fn sorted_chamfer(mut presets: Vec<crate::presets::ChamferPreset>) -> Vec<crate::presets::ChamferPreset> {
+    // All inputs have already been checked for finite positive values.
+    presets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    presets.dedup();
     presets
 }
 
@@ -259,13 +259,14 @@ pub(crate) fn fillet_json(fillet: &[f64]) -> Json {
 }
 
 /// The `chamfer_presets` section (D284): a size, or a pair of two.
-pub(crate) fn chamfer_json(chamfer: &[(f64, Option<f64>)]) -> Json {
+pub(crate) fn chamfer_json(chamfer: &[crate::presets::ChamferPreset]) -> Json {
     Json::Array(
         chamfer
             .iter()
             .map(|(a, b)| match b {
                 None => json!(short_save(*a)),
-                Some(b) => json!([short_save(*a), short_save(*b)]),
+                Some(crate::presets::Dimension::Length(b)) => json!([short_save(*a), short_save(*b)]),
+                Some(crate::presets::Dimension::Angle(b)) => json!([short_save(*a), format!("{}d", short_save(*b))]),
             })
             .collect(),
     )
@@ -454,6 +455,11 @@ mod tests {
     /// without repeats; an empty list stands for none; what is wrong is said, what is right stays.
     #[test]
     fn the_fillet_tool_has_its_presets() {
+        let angles = parse(r#"{"chamfer_presets":[[2,"30°"],[2,30],[2,"30d"]]}"#);
+        assert!(angles.problems.is_empty());
+        let saved = chamfer_json(&angles.chamfer_presets);
+        assert_eq!(saved, json!([[2., 30.], [2., "30d"]]));
+        assert_eq!(parse(&json!({"chamfer_presets":saved}).to_string()).chamfer_presets, angles.chamfer_presets);
         let Settings { fillet_presets, chamfer_presets, .. } = parse("{}");
         assert_eq!(fillet_presets, [2.0, 5.0], "the defaults");
         assert_eq!(chamfer_presets, [(2.0, None), (4.0, None)], "the defaults");
@@ -462,7 +468,11 @@ mod tests {
         assert!(s.chamfer_presets.is_empty(), "an empty list is none");
         assert!(s.problems.is_empty(), "{:?}", s.problems);
         let s = parse(&json!({"chamfer_presets": [2, [2, 4], 3, 5, 2]}).to_string());
-        assert_eq!(s.chamfer_presets, [(2.0, None), (2.0, Some(4.0)), (3.0, None), (5.0, None)], "pairs and numbers, sorted");
+        assert_eq!(
+            s.chamfer_presets,
+            [(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0))), (3.0, None), (5.0, None)],
+            "pairs and numbers, sorted"
+        );
         assert!(s.problems.is_empty(), "{:?}", s.problems);
         let Settings { fillet_presets, problems, .. } = parse(&json!({"fillet_presets": [2, "big", -1, 0]}).to_string());
         assert_eq!(fillet_presets, [2.0], "the one that stands, stands");
@@ -487,14 +497,14 @@ mod tests {
         let presets = || {
             [
                 ("fillet_presets".to_string(), fillet_json(&[2.0, 5.0])),
-                ("chamfer_presets".to_string(), chamfer_json(&[(2.0, None), (2.0, Some(4.0))])),
+                ("chamfer_presets".to_string(), chamfer_json(&[(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))])),
             ]
         };
         // No file and no folder: they are made with the two sections.
         crate::settings::save(&path, &presets()).unwrap();
         let said = std::fs::read_to_string(&path).unwrap();
         assert_eq!(parse(&said).fillet_presets, [2.0, 5.0]);
-        assert_eq!(parse(&said).chamfer_presets, [(2.0, None), (2.0, Some(4.0))]);
+        assert_eq!(parse(&said).chamfer_presets, [(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))]);
         // A section of the engineer's, one this version does not know, stays; the presets change.
         std::fs::write(&path, r#"{"language": "ru", "metadata_presets": {"a": 1}, "fillet_presets": [3]}"#).unwrap();
         crate::settings::save(

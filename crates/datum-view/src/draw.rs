@@ -266,8 +266,8 @@ pub struct Draft {
     /// The fillet tool's presets (D283), from `settings.json`: the radiuses, and the chamfers'
     /// sizes. Arrow up takes the next larger, down the next smaller; empty: the arrows stand idle.
     pub fillet_presets: Vec<f64>,
-    /// D284: a pair, the second size waits for the geometry.
-    pub chamfer_presets: Vec<(f64, Option<f64>)>,
+    /// D420: the second dimension is a length or an angle.
+    pub chamfer_presets: Vec<crate::presets::ChamferPreset>,
 }
 
 impl Default for Draft {
@@ -1214,7 +1214,7 @@ impl Draft {
                 screen(spot.at),
                 self.fillet.as_ref().map(|(_, v)| (*v, self.second.as_ref().filter(|_| self.chamfer))),
                 self.chamfer,
-                &self.chamfer_presets,
+                self.chamfer_presets.iter().copied(),
                 &self.fillet_presets,
             );
         }
@@ -1476,7 +1476,7 @@ pub(crate) fn size_hint(
     at: egui::Pos2,
     size: Option<(f64, Option<&crate::fillet::Second>)>,
     chamfer: bool,
-    chamfer_presets: &[(f64, Option<f64>)],
+    chamfer_presets: impl Iterator<Item = crate::presets::ChamferPreset>,
     fillet_presets: &[f64],
 ) {
     let second = size.and_then(|(_, b)| b);
@@ -1484,7 +1484,7 @@ pub(crate) fn size_hint(
     let text = match (size, chamfer) {
         (Some(v), false) => i18n.f("fillet-radius", "Fillet R{ $v } (Tab: chamfer)", &[("v", &short(v).to_string())]),
         (Some(v), true) if let Some(b) = second => {
-            let pair = format!("{}×{}{}", short(v), short(b.number), if b.angle { "°" } else { "" });
+            let pair = format!("{}×{}", short(v), crate::presets::Dimension::from_input(b).label());
             i18n.f("fillet-pair", "Chamfer { $v } (Space: swap sides)", &[("v", &pair)])
         }
         (Some(v), true) => i18n.f("fillet-chamfer", "Chamfer { $v } (Tab: fillet)", &[("v", &short(v).to_string())]),
@@ -1492,9 +1492,10 @@ pub(crate) fn size_hint(
         (None, true) => i18n.t("fillet-type-chamfer", "Type the chamfer's size").into(),
     };
     painter.text(at + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(13.0), DRAFT);
-    let now = (size.unwrap_or(f64::NAN), second.map(|b| if b.angle { f64::NAN } else { b.number }));
-    if chamfer && !chamfer_presets.is_empty() {
-        preset_row(painter, at + egui::vec2(12.0, 30.0), now, true, i18n, chamfer_presets.iter().copied());
+    let now = (size.unwrap_or(f64::NAN), second.map(crate::presets::Dimension::from_input));
+    let mut chamfer_presets = chamfer_presets.peekable();
+    if chamfer && chamfer_presets.peek().is_some() {
+        preset_row(painter, at + egui::vec2(12.0, 30.0), now, true, i18n, chamfer_presets);
     } else if !chamfer && !fillet_presets.is_empty() {
         preset_row(painter, at + egui::vec2(12.0, 30.0), now, false, i18n, fillet_presets.iter().copied().map(|r| (r, None)));
     }
@@ -1506,14 +1507,18 @@ pub(crate) fn size_hint(
 pub(crate) fn preset_row(
     painter: &egui::Painter,
     at: egui::Pos2,
-    now: (f64, Option<f64>),
+    now: crate::presets::ChamferPreset,
     chamfer: bool,
     i18n: &I18n,
-    entries: impl Iterator<Item = (f64, Option<f64>)>,
+    entries: impl Iterator<Item = crate::presets::ChamferPreset>,
 ) {
     let mut x = 0.0;
     for (a, b) in entries {
-        let label = if chamfer { format!("{}x{}", short(a), short(b.unwrap_or(a))) } else { format!("R{}", short(a)) };
+        let label = if chamfer {
+            format!("{}x{}", short(a), b.map_or_else(|| short(a).to_string(), crate::presets::Dimension::label))
+        } else {
+            format!("R{}", short(a))
+        };
         let font = egui::FontId::proportional(if (a, b) == now { 15.0 } else { 13.0 });
         let wide = painter.layout_no_wrap(label.clone(), font.clone(), DRAFT).size().x;
         painter.text(at + egui::vec2(x, 0.0), egui::Align2::LEFT_TOP, label, font, DRAFT);

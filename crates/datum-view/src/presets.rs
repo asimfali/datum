@@ -1,11 +1,55 @@
-//! The fillet presets' editor (D284): the radiuses and the chamfer sizes of the sketch's fillet
-//! tool (D283) typed in a window of their own; OK applies them at once and writes them into
-//! `settings.json`, the rest of the file kept. A chamfer's entry is a size, or a pair of two
-//! (the second waits for the geometry, the first one works).
+//! Sketch fillet and chamfer presets (D284, D420).
+use crate::i18n::I18n;
 
-/// The editor's rows as typed, and what parsing said last.
-/// What the rows parse into: the radiuses, and the chamfers' sizes (the second waits).
-pub type Presets = (Vec<f64>, Vec<(f64, Option<f64>)>);
+pub type ChamferPreset = (f64, Option<Dimension>);
+pub type Presets = (Vec<f64>, Vec<ChamferPreset>);
+
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub enum Dimension {
+    Length(f64),
+    Angle(f64),
+}
+
+pub fn positive(text: &str) -> Option<f64> {
+    let n = crate::draw::short(text.trim().replace(',', ".").parse().ok()?);
+    (n.is_finite() && n > 0.).then_some(n)
+}
+
+impl Dimension {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().strip_suffix(['d', '°']) {
+            Some(degrees) => positive(degrees).filter(|d| *d < 180.).map(Self::Angle),
+            None => positive(text).map(Self::Length),
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Length(n) => n.to_string(),
+            Self::Angle(n) => format!("{n}°"),
+        }
+    }
+
+    pub fn from_input(b: &crate::fillet::Second) -> Self {
+        if b.angle { Self::Angle(b.number) } else { Self::Length(b.number) }
+    }
+
+    pub fn input(self) -> crate::fillet::Second {
+        let (number, angle) = match self {
+            Self::Length(n) => (n, false),
+            Self::Angle(n) => (n, true),
+        };
+        crate::fillet::Second { value: serde_json::json!(number), number, angle }
+    }
+}
+
+pub fn chamfer_error(i18n: &I18n, i: usize) -> String {
+    i18n.f(
+        "presets-invalid-chamfer",
+        "Chamfer { $row } needs a positive length and optionally another length or an angle such as 30d.",
+        &[("row", &(i + 1).to_string())],
+    )
+}
 
 #[derive(Default, Clone, Debug)]
 pub struct Editor {
@@ -17,52 +61,37 @@ pub struct Editor {
 
 impl Editor {
     /// The rows of the presets now in force.
-    pub fn of(fillet: &[f64], chamfer: &[(f64, Option<f64>)]) -> Self {
+    pub fn of(fillet: &[f64], chamfer: &[ChamferPreset]) -> Self {
         Self {
             fillet: fillet.iter().map(|r| crate::draw::short(*r).to_string()).collect(),
-            chamfer: chamfer
-                .iter()
-                .map(|(a, b)| (crate::draw::short(*a).to_string(), b.map_or_else(String::new, |b| crate::draw::short(b).to_string())))
-                .collect(),
+            chamfer: chamfer.iter().map(|(a, b)| (crate::draw::short(*a).to_string(), b.map_or_else(String::new, Dimension::label))).collect(),
             error: None,
         }
     }
 
     /// What the rows say: the presets, or why not (a row empty goes, one that is no positive
     /// number is said). Sorted, without repeats.
-    pub fn parse(&self) -> Result<Presets, String> {
-        let one = |t: &str, what: &str| -> Result<f64, String> {
-            let v = t.trim().parse::<f64>().map_err(|_| format!("{what}: `{t}` is no number"))?;
-            if v.is_finite() && v > 0.0 { Ok((v * 1e6).round() / 1e6) } else { Err(format!("{what}: `{t}` is no positive number")) }
-        };
+    pub fn parse(&self, i18n: &I18n) -> Result<Presets, String> {
         let mut fillet = Vec::new();
         for (i, row) in self.fillet.iter().enumerate() {
-            if row.trim().is_empty() {
-                continue;
+            if !row.trim().is_empty() {
+                fillet.push(
+                    positive(row)
+                        .ok_or_else(|| i18n.f("presets-invalid-radius", "Radius { $row } must be positive.", &[("row", &(i + 1).to_string())]))?,
+                );
             }
-            fillet.push(one(row, &format!("the {i}th radius"))?);
         }
-        fillet.sort_by(f64::total_cmp);
-        fillet.dedup();
         let mut chamfer = Vec::new();
         for (i, (a, b)) in self.chamfer.iter().enumerate() {
             if a.trim().is_empty() && b.trim().is_empty() {
                 continue;
             }
-            let a = one(a, &format!("the {i}th chamfer's first size"))?;
-            let b = if b.trim().is_empty() { None } else { Some(one(b, &format!("the {i}th chamfer's second size"))?) };
-            chamfer.push((a, b));
+            let error = || chamfer_error(i18n, i);
+            let first = positive(a).ok_or_else(error)?;
+            let second = if b.trim().is_empty() { None } else { Some(Dimension::parse(b).ok_or_else(error)?) };
+            chamfer.push((first, second));
         }
-        chamfer.sort_by(|x, y| {
-            x.0.total_cmp(&y.0).then_with(|| match (x.1, y.1) {
-                (None, None) => std::cmp::Ordering::Equal,
-                (None, Some(_)) => std::cmp::Ordering::Less,
-                (Some(_), None) => std::cmp::Ordering::Greater,
-                (Some(x), Some(y)) => x.total_cmp(&y),
-            })
-        });
-        chamfer.dedup_by(|x, y| x.0.total_cmp(&y.0) == std::cmp::Ordering::Equal && x.1 == y.1);
-        Ok((fillet, chamfer))
+        Ok((crate::settings::sorted_fillet(fillet), crate::settings::sorted_chamfer(chamfer)))
     }
 }
 
@@ -78,22 +107,38 @@ mod tests {
             chamfer: vec![("2".into(), String::new()), ("2".into(), "4".into()), (String::new(), String::new()), ("0".into(), String::new())],
             error: None,
         };
-        let said = e.parse().unwrap_err();
-        assert!(said.contains("the 4th radius"), "{said}");
+        let said = e.parse(&I18n::of("en")).unwrap_err();
+        assert!(said.contains("Radius 5"), "{said}");
         let e = Editor {
             fillet: vec!["5".into(), "2".into(), String::new(), "5".into()],
             chamfer: vec![("2".into(), String::new()), ("2".into(), "4".into()), (String::new(), String::new())],
             error: None,
         };
-        let (fillet, chamfer) = e.parse().unwrap();
+        let (fillet, chamfer) = e.parse(&I18n::of("en")).unwrap();
         assert_eq!(fillet, [2.0, 5.0], "sorted, without repeats, empty gone");
-        assert_eq!(chamfer, [(2.0, None), (2.0, Some(4.0))], "the empty row gone");
+        assert_eq!(chamfer, [(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))], "the empty row gone");
+    }
+
+    #[test]
+    fn angle_rows_round_trip_and_report_the_visible_row() {
+        let ru = I18n::of("ru");
+        let mut e = Editor::default();
+        for text in ["30d", "30°", "30", "180d"] {
+            e.chamfer.push(("2".into(), text.into()));
+        }
+        assert!(e.parse(&ru).unwrap_err().contains("Фаска 4"));
+        e.chamfer.pop();
+        let (_, rows) = e.parse(&ru).unwrap();
+        assert_eq!(rows, [(2., Some(Dimension::Length(30.))), (2., Some(Dimension::Angle(30.)))]);
+        let reopened = Editor::of(&[], &rows);
+        assert_eq!(reopened.chamfer[1].1, "30°");
+        assert_eq!(reopened.parse(&ru).unwrap().1, rows);
     }
 
     /// Of the presets now in force the rows come, and the JSON keeps the pair as a pair.
     #[test]
     fn the_rows_of_the_presets_and_their_json() {
-        let e = Editor::of(&[2.0, 5.0], &[(2.0, None), (2.0, Some(4.0))]);
+        let e = Editor::of(&[2.0, 5.0], &[(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))]);
         assert_eq!(e.fillet, ["2", "5"]);
         assert_eq!(e.chamfer, [("2".into(), String::new()), ("2".into(), "4".into())]);
     }

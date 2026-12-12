@@ -1743,9 +1743,9 @@ struct Viewer {
     /// The table editor's zoom, from `settings.json`.
     table_zoom: f32,
     /// The fillet tool's presets (D283), from `settings.json`: the radiuses, and the chamfers'
-    /// sizes (D284: a pair, the second waits for the geometry).
+    /// sizes (D420: a length and an optional length or angle).
     fillet_presets: Vec<f64>,
-    chamfer_presets: Vec<(f64, Option<f64>)>,
+    chamfer_presets: Vec<crate::presets::ChamferPreset>,
     /// The presets' editor (D284), open or none.
     fillet_presets_editor: Option<crate::presets::Editor>,
     /// The settings window (D376), open or none: the window's own, not a document's.
@@ -7741,7 +7741,8 @@ impl Viewer {
                         ed.fillet.push(String::new());
                     }
                     ui.separator();
-                    ui.heading(self.i18n.t("presets-chamfer", "Chamfer sizes (the second waits for the geometry)"));
+                    ui.heading(self.i18n.t("presets-chamfer", "Chamfer sizes"));
+                    ui.label(self.i18n.t("presets-second", "Second field: length or angle (30d or 30°)"));
                     let mut gone = None;
                     for (i, (a, b)) in ed.chamfer.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
@@ -7776,7 +7777,7 @@ impl Viewer {
         );
         close |= close_requested;
         if save {
-            match ed.parse() {
+            match ed.parse(&self.i18n) {
                 Ok((fillet, chamfer)) => {
                     let sections = [
                         ("fillet_presets".to_string(), crate::settings::fillet_json(&fillet)),
@@ -10985,7 +10986,7 @@ impl Viewer {
                 draft.typed = None;
                 if draft.chamfer {
                     let presets = &draft.chamfer_presets;
-                    let now = current.map(|a| (a, draft.second.as_ref().map(|b| b.number)));
+                    let now = current.map(|a| (a, draft.second.as_ref().map(crate::presets::Dimension::from_input)));
                     let next = if up {
                         presets.iter().find(|p| Some(**p) > now).or(presets.first())
                     } else {
@@ -10993,7 +10994,7 @@ impl Viewer {
                     };
                     if let Some(&(a, b)) = next {
                         draft.fillet = Some((json!(a), a));
-                        draft.second = b.map(|number| crate::fillet::Second { value: json!(number), number, angle: false });
+                        draft.second = b.map(crate::presets::Dimension::input);
                     }
                 } else if let Some(v) = crate::draw::preset_step(&draft.fillet_presets, current.unwrap_or(f64::NAN), up) {
                     draft.fillet = Some((json!(v), v));
@@ -16175,10 +16176,18 @@ mod tests {
         assert_eq!(taken(&v), Some((Some(4.0), 4.0)), "the chamfers' presets: the size 2 stood, the next larger");
         press(&mut v, egui::Key::ArrowUp);
         assert_eq!(taken(&v), Some((Some(2.0), 2.0)), "the chamfers' presets: around from the largest");
-        v.docs[v.active].sketch.as_mut().unwrap().draft.chamfer_presets = vec![(2., Some(3.)), (2., Some(5.))];
-        for expected in [3., 5., 3.] {
-            press(&mut v, egui::Key::ArrowUp);
-            assert_eq!(v.docs[v.active].sketch.as_ref().unwrap().draft.second.as_ref().unwrap().number, expected);
+        use crate::presets::Dimension::{Angle, Length};
+        v.docs[v.active].sketch.as_mut().unwrap().draft.chamfer_presets = vec![(2., Some(Length(3.))), (2., Some(Length(5.))), (2., Some(Angle(5.)))];
+        for (key, expected) in [
+            (egui::Key::ArrowUp, Length(3.)),
+            (egui::Key::ArrowUp, Length(5.)),
+            (egui::Key::ArrowUp, Angle(5.)),
+            (egui::Key::ArrowUp, Length(3.)),
+            (egui::Key::ArrowDown, Angle(5.)),
+        ] {
+            press(&mut v, key);
+            let b = v.docs[v.active].sketch.as_ref().unwrap().draft.second.as_ref().unwrap();
+            assert_eq!(crate::presets::Dimension::from_input(b), expected);
         }
         for swapped in [true, false] {
             let mut h = egui_kittest::Harness::builder().build_ui(|ui| v.shortcuts(ui));

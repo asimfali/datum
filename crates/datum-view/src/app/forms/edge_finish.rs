@@ -159,6 +159,11 @@ impl EdgeFinishForm {
     }
 }
 
+// The body operation currently has no angle parameter.
+fn edge_presets(entries: &[crate::presets::ChamferPreset]) -> impl Iterator<Item = crate::presets::ChamferPreset> + '_ {
+    entries.iter().copied().filter(|(_, b)| !matches!(b, Some(crate::presets::Dimension::Angle(_))))
+}
+
 impl Viewer {
     pub(in crate::app) fn open_edge_finish(&mut self) {
         if self.docs[self.active].edge_finish.is_some() {
@@ -468,7 +473,7 @@ impl Viewer {
             if up || down {
                 let current = self.docs[self.active].edge_finish.as_ref().and_then(|f| f.size.as_ref()).map_or(f64::NAN, |(_, v)| *v);
                 let chamfer = self.docs[self.active].edge_finish.as_ref().is_some_and(|f| f.chamfer);
-                let chamfers: Vec<f64> = self.chamfer_presets.iter().map(|&(a, _)| a).collect();
+                let chamfers: Vec<f64> = edge_presets(&self.chamfer_presets).map(|(a, _)| a).collect();
                 let presets = if chamfer { &chamfers } else { &self.fillet_presets };
                 if let Some(size) = crate::draw::preset_step(presets, current, up)
                     && let Some(form) = self.docs[self.active].edge_finish.as_mut()
@@ -545,7 +550,7 @@ impl Viewer {
                     d.model.as_ref().and_then(|m| m.inspect["parameters"][name]["value"].as_f64()).ok_or_else(|| ExprError::Unknown(name.into()))
                 };
                 let current = serde_json::from_value::<Num>(value_of(&edit.text)).ok().and_then(|n| n.resolve(&lookup).ok()).unwrap_or(f64::NAN);
-                let chamfers: Vec<f64> = self.chamfer_presets.iter().map(|&(a, _)| a).collect();
+                let chamfers: Vec<f64> = edge_presets(&self.chamfer_presets).map(|(a, _)| a).collect();
                 let presets = if edit.mode == EdgeMode::Chamfer { &chamfers } else { &self.fillet_presets };
                 if let Some(size) = crate::draw::preset_step(presets, current, up) {
                     edit.text = definition(&json!(size));
@@ -613,7 +618,7 @@ impl Viewer {
             cursor,
             f.size.as_ref().map(|(_, v)| (*v, None)),
             f.chamfer,
-            &self.chamfer_presets,
+            edge_presets(&self.chamfer_presets),
             &self.fillet_presets,
         );
         if let Some(why) = self.docs[self.active].model.as_ref().and_then(|m| m.preview.as_ref()).and_then(|(_, r)| r.as_ref().err()) {
