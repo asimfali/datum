@@ -8,9 +8,9 @@ use std::path::Path;
 use datum_brep::orthographic_views;
 use datum_brep::{Body, TopoId, orthographic_projections};
 use datum_drawing::dimension::{
-    AngularLine, ArcLengthLine, ArrowClearance, DiameterLine, DimensionLayout, LinearDimension, LinearDirection, RadiusLine, RectSectionLine,
-    SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, break_around_arrows, break_centerline, extension_overrun_mm, stroke_inside_rect,
-    stroke_intersects_rect, text_clearances, text_gap_mm,
+    AngularLine, ArcLengthLine, ArrowClearance, ChamferCallout, DiameterLine, DimensionLayout, LinearDimension, LinearDirection, LinearMark,
+    RadiusLine, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, break_around_arrows, break_centerline, extension_overrun_mm,
+    stroke_inside_rect, stroke_intersects_rect, text_clearances, text_gap_mm,
 };
 use datum_drawing::font::{FontStore, TextStyle};
 use datum_drawing::pdf::{Geometry, Stroke};
@@ -122,6 +122,7 @@ enum PlacedGeometry {
     Radius(RadiusLine),
     SharedRadius(SharedRadiusLine),
     Diameter(DiameterLine, SpherePrefix),
+    Chamfer(usize, ChamferCallout),
     RectSection(RectSectionLine),
     Slope(SlopeLine, SlopeFormat),
 }
@@ -150,11 +151,63 @@ impl DimensionOverlay {
 }
 
 impl DrawingPage {
+    // Restore only an unbroken bevel between two axis-aligned contour segments.
+    fn omitted_chamfer(&self, view: DimensionView, line: LinearDimension) -> Option<PlacedGeometry> {
+        let [a, b] = line.anchors;
+        let (_, range) = self.dimensions.contour_views.iter().find(|(v, _)| *v == view)?;
+        let mut bevel = None;
+        let mut axes = [None; 2];
+        for index in range.clone() {
+            let Geometry::Line { from, to } = self.dimensions.contours[index].0.geometry else { continue };
+            if [from, to] == [a, b] || [from, to] == [b, a] {
+                if bevel.replace(index).is_some() {
+                    return None;
+                }
+                continue;
+            }
+            for (i, end) in [a, b].into_iter().enumerate() {
+                let other = if from == end {
+                    to
+                } else if to == end {
+                    from
+                } else {
+                    continue;
+                };
+                let fixed = if other[0] == end[0] {
+                    0
+                } else if other[1] == end[1] {
+                    1
+                } else {
+                    return None;
+                };
+                let axis = 1 - fixed;
+                let opposite = line.anchors[1 - i];
+                if (other[axis] > end[axis]) == (opposite[axis] > end[axis]) || axes[i].replace(fixed).is_some() {
+                    return None;
+                }
+            }
+        }
+        let [Some(i), Some(j)] = axes else { return None };
+        if i == j {
+            return None;
+        }
+        let mut tip = a;
+        tip[j] = b[j];
+        if tip == line.placement {
+            return None;
+        }
+        Some(PlacedGeometry::Chamfer(bevel?, ChamferCallout { tip, placement: line.placement, leg_mm: line.nominal_mm }))
+    }
+
     fn resolve_annotation(&self, dimension: &DrawingAnnotation) -> Option<PlacedDimension> {
         let view = dimension.view();
         let anchors = self.dimension_views.get(&view)?;
         let geometry = match dimension {
             DrawingAnnotation::Linear(dimension) => PlacedGeometry::Linear(anchors.resolve(dimension)?, anchors.corner_guides(dimension)),
+            DrawingAnnotation::Chamfer(d) => {
+                let line = anchors.resolve_chamfer(d)?;
+                if d.omitted { self.omitted_chamfer(view, line)? } else { PlacedGeometry::Linear(line, [None; 2]) }
+            }
             DrawingAnnotation::Angular(dimension) => PlacedGeometry::Angular(anchors.resolve_angle(dimension)?),
             DrawingAnnotation::ArcLength(dimension) => PlacedGeometry::ArcLength(anchors.resolve_arc_length(dimension)?),
             DrawingAnnotation::Radius(dimension) if !dimension.shared_arcs.is_empty() => {
@@ -189,6 +242,7 @@ impl DrawingPage {
                 | PlacedGeometry::SharedRadius(_)
                 | PlacedGeometry::Diameter(_, _)
                 | PlacedGeometry::Slope(..)
+                | PlacedGeometry::Chamfer(..)
                 | PlacedGeometry::RectSection(_) => None,
             })
             .collect();
@@ -236,6 +290,7 @@ impl DrawingPage {
             })
             .collect();
         type DiameterNeighbor = ([f64; 2], [f64; 2], f64);
+        let mut restored = BTreeMap::new();
         let mut arrow_masks: BTreeMap<_, Vec<ArrowClearance>> = BTreeMap::new();
         let mut radii: BTreeMap<_, Vec<&RadiusLine>> = BTreeMap::new();
         let mut diameters: BTreeMap<_, Vec<DiameterNeighbor>> = BTreeMap::new();
@@ -295,6 +350,7 @@ impl DrawingPage {
                     }
                     (layout, 0.0, 0)
                 }
+                PlacedGeometry::Chamfer(_, line) => (geometry.layout_chamfer(line, face, &mut strokes), 0.0, 0),
                 PlacedGeometry::RectSection(line) => (geometry.layout_rect_section(line, face, &mut strokes), 0.0, 0),
             };
             let forbidden_rects: Vec<SheetRect> =
@@ -305,6 +361,9 @@ impl DrawingPage {
                 strokes.truncate(start);
                 overlay.blocked.push(placed.placement);
                 continue;
+            }
+            if let PlacedGeometry::Chamfer(index, line) = &placed.geometry {
+                restored.insert(*index, line.tip);
             }
             let DimensionLayout { number, extension_lines, arrows } = layout;
             arrow_masks.entry(placed.view).or_default().extend(arrows);
@@ -322,11 +381,21 @@ impl DrawingPage {
         let arrows = |view| arrow_masks.get(&view).map_or(&[][..], Vec::as_slice);
         let mut spans = Vec::new();
         for (view, range) in &layers.contour_views {
-            for &(stroke, source) in &layers.contours[range.clone()] {
-                break_around_arrows(stroke, arrows(*view), &mut spans, |fragment| {
+            for index in range.clone() {
+                let (stroke, source) = layers.contours[index];
+                let mut emit = |fragment| {
                     overlay.contour.push(fragment);
                     overlay.contour_sources.push(source);
-                });
+                };
+                if let Some(&corner) = restored.get(&index)
+                    && let Geometry::Line { from, to } = stroke.geometry
+                {
+                    for from in [from, to] {
+                        break_around_arrows(Stroke { geometry: Geometry::Line { from, to: corner }, ..stroke }, arrows(*view), &mut spans, &mut emit);
+                    }
+                } else {
+                    break_around_arrows(stroke, arrows(*view), &mut spans, emit);
+                }
             }
         }
         let mut placement_items = Vec::with_capacity(numbers.len());
@@ -580,6 +649,21 @@ pub fn layout_graph_sheets(
                 }
             };
             result.map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+            let mut feature = source;
+            while let (Op::EdgeFinish { edge, edges, face, faces, exclude_edges, size, mode }, &[before]) = (&feature.op, feature.inputs.as_slice()) {
+                if matches!(mode, datum_ops::EdgeMode::Chamfer)
+                    && let Ok(leg) = size.resolve(&lookup)
+                    && let Some(body) = evaluation.results[before as usize].as_ref().ok().and_then(|v| v.body())
+                    && let Ok(targets) = datum_ops::edge_finish_targets(body, edge, edges, face, faces, exclude_edges)
+                {
+                    for id in datum_ops::edge_finish_cap_edges(feature.id, &targets) {
+                        for geometry in page.dimension_views.values_mut() {
+                            geometry.record_chamfer(id, leg);
+                        }
+                    }
+                }
+                feature = &graph.nodes()[before as usize];
+            }
         }
         page.dimensions.reserved_rects = reserved_rects(template, &spec, page.sheet.frame);
         let area = view_area(template, &spec, page.sheet.frame);
@@ -789,14 +873,14 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
                 direction: LinearDirection::Horizontal,
                 placement: [x, y + h + offset],
                 nominal_mm: flat.size.x,
-                square: false,
+                mark: LinearMark::Plain,
             },
             LinearDimension {
                 anchors: [bottom, top],
                 direction: LinearDirection::Vertical,
                 placement: [x + w + offset, y],
                 nominal_mm: flat.size.y,
-                square: false,
+                mark: LinearMark::Plain,
             },
         ]
         .map(|dimension| PlacedDimension {

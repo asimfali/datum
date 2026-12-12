@@ -3,8 +3,8 @@ use datum_drawing::dimension::{DiameterStyle, LinearDirection, RadiusStyle, Slop
 use datum_drawing::pdf::Geometry;
 use datum_model::drawing::DrawingPage;
 use datum_model::drawing::dimensions::{
-    Anchor, AnchorKind, AngularDimension, ArcLengthDimension, DiameterDimension, DimensionView, DrawingAnnotation, DrawingDimension, RadiusAnchor,
-    RadiusDimension, RectSectionDimension, SlopeDimension,
+    Anchor, AnchorKind, AngularDimension, ArcLengthDimension, ChamferDimension, DiameterDimension, DimensionView, DrawingAnnotation,
+    DrawingDimension, RadiusAnchor, RadiusDimension, RectSectionDimension, SlopeDimension,
 };
 use egui::Pos2;
 
@@ -20,6 +20,7 @@ enum Mode {
     Radius(RadiusStyle),
     SharedRadius,
     Diameter(DiameterStyle),
+    Chamfer,
     RectSection,
     Slope(SlopeFormat),
 }
@@ -62,13 +63,14 @@ pub(super) struct DimensionTool {
     step: Step,
     invalid_pair: bool,
     square: bool,
+    omitted: bool,
     direct: bool,
     sphere: SpherePrefix,
 }
 
 impl DimensionTool {
     fn new(mode: Mode) -> Self {
-        Self { mode, step: Step::First, invalid_pair: false, square: false, direct: false, sphere: SpherePrefix::None }
+        Self { mode, step: Step::First, invalid_pair: false, square: false, omitted: false, direct: false, sphere: SpherePrefix::None }
     }
 }
 
@@ -88,6 +90,7 @@ impl DrawingView {
                 (Mode::Diameter(DiameterStyle::Inside), i18n.t("drawing-dimension-diameter", "Diameter")),
                 (Mode::Slope(SlopeFormat::Ratio), i18n.t("drawing-slope", "Slope")),
                 (Mode::Slope(SlopeFormat::Taper), i18n.t("drawing-taper", "Taper")),
+                (Mode::Chamfer, i18n.t("drawing-chamfer", "Chamfer 45°")),
                 (Mode::RectSection, i18n.t("drawing-dimension-rect-section", "Rectangle")),
             ] {
                 let active = self.dimension.as_ref().is_some_and(|tool| {
@@ -116,6 +119,10 @@ impl DrawingView {
                     ui.selectable_value(&mut tool.direct, false, i18n.t("drawing-slope-shelf", "On shelf"));
                     ui.selectable_value(&mut tool.direct, true, direct_label);
                 });
+            } else if tool.mode == Mode::Chamfer {
+                if ui.checkbox(&mut tool.omitted, i18n.t("drawing-chamfer-omit", "Omit chamfer (leg ≤ 1 mm on paper)")).changed() {
+                    tool.finish();
+                }
             } else if matches!(tool.mode, Mode::Linear(_)) {
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut tool.square, i18n.t("drawing-dimension-square", "Square"));
@@ -188,6 +195,7 @@ impl DrawingView {
                 Step::SecondLeader { .. } if tool.mode == Mode::Slope(SlopeFormat::Taper) => {
                     i18n.t("drawing-taper-second", "Select the opposite generator of the horizontal cone.")
                 }
+                Step::First if tool.mode == Mode::Chamfer => i18n.t("drawing-chamfer-first", "Select a visible 45° chamfer edge."),
                 Step::First if tool.mode == Mode::RectSection => {
                     i18n.t("drawing-rect-first", "Click the first side of the rectangular cross-section.")
                 }
@@ -217,6 +225,9 @@ impl DrawingView {
                     i18n.t("drawing-slope-direct-place", "Move the pointer along the segment and click to place the label.")
                 }
                 Step::PlaceSlope { .. } | Step::PlaceRect { .. } => i18n.t("drawing-rect-place", "Position the callout shelf and click to place it."),
+                Step::Place { .. } if tool.mode == Mode::Chamfer && tool.omitted => {
+                    i18n.t("drawing-rect-place", "Position the callout shelf and click to place it.")
+                }
                 Step::Place { .. } if tool.mode == Mode::ArcLength => {
                     i18n.t("drawing-arc-length-place", "Move the pointer to set the dimension arc radius, then click to place it.")
                 }
@@ -244,6 +255,9 @@ impl DimensionTool {
             }
             (Mode::Angular, Target::Edge(a), Some(Target::Edge(b))) => {
                 Some(DrawingAnnotation::Angular(AngularDimension { view, edges: [format!("{a:?}"), format!("{b:?}")], placement }))
+            }
+            (Mode::Chamfer, Target::Edge(id), None) => {
+                Some(DrawingAnnotation::Chamfer(ChamferDimension { view, omitted: self.omitted, chamfer_edge: format!("{id:?}"), placement }))
             }
             (Mode::ArcLength, Target::Arc(id), None) => {
                 Some(DrawingAnnotation::ArcLength(ArcLengthDimension { view, arc: format!("{id:?}"), placement }))
@@ -332,6 +346,11 @@ impl DimensionTool {
                         target_at(view, Target::LeaderEdge(id), &positions.map(&screen));
                     }
                 }
+                Mode::Chamfer => {
+                    for (id, positions) in geometry.chamfer_targets(self.omitted) {
+                        target_at(view, Target::Edge(id), &positions.map(&screen));
+                    }
+                }
                 Mode::RectSection => {
                     for (id, positions) in geometry.angular_targets() {
                         target_at(view, Target::LeaderEdge(id), &positions.map(&screen));
@@ -410,7 +429,7 @@ impl DimensionTool {
                         let fraction = page.dimension_views[&view].edge_fraction(first_edge, placement)?;
                         Step::SecondLeader { sheet, view, first_edge, fraction }
                     }
-                    (Mode::ArcLength, _) => Step::Place { sheet, view, first, second: None },
+                    (Mode::ArcLength | Mode::Chamfer, _) => Step::Place { sheet, view, first, second: None },
                     _ => Step::Second { sheet, view, first },
                 };
             }
@@ -465,6 +484,7 @@ impl DimensionTool {
                     | DrawingAnnotation::Radius(_)
                     | DrawingAnnotation::Diameter(_)
                     | DrawingAnnotation::Slope(_)
+                    | DrawingAnnotation::Chamfer(_)
                     | DrawingAnnotation::RectSection(_) => return None,
                 };
                 if !self.invalid_pair {
@@ -613,6 +633,7 @@ mod tests {
         let page = &pages[0];
         let geometry = &page.dimension_views[&DimensionView::Top];
         let mut edges: Vec<_> = geometry.slope_targets().collect();
+        assert!(geometry.chamfer_targets(false).next().is_none());
         assert_eq!(edges.len(), 2);
         edges.sort_by(|(_, a), (_, b)| b[0][1].total_cmp(&a[0][1]));
         let middle = |[a, b]: [[f64; 2]; 2]| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
@@ -662,6 +683,86 @@ mod tests {
                     let export = |strokes| datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &saved.sheet, strokes }], &fonts).unwrap();
                     assert_eq!(export(&strokes), export(&saved.strokes));
                 }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn chamfer_measures_leg_on_both_axes() {
+        check_chamfer(2.0, 1.0, false, "2×45°");
+    }
+
+    #[test]
+    fn omitted_chamfer_restores_corner_up_to_one_paper_mm() {
+        check_chamfer(0.6, 1.0, true, "0,6×45°");
+        check_chamfer(1.0, 1.0, true, "1×45°");
+        check_chamfer(2.0, 2.0, true, "2×45°");
+    }
+
+    fn check_chamfer(leg: f64, scale: f64, omitted: bool, text: &str) {
+        let mut model: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/models/edge-finish.json")).unwrap();
+        let feature = model["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "chamfer").unwrap();
+        feature["size"] = serde_json::json!(leg);
+        if scale == 2.0 {
+            // Force the A4 view to 1:2 without changing the bevel in the top view.
+            model["features"][1]["z1"] = serde_json::json!(245);
+        }
+        model["features"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": "drawing", "op": "drawing_sheet", "inputs": ["chamfer"], "standard": "ESKD", "format": "A4"
+        }));
+        let mut graph = datum_model::parse(&model.to_string()).unwrap();
+        let evaluation = datum_graph::Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let pages = datum_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+        let page = &pages[0];
+        let (view, geometry) = page.dimension_views.iter().find(|(_, g)| g.chamfer_targets(false).next().is_some()).expect("visible chamfer");
+        assert_eq!(geometry.chamfer_targets(true).next().is_some(), leg / scale <= 1.0);
+        let (_, [a, b]) = geometry.chamfer_targets(omitted).next().unwrap();
+        assert_eq!(format!("{:.1}", (a[0] - b[0]).abs()), format!("{:.1}", leg / scale));
+        let center = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+        let screen = |[x, y]: [f64; 2]| egui::pos2((x * 10.) as f32, (y * 10.) as f32);
+        let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+            let cursors =
+                if omitted { &[[center[0] - 10., center[1] - 10.]][..] } else { &[[center[0] + 15., center[1]], [center[0], center[1] + 15.]][..] };
+            for &cursor in cursors {
+                let mut tool = DimensionTool::new(Mode::Chamfer);
+                tool.omitted = omitted;
+                let mut pick = |point| tool.on_page(page, ui.painter(), screen, Some((screen(point), point)), true);
+                assert!(pick(center).is_none());
+                let placed = pick(cursor).unwrap();
+                assert!(placed.confirmed);
+                let dimension: DrawingAnnotation = serde_json::from_value(serde_json::json!(placed.dimension)).unwrap();
+                assert_eq!(dimension.view(), *view);
+                let preview = page.preview_annotation(&dimension, &fonts).unwrap();
+                let (label, _) = page.preview_texts(&preview).find(|(t, active)| *active && t.text == text).unwrap();
+                if omitted {
+                    assert!(preview.can_place(page));
+                    let tip = [a[0].min(b[0]), a[1].min(b[1])];
+                    let segment = |p, q| {
+                        page.preview_strokes(&preview).any(|(stroke, _, active)| {
+                            !active && matches!(stroke.geometry, Geometry::Line{from,to} if [from,to]==[p,q] || [from,to]==[q,p])
+                        })
+                    };
+                    assert!(!segment(a, b));
+                    assert!(segment(a, tip) && segment(b, tip));
+                } else {
+                    // Short dimensions can use horizontal shelves on either axis.
+                    let (extension, _, _) = page.preview_strokes(&preview).find(|(_, _, active)| *active).unwrap();
+                    let Geometry::Line { from, to } = extension.geometry else { panic!("expected extension line") };
+                    assert_eq!(from[0] == to[0], cursor[0] == center[0]);
+                    assert_eq!(from[1] == to[1], cursor[1] == center[1]);
+                }
+                graph.set_metadata(
+                    graph.find("drawing").unwrap(),
+                    std::collections::BTreeMap::from([(datum_model::drawing::dimensions::METADATA_KEY.to_owned(), serde_json::json!([dimension]))]),
+                );
+                let saved = datum_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+                let saved = &saved[0];
+                assert!(saved.sheet.texts.contains(label));
+                let strokes: Vec<_> = page.preview_strokes(&preview).map(|(stroke, _, _)| stroke).collect();
+                let export = |strokes| datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &saved.sheet, strokes }], &fonts).unwrap();
+                assert_eq!(export(&strokes), export(&saved.strokes));
             }
         });
         output.textures_delta.clear();

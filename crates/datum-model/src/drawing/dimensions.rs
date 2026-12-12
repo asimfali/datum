@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use datum_brep::{OrthographicProjection, ProjectedArc, ProjectedCircle, ProjectedCylinder, ProjectedStraightEdge, TopoId};
 use datum_drawing::dimension::{
-    AngularLine, ArcLengthLine, DiameterLine, DiameterStyle, DimensionEnd, DimensionLayout, DimensionLine, LinearDimension, LinearDirection,
-    RadiusLine, RadiusStyle, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix,
+    AngularLine, ArcLengthLine, ChamferCallout, DiameterLine, DiameterStyle, DimensionEnd, DimensionLayout, DimensionLine, LinearDimension,
+    LinearDirection, LinearMark, RadiusLine, RadiusStyle, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix,
 };
 use datum_drawing::font::{FontFace, TextStyle};
 use datum_drawing::pdf::{Geometry, Stroke};
@@ -138,6 +138,17 @@ pub struct RectSectionDimension {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ChamferDimension {
+    #[serde(default, skip_serializing_if = "DimensionView::is_flat")]
+    pub view: DimensionView,
+    pub chamfer_edge: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omitted: bool,
+    pub placement: [f64; 2],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SlopeDimension {
     #[serde(default, skip_serializing_if = "DimensionView::is_flat")]
     pub view: DimensionView,
@@ -160,6 +171,7 @@ pub enum DrawingAnnotation {
     Radius(RadiusDimension),
     Diameter(DiameterDimension),
     RectSection(RectSectionDimension),
+    Chamfer(ChamferDimension),
     Slope(SlopeDimension),
 }
 
@@ -172,6 +184,7 @@ impl DrawingAnnotation {
             Self::Radius(dimension) => dimension.view,
             Self::Diameter(dimension) => dimension.view,
             Self::RectSection(dimension) => dimension.view,
+            Self::Chamfer(dimension) => dimension.view,
             Self::Slope(dimension) => dimension.view,
         }
     }
@@ -184,6 +197,7 @@ impl DrawingAnnotation {
             Self::Radius(dimension) => dimension.placement,
             Self::Diameter(dimension) => dimension.placement,
             Self::RectSection(dimension) => dimension.placement,
+            Self::Chamfer(dimension) => dimension.placement,
             Self::Slope(dimension) => dimension.placement,
         }
     }
@@ -196,6 +210,7 @@ impl DrawingAnnotation {
             Self::Radius(dimension) => dimension.placement = placement,
             Self::Diameter(dimension) => dimension.placement = placement,
             Self::RectSection(dimension) => dimension.placement = placement,
+            Self::Chamfer(dimension) => dimension.placement = placement,
             Self::Slope(dimension) => dimension.placement = placement,
         }
     }
@@ -205,6 +220,7 @@ impl DrawingAnnotation {
 pub struct DimensionGeometry {
     targets: BTreeMap<(TopoId, AnchorKind), [[f64; 2]; 2]>,
     straight_edges: BTreeMap<TopoId, ProjectedStraightEdge>,
+    chamfer_legs: BTreeMap<TopoId, f64>,
     arcs: BTreeMap<TopoId, ProjectedArc>,
     circles: Vec<(Vec2, f64)>,
     projected_circles: BTreeMap<TopoId, ProjectedCircle>,
@@ -312,6 +328,7 @@ impl DimensionGeometry {
         Self {
             targets,
             straight_edges,
+            chamfer_legs: BTreeMap::new(),
             arcs: arcs.into_iter().filter_map(|(id, arc)| Some((id, arc?))).collect(),
             circles,
             projected_circles,
@@ -364,6 +381,7 @@ impl DimensionGeometry {
         }
         Self {
             targets,
+            chamfer_legs: BTreeMap::new(),
             straight_edges: std::mem::take(&mut projection.straight_edges),
             arcs: std::mem::take(&mut projection.arcs),
             circles: projection.circles.clone(),
@@ -481,6 +499,10 @@ impl DimensionGeometry {
         strokes: &mut Vec<Stroke<'static>>,
     ) -> Option<DimensionLayout> {
         line.layout(format, self.style, self.width_mm, &self.text_style, face, strokes)
+    }
+
+    pub(super) fn layout_chamfer(&self, line: &ChamferCallout, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
+        line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
     }
 
     pub(super) fn layout_rect_section(&self, line: &RectSectionLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
@@ -714,7 +736,7 @@ impl DimensionGeometry {
                         direction,
                         placement: dimension.placement,
                         nominal_mm: r * 2.0,
-                        square: false,
+                        mark: LinearMark::Plain,
                     }));
                 }
                 let cyl = self.cylinders.get(&id)?;
@@ -735,7 +757,7 @@ impl DimensionGeometry {
                     direction,
                     placement: dimension.placement,
                     nominal_mm: cyl.radius * 2.0,
-                    square: false,
+                    mark: LinearMark::Plain,
                 }))
             }
             DiameterStyle::Broken => {
@@ -930,8 +952,50 @@ impl DimensionGeometry {
             direction: dimension.direction,
             placement: dimension.placement,
             nominal_mm,
-            square: dimension.square,
+            mark: if dimension.square { LinearMark::Square } else { LinearMark::Plain },
         })
+    }
+
+    pub(super) fn record_chamfer(&mut self, id: TopoId, leg: f64) {
+        let Some(edge) = self.straight_edges.get(&id) else { return };
+        // Replay the offsets from either possible corner. Subtracting rounded world
+        // coordinates can lose the exact equality of two identical model offsets.
+        let matches = |p: f64, q: f64| p != q && (p + leg == q || p - leg == q);
+        let [a, b] = edge.endpoints;
+        if (matches(a.x, b.x) && matches(b.y, a.y)) || (matches(b.x, a.x) && matches(a.y, b.y)) {
+            self.chamfer_legs.insert(id, leg);
+        }
+    }
+
+    fn chamfer_edge(&self, id: TopoId, omitted: bool) -> Option<([Vec2; 2], f64)> {
+        let edge = self.straight_edges.get(&id)?;
+        let [a, b] = edge.endpoints;
+        if edge.visible.is_empty() || a.x == b.x {
+            return None;
+        }
+        let leg = match self.chamfer_legs.get(&id) {
+            Some(&leg) => leg,
+            None if [1., -1.].into_iter().any(|dy| parallel2d(a, b, Vec2::new(0., 0.), Vec2::new(1., dy))) => (a.x - b.x).abs(),
+            None => return None,
+        };
+        // GOST 2.307-2011 §5.44 limits the leg on paper.
+        (!omitted || leg / self.scale <= 1.0).then_some(([a, b], leg))
+    }
+
+    pub fn chamfer_targets(&self, omitted: bool) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
+        self.angular_targets().filter(move |(id, _)| self.chamfer_edge(*id, omitted).is_some())
+    }
+
+    pub(super) fn resolve_chamfer(&self, dimension: &ChamferDimension) -> Option<LinearDimension> {
+        let ([a, b], nominal_mm) = self.chamfer_edge(TopoId::parse(&dimension.chamfer_edge)?, dimension.omitted)?;
+        let anchors = [a, b].map(|p| self.sheet_point(p.into()));
+        let placement = dimension.placement;
+        if !placement.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let distance = |i: usize| (placement[i] - (anchors[0][i] + anchors[1][i]) * 0.5).abs();
+        let direction = if distance(1) >= distance(0) { LinearDirection::Horizontal } else { LinearDirection::Vertical };
+        Some(LinearDimension { anchors, placement, direction, nominal_mm, mark: LinearMark::Chamfer45 })
     }
 
     fn incline(&self, id: TopoId) -> Option<([Vec2; 2], f64)> {

@@ -16,13 +16,20 @@ pub enum LinearDirection {
     Aligned,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LinearMark {
+    Plain,
+    Square,
+    Chamfer45,
+}
+
 /// A resolved dimension. Positions are in sheet millimetres and the nominal is in model millimetres.
 pub struct LinearDimension {
     pub anchors: [[f64; 2]; 2],
     pub direction: LinearDirection,
     pub placement: [f64; 2],
     pub nominal_mm: f64,
-    pub square: bool,
+    pub mark: LinearMark,
 }
 
 /// A selected sector between two straight edges, in sheet millimetres and radians.
@@ -165,7 +172,7 @@ pub struct DimensionLine {
     pub along: [f64; 2],
     pub span: f64,
     nominal_mm: f64,
-    square: bool,
+    mark: LinearMark,
 }
 
 impl LinearDimension {
@@ -214,7 +221,7 @@ impl LinearDimension {
             along,
             span,
             nominal_mm: self.nominal_mm,
-            square: self.square,
+            mark: self.mark,
         })
     }
 }
@@ -230,7 +237,7 @@ impl DimensionLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
-        let prefix = if self.square { "□" } else { "" };
+        let prefix = if self.mark == LinearMark::Square { "□" } else { "" };
         self.layout_with_prefix(prefix, ends, style, width_mm, text_style, face, strokes)
     }
 
@@ -283,7 +290,7 @@ impl DimensionLine {
             }
         }
 
-        let text = format!("{prefix}{}", length_text(nominal_mm));
+        let text = if self.mark == LinearMark::Chamfer45 { chamfer_text(nominal_mm) } else { format!("{prefix}{}", length_text(nominal_mm)) };
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let gap = text_gap_mm(text_style.height_mm);
         let angle_deg = libm::atan2(along[1], along[0]).to_degrees();
@@ -729,6 +736,30 @@ impl SlopeLine {
         let knee = [self.tip[0] + rise.copysign(dx), self.tip[1] + rise.copysign(dy)];
         Some(callout(self.tip, knee, text, style, width_mm, text_style, face, strokes))
     }
+}
+
+/// Omitted chamfer with a leader at the restored corner (GOST 2.307-2011, fig. 57).
+pub struct ChamferCallout {
+    pub tip: [f64; 2],
+    pub placement: [f64; 2],
+    pub leg_mm: f64,
+}
+
+impl ChamferCallout {
+    pub fn layout(
+        &self,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
+        callout(self.tip, self.placement, chamfer_text(self.leg_mm), style, width_mm, text_style, face, strokes)
+    }
+}
+
+fn chamfer_text(leg_mm: f64) -> String {
+    format!("{}×45°", length_text(leg_mm))
 }
 
 impl RectSectionLine {
@@ -1756,7 +1787,7 @@ mod tests {
             direction: LinearDirection::Horizontal,
             placement: [30.0, 25.0],
             nominal_mm: 40.0,
-            square: false,
+            mark: LinearMark::Plain,
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } =
@@ -1789,7 +1820,7 @@ mod tests {
             direction: LinearDirection::Vertical,
             placement: [12.0, 0.0],
             nominal_mm: 12.34,
-            square: false,
+            mark: LinearMark::Plain,
         });
         assert_eq!(label.text, "12,34");
         assert_eq!(label.style.angle_deg, 0.0);
@@ -1810,7 +1841,7 @@ mod tests {
             direction: LinearDirection::Horizontal,
             placement: [14.0, 12.0],
             nominal_mm: 1234.56,
-            square: false,
+            mark: LinearMark::Plain,
         });
         assert_eq!(label.text, "1234,56");
         assert!(matches!(strokes[2].geometry, Geometry::Line { from: [12.5, 12.0], to: [15.5, 12.0] }));
@@ -1830,7 +1861,7 @@ mod tests {
             direction: LinearDirection::Aligned,
             placement: [18.0, 24.0],
             nominal_mm: 20.62,
-            square: false,
+            mark: LinearMark::Plain,
         });
         assert_eq!(label.style.angle_deg, 0.0);
     }
@@ -1842,7 +1873,7 @@ mod tests {
             direction: LinearDirection::Horizontal,
             placement: [0.0, 12.0],
             nominal_mm: 8.0,
-            square: false,
+            mark: LinearMark::Plain,
         });
         assert_eq!(strokes.len(), 5);
         assert!(matches!(strokes[2].geometry, Geometry::Line { from: [12.5, 12.0], to: [15.5, 12.0] }));
@@ -1856,7 +1887,7 @@ mod tests {
                 direction: LinearDirection::Aligned,
                 placement: [4.0, -3.0],
                 nominal_mm: 40.0,
-                square: false,
+                mark: LinearMark::Plain,
             });
             assert_eq!(label.text, "40");
             assert_eq!(label.style.height_mm, 3.5);
@@ -2001,7 +2032,7 @@ mod tests {
             direction: LinearDirection::Horizontal,
             placement: [2.0, 10.0],
             nominal_mm: 4.0,
-            square: false,
+            mark: LinearMark::Plain,
         };
         let mut strokes = vec![line_stroke([0.0, 12.0], [20.0, 12.0], 0.25)];
         let own_start = strokes.len();
@@ -2087,7 +2118,7 @@ mod tests {
             direction: LinearDirection::Vertical,
             placement: [-15.0, 0.0],
             nominal_mm: 18.0,
-            square: false,
+            mark: LinearMark::Plain,
         });
         let mut strokes = Vec::new();
         let layout = sphere_d.layout(SpherePrefix::Word, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -2099,7 +2130,7 @@ mod tests {
             direction: LinearDirection::Vertical,
             placement: [-15.0, 0.0],
             nominal_mm: 30.0,
-            square: true,
+            mark: LinearMark::Square,
         };
         let mut strokes = Vec::new();
         let layout = square.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.25, &style, face, &mut strokes);

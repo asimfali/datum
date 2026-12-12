@@ -956,3 +956,7 @@ drawing-dimension-second = Щёлкните по второй опоре на т
 drawing-dimension-invalid = Выберите другую вторую опору для этого направления.
 drawing-dimension-place = Переместите курсор и щёлкните, чтобы поставить размер.
 drawing-dimension-lost = У некоторых размеров потеряны привязки (?).
+
+drawing-chamfer = Фаска 45°
+drawing-chamfer-first = Выберите видимое ребро фаски под 45° к горизонтали.
+drawing-chamfer-omit = Не показывать фаску (катет на листе ≤ 1 мм)
