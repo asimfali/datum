@@ -9,8 +9,8 @@ use datum_brep::orthographic_views;
 use datum_brep::{Body, TopoId, orthographic_projections};
 use datum_drawing::dimension::{
     AngularLine, ArcLengthLine, ArrowClearance, DiameterLine, DimensionLayout, LinearDimension, LinearDirection, RadiusLine, RectSectionLine,
-    SharedRadiusLine, SpherePrefix, break_around_arrows, break_centerline, extension_overrun_mm, stroke_inside_rect, stroke_intersects_rect,
-    text_clearances, text_gap_mm,
+    SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, break_around_arrows, break_centerline, extension_overrun_mm, stroke_inside_rect,
+    stroke_intersects_rect, text_clearances, text_gap_mm,
 };
 use datum_drawing::font::{FontStore, TextStyle};
 use datum_drawing::pdf::{Geometry, Stroke};
@@ -123,6 +123,7 @@ enum PlacedGeometry {
     SharedRadius(SharedRadiusLine),
     Diameter(DiameterLine, SpherePrefix),
     RectSection(RectSectionLine),
+    Slope(SlopeLine, SlopeFormat),
 }
 
 #[derive(Default)]
@@ -161,6 +162,7 @@ impl DrawingPage {
             }
             DrawingAnnotation::Radius(dimension) => PlacedGeometry::Radius(anchors.resolve_radius(dimension)?),
             DrawingAnnotation::Diameter(dimension) => PlacedGeometry::Diameter(anchors.resolve_diameter(dimension)?, dimension.sphere),
+            DrawingAnnotation::Slope(d) => PlacedGeometry::Slope(anchors.resolve_slope(d)?, d.format),
             DrawingAnnotation::RectSection(dimension) => PlacedGeometry::RectSection(anchors.resolve_rect_section(dimension)?),
         };
         Some(PlacedDimension { view, placement: dimension.placement(), geometry })
@@ -186,6 +188,7 @@ impl DrawingPage {
                 | PlacedGeometry::Radius(_)
                 | PlacedGeometry::SharedRadius(_)
                 | PlacedGeometry::Diameter(_, _)
+                | PlacedGeometry::Slope(..)
                 | PlacedGeometry::RectSection(_) => None,
             })
             .collect();
@@ -278,6 +281,19 @@ impl DrawingPage {
                         neighbors.push((center, direction, radius_mm));
                     }
                     (geometry.layout_diameter(line, *sphere, face, &mut strokes), 0.0, 0)
+                }
+                PlacedGeometry::Slope(line, format) => {
+                    let Some(layout) = geometry.layout_slope(line, *format, face, &mut strokes) else {
+                        overlay.blocked.push(placed.placement);
+                        continue;
+                    };
+                    if *format == SlopeFormat::Taper
+                        && let Some([[left, y], [right, _]]) = line.baseline
+                    {
+                        let radius = (right - left) / 2.0;
+                        strokes.push(centerline([left + radius, y], radius, false, geometry.width_mm()));
+                    }
+                    (layout, 0.0, 0)
                 }
                 PlacedGeometry::RectSection(line) => (geometry.layout_rect_section(line, face, &mut strokes), 0.0, 0),
             };
@@ -823,11 +839,33 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
     Ok(())
 }
 
-fn circle_centerlines(circles: impl Iterator<Item = ([f64; 2], f64)>, width_mm: f64) -> impl Iterator<Item = Stroke<'static>> {
+fn centerline(center: [f64; 2], radius: f64, vertical: bool, width_mm: f64) -> Stroke<'static> {
     const DASH: [f64; 4] = [5.0, 1.0, 1.0, 1.0];
     const PERIOD: f64 = DASH[0] + DASH[1] + DASH[2] + DASH[3];
     const MID_DASH: f64 = DASH[0] / 2.0;
 
+    let mut end = radius + 2.0;
+    // GOST 2.303-68: small circles use solid centre lines. For larger circles the
+    // two long dashes cross at the centre and both ends terminate in ink.
+    let (dash_mm, dash_phase_mm): (&[f64], f64) = if radius < 6.0 {
+        (&[], 0.0)
+    } else {
+        let at_end = (MID_DASH + end).rem_euclid(PERIOD);
+        let short_end = DASH[0] + DASH[1] + DASH[2];
+        if at_end >= short_end {
+            end -= at_end - short_end;
+        } else if (DASH[0]..=DASH[0] + DASH[1]).contains(&at_end) {
+            end -= at_end - DASH[0];
+        }
+        (&DASH, (MID_DASH - end).rem_euclid(PERIOD))
+    };
+    let [x, y] = center;
+    let geometry =
+        if vertical { Geometry::Line { from: [x, y - end], to: [x, y + end] } } else { Geometry::Line { from: [x - end, y], to: [x + end, y] } };
+    Stroke { geometry, width_mm, dash_mm, dash_phase_mm, round_caps: false }
+}
+
+fn circle_centerlines(circles: impl Iterator<Item = ([f64; 2], f64)>, width_mm: f64) -> impl Iterator<Item = Stroke<'static>> {
     let mut outer_radii = BTreeMap::<_, f64>::new();
     for (center, radius) in circles {
         let key = center.map(|coordinate| (coordinate + 0.0).to_bits());
@@ -837,28 +875,7 @@ fn circle_centerlines(circles: impl Iterator<Item = ([f64; 2], f64)>, width_mm: 
 
     outer_radii.into_iter().flat_map(move |(center, radius)| {
         let [x, y] = center.map(f64::from_bits);
-        let mut end = radius + 2.0;
-        // GOST 2.303-68: small circles use solid centre lines. For larger circles the
-        // two long dashes cross at the centre and both ends terminate in ink.
-        let (dash_mm, dash_phase_mm): (&[f64], f64) = if radius < 6.0 {
-            (&[], 0.0)
-        } else {
-            let at_end = (MID_DASH + end).rem_euclid(PERIOD);
-            let short_end = DASH[0] + DASH[1] + DASH[2];
-            if at_end >= short_end {
-                end -= at_end - short_end;
-            } else if (DASH[0]..=DASH[0] + DASH[1]).contains(&at_end) {
-                end -= at_end - DASH[0];
-            }
-            (&DASH, (MID_DASH - end).rem_euclid(PERIOD))
-        };
-        [Geometry::Line { from: [x - end, y], to: [x + end, y] }, Geometry::Line { from: [x, y - end], to: [x, y + end] }].map(|geometry| Stroke {
-            geometry,
-            width_mm,
-            dash_mm,
-            dash_phase_mm,
-            round_caps: false,
-        })
+        [false, true].map(|vertical| centerline([x, y], radius, vertical, width_mm))
     })
 }
 

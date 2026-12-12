@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use datum_brep::{OrthographicProjection, ProjectedArc, ProjectedCircle, ProjectedCylinder, ProjectedStraightEdge, TopoId};
 use datum_drawing::dimension::{
     AngularLine, ArcLengthLine, DiameterLine, DiameterStyle, DimensionEnd, DimensionLayout, DimensionLine, LinearDimension, LinearDirection,
-    RadiusLine, RadiusStyle, RectSectionLine, SharedRadiusLine, SpherePrefix,
+    RadiusLine, RadiusStyle, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix,
 };
 use datum_drawing::font::{FontFace, TextStyle};
 use datum_drawing::pdf::{Geometry, Stroke};
@@ -137,6 +137,21 @@ pub struct RectSectionDimension {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlopeDimension {
+    #[serde(default, skip_serializing_if = "DimensionView::is_flat")]
+    pub view: DimensionView,
+    pub slope_edge: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opposite: Option<String>,
+    pub format: SlopeFormat,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
+    pub fraction: f64,
+    pub placement: [f64; 2],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum DrawingAnnotation {
     Linear(DrawingDimension),
@@ -145,6 +160,7 @@ pub enum DrawingAnnotation {
     Radius(RadiusDimension),
     Diameter(DiameterDimension),
     RectSection(RectSectionDimension),
+    Slope(SlopeDimension),
 }
 
 impl DrawingAnnotation {
@@ -156,6 +172,7 @@ impl DrawingAnnotation {
             Self::Radius(dimension) => dimension.view,
             Self::Diameter(dimension) => dimension.view,
             Self::RectSection(dimension) => dimension.view,
+            Self::Slope(dimension) => dimension.view,
         }
     }
 
@@ -167,6 +184,7 @@ impl DrawingAnnotation {
             Self::Radius(dimension) => dimension.placement,
             Self::Diameter(dimension) => dimension.placement,
             Self::RectSection(dimension) => dimension.placement,
+            Self::Slope(dimension) => dimension.placement,
         }
     }
 
@@ -178,6 +196,7 @@ impl DrawingAnnotation {
             Self::Radius(dimension) => dimension.placement = placement,
             Self::Diameter(dimension) => dimension.placement = placement,
             Self::RectSection(dimension) => dimension.placement = placement,
+            Self::Slope(dimension) => dimension.placement = placement,
         }
     }
 }
@@ -452,6 +471,16 @@ impl DimensionGeometry {
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
         line.layout(sphere, self.style, self.width_mm, &self.text_style, face, strokes)
+    }
+
+    pub(super) fn layout_slope(
+        &self,
+        line: &SlopeLine,
+        format: SlopeFormat,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> Option<DimensionLayout> {
+        line.layout(format, self.style, self.width_mm, &self.text_style, face, strokes)
     }
 
     pub(super) fn layout_rect_section(&self, line: &RectSectionLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
@@ -905,17 +934,93 @@ impl DimensionGeometry {
         })
     }
 
+    fn incline(&self, id: TopoId) -> Option<([Vec2; 2], f64)> {
+        let edge = self.straight_edges.get(&id)?;
+        let [a, b] = edge.endpoints;
+        let slope = (b.y - a.y) / (b.x - a.x);
+        (slope.is_finite() && slope != 0.0 && !edge.visible.is_empty()).then_some((edge.endpoints, slope))
+    }
+
+    pub fn slope_targets(&self) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
+        self.angular_targets().filter(|(id, _)| self.incline(*id).is_some())
+    }
+
+    // Opposite generators of a horizontal cone must span a common axial interval.
+    pub fn taper_gradient(&self, first: TopoId, second: TopoId) -> Option<f64> {
+        Some(self.taper_geometry(first, second)?.0)
+    }
+
+    fn taper_geometry(&self, first: TopoId, second: TopoId) -> Option<(f64, [Vec2; 2])> {
+        let ordered = |[a, b]: [Vec2; 2]| if a.x < b.x { [a, b] } else { [b, a] };
+        let (first_edge, m) = self.incline(first)?;
+        let [a, b] = ordered(first_edge);
+        let [c, d] = ordered(self.incline(second)?.0);
+        let mirror = |p: Vec2| Vec2::new(p.x, -p.y);
+        if a.x.max(c.x) >= b.x.min(d.x) || !parallel2d(a, b, mirror(c), mirror(d)) {
+            return None;
+        }
+        // At each end of the overlap one generator has an exact endpoint.
+        let left = if a.x >= c.x { orient2d_det(c, d, a) } else { -orient2d_det(a, b, c) };
+        let right = if b.x <= d.x { orient2d_det(c, d, b) } else { -orient2d_det(a, b, d) };
+        if left != 0.0 && right != 0.0 && left.signum() != right.signum() {
+            return None;
+        }
+        let side = if left != 0.0 { left } else { right };
+        let start = a.x.max(c.x);
+        let end = b.x.min(d.x);
+        let y = (a.y + m * (start - a.x) + c.y - m * (start - c.x)) / 2.0;
+        (side != 0.0 && y.is_finite()).then_some((2.0 * m * side.signum(), [Vec2::new(start, y), Vec2::new(end, y)]))
+    }
+
+    pub(super) fn resolve_slope(&self, d: &SlopeDimension) -> Option<SlopeLine> {
+        let id = TopoId::parse(&d.slope_edge)?;
+        let edge = self.straight_edges.get(&id)?;
+        let [a, b] = edge.endpoints;
+        let tip = Vec2::new(a.x + (b.x - a.x) * d.fraction, a.y + (b.y - a.y) * d.fraction);
+        let (gradient, segment) = match (&d.opposite, d.format) {
+            (Some(other), SlopeFormat::Taper) => self.taper_geometry(id, TopoId::parse(other)?)?,
+            (_, SlopeFormat::Taper) | (Some(_), _) => return None,
+            _ => {
+                let segment =
+                    if d.direct { *edge.visible.iter().find(|[p, q]| (p.x.min(q.x)..=p.x.max(q.x)).contains(&tip.x))? } else { edge.endpoints };
+                (self.incline(id)?.1, segment)
+            }
+        };
+        if !gradient.is_finite()
+            || !(1.0 / gradient).is_finite()
+            || !(gradient * 1000.0).is_finite()
+            || !(0.0..=1.0).contains(&d.fraction)
+            || !d.placement.iter().all(|x| x.is_finite())
+        {
+            return None;
+        }
+        let baseline = d.direct.then(|| {
+            let [p, q] = segment;
+            let ordered = if p.x < q.x { [p, q] } else { [q, p] };
+            ordered.map(|v| self.sheet_point(v.into()))
+        });
+        Some(SlopeLine { tip: self.sheet_point(tip.into()), placement: d.placement, gradient: gradient.abs(), rises_right: gradient > 0.0, baseline })
+    }
+
+    pub fn slope_fraction(&self, id: TopoId, point: [f64; 2]) -> Option<f64> {
+        Some(self.segment_fraction(self.incline(id)?.0, point))
+    }
+
     pub fn edge_fraction(&self, id: TopoId, point: [f64; 2]) -> Option<f64> {
         let edge = self.straight_edges.get(&id)?;
         let [a, b] = edge.visible.first().copied().unwrap_or(edge.endpoints);
+        Some(self.segment_fraction([a, b], point))
+    }
+
+    fn segment_fraction(&self, [a, b]: [Vec2; 2], point: [f64; 2]) -> f64 {
         let [ax, ay] = self.sheet_point(a.into());
         let [bx, by] = self.sheet_point(b.into());
         let (dx, dy) = (bx - ax, by - ay);
         let len_sq = dx * dx + dy * dy;
         if len_sq == 0.0 {
-            return Some(0.5);
+            return 0.5;
         }
-        Some((((point[0] - ax) * dx + (point[1] - ay) * dy) / len_sq).clamp(0.0, 1.0))
+        (((point[0] - ax) * dx + (point[1] - ay) * dy) / len_sq).clamp(0.0, 1.0)
     }
 
     fn rect_edges_resolved(&self, edges: &[String; 2]) -> Option<[(&ProjectedStraightEdge, f64); 2]> {

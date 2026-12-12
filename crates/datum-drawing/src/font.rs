@@ -836,7 +836,7 @@ mod tests {
             "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
             "0123456789.,-+/*=()[]№% ",
-            "±°×Ø⌀",
+            "±°×Ø⌀⌳⌲‰",
             // GOST 2.308-2011 geometric tolerance symbols
             "⏤⏥○⌭⌒⌓∥⟂∠⌖◎⌯↗⌰"
         );
@@ -844,6 +844,21 @@ mod tests {
             let face = store.resolve(DEFAULT_FONT_FAMILY, slant).unwrap();
             let missing = face.missing_glyphs(sample);
             assert!(missing.is_empty(), "slant={slant:?} missing glyphs: {missing:?}");
+        }
+    }
+
+    #[test]
+    fn slope_and_taper_match_digit_height_in_every_face() {
+        let store = load_bundled_store();
+        for bold in [false, true] {
+            for slant in [Slant::Regular, Slant::Slanted] {
+                let style = TextStyle { bold, slant, ..TextStyle::gost(3.5) };
+                let face = store.resolve_style(&style).unwrap();
+                let vertical_bounds = |text| face.ink_bounds_mm(text, &style).unwrap().map(|point| point[1]);
+                for symbol in ["⌳", "\u{e030}", "⌲", "\u{e031}"] {
+                    assert_eq!(vertical_bounds(symbol), vertical_bounds("1"), "{symbol} {slant:?} bold={bold}");
+                }
+            }
         }
     }
 
