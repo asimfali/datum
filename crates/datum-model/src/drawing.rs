@@ -2212,7 +2212,7 @@ mod tests {
         assert!(page.sheet.texts.iter().any(|t| t.text == "1 Неуказанные радиусы 0,5 мм"));
         assert!(page.sheet.texts.iter().any(|t| t.text == "* Размеры для справок."));
         let pdf_bytes = datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write("/tmp/datum-eskd-radius-special.pdf", &pdf_bytes).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-radius-special.pdf"), &pdf_bytes).unwrap();
 
         // Reject unequal radii on shared shelf.
         model["features"][0]["sketch"]["points"]["d1"] = json!([5, 40]);
@@ -2423,7 +2423,7 @@ mod tests {
         let t82 = page.sheet.texts.iter().find(|t| t.text == "⌀82").unwrap();
         assert!(t82.style.angle_deg.abs() > 1.0, "⌀82 should sit directly on inclined broken line without shelf: {}", t82.style.angle_deg);
         let pdf_bytes = datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        std::fs::write("/tmp/datum-eskd-diameter.pdf", &pdf_bytes).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-diameter.pdf"), &pdf_bytes).unwrap();
 
         // Associativity: change step radius 36 -> 40 and verify nominal updates.
         model["features"][0]["sketch"]["points"]["g"] = json!([20, 40]);
@@ -2582,6 +2582,6 @@ mod tests {
             &fonts,
         )
         .unwrap();
-        std::fs::write("/tmp/datum-eskd-sphere-square-rect.pdf", &pdf_bytes).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-sphere-square-rect.pdf"), &pdf_bytes).unwrap();
     }
 }
