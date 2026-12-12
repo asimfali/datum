@@ -124,17 +124,13 @@ impl Preview {
                 let cursor =
                     pointer.or(hover).filter(|&at| paper.contains(at)).map(|at| (at, view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0])));
                 if let Some(mut placement) = tool.on_page(page, &painter, point, cursor, pointer.is_some()) {
-                    let (preview, position) = match &mut placement.dimension {
-                        DrawingAnnotation::Linear(dimension) => (page.preview_dimension(dimension, &self.fonts), &mut dimension.placement),
-                        DrawingAnnotation::Angular(dimension) => (page.preview_angular_dimension(dimension, &self.fonts), &mut dimension.placement),
-                    };
-                    overlay = preview;
+                    overlay = page.preview_annotation(&placement.dimension, &self.fonts);
                     if placement.confirmed
                         && let Some(overlay) = &overlay
                         && overlay.can_place(page)
                         && let Some(resolved) = overlay.placement
                     {
-                        *position = resolved;
+                        placement.dimension.set_placement(resolved);
                         tool.finish();
                         pick = Some(DrawingAction::AddDimension(page, placement.dimension));
                     }

@@ -694,7 +694,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "add_drawing_dimension",
-        description: "Place a linear or angular dimension on a drawing view using topology IDs. Angular dimensions use two straight edges. Placement is in sheet-local millimetres and selects the sector of an angle. Omit the view for a flat pattern.",
+        description: "Place a linear, angular, arc length, or radius dimension on a drawing view using topology IDs. Angular dimensions use two straight edges. Arc length and radius dimensions use one circular edge. For a radius, fraction locates the arrow from 0 to 1 along the edge and line_style selects the termination. Placement is in sheet-local millimetres. Omit the view for a flat pattern.",
         params: || {
             json!({"type": "object", "required": ["sheet", "dimension"], "additionalProperties": false,
             "properties": {"sheet": {"type": "string"}, "dimension": schemars::schema_for!(crate::drawing::dimensions::DrawingAnnotation)}})
