@@ -1,0 +1,25 @@
+{
+  "format": "datum/1",
+  "parameters": {"leg": 5, "slope": 30},
+  "features": [
+    {"name": "outline", "op": "sketch", "sketch": {
+      "points": {"a": [0, 0], "b": [20, 0], "c": [20, 12], "d": [0, 12]},
+      "lines": {
+        "ab": {"from": "a", "to": "b"}, "bc": {"from": "b", "to": "c"},
+        "cd": {"from": "c", "to": "d"}, "da": {"from": "d", "to": "a"}
+      }
+    }},
+    {"name": "box", "op": "extrude", "inputs": ["outline"], "mode": "new", "z0": 0, "z1": 10},
+    {"name": "pair", "op": "edge_finish", "inputs": ["box"], "mode": "chamfer", "size": 2, "second": "leg",
+     "edge": "e27635c2b2168747154a215d0fb9a503", "base_faces": {"e27635c2b2168747154a215d0fb9a503": "41f252b3b4add083b31c6912273e650b"}},
+    {"name": "swap_box", "op": "transform", "inputs": ["box"], "translate": [30, 0, 0]},
+    {"name": "swapped", "op": "edge_finish", "inputs": ["swap_box"], "mode": "chamfer", "size": 2, "second": "leg",
+     "edge": "e27635c2b2168747154a215d0fb9a503", "base_faces": {"e27635c2b2168747154a215d0fb9a503": "7d796bd997528f402d99aeb795be6b1c"}},
+    {"name": "angle_box", "op": "transform", "inputs": ["box"], "translate": [60, 0, 0]},
+    {"name": "angled", "op": "edge_finish", "inputs": ["angle_box"], "mode": "chamfer", "size": 3, "angle_deg": "slope",
+     "edge": "e27635c2b2168747154a215d0fb9a503", "base_faces": {"e27635c2b2168747154a215d0fb9a503": "41f252b3b4add083b31c6912273e650b"}},
+    {"name": "oblique", "op": "prism", "polygon": [[90, 0], [110, 0], [110, 12], [102, 12]], "z0": 0, "z1": 10},
+    {"name": "acute", "op": "edge_finish", "inputs": ["oblique"], "mode": "chamfer", "size": 3, "angle_deg": "slope",
+     "edge": "92e1993587863092159549d89ef29eb2", "base_faces": {"92e1993587863092159549d89ef29eb2": "78fc5eb1bdc91f605623ba69f016f77d"}}
+  ]
+}

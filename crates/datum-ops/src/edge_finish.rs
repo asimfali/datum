@@ -4,6 +4,7 @@ use datum_brep::{
 use datum_math::{Arc2, Sign, Vec2, Vec3, arcs_touch, orient2d, segment_touches_arc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::sketch::{nearly_parallel, within_rounding};
 
@@ -15,10 +16,37 @@ pub enum EdgeMode {
     Chamfer,
 }
 
+/// The first neighbour is the reference side. Angles are in degrees at the first cut.
+#[derive(Clone, Copy, Debug)]
+pub enum Chamfer {
+    Equal(f64),
+    Distances(f64, f64),
+    Angle(f64, f64),
+}
+
+impl Chamfer {
+    pub fn points(self, vertex: Vec2, neighbors: [Vec2; 2]) -> Result<[Vec2; 2], BrepError> {
+        cut_corner(vertex, neighbors, Cut::Chamfer(self)).map(|(points, _)| points)
+    }
+}
+
+enum Cut {
+    Fillet(f64),
+    Chamfer(Chamfer),
+}
+
 /// Replace a corner by tangent points on its incoming and outgoing segments.
 pub(crate) fn corner(vertex: Vec2, neighbors: [Vec2; 2], size: f64, mode: EdgeMode) -> Result<([Vec2; 2], Option<ProfileArc>), BrepError> {
+    let cut = match mode {
+        EdgeMode::Chamfer => Cut::Chamfer(Chamfer::Equal(size)),
+        EdgeMode::Fillet => Cut::Fillet(size),
+    };
+    cut_corner(vertex, neighbors, cut)
+}
+
+fn cut_corner(vertex: Vec2, neighbors: [Vec2; 2], cut: Cut) -> Result<([Vec2; 2], Option<ProfileArc>), BrepError> {
     let bad = || BrepError::Degenerate("edge finish: invalid corner or size does not fit".into());
-    if !size.is_finite() || size <= 0.0 || !vertex.x.is_finite() || !vertex.y.is_finite() {
+    if !vertex.x.is_finite() || !vertex.y.is_finite() {
         return Err(bad());
     }
     let mut units = [Vec2::default(); 2];
@@ -37,17 +65,39 @@ pub(crate) fn corner(vertex: Vec2, neighbors: [Vec2; 2], size: f64, mode: EdgeMo
     }
     let dot = (units[0].x * units[1].x + units[0].y * units[1].y).clamp(-1.0, 1.0);
     let cross = (units[0].x * units[1].y - units[0].y * units[1].x).abs();
-    let distance = match mode {
-        EdgeMode::Chamfer => size,
-        EdgeMode::Fillet => size * (1.0 + dot) / cross,
+    let distances = match cut {
+        Cut::Chamfer(Chamfer::Equal(a)) => [a; 2],
+        Cut::Chamfer(Chamfer::Distances(a, b)) => [a, b],
+        Cut::Chamfer(Chamfer::Angle(a, degrees)) => {
+            let alpha = degrees.to_radians();
+            let beta = libm::atan2(cross, dot);
+            if alpha <= 0.0 || alpha + beta >= std::f64::consts::PI || cross == 0.0 {
+                return Err(bad());
+            }
+            // Preserve equal offsets exactly for a 45 degree bevel on a right angle.
+            if degrees == 45.0 && dot == 0.0 {
+                [a; 2]
+            } else {
+                // Sine rule, with the third angle supplementary to alpha + beta.
+                [a, a * (libm::sin(alpha) / libm::sin(alpha + beta))]
+            }
+        }
+        Cut::Fillet(size) => [size * (1.0 + dot) / cross; 2],
     };
-    if !distance.is_finite() || distance <= 0.0 || lengths.iter().any(|&len| distance >= len) {
-        return Err(bad());
+    let mut points = [vertex; 2];
+    for (i, d) in distances.into_iter().enumerate() {
+        if !d.is_finite() || d <= 0.0 || d >= lengths[i] {
+            return Err(bad());
+        }
+        let p = Vec2::new(vertex.x + d * units[i].x, vertex.y + d * units[i].y);
+        if p == vertex || p == neighbors[i] || !p.x.is_finite() || !p.y.is_finite() {
+            return Err(bad());
+        }
+        points[i] = p;
     }
-    let points = units.map(|u| Vec2::new(vertex.x + distance * u.x, vertex.y + distance * u.y));
-    let arc = match mode {
-        EdgeMode::Chamfer => None,
-        EdgeMode::Fillet => {
+    let arc = match cut {
+        Cut::Chamfer(_) => None,
+        Cut::Fillet(size) => {
             let n = if turn == Sign::Positive { Vec2::new(units[0].y, -units[0].x) } else { Vec2::new(-units[0].y, units[0].x) };
             Some(ProfileArc { center: Vec2::new(points[0].x + size * n.x, points[0].y + size * n.y), ccw: turn == Sign::Positive })
         }
@@ -68,10 +118,63 @@ pub fn edge_finish_cap_edges(feature: TopoId, targets: &[TopoId]) -> impl Iterat
     targets.iter().flat_map(move |&edge| finish_vertices(finish_scope(feature, edge, targets.len())).map(|[a, b]| TopoId::edge(a, b)))
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Second {
+    Length(f64),
+    Angle(f64),
+}
+
+impl Second {
+    /// Compute in reference-face order, return in the original loop order.
+    pub(crate) fn points(self, size: f64, at: Vec2, mut neighbors: [Vec2; 2], base: usize) -> Result<[Vec2; 2], BrepError> {
+        let chamfer = match self {
+            Self::Length(b) => Chamfer::Distances(size, b),
+            Self::Angle(degrees) => Chamfer::Angle(size, degrees),
+        };
+        neighbors.swap(0, base);
+        let mut points = chamfer.points(at, neighbors)?;
+        points.swap(0, base);
+        Ok(points)
+    }
+}
+
+type Bases = BTreeMap<TopoId, TopoId>;
+
+pub(crate) fn asymmetric(
+    mode: EdgeMode,
+    second: Option<f64>,
+    angle_deg: Option<f64>,
+    base_faces: &BTreeMap<String, String>,
+    edges: &[TopoId],
+) -> Result<Option<(Second, Bases)>, BrepError> {
+    let dim = match (mode, second, angle_deg) {
+        (_, None, None) if base_faces.is_empty() => return Ok(None),
+        (EdgeMode::Chamfer, Some(n), None) => Second::Length(n),
+        (EdgeMode::Chamfer, None, Some(n)) => Second::Angle(n),
+        _ => return Err(BrepError::Invalid("edge finish: only a chamfer takes base_faces and either second or angle_deg".into())),
+    };
+    let mut bases = Bases::new();
+    for (edge, face) in base_faces {
+        let id = |v: &str| TopoId::parse(v).ok_or_else(|| BrepError::Invalid(format!("edge finish: invalid topology ID {v}")));
+        if bases.insert(id(edge)?, id(face)?).is_some() {
+            return Err(BrepError::Invalid("edge finish: repeated base for one edge".into()));
+        }
+    }
+    if bases.len() != edges.len() || edges.iter().any(|id| !bases.contains_key(id)) {
+        return Err(BrepError::LostReference("edge finish: select one adjacent base face for each edge".into()));
+    }
+    Ok(Some((dim, bases)))
+}
+
 /// Finish a straight edge where two planes meet between parallel end faces.
 pub(crate) fn finish(feature: TopoId, body: &Body, edge: TopoId, size: f64, mode: EdgeMode) -> Result<Body, BrepError> {
+    finish_one(feature, body, edge, size, mode, None)
+}
+
+fn finish_one(feature: TopoId, body: &Body, edge: TopoId, size: f64, mode: EdgeMode, extra: Option<(Second, TopoId)>) -> Result<Body, BrepError> {
     let bad = || BrepError::Unsupported("edge finish: expected a convex straight edge between parallel planar caps".into());
-    let selected = body.edges().iter().find(|e| e.id == edge).ok_or_else(bad)?;
+    let selected =
+        body.edges().iter().find(|e| e.id == edge).ok_or_else(|| BrepError::LostReference(format!("edge finish: missing edge {edge:?}")))?;
     if body.edge_curve(selected).is_some() {
         return Err(bad());
     }
@@ -138,7 +241,6 @@ pub(crate) fn finish(feature: TopoId, body: &Body, edge: TopoId, size: f64, mode
     let y = z.cross(x);
     let project = |v: Vec3| Vec2::new(v.dot(x), v.dot(y));
     let n0 = neighbors[0].map(|v| project(body.point(v) - positions[0]));
-    let (cuts, arc) = corner(Vec2::default(), n0, size, mode)?;
     let local = |p: Vec2| x * p.x + y * p.y;
     // Match both end-cap neighbours by their corresponding side face.
     let side_of = |endpoint: u32, neighbor: u32| -> Result<usize, BrepError> {
@@ -159,6 +261,16 @@ pub(crate) fn finish(feature: TopoId, body: &Body, edge: TopoId, size: f64, mode
     if side[0] == side[1] {
         return Err(bad());
     }
+    let (cuts, arc) = if let Some((dim, base)) = extra {
+        let ids = side.map(|i| body.faces()[i].id);
+        let index = ids
+            .iter()
+            .position(|&id| id == base)
+            .ok_or_else(|| BrepError::LostReference(format!("edge finish: base face {base:?} is not adjacent to edge {edge:?}")))?;
+        (dim.points(size, Vec2::default(), n0, index)?, None)
+    } else {
+        corner(Vec2::default(), n0, size, mode)?
+    };
     let map = [side_of(ends[1], neighbors[1][0])?, side_of(ends[1], neighbors[1][1])?];
     if map != [side[1], side[0]] {
         return Err(bad());
@@ -386,20 +498,32 @@ pub fn edge_finish_targets(
 
 /// Finish a set atomically. A one-edge operation keeps the historical topology IDs;
 /// multiple edges get stable namespaces derived from their original edge IDs.
-pub(crate) fn finish_many(feature: TopoId, body: &Body, edges: &[TopoId], size: f64, mode: EdgeMode) -> Result<Body, BrepError> {
+pub(crate) fn finish_set(
+    feature: TopoId,
+    body: &Body,
+    edges: &[TopoId],
+    size: f64,
+    mode: EdgeMode,
+    extra: Option<(Second, &Bases)>,
+) -> Result<Body, BrepError> {
     let mut edges = edges.to_vec();
     edges.sort_unstable();
     edges.dedup();
     if edges.is_empty() {
         return Err(BrepError::Invalid("edge finish: no edges selected".into()));
     }
-    if edges.len() == 1 {
-        return finish(feature, body, edges[0], size, mode);
-    }
-    let mut result = body.clone();
-    for &edge in &edges {
+    let apply = |body: &Body, edge| {
         let scoped = finish_scope(feature, edge, edges.len());
-        result = finish(scoped, &result, edge, size, mode)?;
+        if let Some((dim, bases)) = extra {
+            let base = *bases.get(&edge).ok_or_else(|| BrepError::LostReference(format!("edge finish: missing base for {edge:?}")))?;
+            finish_one(scoped, body, edge, size, mode, Some((dim, base)))
+        } else {
+            finish(scoped, body, edge, size, mode)
+        }
+    };
+    let mut result = apply(body, edges[0])?;
+    for &edge in &edges[1..] {
+        result = apply(&result, edge)?;
     }
     Ok(result)
 }
@@ -411,6 +535,30 @@ mod tests {
     use datum_brep::cuboid;
 
     #[test]
+    fn chamfer_dimensions_follow_the_reference_side() {
+        let v = Vec2::default();
+        let x = Vec2::new(10., 0.);
+        let y = Vec2::new(0., 10.);
+        let pair = Chamfer::Distances(2., 5.);
+        assert_eq!(pair.points(v, [x, y]).unwrap(), [Vec2::new(2., 0.), Vec2::new(0., 5.)]);
+        assert_eq!(pair.points(v, [y, x]).unwrap(), [Vec2::new(0., 2.), Vec2::new(5., 0.)]);
+        for sign in [-1., 1.] {
+            for (dx, expected) in [(0., libm::sqrt(3.)), (10., 1.5 / libm::sin(75_f64.to_radians()))] {
+                let [a, b] = Chamfer::Angle(3., 30.).points(v, [x, Vec2::new(dx, sign * 10.)]).unwrap();
+                assert_eq!(a, Vec2::new(3., 0.));
+                assert!((libm::hypot(b.x, b.y) - expected).abs() < 8. * f64::EPSILON);
+                assert_eq!(b.y.signum(), sign);
+            }
+        }
+        for d in [0., -1., f64::NAN, f64::INFINITY, 90., 120.] {
+            assert!(Chamfer::Angle(2., d).points(v, [x, y]).is_err());
+            assert!(Chamfer::Distances(2., d).points(v, [x, y]).is_err());
+        }
+        assert!(Chamfer::Angle(3., 80.).points(v, [x, y]).is_err());
+        assert!(Chamfer::Distances(2., 10.).points(v, [x, y]).is_err());
+    }
+
+    #[test]
     fn face_selection_and_atomic_multiple_finish() {
         let id = TopoId::derive("edge_finish.test").finish();
         let body = cuboid(id, Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 8.0, 2.0)).unwrap();
@@ -418,17 +566,17 @@ mod tests {
         let edges = edge_finish_face(&body, face).unwrap();
         assert_eq!(edges.len(), 4);
         for mode in [EdgeMode::Fillet, EdgeMode::Chamfer] {
-            let result = finish_many(id, &body, &edges, 1.0, mode).unwrap();
+            let result = finish_set(id, &body, &edges, 1.0, mode, None).unwrap();
             result.validate().unwrap();
             let mut reversed = edges.clone();
             reversed.reverse();
             reversed.push(edges[0]);
-            assert_eq!(result.hash(), finish_many(id, &body, &reversed, 1.0, mode).unwrap().hash());
+            assert_eq!(result.hash(), finish_set(id, &body, &reversed, 1.0, mode, None).unwrap().hash());
             assert_eq!(
                 finish(id, &body, edges[0], 1.0, mode).unwrap().hash(),
-                finish_many(id, &body, &[edges[0], edges[0]], 1.0, mode).unwrap().hash()
+                finish_set(id, &body, &[edges[0], edges[0]], 1.0, mode, None).unwrap().hash()
             );
-            assert!(finish_many(id, &body, &edges, 5.0, mode).is_err());
+            assert!(finish_set(id, &body, &edges, 5.0, mode, None).is_err());
         }
     }
 
@@ -441,7 +589,7 @@ mod tests {
         let top = body.faces().iter().find(|f| f.surface.plane().is_some_and(|p| p.normal.z > 0.0)).unwrap().id;
         let caps: Vec<_> = edge_finish_caps(&body).iter().map(|(id, _)| *id).collect();
         assert!(caps.contains(&top), "an untouched cap is offered");
-        let rounded = finish_many(id, &body, &edge_finish_face(&body, top).unwrap(), 1.2, EdgeMode::Fillet).unwrap();
+        let rounded = finish_set(id, &body, &edge_finish_face(&body, top).unwrap(), 1.2, EdgeMode::Fillet, None).unwrap();
         let caps: Vec<_> = edge_finish_caps(&rounded).iter().map(|(id, _)| *id).collect();
         assert!(!caps.contains(&top), "a cap with no corners left is not offered");
         assert!(edge_finish_face(&rounded, top).is_err(), "and does not pass the rule itself");
@@ -457,12 +605,12 @@ mod tests {
         let corners = edge_finish_face(&body, top).unwrap();
         assert_eq!(corners.len(), 4);
         // One corner edge removes one corner from the top cap.
-        let partly = finish_many(id, &body, &corners[..1], 1.2, EdgeMode::Fillet).unwrap();
+        let partly = finish_set(id, &body, &corners[..1], 1.2, EdgeMode::Fillet, None).unwrap();
         let left = edge_finish_face(&partly, top).unwrap();
         assert_eq!(left.len(), 3, "the cap is offered with its remaining corners");
         let caps: Vec<_> = edge_finish_caps(&partly).iter().map(|(id, _)| *id).collect();
         assert!(caps.contains(&top), "the partly rounded cap is offered");
-        let again = finish_many(id, &partly, &left, 1.2, EdgeMode::Fillet).unwrap();
+        let again = finish_set(id, &partly, &left, 1.2, EdgeMode::Fillet, None).unwrap();
         assert!(edge_finish_face(&again, top).is_err(), "the last corners gone, the cap is refused");
     }
 }

@@ -1,7 +1,8 @@
 //! The Edge tool of the model view (D295, D296): the sketch fillet's keys (D240, D283)
 //! over the part's straight corners and flat caps. A trial follows the selection until Enter.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use datum_brep::TopoId;
@@ -13,6 +14,8 @@ use serde_json::{Value as Json, json};
 use crate::actions::Act;
 use crate::app::{Request, Viewer, definition, in_rect, sphere};
 use crate::dims::value_of;
+use crate::fillet::Second;
+use crate::presets::Dimension;
 use crate::scene::{BodyMesh, Scene};
 
 pub(in crate::app) enum EdgeTargets {
@@ -23,7 +26,7 @@ pub(in crate::app) enum EdgeTargets {
 
 /// What the cursor is over: a corner edge, or a flat cap with its corner edges.
 pub(in crate::app) enum EdgeHover {
-    Edge { body: usize, id: TopoId, ends: [Vec3; 2] },
+    Edge { body: usize, id: TopoId, ends: [Vec3; 2], base: Option<TopoId> },
     Face { body: usize, id: TopoId, edges: Vec<[Vec3; 2]> },
 }
 
@@ -42,8 +45,9 @@ impl EdgeHover {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Targets {
+    bases: BTreeMap<TopoId, TopoId>,
     edges: BTreeSet<TopoId>,
     faces: BTreeSet<TopoId>,
     excluded: BTreeSet<TopoId>,
@@ -54,7 +58,13 @@ impl Targets {
         let read = |list: &str, single: &str| {
             feature[list].as_array().into_iter().flatten().chain(feature.get(single)).filter_map(|v| TopoId::parse(v.as_str()?)).collect()
         };
-        Self { edges: read("edges", "edge"), faces: read("faces", "face"), excluded: read("exclude_edges", "") }
+        let bases = feature["base_faces"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(edge, face)| Some((TopoId::parse(edge)?, TopoId::parse(face.as_str()?)?)))
+            .collect();
+        Self { bases, edges: read("edges", "edge"), faces: read("faces", "face"), excluded: read("exclude_edges", "") }
     }
 
     fn face_edges<'a>(faces: &'a BTreeSet<TopoId>, mesh: &'a BodyMesh) -> impl Iterator<Item = TopoId> + 'a {
@@ -76,7 +86,10 @@ impl Targets {
                 }
                 self.excluded.retain(|id| self.edges.contains(id) || Self::face_edges(&self.faces, mesh).any(|edge| edge == *id));
             }
-            EdgeHover::Edge { id, .. } => {
+            EdgeHover::Edge { id, base, .. } => {
+                if let Some(face) = base {
+                    self.bases.entry(id).or_insert(face);
+                }
                 let via_face = Self::face_edges(&self.faces, mesh).any(|edge| edge == id);
                 if self.excluded.remove(&id) {
                     if !via_face {
@@ -102,32 +115,25 @@ impl Targets {
     }
 }
 
+#[derive(Clone)]
 struct Selection {
     body: String,
     targets: Targets,
 }
 
-/// A finished set edited from the tree, with the size as typed.
 struct Edit {
     feature: String,
-    selection: Selection,
-    mode: EdgeMode,
-    text: String,
     fresh: bool,
 }
 
-impl Edit {
-    fn params(&self) -> Json {
-        self.selection.targets.write(json!({
-            "name": self.feature, "edge": "", "face": "", "size": value_of(&self.text), "mode": self.mode
-        }))
-    }
-}
-
+#[derive(Default)]
 pub(in crate::app) struct EdgeFinishForm {
     selection: Option<Selection>,
-    size: Option<(Json, f64)>,
-    chamfer: bool,
+    mode: EdgeMode,
+    text: String,
+    // Retain a two-part expression while Tab temporarily shows a fillet.
+    pair: Option<String>,
+    swap: bool,
     field: Option<String>,
     edit: Option<Edit>,
     sent: Option<(&'static str, Json)>,
@@ -136,27 +142,51 @@ pub(in crate::app) struct EdgeFinishForm {
 
 impl EdgeFinishForm {
     pub(in crate::app) fn editing(name: String, feature: &Json) -> Self {
-        let mode = serde_json::from_value(feature["mode"].clone()).unwrap_or_default();
+        let mut text = definition(&feature["size"]);
+        for (key, suffix) in [("second", ""), ("angle_deg", "°")] {
+            if !feature[key].is_null() {
+                text = format!("{text}×{}{suffix}", definition(&feature[key]));
+            }
+        }
         Self {
-            selection: None,
-            size: None,
-            chamfer: mode == EdgeMode::Chamfer,
-            field: None,
-            edit: Some(Edit {
-                feature: name,
-                selection: Selection { body: feature["inputs"][0].as_str().unwrap_or_default().into(), targets: Targets::from_feature(feature) },
-                mode,
-                text: definition(&feature["size"]),
-                fresh: true,
-            }),
-            sent: None,
-            applying: false,
+            selection: Some(Selection { body: feature["inputs"][0].as_str().unwrap_or_default().into(), targets: Targets::from_feature(feature) }),
+            mode: serde_json::from_value(feature["mode"].clone()).unwrap_or_default(),
+            text,
+            edit: Some(Edit { feature: name, fresh: true }),
+            ..Self::default()
         }
     }
 
     pub(in crate::app) fn edited(&self) -> Option<&String> {
         self.edit.as_ref().map(|e| &e.feature)
     }
+
+    fn toggle(&mut self, input: Option<&FinishInput>) {
+        self.mode = match self.mode {
+            EdgeMode::Chamfer => {
+                if let Some(((first, _), Some(_))) = input {
+                    self.pair = Some(std::mem::replace(&mut self.text, definition(first)));
+                }
+                EdgeMode::Fillet
+            }
+            EdgeMode::Fillet => {
+                if let Some(text) = self.pair.take() {
+                    self.text = text;
+                }
+                EdgeMode::Chamfer
+            }
+        };
+    }
+}
+
+type FinishInput = ((Json, f64), Option<Second>);
+
+struct Trial<'a> {
+    mesh: &'a BodyMesh,
+    selection: Cow<'a, Selection>,
+    bases: BTreeMap<TopoId, TopoId>,
+    size: Json,
+    second: Option<Second>,
 }
 
 impl Viewer {
@@ -172,8 +202,7 @@ impl Viewer {
         self.docs[self.active].under = None;
         self.docs[self.active].plane_draft = None;
         self.docs[self.active].edge_hover = None;
-        self.docs[self.active].edge_finish =
-            Some(EdgeFinishForm { selection: None, size: None, chamfer: false, field: None, edit: None, sent: None, applying: false });
+        self.docs[self.active].edge_finish = Some(EdgeFinishForm::default());
     }
 
     pub(in crate::app) fn close_edge_finish(&mut self) {
@@ -229,9 +258,9 @@ impl Viewer {
         let d = &mut self.docs[self.active];
         let Some(hover) = &d.edge_hover else { return };
         let Some(f) = d.edge_finish.as_mut().filter(|f| !f.applying) else { return };
-        if let Some(edit) = &mut f.edit {
-            if adding {
-                edit.selection.targets.click(hover, &mesh, true);
+        if f.edit.is_some() {
+            if adding && let Some(selection) = &mut f.selection {
+                selection.targets.click(hover, &mesh, true);
             }
             return;
         }
@@ -252,47 +281,73 @@ impl Viewer {
 
     pub(in crate::app) fn edge_finish_selection(&self) -> Option<Vec<[Vec3; 2]>> {
         let f = self.docs[self.active].edge_finish.as_ref()?;
-        let (mesh, targets) = if let Some(edit) = &f.edit {
-            (self.edge_finish_meshes()?.first()?, &edit.selection.targets)
-        } else {
-            let selection = f.selection.as_ref()?;
-            let base = &self.docs[self.active].model.as_ref()?.edge_base;
-            let ix = base.bodies.iter().position(|body| body == &selection.body)?;
-            (base.meshes.get(ix)?, &selection.targets)
-        };
-        let selected = targets.effective(mesh);
+        let selection = f.selection.as_ref()?;
+        let mesh = self.selection_mesh(selection)?;
+        let selected = selection.targets.effective(mesh);
         Some(mesh.finish_edges.iter().filter(|edge| selected.contains(&edge.id)).map(|edge| edge.ends).collect())
     }
 
-    fn preview_params(&self) -> Option<(&'static str, Json)> {
+    fn selection_mesh(&self, selection: &Selection) -> Option<&BodyMesh> {
+        let d = &self.docs[self.active];
+        let base = &d.model.as_ref()?.edge_base;
+        let ix = if d.edge_finish.as_ref()?.edit.is_some() { 0 } else { base.bodies.iter().position(|body| body == &selection.body)? };
+        Some(self.edge_finish_meshes()?.get(ix)?)
+    }
+
+    fn finish_input(&self) -> Option<FinishInput> {
         let f = self.docs[self.active].edge_finish.as_ref()?;
-        if let Some(edit) = &f.edit {
-            return Some(("edit", edit.params()));
-        }
-        let (size, _) = f.size.as_ref()?;
-        let base = &self.docs[self.active].model.as_ref()?.edge_base;
-        let hovered;
-        let selection = if let Some(selection) = &f.selection {
-            let ix = base.bodies.iter().position(|name| name == &selection.body)?;
-            if selection.targets.effective(base.meshes.get(ix)?).is_empty() {
-                return None;
-            }
-            selection
+        let text = f.field.as_deref().unwrap_or(&f.text);
+        let measured = |text: &str| {
+            let value = value_of(text);
+            let size = self.resolved(&value);
+            (size.is_finite() && size > 0.).then_some((value, size))
+        };
+        if f.mode == EdgeMode::Chamfer { crate::fillet::parse(text, measured) } else { Some((measured(text)?, None)) }
+    }
+
+    fn finish_trial(&self) -> Option<Trial<'_>> {
+        let d = &self.docs[self.active];
+        let f = d.edge_finish.as_ref()?;
+        let ((size, number), second) = self.finish_input()?;
+        let (selection, mesh) = if let Some(selection) = &f.selection {
+            (Cow::Borrowed(selection), self.selection_mesh(selection)?)
         } else {
-            let hover = self.docs[self.active].edge_hover.as_ref()?;
-            let mesh = base.meshes.get(hover.body())?;
+            let hover = d.edge_hover.as_ref()?;
+            let mesh = self.edge_finish_meshes()?.get(hover.body())?.as_ref();
             let mut targets = Targets::default();
             targets.click(hover, mesh, false);
-            hovered = Selection { body: base.bodies.get(hover.body())?.clone(), targets };
-            &hovered
+            let body = d.model.as_ref()?.edge_base.bodies.get(hover.body())?.clone();
+            (Cow::Owned(Selection { body, targets }), mesh)
         };
-        let mode = if f.chamfer { EdgeMode::Chamfer } else { EdgeMode::Fillet };
-        Some((
-            "add",
-            selection.targets.write(json!({
-                "name": base.next_name, "op": "edge_finish", "inputs": [selection.body], "size": size, "mode": mode
-            })),
-        ))
+        let selected = selection.targets.effective(mesh);
+        if selected.is_empty() {
+            return None;
+        }
+        let bases = second.as_ref().map(|b| mesh.chamfer_bases(&selected, number, b, f.swap, &selection.targets.bases)).unwrap_or_default();
+        Some(Trial { mesh, selection, bases, size, second })
+    }
+
+    pub(in crate::app) fn edge_finish_guides(&self) -> Vec<[Vec3; 2]> {
+        let Some(t) = self.finish_trial() else { return Vec::new() };
+        t.mesh.chamfer_guides(&t.bases)
+    }
+
+    fn preview_params(&self) -> Option<(&'static str, Json)> {
+        let d = &self.docs[self.active];
+        let f = d.edge_finish.as_ref()?;
+        let trial = self.finish_trial()?;
+        let (command, mut params) = if let Some(edit) = &f.edit {
+            ("edit", json!({"name":edit.feature,"edge":"","face":"","second":null,"angle_deg":null,"base_faces":{}}))
+        } else {
+            ("add", json!({"name":d.model.as_ref()?.edge_base.next_name,"op":"edge_finish","inputs":[trial.selection.body]}))
+        };
+        params["mode"] = json!(f.mode);
+        params["size"] = trial.size;
+        if let Some(b) = trial.second {
+            params[if b.angle { "angle_deg" } else { "second" }] = b.value;
+            params["base_faces"] = Json::Object(trial.bases.iter().map(|(e, f)| (format!("{e:?}"), json!(format!("{f:?}")))).collect());
+        }
+        Some((command, trial.selection.targets.write(params)))
     }
 
     fn edge_finish_apply(&mut self, command: &'static str, params: Json) {
@@ -387,7 +442,7 @@ impl Viewer {
                     })
                 })
                 .min_by(nearest)
-                .map(|(body, id, ends, _)| EdgeHover::Edge { body, id, ends });
+                .map(|(body, id, ends, _)| EdgeHover::Edge { body, id, ends, base: None });
         }
         let include_faces = matches!(targets, EdgeTargets::CornersAndFaces);
         let edge = base
@@ -398,100 +453,121 @@ impl Viewer {
                 mesh.finish_edges.iter().chain(extra).filter_map(move |edge| Some((body, edge.id, edge.ends, near(edge.ends, Some(edge.normals))?)))
             })
             .min_by(nearest);
+        let at = cursor - rect.center();
+        let (origin, direction) = self.docs[self.active].camera.ray(f64::from(at.x / half.x), f64::from(-at.y / half.y), aspect, anchor, radius);
         if let Some((body, id, ends, _)) = edge {
-            return Some(EdgeHover::Edge { body, id, ends });
+            let face = if include_faces {
+                Scene::pick_in(base, origin, direction)
+                    .filter(|hit| hit.body == body && base[body].finish_edges.iter().any(|edge| edge.id == id && edge.faces.contains(&hit.face)))
+                    .map(|hit| hit.face)
+            } else {
+                None
+            };
+            return Some(EdgeHover::Edge { body, id, ends, base: face });
         }
         if !include_faces {
             return None;
         }
-        let at = cursor - rect.center();
-        let (origin, direction) = self.docs[self.active].camera.ray(f64::from(at.x / half.x), f64::from(-at.y / half.y), aspect, anchor, radius);
         let hit = Scene::pick_in(base, origin, direction)?;
         let mesh = base.get(hit.body)?;
         let corners = mesh.finish_edges_of.get(&hit.face).filter(|corners| !corners.is_empty())?;
         Some(EdgeHover::Face { body: hit.body, id: hit.face, edges: corners.iter().map(|&i| mesh.finish_edges[i].ends).collect() })
     }
 
-    /// The tool's frame: the edited set's window, else the field by the cursor and the keys.
+    fn edge_finish_keys(&mut self, ctx: &egui::Context) {
+        let Some(f) = self.docs[self.active].edge_finish.as_ref() else { return };
+        if f.edit.is_none() && f.field.is_none() && ctx.text_edit_focused() {
+            return;
+        }
+        let input = self.finish_input();
+        let pair = matches!(input, Some((_, Some(_))));
+        let switching = f.field.is_none();
+        let (swap, tab, up, down) = ctx.input_mut(|i| {
+            let mut swap = false;
+            if pair {
+                let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                let mirror = self.keys.get(Act::Mirror).filter(|key| crate::actions::pressed(i, key));
+                swap = space || mirror.is_some();
+                if swap {
+                    i.events.retain(|e| {
+                        !matches!(e,egui::Event::Text(s) if (space && s==" ") ||
+                        mirror.is_some_and(|key|s.eq_ignore_ascii_case(key.logical_key.name())))
+                    });
+                }
+            }
+            (
+                swap,
+                switching && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                switching && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                switching && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+            )
+        });
+        let Some(f) = self.docs[self.active].edge_finish.as_mut() else { return };
+        f.swap ^= swap;
+        if tab {
+            f.toggle(input.as_ref());
+        }
+        if up || down {
+            let current = input.map(|((_, first), second)| (first, second.as_ref().map(Dimension::from_input)));
+            let next = match f.mode {
+                EdgeMode::Chamfer => crate::presets::step(&self.chamfer_presets, current, up),
+                EdgeMode::Fillet => crate::draw::preset_step(&self.fillet_presets, current.map_or(f64::NAN, |p| p.0), up).map(|r| (r, None)),
+            };
+            if let Some((a, b)) = next {
+                f.text = b.map_or_else(|| a.to_string(), |b| format!("{a}×{}", b.label()));
+            }
+        }
+    }
+
+    /// Enter keeps the typed size, then Enter on the preview commits it.
     pub(in crate::app) fn edge_finish_ui(&mut self, ctx: &egui::Context) {
         if self.docs[self.active].edge_finish.as_ref().is_none_or(|f| f.applying) {
             return;
         }
+        self.edge_finish_keys(ctx);
         if self.docs[self.active].edge_finish.as_ref().is_some_and(|f| f.edit.is_some()) {
             self.edge_finish_edit_window(ctx);
             self.edge_finish_preview();
             return;
         }
         let typing = ctx.text_edit_focused();
-        let had_field = self.docs[self.active].edge_finish.as_ref().is_some_and(|f| f.field.is_some());
-        let mut close = false;
-        // Enter keeps the typed size, Escape closes its field.
+        let invalid = self.docs[self.active].edge_finish.as_ref().is_some_and(|f| f.field.is_some()) && self.finish_input().is_none();
         if let Some(text) = self.docs[self.active].edge_finish.as_mut().and_then(|f| f.field.as_mut()) {
             let mut done = (false, false);
             egui::Area::new(egui::Id::new("datum_edge_finish_field"))
                 .fixed_pos(ctx.input(|i| i.pointer.latest_pos().unwrap_or_default()) + egui::vec2(14.0, 14.0))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    let field = egui::TextEdit::singleline(text).id(egui::Id::new("datum_edge_finish_text")).desired_width(110.0).show(ui);
+                    let field = egui::TextEdit::singleline(text).id(egui::Id::new("datum_edge_finish_text")).desired_width(140.0).show(ui);
                     field.response.request_focus();
+                    if invalid {
+                        ui.colored_label(ui.visuals().error_fg_color, self.i18n.t("edge-finish-invalid", "Check the dimensions and expressions"));
+                    }
                     done = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
                 });
             let (enter, escape) = done;
-            if enter || escape {
-                let text = self.docs[self.active].edge_finish.as_mut().and_then(|f| f.field.take()).unwrap_or_default();
-                if enter && !text.trim().is_empty() {
-                    let value = value_of(&text);
-                    let size = self.resolved(&value);
-                    if let Some(form) = self.docs[self.active].edge_finish.as_mut() {
-                        form.size = Some((value, size));
-                    }
+            if escape || (enter && self.finish_input().is_some()) {
+                let Some(form) = self.docs[self.active].edge_finish.as_mut() else { return };
+                let text = form.field.take();
+                if !escape && let Some(text) = text {
+                    form.text = text;
                 }
             }
-        }
-        // The keys, only with no field open and no text edit of another window focused.
-        if !had_field && !typing {
-            let (escape, enter, tab, up, down) = ctx.input_mut(|i| {
-                (
-                    i.key_pressed(egui::Key::Escape),
-                    i.key_pressed(egui::Key::Enter),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                )
-            });
+        } else if !typing {
+            let (escape, enter) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter)));
             if escape {
-                close = true;
-            }
-            if tab && let Some(form) = self.docs[self.active].edge_finish.as_mut() {
-                form.chamfer = !form.chamfer;
-            }
-            if up || down {
-                let current = self.docs[self.active].edge_finish.as_ref().and_then(|f| f.size.as_ref()).map_or(f64::NAN, |(_, v)| *v);
-                let chamfer = self.docs[self.active].edge_finish.as_ref().is_some_and(|f| f.chamfer);
-                let chamfers: Vec<f64> = self.chamfer_presets.iter().map(|&(a, _)| a).collect();
-                let presets = if chamfer { &chamfers } else { &self.fillet_presets };
-                if let Some(size) = crate::draw::preset_step(presets, current, up)
-                    && let Some(form) = self.docs[self.active].edge_finish.as_mut()
-                {
-                    form.size = Some((json!(size), size));
-                }
+                self.close_edge_finish();
+                return;
             }
             let first = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Text(t) = e { Some(t.clone()) } else { None }));
             if let Some(t) = first.filter(|t| t.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '-'))
                 && let Some(form) = self.docs[self.active].edge_finish.as_mut()
             {
                 form.field = Some(t);
-            } else if enter
-                && !escape
-                && let Some((command, params)) = self.preview_params()
-            {
+            } else if enter && let Some((command, params)) = self.preview_params() {
                 self.edge_finish_preview();
                 self.edge_finish_apply(command, params);
             }
-        }
-        if close {
-            self.close_edge_finish();
-            return;
         }
         self.edge_finish_preview();
     }
@@ -518,6 +594,7 @@ impl Viewer {
     fn edge_finish_edit_window(&mut self, ctx: &egui::Context) {
         let selected = self.edge_finish_selection().map_or(0, |lines| lines.len());
         let before = self.preview_params().map(|(_, params)| params);
+        let input = self.finish_input();
         let d = &mut self.docs[self.active];
         let preview = before.as_ref().and_then(|p| d.model.as_ref()?.preview.as_ref().filter(|(q, _)| q == p).map(|(_, r)| r));
         let ready = preview.is_some_and(Result::is_ok);
@@ -526,32 +603,8 @@ impl Viewer {
         let mut cancel = false;
         if let Some(f) = &mut d.edge_finish {
             let Some(edit) = &mut f.edit else { return };
-            let tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
-            if tab {
-                edit.mode = match edit.mode {
-                    EdgeMode::Fillet => EdgeMode::Chamfer,
-                    EdgeMode::Chamfer => EdgeMode::Fillet,
-                };
-            }
-            let (up, down, escape) = ctx.input_mut(|i| {
-                (
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                    i.key_pressed(egui::Key::Escape),
-                )
-            });
-            if up || down {
-                let lookup = |name: &str| {
-                    d.model.as_ref().and_then(|m| m.inspect["parameters"][name]["value"].as_f64()).ok_or_else(|| ExprError::Unknown(name.into()))
-                };
-                let current = serde_json::from_value::<Num>(value_of(&edit.text)).ok().and_then(|n| n.resolve(&lookup).ok()).unwrap_or(f64::NAN);
-                let chamfers: Vec<f64> = self.chamfer_presets.iter().map(|&(a, _)| a).collect();
-                let presets = if edit.mode == EdgeMode::Chamfer { &chamfers } else { &self.fillet_presets };
-                if let Some(size) = crate::draw::preset_step(presets, current, up) {
-                    edit.text = definition(&json!(size));
-                }
-            }
-            if escape {
+            let fresh = std::mem::take(&mut edit.fresh);
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 cancel = true;
             }
             egui::Window::new(self.i18n.label(Act::EdgeFinish))
@@ -559,27 +612,42 @@ impl Viewer {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
                 .show(ctx, |ui| {
-                    ui.label(&edit.selection.body);
+                    if let Some(selection) = &f.selection {
+                        ui.label(&selection.body);
+                    }
                     ui.label(self.i18n.f("edge-finish-corners", "Corners: { $n }", &[("n", &selected.to_string())]));
                     ui.label(self.i18n.t("edge-finish-toggle", "Shift/Ctrl + click to add or remove a corner or cap"));
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut edit.mode, EdgeMode::Fillet, self.i18n.t("edge-finish-fillet", "Fillet"));
-                        ui.selectable_value(&mut edit.mode, EdgeMode::Chamfer, self.i18n.t("edge-finish-chamfer", "Chamfer"));
+                        let mut mode = f.mode;
+                        ui.selectable_value(&mut mode, EdgeMode::Fillet, self.i18n.t("edge-finish-fillet", "Fillet"));
+                        ui.selectable_value(&mut mode, EdgeMode::Chamfer, self.i18n.t("edge-finish-chamfer", "Chamfer"));
+                        if mode != f.mode {
+                            f.toggle(input.as_ref());
+                        }
                     });
                     ui.horizontal(|ui| {
-                        let label = match edit.mode {
+                        let label = match f.mode {
                             EdgeMode::Fillet => self.i18n.t("edge-finish-radius", "Radius, mm"),
-                            EdgeMode::Chamfer => self.i18n.t("edge-finish-distance", "Distance, mm"),
+                            EdgeMode::Chamfer => self.i18n.t("edge-finish-size", "Chamfer (2×5 or 2×30d)"),
                         };
                         ui.label(label);
-                        let mut field = egui::TextEdit::singleline(&mut edit.text).desired_width(90.0).show(ui);
-                        if std::mem::take(&mut edit.fresh) {
+                        let mut field = egui::TextEdit::singleline(&mut f.text).desired_width(130.0).show(ui);
+                        if fresh {
                             field.response.request_focus();
-                            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(edit.text.chars().count()));
+                            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(f.text.chars().count()));
                             field.state.cursor.set_char_range(Some(all));
                             field.state.store(ctx, field.response.id);
                         }
                     });
+                    if f.mode == EdgeMode::Chamfer
+                        && matches!(input, Some((_, Some(_))))
+                        && ui.button(self.i18n.t("edge-finish-swap", "Swap sides (Space)")).clicked()
+                    {
+                        f.swap = !f.swap;
+                    }
+                    if input.is_none() {
+                        ui.colored_label(ui.visuals().error_fg_color, self.i18n.t("edge-finish-invalid", "Check the dimensions and expressions"));
+                    }
                     if let Some(Err(why)) = preview {
                         ui.colored_label(ui.visuals().error_fg_color, why);
                     }
@@ -607,7 +675,16 @@ impl Viewer {
         if f.edit.is_some() || f.field.is_some() {
             return;
         }
-        crate::draw::size_hint(&self.i18n, painter, cursor, f.size.as_ref().map(|(_, v)| *v), f.chamfer, &self.chamfer_presets, &self.fillet_presets);
+        let size = self.finish_input();
+        crate::draw::size_hint(
+            &self.i18n,
+            painter,
+            cursor,
+            size.as_ref().map(|((_, v), b)| (*v, b.as_ref())),
+            f.mode == EdgeMode::Chamfer,
+            self.chamfer_presets.iter().copied(),
+            &self.fillet_presets,
+        );
         if let Some(why) = self.docs[self.active].model.as_ref().and_then(|m| m.preview.as_ref()).and_then(|(_, r)| r.as_ref().err()) {
             painter.text(cursor + egui::vec2(12.0, 48.0), egui::Align2::LEFT_TOP, why, egui::FontId::proportional(13.0), ui.visuals().error_fg_color);
         }
@@ -654,7 +731,7 @@ mod tests {
     fn hover_corner(v: &mut Viewer, x: f64, y: f64) -> TopoId {
         let mesh = &v.edge_finish_meshes().unwrap()[0];
         let edge = *mesh.finish_edges.iter().find(|e| e.ends.iter().all(|p| p.x == x && p.y == y)).unwrap();
-        v.docs[v.active].edge_hover = Some(EdgeHover::Edge { body: 0, id: edge.id, ends: edge.ends });
+        v.docs[v.active].edge_hover = Some(EdgeHover::Edge { body: 0, id: edge.id, ends: edge.ends, base: None });
         edge.id
     }
 
@@ -666,8 +743,12 @@ mod tests {
     }
 
     fn press_enter(v: Viewer) -> Viewer {
+        key(v, egui::Key::Enter)
+    }
+
+    fn key(v: Viewer, key: egui::Key) -> Viewer {
         let mut h = egui_kittest::Harness::builder().with_size([600.0, 400.0]).build_ui_state(|ui, v: &mut Viewer| v.edge_finish_ui(ui.ctx()), v);
-        h.key_press(egui::Key::Enter);
+        h.key_press(key);
         h.run();
         h.into_state()
     }
@@ -679,6 +760,73 @@ mod tests {
         h.key_press(egui::Key::Enter);
         h.run();
         h.into_state()
+    }
+
+    #[test]
+    fn asymmetric_chamfer_keeps_its_base_through_preview_and_edit() {
+        let mut v = worker_viewer();
+        v.open_edge_finish();
+        v = key(v, egui::Key::Tab);
+        v = type_size(v, "2x30d");
+        let id = hover_corner(&mut v, 20., 0.);
+        let faces = v.edge_finish_meshes().unwrap()[0].finish_edges.iter().find(|e| e.id == id).unwrap().faces;
+        if let Some(EdgeHover::Edge { base, .. }) = &mut v.docs[v.active].edge_hover {
+            *base = Some(faces[0]);
+        }
+        v.edge_finish_click(false);
+        let edge = format!("{id:?}");
+        let first = preview(&mut v);
+        assert_eq!(first["angle_deg"], json!(30.));
+        assert_eq!(first["base_faces"][&edge], format!("{:?}", faces[0]));
+        assert_eq!(v.edge_finish_guides().len(), 2);
+        v = key(v, egui::Key::M);
+        let swapped = preview(&mut v);
+        assert_eq!(swapped["base_faces"][&edge], format!("{:?}", faces[1]));
+        v = key(v, egui::Key::Space);
+        assert_eq!(preview(&mut v), first);
+        v = press_enter(v);
+        wait_for(&mut v, |v| v.docs[v.active].model.as_ref().is_some_and(|m| m.edge_base.bodies == ["edge_finish1"]));
+        let feature = v.docs[v.active].model.as_ref().unwrap().inspect["features"].as_array().unwrap().last().unwrap();
+        let name = "edge_finish1".to_string();
+        v.docs[v.active].edge_finish = Some(EdgeFinishForm::editing(name.clone(), feature));
+        v.send(Request::Using(Some(name)));
+        wait_for(&mut v, |v| v.edge_finish_meshes().is_some());
+        assert_eq!(v.docs[v.active].edge_finish.as_ref().unwrap().text, "2×30°");
+        v.docs[v.active].edge_finish.as_mut().unwrap().text = "2x5".into();
+        let edit = preview(&mut v);
+        assert_eq!(edit["base_faces"], first["base_faces"]);
+        assert_eq!(edit["second"], json!(5.));
+        assert!(edit["angle_deg"].is_null());
+        v.docs[v.active].edge_finish.as_mut().unwrap().text = "2".into();
+        let equal = preview(&mut v);
+        assert_eq!(equal["base_faces"], json!({}));
+        assert!(equal["angle_deg"].is_null() && equal["second"].is_null());
+    }
+
+    #[test]
+    fn edge_presets_and_tab_keep_the_complete_pair() {
+        let mut v = worker_viewer();
+        v.open_edge_finish();
+        v.chamfer_presets = vec![(2., Some(Dimension::Length(4.))), (2., Some(Dimension::Angle(30.)))];
+        v = key(v, egui::Key::Tab);
+        hover_corner(&mut v, 0., 0.);
+        for (arrow, property, value) in
+            [(egui::Key::ArrowUp, "second", 4.), (egui::Key::ArrowUp, "angle_deg", 30.), (egui::Key::ArrowDown, "second", 4.)]
+        {
+            v = key(v, arrow);
+            assert_eq!(v.preview_params().unwrap().1[property], json!(value));
+        }
+        v = type_size(v, "2+1x60/2d");
+        let pair = v.preview_params().unwrap().1;
+        assert_eq!(pair["size"], "2+1");
+        assert_eq!(pair["angle_deg"], "60/2");
+        v = key(v, egui::Key::Tab);
+        let fillet = v.preview_params().unwrap().1;
+        assert_eq!(fillet["mode"], "fillet");
+        assert_eq!(fillet["size"], "2+1");
+        assert!(fillet.get("base_faces").is_none());
+        v = key(v, egui::Key::Tab);
+        assert_eq!(v.preview_params().unwrap().1, pair);
     }
 
     #[test]
@@ -740,10 +888,43 @@ mod tests {
     }
 
     #[test]
+    fn cap_chamfer_matches_the_long_side_and_swaps_all_corners() {
+        let mut v = worker_viewer();
+        v.open_edge_finish();
+        v = key(v, egui::Key::Tab);
+        v = type_size(v, "2x5");
+        let mesh = &v.edge_finish_meshes().unwrap()[0];
+        let (&id, corners) = mesh
+            .finish_edges_of
+            .iter()
+            .find(|(_, corners)| {
+                corners.len() == 4
+                    && corners.iter().all(|&ix| {
+                        let [a, b] = mesh.finish_edges[ix].ends;
+                        a.x == b.x && a.y == b.y
+                    })
+            })
+            .unwrap();
+        v.docs[v.active].edge_hover = Some(EdgeHover::Face { body: 0, id, edges: corners.iter().map(|&ix| mesh.finish_edges[ix].ends).collect() });
+        v.edge_finish_click(false);
+        for swapped in [false, true] {
+            let p = preview(&mut v);
+            assert_eq!(p["base_faces"].as_object().unwrap().len(), 4);
+            let guides = v.edge_finish_guides();
+            assert_eq!(guides.len(), 8);
+            for [a, b] in guides {
+                assert_eq!(a.x != b.x, swapped);
+                assert_eq!(a.y != b.y, !swapped);
+            }
+            v = key(v, egui::Key::M);
+        }
+    }
+
+    #[test]
     fn a_face_selection_can_drop_one_corner_and_restore_it_in_edit() {
         let mut v = worker_viewer();
         v.open_edge_finish();
-        v.docs[v.active].edge_finish.as_mut().unwrap().size = Some((json!(1.2), 1.2));
+        v.docs[v.active].edge_finish.as_mut().unwrap().text = "1.2".into();
         let mesh = &v.edge_finish_meshes().unwrap()[0];
         let (face, corners) = mesh
             .finish_edges_of

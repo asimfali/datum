@@ -186,6 +186,7 @@ mod tests {
     fn the_catalog_and_the_code_agree() {
         let sources = [
             include_str!("app.rs"),
+            include_str!("presets.rs"),
             include_str!("app/drawing_settings.rs"),
             include_str!("drawing/dimensions.rs"),
             include_str!("app/forms/edge_finish.rs"),

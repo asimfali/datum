@@ -1743,9 +1743,9 @@ struct Viewer {
     /// The table editor's zoom, from `settings.json`.
     table_zoom: f32,
     /// The fillet tool's presets (D283), from `settings.json`: the radiuses, and the chamfers'
-    /// sizes (D284: a pair, the second waits for the geometry).
+    /// sizes (D420: a length and an optional length or angle).
     fillet_presets: Vec<f64>,
-    chamfer_presets: Vec<(f64, Option<f64>)>,
+    chamfer_presets: Vec<crate::presets::ChamferPreset>,
     /// The presets' editor (D284), open or none.
     fillet_presets_editor: Option<crate::presets::Editor>,
     /// The settings window (D376), open or none: the window's own, not a document's.
@@ -6983,6 +6983,7 @@ impl Viewer {
         }
         let edge_lines =
             self.edge_finish_selection().into_iter().flatten().map(|line| (line, egui::Stroke::new(2.0, egui::Color32::from_rgb(235, 110, 20))));
+        let guides = self.edge_finish_guides().into_iter().map(|line| (line, egui::Stroke::new(4., egui::Color32::from_rgb(0, 165, 195))));
         let hover_lines = edge_hover.into_iter().flatten().map(|line| (line, egui::Stroke::new(3.0, crate::draw::DRAFT)));
         let model_edges = document
             .model_selection
@@ -7004,7 +7005,7 @@ impl Viewer {
             })
             .flat_map(|(body, edges)| edges.filter_map(move |id| m.edge_segments(body, id)).flatten().copied())
             .map(|line| (line, egui::Stroke::new(3.0, egui::Color32::from_rgb(235, 110, 20))));
-        for ([a, b], stroke) in edge_lines.chain(hover_lines).chain(model_edges).chain(selected_group_edges) {
+        for ([a, b], stroke) in edge_lines.chain(hover_lines).chain(model_edges).chain(selected_group_edges).chain(guides) {
             if let (Some(a), Some(b)) = (on_screen(&view_projection, a - anchor, rect), on_screen(&view_projection, b - anchor, rect)) {
                 painter.line_segment([a, b], stroke);
             }
@@ -7741,7 +7742,8 @@ impl Viewer {
                         ed.fillet.push(String::new());
                     }
                     ui.separator();
-                    ui.heading(self.i18n.t("presets-chamfer", "Chamfer sizes (the second waits for the geometry)"));
+                    ui.heading(self.i18n.t("presets-chamfer", "Chamfer sizes"));
+                    ui.label(self.i18n.t("presets-second", "Second field: length or angle (30d or 30°)"));
                     let mut gone = None;
                     for (i, (a, b)) in ed.chamfer.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
@@ -7776,24 +7778,20 @@ impl Viewer {
         );
         close |= close_requested;
         if save {
-            match ed.parse() {
+            match ed.save(self.settings.as_deref(), &self.i18n) {
                 Ok((fillet, chamfer)) => {
-                    let sections = [
-                        ("fillet_presets".to_string(), crate::settings::fillet_json(&fillet)),
-                        ("chamfer_presets".to_string(), crate::settings::chamfer_json(&chamfer)),
-                    ];
-                    match crate::settings::path().map(|p| crate::settings::save(&p, &sections)) {
-                        None => ed.error = Some(self.i18n.t("presets-no-file", "The settings file is not found").into()),
-                        Some(Err(e)) => ed.error = Some(e),
-                        Some(Ok(())) => {
-                            self.fillet_presets = fillet;
-                            self.chamfer_presets = chamfer;
-                            self.sync_preset_drafts();
-                            close = true;
-                        }
+                    self.fillet_presets = fillet;
+                    self.chamfer_presets = chamfer;
+                    self.sync_preset_drafts();
+                    if let Some(path) = &self.settings {
+                        crate::log::write(&format!("presets: verified {} chamfers in {}", self.chamfer_presets.len(), path.display()));
                     }
+                    close = true;
                 }
-                Err(e) => ed.error = Some(e),
+                Err(e) => {
+                    close = false;
+                    ed.error = Some(e);
+                }
             }
         }
         self.fillet_presets_editor = (!close).then_some(ed);
@@ -7804,7 +7802,7 @@ impl Viewer {
     /// menu does — and the sections it touched are written into `settings.json`; what the file
     /// cannot take is said under the table. The window belongs to the window, not to a document.
     fn settings_window(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
-        let path = crate::settings::path();
+        let path = self.settings_editor.as_ref().and(self.settings.as_ref()).cloned();
         self.settings_window_at(ctx, frame, path.as_deref());
     }
 
@@ -9198,7 +9196,7 @@ impl Viewer {
             ));
         }
 
-        let forms::EdgeHover::Edge { body, id, ends } = self.edge_target_at(rect, cursor, &m.scene.bodies, forms::EdgeTargets::Straight)? else {
+        let forms::EdgeHover::Edge { body, id, ends, .. } = self.edge_target_at(rect, cursor, &m.scene.bodies, forms::EdgeTargets::Straight)? else {
             return None;
         };
         Some((PatternAxis { feature: m.bodies.get(body)?.clone(), edge: Some(format!("{id:?}")), face: None }, ends))
@@ -10663,6 +10661,35 @@ impl Viewer {
                 sk.camera.zoom_at(nav.zoom, x, y, h);
             }
         }
+        if sk.draft.tool == Tool::Fillet && sk.draft.chamfer && sk.draft.second.is_some() {
+            // A completed numeric pair can be mirrored before Enter. Keep letters
+            // available to parameter names while the expression is incomplete.
+            if sk.field.as_ref().is_some_and(|f| f.entry == Entry::Draw)
+                && ui.ctx().text_edit_focused()
+                && ui.input_mut(|i| {
+                    let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                    let mirror = self.keys.get(Act::Mirror).filter(|key| crate::actions::pressed(i, key));
+                    if space || mirror.is_some() {
+                        i.events.retain(|e| {
+                            !matches!(e,egui::Event::Text(s) if (space && s==" ") ||
+                            mirror.is_some_and(|key| s.eq_ignore_ascii_case(key.logical_key.name())))
+                        });
+                    }
+                    space || mirror.is_some()
+                })
+            {
+                sk.draft.swap_chamfer = !sk.draft.swap_chamfer;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Space)) && !ui.ctx().text_edit_focused() {
+                sk.draft.swap_pending = true;
+            }
+            if ui.input(|i| i.pointer.primary_down()) {
+                sk.draft.swap_pending = false;
+            }
+            if ui.input(|i| i.key_released(egui::Key::Space)) && std::mem::take(&mut sk.draft.swap_pending) {
+                sk.draft.swap_chamfer = !sk.draft.swap_chamfer;
+            }
+        }
         // Space held: the left button moves the view, and draws, selects or drags nothing.
         if nav.space {
             return;
@@ -10905,10 +10932,21 @@ impl Viewer {
             });
             // While drawing, the value sizes what is drawn as it is typed.
             if f.entry == Entry::Draw {
-                let v = value_of(&f.text);
-                let lookup = |n: &str| sk.params.get(n).copied().ok_or_else(|| datum_math::expr::ExprError::Unknown(n.to_string()));
-                let size = serde_json::from_value::<datum_math::expr::Num>(v.clone()).ok().and_then(|n| n.resolve(&lookup).ok());
-                sk.draft.typed = size.filter(|s| *s > 0.0).map(|s| (v, s));
+                let resolve = |text: &str| {
+                    let v = value_of(text);
+                    let lookup = |n: &str| sk.params.get(n).copied().ok_or_else(|| datum_math::expr::ExprError::Unknown(n.to_string()));
+                    let number = serde_json::from_value::<datum_math::expr::Num>(v.clone()).ok()?.resolve(&lookup).ok()?;
+                    (number.is_finite() && number > 0.).then_some((v, number))
+                };
+                if sk.draft.tool == Tool::Fillet && sk.draft.chamfer {
+                    let parsed = crate::fillet::parse(&f.text, resolve);
+                    (sk.draft.typed, sk.draft.second) = parsed.map(|(a, b)| (Some(a), b)).unwrap_or_default();
+                    if sk.draft.typed.is_none() {
+                        sk.draft.fillet = None;
+                    }
+                } else {
+                    sk.draft.typed = resolve(&f.text);
+                }
             }
         }
         // Another parameter asked (Tab, or a preset chosen): the field opens again on it.
@@ -10940,11 +10978,18 @@ impl Viewer {
                 }
             }
             if let Some(up) = step {
-                // D284: a chamfer's pair steps by its first size, the one the geometry uses.
-                let presets: Vec<f64> =
-                    if sk.draft.chamfer { sk.draft.chamfer_presets.iter().map(|(a, _)| *a).collect() } else { sk.draft.fillet_presets.clone() };
-                if let Some(v) = crate::draw::preset_step(&presets, sk.draft.fillet.as_ref().map_or(f64::NAN, |(_, v)| *v), up) {
-                    sk.draft.fillet = Some((json!(v), v));
+                let draft = &mut sk.draft;
+                let current = draft.fillet.as_ref().map(|(_, v)| *v);
+                draft.typed = None;
+                if draft.chamfer {
+                    let presets = &draft.chamfer_presets;
+                    let now = current.map(|a| (a, draft.second.as_ref().map(crate::presets::Dimension::from_input)));
+                    if let Some((a, b)) = crate::presets::step(presets, now, up) {
+                        draft.fillet = Some((json!(a), a));
+                        draft.second = b.map(crate::presets::Dimension::input);
+                    }
+                } else if let Some(v) = crate::draw::preset_step(&draft.fillet_presets, current.unwrap_or(f64::NAN), up) {
+                    draft.fillet = Some((json!(v), v));
                 }
             }
         }
@@ -10971,8 +11016,16 @@ impl Viewer {
             if let Some((x, y)) = offset {
                 draft.track(sk, x, y, h, free);
             }
-            let placing =
-                r.clicked() || (draft.tangent && r.drag_stopped_by(egui::PointerButton::Primary)) || (field_done.0 && draft.typed.is_some());
+            let confirm_finish = draft.tool == Tool::Fillet
+                && !typing_field
+                && !typing
+                && offset.is_some()
+                && draft.plan.is_some()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            let placing = r.clicked()
+                || confirm_finish
+                || (draft.tangent && r.drag_stopped_by(egui::PointerButton::Primary))
+                || (field_done.0 && draft.typed.is_some());
             if draft.tool == Tool::Measure {
                 if r.clicked()
                     && let Some((x, y)) = offset
@@ -11074,7 +11127,22 @@ impl Viewer {
                     }
                 }
             } else if placing && let Some(patch) = draft.click(sk) {
-                sent.push(Request::Command("edit_sketch", sk.apply(patch)));
+                let params = if draft.tool == Tool::Fillet {
+                    match sk.try_apply(patch, false) {
+                        Ok(p) => {
+                            sk.conflict = None;
+                            p
+                        }
+                        Err(why) => {
+                            sk.conflict = Some(crate::dims::Conflict { constraint: Json::Null, why });
+                            sk.draft = draft;
+                            return;
+                        }
+                    }
+                } else {
+                    sk.apply(patch)
+                };
+                sent.push(Request::Command("edit_sketch", params));
                 // A circle placed untyped: its diameter's field opens at the click, the value
                 // selected (D286); Esc keeps the circle unsized, digits give the real size. The
                 // draft is taken out of `sk` while the click runs, so it comes from the local one.
@@ -11563,16 +11631,26 @@ impl Viewer {
         // Placing a library element: the mirror tool's key flips the element instead of taking
         // the tool up (D258). In its parameter field the key is text, as it should be; the
         // checkbox there flips the element.
-        let placing = self.docs[self.active].sketch.as_ref().is_some_and(|sk| sk.draft.tool == Tool::Template);
+        let placing = self.docs[self.active]
+            .sketch
+            .as_ref()
+            .is_some_and(|sk| sk.draft.tool == Tool::Template || (sk.draft.tool == Tool::Fillet && sk.draft.chamfer));
         if placing
             && let Some(key) = self.keys.get(Act::Mirror).copied()
             && ui.input_mut(|i| crate::actions::pressed(i, &key))
             && let Some(sk) = &mut self.docs[self.active].sketch
         {
-            sk.draft.mirror = !sk.draft.mirror;
+            if sk.draft.tool == Tool::Fillet {
+                sk.draft.swap_chamfer = !sk.draft.swap_chamfer;
+            } else {
+                sk.draft.mirror = !sk.draft.mirror;
+            }
             return;
         }
         for a in &ACTIONS {
+            if self.docs[self.active].edge_finish.is_some() && matches!(a.act, Act::Mirror | Act::MirrorPart) {
+                continue;
+            }
             if let Some(key) = self.keys.get(a.act).copied()
                 && self.available(a)
                 && ui.input_mut(|i| crate::actions::pressed(i, &key))
@@ -16080,6 +16158,54 @@ mod tests {
         assert!(kept.iter().any(|c| c["type"] == "horizontal_distance" && c["points"] == json!(["o", "a"])));
     }
 
+    #[test]
+    fn enter_applies_the_chamfer_preview_on_a_dimensioned_contour() {
+        for conflict in [false, true] {
+            let (mut v, inbox) = sketching();
+            let _ = inbox.try_iter().count();
+            let mut sk = crate::fillet::tests::dimensioned_rectangle();
+            if conflict {
+                // The trimmed side cannot stay equal to the original full-width span.
+                sk.json["sketch"]["lines"]["span"] = json!({"from":"p1","to":"p2","construction":true});
+                sk.json["sketch"]["constraints"].as_array_mut().unwrap().push(json!({"type":"equal","lines":["l1","span"]}));
+                sk.solve();
+                assert!(sk.placed.is_ok());
+            }
+            let before = sk.json.clone();
+            sk.camera.center = [35., 25.];
+            sk.camera.half_height = 40.;
+            v.docs[v.active].sketch = Some(sk);
+            let mut h = egui_kittest::Harness::builder().with_size([600., 400.]).build_ui_state(
+                |ui, v: &mut Viewer| {
+                    let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                    let offset = r.hover_pos().map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
+                    v.sketch_input(ui, rect, &r, offset);
+                },
+                v,
+            );
+            h.hover_at(egui::pos2(300., 200.));
+            h.run();
+            let v = h.state();
+            let preview = v.docs[v.active].sketch.as_ref().unwrap().draft.plan.as_ref().unwrap().patch.clone();
+            h.key_press(egui::Key::Enter);
+            h.run();
+            let v = h.state();
+            let sk = v.docs[v.active].sketch.as_ref().unwrap();
+            assert!(sk.placed.is_ok() && !sk.fill.is_empty());
+            let edits: Vec<_> = inbox.try_iter().filter_map(|r| if let Request::Command("edit_sketch", p) = r { Some(p) } else { None }).collect();
+            if conflict {
+                assert!(sk.conflict.is_some());
+                assert!(edits.is_empty());
+                assert_eq!(sk.json, before);
+                continue;
+            }
+            assert_eq!(edits.len(), 1);
+            for (key, value) in preview {
+                assert_eq!(edits[0][key], value);
+            }
+        }
+    }
+
     /// The fillet tool's presets (D283) by the arrows: up the next larger, down the next smaller,
     /// the value kept as a typed one would be; Tab turned to chamfers, the chamfers' presets.
     #[test]
@@ -16116,6 +16242,28 @@ mod tests {
         assert_eq!(taken(&v), Some((Some(4.0), 4.0)), "the chamfers' presets: the size 2 stood, the next larger");
         press(&mut v, egui::Key::ArrowUp);
         assert_eq!(taken(&v), Some((Some(2.0), 2.0)), "the chamfers' presets: around from the largest");
+        use crate::presets::Dimension::{Angle, Length};
+        v.docs[v.active].sketch.as_mut().unwrap().draft.chamfer_presets = vec![(2., Some(Length(3.))), (2., Some(Length(5.))), (2., Some(Angle(5.)))];
+        for (key, expected) in [
+            (egui::Key::ArrowUp, Length(3.)),
+            (egui::Key::ArrowUp, Length(5.)),
+            (egui::Key::ArrowUp, Angle(5.)),
+            (egui::Key::ArrowUp, Length(3.)),
+            (egui::Key::ArrowDown, Angle(5.)),
+        ] {
+            press(&mut v, key);
+            let b = v.docs[v.active].sketch.as_ref().unwrap().draft.second.as_ref().unwrap();
+            assert_eq!(crate::presets::Dimension::from_input(b), expected);
+        }
+        for swapped in [true, false] {
+            let mut h = egui_kittest::Harness::builder().build_ui(|ui| v.shortcuts(ui));
+            h.key_press(egui::Key::M);
+            h.run();
+            drop(h);
+            let draft = &v.docs[v.active].sketch.as_ref().unwrap().draft;
+            assert_eq!(draft.tool, Tool::Fillet);
+            assert_eq!(draft.swap_chamfer, swapped);
+        }
     }
 
     /// Constraints by hand: the plate is fully defined and its holes 50 apart, so concentric is
@@ -19115,6 +19263,46 @@ mod tests {
         assert_eq!(v.active, 0, "round");
         v.cycle_tab(-1);
         assert_eq!(v.active, 1, "back round");
+    }
+
+    #[test]
+    fn preset_ok_persists_both_chamfer_modes() {
+        let (mut v, _inbox) = viewer("parametric.json");
+        let dir = std::env::temp_dir().join(format!("datum-preset-ok-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        v.settings = Some(path.clone());
+        let ed = crate::presets::Editor::of(&v.fillet_presets, &v.chamfer_presets);
+        v.fillet_presets_editor = Some(ed);
+        let mut h = egui_kittest::Harness::builder().with_size([360., 420.]).build_ui_state(|ui, v: &mut Viewer| v.presets_window(ui.ctx(), None), v);
+        h.run();
+        for second in ["4", "30d"] {
+            h.get_all_by_label("Add").last().unwrap().click();
+            h.run();
+            for (from_end, value) in [(1, "2"), (0, second)] {
+                let fields = h.get_all_by_role(egui::accesskit::Role::TextInput).collect::<Vec<_>>();
+                fields[fields.len() - 1 - from_end].click();
+                h.run();
+                let fields = h.get_all_by_role(egui::accesskit::Role::TextInput).collect::<Vec<_>>();
+                fields[fields.len() - 1 - from_end].type_text(value);
+                h.run();
+            }
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        h.get_by_label("OK").click();
+        h.run();
+        assert!(h.state().fillet_presets_editor.as_ref().unwrap().error.as_ref().unwrap().contains("settings.json"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+        std::fs::remove_file(&path).unwrap();
+        h.get_by_label("OK").click();
+        h.run();
+        assert!(h.state().fillet_presets_editor.is_none());
+        let loaded = crate::settings::load(Some(&path));
+        assert_eq!(loaded.chamfer_presets, h.state().chamfer_presets);
+        let reopened = crate::presets::Editor::of(&loaded.fillet_presets, &loaded.chamfer_presets);
+        assert_eq!(reopened.chamfer, [("2".into(), "".into()), ("2".into(), "4".into()), ("2".into(), "30°".into()), ("4".into(), "".into())]);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// The settings window (D376): its action opens it, a second press closes it; it is the

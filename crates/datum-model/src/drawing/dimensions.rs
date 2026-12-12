@@ -220,7 +220,8 @@ impl DrawingAnnotation {
 pub struct DimensionGeometry {
     targets: BTreeMap<(TopoId, AnchorKind), [[f64; 2]; 2]>,
     straight_edges: BTreeMap<TopoId, ProjectedStraightEdge>,
-    chamfer_legs: BTreeMap<TopoId, f64>,
+    // A known asymmetric cut must not regain a 45° label from its projection.
+    chamfer_legs: BTreeMap<TopoId, Option<f64>>,
     arcs: BTreeMap<TopoId, ProjectedArc>,
     circles: Vec<(Vec2, f64)>,
     projected_circles: BTreeMap<TopoId, ProjectedCircle>,
@@ -956,14 +957,18 @@ impl DimensionGeometry {
         })
     }
 
-    pub(super) fn record_chamfer(&mut self, id: TopoId, leg: f64) {
+    pub(super) fn record_chamfer(&mut self, id: TopoId, leg: Option<f64>) {
         let Some(edge) = self.straight_edges.get(&id) else { return };
+        let Some(leg) = leg else {
+            self.chamfer_legs.insert(id, None);
+            return;
+        };
         // Replay the offsets from either possible corner. Subtracting rounded world
         // coordinates can lose the exact equality of two identical model offsets.
         let matches = |p: f64, q: f64| p != q && (p + leg == q || p - leg == q);
         let [a, b] = edge.endpoints;
         if (matches(a.x, b.x) && matches(b.y, a.y)) || (matches(b.x, a.x) && matches(a.y, b.y)) {
-            self.chamfer_legs.insert(id, leg);
+            self.chamfer_legs.insert(id, Some(leg));
         }
     }
 
@@ -974,7 +979,7 @@ impl DimensionGeometry {
             return None;
         }
         let leg = match self.chamfer_legs.get(&id) {
-            Some(&leg) => leg,
+            Some(&leg) => leg?,
             None if [1., -1.].into_iter().any(|dy| parallel2d(a, b, Vec2::new(0., 0.), Vec2::new(1., dy))) => (a.x - b.x).abs(),
             None => return None,
         };

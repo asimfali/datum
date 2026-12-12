@@ -288,6 +288,16 @@ fn reflected_id(id: TopoId) -> TopoId {
     TopoId::derive("sheet_group.reflected").id(id).finish()
 }
 
+/// Each half-edge pairs its starting vertex with the adjacent face it belongs to.
+pub(super) fn edge_sides(body: &Body, id: TopoId) -> Option<[(TopoId, TopoId); 2]> {
+    let edge = &body.edges()[body.edges().binary_search_by_key(&id, |e| e.id).ok()?];
+    let half = body.half_edges()[edge.half as usize];
+    Some([half, body.half_edges()[half.twin as usize]].map(|h| {
+        let face = body.loops()[h.loop_ix as usize].face;
+        (body.vertices()[h.origin as usize].id, body.faces()[face as usize].id)
+    }))
+}
+
 /// The vertices of the repeated edge already exist after laying out the profiles.
 fn finish_copies(
     feature: TopoId,
@@ -301,14 +311,20 @@ fn finish_copies(
     }
     let copy = |finish: &crate::GroupFinish, body: Body, map: &dyn Fn(TopoId) -> TopoId, index: [u32; 2]| {
         let mut edges = Vec::with_capacity(finish.edges.len());
+        let mut bases = BTreeMap::new();
         for edge in &finish.edges {
             let [a, b] = edge.map(map);
             let id = TopoId::edge(a, b);
             if laid.contains(&id) {
                 continue;
             }
-            if body.edges().binary_search_by_key(&id, |edge| edge.id).is_err() {
-                return Err(BrepError::LostReference(format!("sheet group: edge of finish {:?} is missing in copy {index:?}", finish.source)));
+            let lost = || BrepError::LostReference(format!("sheet group: edge of finish {:?} is missing in copy {index:?}", finish.source));
+            let sides = edge_sides(&body, id).ok_or_else(lost)?;
+            if finish.second.is_some() {
+                // Reflection reverses each face loop. Vertex IDs themselves may sort either way.
+                let start = if matches!(layout, PatternLayout::Reflected(_)) { b } else { a };
+                let (_, face) = sides.into_iter().find(|&(v, _)| v == start).ok_or_else(lost)?;
+                bases.insert(id, face);
             }
             edges.push(id);
         }
@@ -316,7 +332,7 @@ fn finish_copies(
             return Ok(body);
         }
         let id = TopoId::derive("sheet_group.finish").id(feature).id(finish.source).index(u64::from(index[0])).index(u64::from(index[1])).finish();
-        crate::edge_finish::finish_many(id, &body, &edges, finish.size, finish.mode)
+        crate::edge_finish::finish_set(id, &body, &edges, finish.size, finish.mode, finish.second.map(|s| (s, &bases)))
     };
     for finish in finishes {
         match *layout {
@@ -473,7 +489,14 @@ impl BendFinishes<'_> {
                     }
                     continue;
                 }
-                let rounded = crate::edge_finish::corner(at, neighbors, finish.size, finish.mode);
+                let rounded = if let Some(second) = finish.second {
+                    // On an added profile the outgoing wall runs from layer 0 to layer 1
+                    // at this corner. Keep the resulting points in ring order.
+                    let base = usize::from(ring.vertices[k] == [a, b]);
+                    second.points(finish.size, at, neighbors, base).map(|points| (points, None))
+                } else {
+                    crate::edge_finish::corner(at, neighbors, finish.size, finish.mode)
+                };
                 if !on_bend && !rounded.as_ref().is_ok_and(|(points, _)| points.iter().any(|&p| blank.strip(p) != strip)) {
                     continue;
                 }
@@ -2465,6 +2488,43 @@ mod tests {
     use super::*;
     use crate::{Op, Value};
     use serde_json::json;
+
+    #[test]
+    fn copies_keep_the_chamfer_base_on_both_caps() {
+        let id = |i| TopoId::derive("group.chamfer.test").index(i).finish();
+        let finish = crate::GroupFinish {
+            source: id(20),
+            // The wall along X starts at the top of the vertical edge.
+            edges: vec![[id(1), id(0)]],
+            size: 2.0,
+            mode: crate::EdgeMode::Chamfer,
+            second: Some(crate::edge_finish::Second::Length(5.0)),
+        };
+        let grid = PatternLayout::Grid([2, 1], Vec2::new(20.0, 0.0), Vec2::default(), &[]);
+        let mirror = PatternLayout::Reflected(crate::OriginPlane::Yz.plane());
+        for (layout, start, sign) in [(grid, 20.0, 1.0), (mirror, 0.0, -1.0)] {
+            let copy = |v| match layout {
+                PatternLayout::Grid(..) => grid_copy_id(id(v), [1, 0]),
+                _ => reflected_id(id(v)),
+            };
+            let end = start + sign * 10.0;
+            let outer = ProfileLoop {
+                points: vec![Vec2::new(start, 0.0), Vec2::new(end, 0.0), Vec2::new(end, 8.0), Vec2::new(start, 8.0)],
+                vertices: (0..4).map(|i| [copy(2 * i), copy(2 * i + 1)]).collect(),
+                sides: (8..12).map(copy).collect(),
+                arcs: vec![],
+            };
+            let region = datum_brep::Region { outer, holes: vec![], caps: [copy(12), copy(13)] };
+            let body = datum_brep::extrude(&[region], 0.0, 1.0).unwrap();
+            let body = finish_copies(id(21), body, &layout, std::slice::from_ref(&finish), &BTreeSet::new()).unwrap();
+            body.validate().unwrap();
+            for z in [0.0, 1.0] {
+                for p in [Vec3::new(start + sign * 2.0, 0.0, z), Vec3::new(start, 5.0, z)] {
+                    assert!(body.vertices().iter().any(|v| v.point == p), "missing {p:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn grid_rejects_overlapping_and_off_sheet_copies() {

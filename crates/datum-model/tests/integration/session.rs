@@ -72,6 +72,11 @@ fn every_command_has_a_schema() {
     assert!(cmds.iter().all(|c| c["params"]["type"] == "object"));
     let add = cmds.iter().find(|c| c["name"] == "add").unwrap();
     assert!(add["params"].to_string().contains("transform"));
+    let variants = add["params"]["allOf"][0]["oneOf"].as_array().unwrap();
+    let finish = variants.iter().find(|v| v["properties"]["op"]["const"] == "edge_finish").unwrap();
+    for field in ["size", "second", "angle_deg", "base_faces"] {
+        assert!(finish["properties"][field].is_object(), "{field}");
+    }
 }
 
 fn volume(s: &mut Session, name: &str) -> f64 {

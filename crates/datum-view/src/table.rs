@@ -1336,7 +1336,7 @@ pub struct SettingsState<'a> {
     pub theme: &'a str,
     pub table_zoom: f32,
     pub fillet_presets: &'a [f64],
-    pub chamfer_presets: &'a [(f64, Option<f64>)],
+    pub chamfer_presets: &'a [crate::presets::ChamferPreset],
     /// The settings file; none: there is none yet.
     pub file: Option<&'a std::path::Path>,
 }
@@ -1407,7 +1407,7 @@ fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
         .chamfer_presets
         .iter()
         .map(|(a, b)| match b {
-            Some(b) => format!("{}x{}", crate::settings::point(*a), crate::settings::point(*b)),
+            Some(b) => format!("{}x{}", crate::settings::point(*a), b.label()),
             None => crate::settings::point(*a),
         })
         .collect();
@@ -1453,7 +1453,7 @@ pub enum Change {
     Theme(String),
     Zoom(f32),
     Fillet(Vec<f64>),
-    Chamfer(Vec<(f64, Option<f64>)>),
+    Chamfer(Vec<crate::presets::ChamferPreset>),
 }
 
 /// The numbers of a settings cell's list, a comma apart: each with a point, as the file writes
@@ -1466,16 +1466,16 @@ fn numbers(text: &str) -> Result<Vec<f64>, usize> {
 }
 
 /// A chamfer size of a settings cell: a number, or a pair `2x4` (D376).
-fn chamfer_pair(part: &str) -> Option<(f64, Option<f64>)> {
-    let one = |s: &str| s.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+fn chamfer_pair(part: &str) -> Option<crate::presets::ChamferPreset> {
+    use crate::presets::{Dimension, positive};
     match part.split_once(['x', 'X', '\u{00d7}']) {
-        Some((a, b)) => Some((one(a)?, Some(one(b)?))),
-        None => Some((one(part)?, None)),
+        Some((a, b)) => Some((positive(a)?, Some(Dimension::parse(b)?))),
+        None => Some((positive(part)?, None)),
     }
 }
 
 /// The chamfer sizes of a settings cell's list: a number, or a pair `2x4` (D376).
-fn chamfer_sizes(text: &str) -> Result<Vec<(f64, Option<f64>)>, usize> {
+fn chamfer_sizes(text: &str) -> Result<Vec<crate::presets::ChamferPreset>, usize> {
     if text.is_empty() {
         return Ok(Vec::new());
     }
@@ -1486,7 +1486,7 @@ fn chamfer_sizes(text: &str) -> Result<Vec<(f64, Option<f64>)>, usize> {
 /// a word, a number or a list the settings file cannot take. An edit of an unchanged value changes
 /// nothing; only the value column of the section's table is read. The edits come in that table's
 /// rows.
-pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState, edits: &[Edit], _i18n: &I18n) -> (Vec<Change>, Option<String>) {
+pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState, edits: &[Edit], i18n: &I18n) -> (Vec<Change>, Option<String>) {
     use crate::settings::{THEME_PROBLEM, ZOOM_PROBLEM};
     let mut changes = Vec::new();
     let mut error = None;
@@ -1553,7 +1553,7 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                         (v != cur.chamfer_presets).then_some(Change::Chamfer(v))
                     }
                     Err(i) => {
-                        error = Some(crate::settings::chamfer_problem(i));
+                        error = Some(crate::presets::chamfer_error(i18n, i));
                         None
                     }
                 },
@@ -1588,7 +1588,7 @@ mod tests {
             theme: "dark",
             table_zoom: 1.5,
             fillet_presets: &[2.0, 5.0],
-            chamfer_presets: &[(2.0, None), (2.0, Some(4.0))],
+            chamfer_presets: &[(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))],
             file: None,
         }
     }
@@ -1654,7 +1654,7 @@ mod tests {
             theme: "dark",
             table_zoom: 1.5,
             fillet_presets: &[2.0, 5.0],
-            chamfer_presets: &[(2.0, None), (2.0, Some(4.0))],
+            chamfer_presets: &[(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))],
             file: None,
         };
         let row = |t: &Table, r: usize| (0..4).map(|c| t.cell(r, c).to_string()).collect::<Vec<_>>();
@@ -1731,8 +1731,9 @@ mod tests {
         assert_eq!(run(interface, &[(4, 1, "3, 2.5")]).0, [Change::Fillet(vec![2.5, 3.0])], "a list, sorted");
         assert_eq!(run(interface, &[(4, 1, "")]).0, [Change::Fillet(Vec::new())], "none");
         assert!(run(interface, &[(4, 1, "2, big")]).1.unwrap().contains("positive numbers"));
-        assert_eq!(run(interface, &[(5, 1, "2x4, 3")]).0, [Change::Chamfer(vec![(2.0, Some(4.0)), (3.0, None)])]);
-        assert!(run(interface, &[(5, 1, "2x")]).1.unwrap().contains("a number or a pair"));
+        assert_eq!(run(interface, &[(5, 1, "2x30d, 2×30°")]).0, [Change::Chamfer(vec![(2., Some(crate::presets::Dimension::Angle(30.)))])]);
+        assert_eq!(run(interface, &[(5, 1, "2x4, 3")]).0, [Change::Chamfer(vec![(2.0, Some(crate::presets::Dimension::Length(4.0))), (3.0, None)])]);
+        assert!(run(interface, &[(5, 1, "2x")]).1.unwrap().contains("Chamfer 1"));
     }
 
     /// A cell too narrow for its text is cut off and says so; one that fits is not (D377).
