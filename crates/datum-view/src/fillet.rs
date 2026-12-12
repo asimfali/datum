@@ -13,30 +13,94 @@
 
 use std::collections::BTreeMap;
 
+use datum_math::Vec2;
+use datum_ops::Chamfer;
 use serde_json::{Value as Json, json};
 
 use crate::draw::Patch;
 use crate::sketch::SketchEdit;
 use crate::trim::{Plan, Shape, Sketch, cross, crossings, dist, dot, sub};
 
-/// What a click at pixel offset `(dx, dy)` would do with size `size` (as typed and its value):
-/// round (or, `chamfer`, bevel) the corner under the cursor, or every corner of the region it is
-/// in. None over nothing it can change.
-pub fn plan(edit: &SketchEdit, dx: f64, dy: f64, height: f64, size: &(Json, f64), chamfer: bool) -> Option<Plan> {
+#[derive(Clone, Debug)]
+pub struct Second {
+    pub value: Json,
+    pub number: f64,
+    pub angle: bool,
+}
+
+type Size = (Json, f64);
+
+pub fn parse(text: &str, resolve: impl Fn(&str) -> Option<Size>) -> Option<(Size, Option<Second>)> {
+    if let Some(size) = resolve(text) {
+        return Some((size, None));
+    }
+    text.match_indices(['x', '×']).find_map(|(i, separator)| {
+        let first = resolve(&text[..i])?;
+        let second = text[i + separator.len()..].trim();
+        let (value, number, angle) = if let Some((value, number)) = resolve(second) {
+            (value, number, false)
+        } else {
+            let (value, number) = resolve(second.strip_suffix(['d', '°'])?)?;
+            (value, number, true)
+        };
+        Some((first, Some(Second { value, number, angle })))
+    })
+}
+
+/// Preview and commit use the same patch for a vertex or an entire contour.
+pub fn plan(edit: &SketchEdit, dx: f64, dy: f64, height: f64, draft: &crate::draw::Draft) -> Option<Plan> {
+    let size = draft.fillet.as_ref()?;
+    let chamfer = draft.chamfer;
+    let second = draft.second.as_ref().filter(|_| chamfer);
+    let swap = draft.swap_chamfer;
     let p = edit.placed.as_ref().ok()?;
     let sk = Sketch::new(edit, p)?;
     let corners = match edit.point_at(dx, dy, height) {
-        Some(v) => vec![corner_at(&sk, &v)?],
+        Some(v) => {
+            let mut c = corner_at(&sk, &v)?;
+            if second.is_some() && (edit.curve_at(dx, dy, height).as_ref() == Some(&c.ends[1].curve)) != swap {
+                c.ends.swap(0, 1);
+            }
+            vec![c]
+        }
         None => {
             let picks = edit.contour_picks(dx, dy, height);
             let curves: Vec<String> = picks.into_iter().filter_map(|k| if let crate::sketch::Pick::Curve(n) = k { Some(n) } else { None }).collect();
-            corners_of(&sk, &curves)
+            let mut corners = corners_of(&sk, &curves);
+            if let Some(b) = second {
+                for c in &mut corners {
+                    if contour_base_is_second(&sk, c, size.1, b)? != swap {
+                        c.ends.swap(0, 1);
+                    }
+                }
+            }
+            corners
         }
     };
     if corners.is_empty() {
         return None;
     }
-    make(&sk, &corners, size, chamfer)
+    make(&sk, &corners, size, chamfer, second)
+}
+
+/// Match the longer setback to the longer untrimmed side (D421).
+/// At a length tie prefer the more horizontal line, then the positive slope.
+fn contour_base_is_second(sk: &Sketch, c: &Corner, first: f64, second: &Second) -> Option<bool> {
+    let side = |end: &End| {
+        let line @ Shape::Line(a, b) = Shape::of(sk.p, &end.curve)? else { return None };
+        let u = leaving(&line, end.end);
+        Some(((dist(a, b), u[0].abs(), u[0] * u[1]), u))
+    };
+    let (a, u) = side(&c.ends[0])?;
+    let (b, v) = side(&c.ends[1])?;
+    let first_is_shorter = if second.angle {
+        // The longer side of the cut triangle faces the larger angle.
+        let beta = libm::atan2(cross(u, v).abs(), dot(u, v));
+        second.number.to_radians() > (std::f64::consts::PI - beta) * 0.5
+    } else {
+        first < second.number
+    };
+    Some((a < b) != first_is_shorter)
 }
 
 /// End `end` (`from` or `to`) of curve `curve`, in map `key`.
@@ -183,10 +247,30 @@ struct Done {
     center: Option<[f64; 2]>,
 }
 
-fn corner(sk: &Sketch, c: &Corner, r: f64, chamfer: bool) -> Option<Done> {
+fn corner(sk: &Sketch, c: &Corner, r: f64, chamfer: bool, second: Option<&Second>) -> Option<Done> {
     let shapes = [Shape::of(sk.p, &c.ends[0].curve)?, Shape::of(sk.p, &c.ends[1].curve)?];
     let v = sk.at(&c.at)?;
     let u = [leaving(&shapes[0], c.ends[0].end), leaving(&shapes[1], c.ends[1].end)];
+    if chamfer && let [Shape::Line(a, b), Shape::Line(d, e)] = &shapes {
+        let other = |i: usize, x, y| Vec2::from(if c.ends[i].end == "from" { y } else { x });
+        let neighbors = [other(0, *a, *b), other(1, *d, *e)];
+        let spec = match second {
+            None => Chamfer::Equal(r),
+            Some(b) if b.angle => Chamfer::Angle(r, b.number),
+            Some(b) => Chamfer::Distances(r, b.number),
+        };
+        let points = spec.points(v.into(), neighbors).ok()?;
+        return Some(Done {
+            cut: std::array::from_fn(|i| {
+                let p = points[i].into();
+                (shapes[i].param(p), p)
+            }),
+            center: None,
+        });
+    }
+    if second.is_some() {
+        return None;
+    }
     // Straight on, or back along itself: no corner to round.
     if cross(u[0], u[1]) == 0.0 {
         return None;
@@ -211,8 +295,8 @@ fn corner(sk: &Sketch, c: &Corner, r: f64, chamfer: bool) -> Option<Done> {
 }
 
 /// The patch doing `corners` with size `size`, and what it takes away and adds, to show.
-fn make(sk: &Sketch, corners: &[Corner], size: &(Json, f64), chamfer: bool) -> Option<Plan> {
-    let done: Vec<Done> = corners.iter().map(|c| corner(sk, c, size.1, chamfer)).collect::<Option<_>>()?;
+fn make(sk: &Sketch, corners: &[Corner], size: &Size, chamfer: bool, second: Option<&Second>) -> Option<Plan> {
+    let done: Vec<Done> = corners.iter().map(|c| corner(sk, c, size.1, chamfer, second)).collect::<Option<_>>()?;
     let mut patch = Patch::new(sk.edit);
     // The curves as they end now: one may lose both its corners.
     let mut curves: BTreeMap<(&str, String), Json> = BTreeMap::new();
@@ -242,9 +326,23 @@ fn make(sk: &Sketch, corners: &[Corner], size: &(Json, f64), chamfer: bool) -> O
         match d.center {
             None => {
                 let l = patch.fresh("l");
-                patch.set("lines", &l, json!({"from": ends[0], "to": ends[1]}));
-                for q in &ends {
-                    patch.constrain(json!({"type": "distance", "points": [c.at, q], "value": size.0}));
+                let base = &c.ends[0];
+                let angle = second.is_some_and(|b| b.angle);
+                // Reverse both rays together when the base line leaves the original corner.
+                let reverse = usize::from(angle && base.end == "from");
+                patch.set("lines", &l, json!({"from": ends[reverse], "to": ends[1-reverse]}));
+                patch.constrain(json!({"type":"distance","points":[c.at,ends[0]],"value":size.0}));
+                if let Some(b) = second.filter(|b| b.angle) {
+                    let v = sk.at(&c.at)?;
+                    let [a, z] = d.cut.map(|(_, p)| Vec2::from(p));
+                    let mut lines = [&base.curve, &l];
+                    if datum_math::orient2d(a, v.into(), z) == datum_math::Sign::Negative {
+                        lines.swap(0, 1);
+                    }
+                    patch.constrain(json!({"type":"angle","lines":lines,"degrees":b.value}));
+                } else {
+                    let value = second.map_or(&size.0, |b| &b.value);
+                    patch.constrain(json!({"type":"distance","points":[c.at,ends[1]],"value":value}));
                 }
                 added.push(vec![d.cut[0].1, d.cut[1].1]);
             }
@@ -295,14 +393,47 @@ mod tests {
     use crate::draw::tests::{click_at, editor};
     use crate::sketch::SketchEdit;
 
+    #[test]
+    fn asymmetric_corner() {
+        for (text, swap, expected) in [
+            ("2x5", false, [[18., 0.], [20., 5.]]),
+            ("2x5", true, [[15., 0.], [20., 2.]]),
+            ("3x30d", false, [[17., 0.], [20., 1.732051]]),
+            ("3×30°", true, [[18.267949, 0.], [20., 3.]]),
+        ] {
+            let mut e = rectangle();
+            e.draft.chamfer = true;
+            let (size, second) = super::parse(text, |t| {
+                let v = crate::dims::value_of(t);
+                Some((v.clone(), v.as_f64()?))
+            })
+            .unwrap();
+            e.draft.fillet = Some(size);
+            e.draft.second = second;
+            e.draft.swap_chamfer = swap;
+            let before = e.json["sketch"].clone();
+            click_at(&mut e, [20., 0.], false).unwrap();
+            assert!(e.placed.is_ok(), "{:?}", e.placed.as_ref().err());
+            let lines = new_ones(&e, "lines", &before);
+            let mut tips = ends(&e, "lines", &lines[0]);
+            tips.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            assert_eq!(tips, expected, "{text}");
+            assert_eq!(constraints(&e, "angle").len(), usize::from(text.starts_with('3')));
+        }
+    }
+
     /// A 20 x 10 rectangle held by its corner `a` and two dimensions.
     fn rectangle() -> SketchEdit {
+        sized_rectangle(20, 10)
+    }
+
+    fn sized_rectangle(w: i32, h: i32) -> SketchEdit {
         let mut e = editor(
-            json!({"points": {"a": [0, 0], "b": [20, 0], "c": [20, 10], "d": [0, 10]},
+            json!({"points": {"a": [0, 0], "b": [w, 0], "c": [w, h], "d": [0, h]},
                    "lines": {"bottom": {"from": "a", "to": "b"}, "right": {"from": "b", "to": "c"}, "top": {"from": "c", "to": "d"}, "left": {"from": "d", "to": "a"}},
                    "constraints": [{"type": "fix", "point": "a"},
-                                   {"type": "horizontal_distance", "points": ["a", "b"], "value": 20},
-                                   {"type": "vertical_distance", "points": ["a", "d"], "value": 10}]}),
+                                   {"type": "horizontal_distance", "points": ["a", "b"], "value": w},
+                                   {"type": "vertical_distance", "points": ["a", "d"], "value": h}]}),
             false,
         );
         e.draft.tool = Tool::Fillet;
@@ -439,6 +570,52 @@ mod tests {
         for d in &distances {
             assert_eq!((d["points"][0].as_str(), &d["value"]), (Some("b"), &json!(2)), "{d}");
         }
+    }
+
+    #[test]
+    fn contour_chamfers_match_side_lengths_before_trimming() {
+        for (w, h) in [(30, 16), (16, 30), (16, 16)] {
+            for (a, b, angle) in [(2., 5., false), (5., 2., false), (3., 30., true), (3., 60., true)] {
+                for swap in [false, true] {
+                    let mut e = sized_rectangle(w, h);
+                    let (w, h) = (f64::from(w), f64::from(h));
+                    e.draft.chamfer = true;
+                    e.draft.fillet = Some((json!(a), a));
+                    e.draft.second = Some(super::Second { value: json!(b), number: b, angle });
+                    e.draft.swap_chamfer = swap;
+                    click_at(&mut e, [w / 2., h / 2.], false).unwrap();
+                    assert!(e.placed.is_ok(), "{:?}", e.placed.as_ref().err());
+                    let (long, short) = if !angle {
+                        (5., 2.)
+                    } else if b == 30. {
+                        (3., 1.732051)
+                    } else {
+                        (5.196152, 3.)
+                    };
+                    let (x, y) = if (w >= h) != swap { (long, short) } else { (short, long) };
+                    assert_eq!(ends(&e, "lines", "bottom"), [[x, 0.], [round6(w - x), 0.]]);
+                    assert_eq!(ends(&e, "lines", "top"), [[round6(w - x), h], [x, h]]);
+                    assert_eq!(ends(&e, "lines", "left"), [[0., round6(h - y)], [0., y]]);
+                    assert_eq!(ends(&e, "lines", "right"), [[w, y], [w, round6(h - y)]]);
+                    assert_eq!(constraints(&e, "angle").len(), if angle { 4 } else { 0 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mirrored_contour_rejects_touching_cuts_atomically() {
+        let mut e = rectangle();
+        e.draft.chamfer = true;
+        e.draft.fillet = Some((json!(2), 2.));
+        e.draft.second = Some(super::Second { value: json!(5), number: 5., angle: false });
+        e.draft.swap_chamfer = true;
+        let before = e.json.clone();
+        assert!(click_at(&mut e, [10., 5.], false).is_none());
+        assert_eq!(e.json, before);
+        e.draft.swap_chamfer = false;
+        click_at(&mut e, [10., 5.], false).unwrap();
+        assert_eq!(ends(&e, "lines", "bottom"), [[5., 0.], [15., 0.]]);
     }
 
     /// A chamfer of size 2 by a click inside: four new lines, two distances each.

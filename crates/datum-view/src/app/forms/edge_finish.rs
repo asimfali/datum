@@ -607,7 +607,15 @@ impl Viewer {
         if f.edit.is_some() || f.field.is_some() {
             return;
         }
-        crate::draw::size_hint(&self.i18n, painter, cursor, f.size.as_ref().map(|(_, v)| *v), f.chamfer, &self.chamfer_presets, &self.fillet_presets);
+        crate::draw::size_hint(
+            &self.i18n,
+            painter,
+            cursor,
+            f.size.as_ref().map(|(_, v)| (*v, None)),
+            f.chamfer,
+            &self.chamfer_presets,
+            &self.fillet_presets,
+        );
         if let Some(why) = self.docs[self.active].model.as_ref().and_then(|m| m.preview.as_ref()).and_then(|(_, r)| r.as_ref().err()) {
             painter.text(cursor + egui::vec2(12.0, 48.0), egui::Align2::LEFT_TOP, why, egui::FontId::proportional(13.0), ui.visuals().error_fg_color);
         }

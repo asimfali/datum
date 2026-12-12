@@ -658,6 +658,7 @@ fillet-radius = Скругление R{ $v } (Tab — фаска)
 fillet-chamfer = Фаска { $v } (Tab — скругление)
 fillet-type-radius = Введите радиус
 fillet-type-chamfer = Введите размер фаски
+fillet-pair = Фаска { $v } (Пробел — поменять стороны)
 fillet-presets = Вверх/вниз — пресет
 presets-title = Пресеты скруглений
 presets-fillet = Радиусы скруглений

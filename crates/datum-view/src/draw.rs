@@ -246,6 +246,9 @@ pub struct Draft {
     /// instead of a fillet (Tab).
     pub fillet: Option<(Json, f64)>,
     pub chamfer: bool,
+    pub second: Option<crate::fillet::Second>,
+    pub swap_chamfer: bool,
+    pub swap_pending: bool,
     /// Mirror tool: what is mirrored (the selection when it began), and whether the original
     /// goes (Tab).
     pub mirrored: Vec<crate::sketch::Pick>,
@@ -297,6 +300,9 @@ impl Default for Draft {
             sized: None,
             fillet: None,
             chamfer: false,
+            second: None,
+            swap_chamfer: false,
+            swap_pending: false,
             fillet_presets: Vec::new(),
             chamfer_presets: Vec::new(),
             mirrored: Vec::new(),
@@ -849,7 +855,7 @@ impl Draft {
                 Tool::Offset => self.offset.as_ref().and_then(|size| crate::offset::plan(edit, dx, dy, height, size, free)),
                 Tool::Mirror => edit.curve_at(dx, dy, height).and_then(|axis| crate::mirror::plan(edit, &self.mirrored, &axis, !self.mirror_moves)),
                 Tool::Polygon => None,
-                _ => self.fillet.as_ref().and_then(|size| crate::fillet::plan(edit, dx, dy, height, size, self.chamfer)),
+                _ => crate::fillet::plan(edit, dx, dy, height, self),
             };
             self.cursor = Some(Spot { at: edit.camera.at(dx, dy, height), snap: Snap::Free });
             return;
@@ -1111,6 +1117,9 @@ impl Draft {
             let pts = |v: &[[f64; 2]]| v.iter().copied().map(screen).collect::<Vec<_>>();
             for g in t.gone.iter().filter(|g| g.len() > 1) {
                 dashed(painter, &pts(g), egui::Stroke::new(3.0, GONE), 6.0, 3.0);
+                if self.tool == Tool::Fillet && self.chamfer && self.second.is_some() {
+                    painter.line_segment([screen(g[0]), screen(g[1])], egui::Stroke::new(4.0, DRAFT));
+                }
             }
             for a in t.added.iter().filter(|a| a.len() > 1) {
                 dashed(painter, &pts(a), egui::Stroke::new(2.5, DRAFT), 6.0, 3.0);
@@ -1203,7 +1212,7 @@ impl Draft {
                 i18n,
                 painter,
                 screen(spot.at),
-                self.fillet.as_ref().map(|(_, v)| *v),
+                self.fillet.as_ref().map(|(_, v)| (*v, self.second.as_ref().filter(|_| self.chamfer))),
                 self.chamfer,
                 &self.chamfer_presets,
                 &self.fillet_presets,
@@ -1465,19 +1474,25 @@ pub(crate) fn size_hint(
     i18n: &I18n,
     painter: &egui::Painter,
     at: egui::Pos2,
-    size: Option<f64>,
+    size: Option<(f64, Option<&crate::fillet::Second>)>,
     chamfer: bool,
     chamfer_presets: &[(f64, Option<f64>)],
     fillet_presets: &[f64],
 ) {
+    let second = size.and_then(|(_, b)| b);
+    let size = size.map(|(a, _)| a);
     let text = match (size, chamfer) {
         (Some(v), false) => i18n.f("fillet-radius", "Fillet R{ $v } (Tab: chamfer)", &[("v", &short(v).to_string())]),
+        (Some(v), true) if let Some(b) = second => {
+            let pair = format!("{}×{}{}", short(v), short(b.number), if b.angle { "°" } else { "" });
+            i18n.f("fillet-pair", "Chamfer { $v } (Space: swap sides)", &[("v", &pair)])
+        }
         (Some(v), true) => i18n.f("fillet-chamfer", "Chamfer { $v } (Tab: fillet)", &[("v", &short(v).to_string())]),
         (None, false) => i18n.t("fillet-type-radius", "Type the radius").into(),
         (None, true) => i18n.t("fillet-type-chamfer", "Type the chamfer's size").into(),
     };
     painter.text(at + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(13.0), DRAFT);
-    let now = size.unwrap_or(f64::NAN);
+    let now = (size.unwrap_or(f64::NAN), second.map(|b| if b.angle { f64::NAN } else { b.number }));
     if chamfer && !chamfer_presets.is_empty() {
         preset_row(painter, at + egui::vec2(12.0, 30.0), now, true, i18n, chamfer_presets.iter().copied());
     } else if !chamfer && !fillet_presets.is_empty() {
@@ -1486,12 +1501,12 @@ pub(crate) fn size_hint(
 }
 
 /// The row of the fillet tool's presets (D283) beside the size hint: a radius `R2`, or a chamfer
-/// `2x2` (D284: the second size shown as it is set, the first one the geometry uses); the one the
+/// `2x2` (D284); the one the
 /// size now is, larger; then what steps through them.
 pub(crate) fn preset_row(
     painter: &egui::Painter,
     at: egui::Pos2,
-    now: f64,
+    now: (f64, Option<f64>),
     chamfer: bool,
     i18n: &I18n,
     entries: impl Iterator<Item = (f64, Option<f64>)>,
@@ -1499,7 +1514,7 @@ pub(crate) fn preset_row(
     let mut x = 0.0;
     for (a, b) in entries {
         let label = if chamfer { format!("{}x{}", short(a), short(b.unwrap_or(a))) } else { format!("R{}", short(a)) };
-        let font = egui::FontId::proportional(if a.total_cmp(&now) == std::cmp::Ordering::Equal { 15.0 } else { 13.0 });
+        let font = egui::FontId::proportional(if (a, b) == now { 15.0 } else { 13.0 });
         let wide = painter.layout_no_wrap(label.clone(), font.clone(), DRAFT).size().x;
         painter.text(at + egui::vec2(x, 0.0), egui::Align2::LEFT_TOP, label, font, DRAFT);
         x += wide + 10.0;

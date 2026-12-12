@@ -15,10 +15,37 @@ pub enum EdgeMode {
     Chamfer,
 }
 
+/// The first neighbour is the reference side. Angles are in degrees at the first cut.
+#[derive(Clone, Copy, Debug)]
+pub enum Chamfer {
+    Equal(f64),
+    Distances(f64, f64),
+    Angle(f64, f64),
+}
+
+impl Chamfer {
+    pub fn points(self, vertex: Vec2, neighbors: [Vec2; 2]) -> Result<[Vec2; 2], BrepError> {
+        cut_corner(vertex, neighbors, Cut::Chamfer(self)).map(|(points, _)| points)
+    }
+}
+
+enum Cut {
+    Fillet(f64),
+    Chamfer(Chamfer),
+}
+
 /// Replace a corner by tangent points on its incoming and outgoing segments.
 pub(crate) fn corner(vertex: Vec2, neighbors: [Vec2; 2], size: f64, mode: EdgeMode) -> Result<([Vec2; 2], Option<ProfileArc>), BrepError> {
+    let cut = match mode {
+        EdgeMode::Chamfer => Cut::Chamfer(Chamfer::Equal(size)),
+        EdgeMode::Fillet => Cut::Fillet(size),
+    };
+    cut_corner(vertex, neighbors, cut)
+}
+
+fn cut_corner(vertex: Vec2, neighbors: [Vec2; 2], cut: Cut) -> Result<([Vec2; 2], Option<ProfileArc>), BrepError> {
     let bad = || BrepError::Degenerate("edge finish: invalid corner or size does not fit".into());
-    if !size.is_finite() || size <= 0.0 || !vertex.x.is_finite() || !vertex.y.is_finite() {
+    if !vertex.x.is_finite() || !vertex.y.is_finite() {
         return Err(bad());
     }
     let mut units = [Vec2::default(); 2];
@@ -37,17 +64,34 @@ pub(crate) fn corner(vertex: Vec2, neighbors: [Vec2; 2], size: f64, mode: EdgeMo
     }
     let dot = (units[0].x * units[1].x + units[0].y * units[1].y).clamp(-1.0, 1.0);
     let cross = (units[0].x * units[1].y - units[0].y * units[1].x).abs();
-    let distance = match mode {
-        EdgeMode::Chamfer => size,
-        EdgeMode::Fillet => size * (1.0 + dot) / cross,
+    let distances = match cut {
+        Cut::Chamfer(Chamfer::Equal(a)) => [a; 2],
+        Cut::Chamfer(Chamfer::Distances(a, b)) => [a, b],
+        Cut::Chamfer(Chamfer::Angle(a, degrees)) => {
+            let alpha = degrees.to_radians();
+            let beta = libm::atan2(cross, dot);
+            if alpha <= 0.0 || alpha + beta >= std::f64::consts::PI || cross == 0.0 {
+                return Err(bad());
+            }
+            // Sine rule, with the third angle supplementary to alpha + beta.
+            [a, a * (libm::sin(alpha) / libm::sin(alpha + beta))]
+        }
+        Cut::Fillet(size) => [size * (1.0 + dot) / cross; 2],
     };
-    if !distance.is_finite() || distance <= 0.0 || lengths.iter().any(|&len| distance >= len) {
-        return Err(bad());
+    let mut points = [vertex; 2];
+    for (i, d) in distances.into_iter().enumerate() {
+        if !d.is_finite() || d <= 0.0 || d >= lengths[i] {
+            return Err(bad());
+        }
+        let p = Vec2::new(vertex.x + d * units[i].x, vertex.y + d * units[i].y);
+        if p == vertex || p == neighbors[i] || !p.x.is_finite() || !p.y.is_finite() {
+            return Err(bad());
+        }
+        points[i] = p;
     }
-    let points = units.map(|u| Vec2::new(vertex.x + distance * u.x, vertex.y + distance * u.y));
-    let arc = match mode {
-        EdgeMode::Chamfer => None,
-        EdgeMode::Fillet => {
+    let arc = match cut {
+        Cut::Chamfer(_) => None,
+        Cut::Fillet(size) => {
             let n = if turn == Sign::Positive { Vec2::new(units[0].y, -units[0].x) } else { Vec2::new(-units[0].y, units[0].x) };
             Some(ProfileArc { center: Vec2::new(points[0].x + size * n.x, points[0].y + size * n.y), ccw: turn == Sign::Positive })
         }
@@ -409,6 +453,30 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use datum_brep::cuboid;
+
+    #[test]
+    fn chamfer_dimensions_follow_the_reference_side() {
+        let v = Vec2::default();
+        let x = Vec2::new(10., 0.);
+        let y = Vec2::new(0., 10.);
+        let pair = Chamfer::Distances(2., 5.);
+        assert_eq!(pair.points(v, [x, y]).unwrap(), [Vec2::new(2., 0.), Vec2::new(0., 5.)]);
+        assert_eq!(pair.points(v, [y, x]).unwrap(), [Vec2::new(0., 2.), Vec2::new(5., 0.)]);
+        for sign in [-1., 1.] {
+            for (dx, expected) in [(0., libm::sqrt(3.)), (10., 1.5 / libm::sin(75_f64.to_radians()))] {
+                let [a, b] = Chamfer::Angle(3., 30.).points(v, [x, Vec2::new(dx, sign * 10.)]).unwrap();
+                assert_eq!(a, Vec2::new(3., 0.));
+                assert!((libm::hypot(b.x, b.y) - expected).abs() < 8. * f64::EPSILON);
+                assert_eq!(b.y.signum(), sign);
+            }
+        }
+        for d in [0., -1., f64::NAN, f64::INFINITY, 90., 120.] {
+            assert!(Chamfer::Angle(2., d).points(v, [x, y]).is_err());
+            assert!(Chamfer::Distances(2., d).points(v, [x, y]).is_err());
+        }
+        assert!(Chamfer::Angle(3., 80.).points(v, [x, y]).is_err());
+        assert!(Chamfer::Distances(2., 10.).points(v, [x, y]).is_err());
+    }
 
     #[test]
     fn face_selection_and_atomic_multiple_finish() {

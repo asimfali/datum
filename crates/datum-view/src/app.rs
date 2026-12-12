@@ -10663,6 +10663,35 @@ impl Viewer {
                 sk.camera.zoom_at(nav.zoom, x, y, h);
             }
         }
+        if sk.draft.tool == Tool::Fillet && sk.draft.chamfer && sk.draft.second.is_some() {
+            // A completed numeric pair can be mirrored before Enter. Keep letters
+            // available to parameter names while the expression is incomplete.
+            if sk.field.as_ref().is_some_and(|f| f.entry == Entry::Draw)
+                && ui.ctx().text_edit_focused()
+                && ui.input_mut(|i| {
+                    let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                    let mirror = self.keys.get(Act::Mirror).filter(|key| crate::actions::pressed(i, key));
+                    if space || mirror.is_some() {
+                        i.events.retain(|e| {
+                            !matches!(e,egui::Event::Text(s) if (space && s==" ") ||
+                            mirror.is_some_and(|key| s.eq_ignore_ascii_case(key.logical_key.name())))
+                        });
+                    }
+                    space || mirror.is_some()
+                })
+            {
+                sk.draft.swap_chamfer = !sk.draft.swap_chamfer;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Space)) && !ui.ctx().text_edit_focused() {
+                sk.draft.swap_pending = true;
+            }
+            if ui.input(|i| i.pointer.primary_down()) {
+                sk.draft.swap_pending = false;
+            }
+            if ui.input(|i| i.key_released(egui::Key::Space)) && std::mem::take(&mut sk.draft.swap_pending) {
+                sk.draft.swap_chamfer = !sk.draft.swap_chamfer;
+            }
+        }
         // Space held: the left button moves the view, and draws, selects or drags nothing.
         if nav.space {
             return;
@@ -10905,10 +10934,21 @@ impl Viewer {
             });
             // While drawing, the value sizes what is drawn as it is typed.
             if f.entry == Entry::Draw {
-                let v = value_of(&f.text);
-                let lookup = |n: &str| sk.params.get(n).copied().ok_or_else(|| datum_math::expr::ExprError::Unknown(n.to_string()));
-                let size = serde_json::from_value::<datum_math::expr::Num>(v.clone()).ok().and_then(|n| n.resolve(&lookup).ok());
-                sk.draft.typed = size.filter(|s| *s > 0.0).map(|s| (v, s));
+                let resolve = |text: &str| {
+                    let v = value_of(text);
+                    let lookup = |n: &str| sk.params.get(n).copied().ok_or_else(|| datum_math::expr::ExprError::Unknown(n.to_string()));
+                    let number = serde_json::from_value::<datum_math::expr::Num>(v.clone()).ok()?.resolve(&lookup).ok()?;
+                    (number.is_finite() && number > 0.).then_some((v, number))
+                };
+                if sk.draft.tool == Tool::Fillet && sk.draft.chamfer {
+                    let parsed = crate::fillet::parse(&f.text, resolve);
+                    (sk.draft.typed, sk.draft.second) = parsed.map(|(a, b)| (Some(a), b)).unwrap_or_default();
+                    if sk.draft.typed.is_none() {
+                        sk.draft.fillet = None;
+                    }
+                } else {
+                    sk.draft.typed = resolve(&f.text);
+                }
             }
         }
         // Another parameter asked (Tab, or a preset chosen): the field opens again on it.
@@ -10940,11 +10980,23 @@ impl Viewer {
                 }
             }
             if let Some(up) = step {
-                // D284: a chamfer's pair steps by its first size, the one the geometry uses.
-                let presets: Vec<f64> =
-                    if sk.draft.chamfer { sk.draft.chamfer_presets.iter().map(|(a, _)| *a).collect() } else { sk.draft.fillet_presets.clone() };
-                if let Some(v) = crate::draw::preset_step(&presets, sk.draft.fillet.as_ref().map_or(f64::NAN, |(_, v)| *v), up) {
-                    sk.draft.fillet = Some((json!(v), v));
+                let draft = &mut sk.draft;
+                let current = draft.fillet.as_ref().map(|(_, v)| *v);
+                draft.typed = None;
+                if draft.chamfer {
+                    let presets = &draft.chamfer_presets;
+                    let now = current.map(|a| (a, draft.second.as_ref().map(|b| b.number)));
+                    let next = if up {
+                        presets.iter().find(|p| Some(**p) > now).or(presets.first())
+                    } else {
+                        presets.iter().rev().find(|p| Some(**p) < now).or(presets.last())
+                    };
+                    if let Some(&(a, b)) = next {
+                        draft.fillet = Some((json!(a), a));
+                        draft.second = b.map(|number| crate::fillet::Second { value: json!(number), number, angle: false });
+                    }
+                } else if let Some(v) = crate::draw::preset_step(&draft.fillet_presets, current.unwrap_or(f64::NAN), up) {
+                    draft.fillet = Some((json!(v), v));
                 }
             }
         }
@@ -11563,13 +11615,20 @@ impl Viewer {
         // Placing a library element: the mirror tool's key flips the element instead of taking
         // the tool up (D258). In its parameter field the key is text, as it should be; the
         // checkbox there flips the element.
-        let placing = self.docs[self.active].sketch.as_ref().is_some_and(|sk| sk.draft.tool == Tool::Template);
+        let placing = self.docs[self.active]
+            .sketch
+            .as_ref()
+            .is_some_and(|sk| sk.draft.tool == Tool::Template || (sk.draft.tool == Tool::Fillet && sk.draft.chamfer));
         if placing
             && let Some(key) = self.keys.get(Act::Mirror).copied()
             && ui.input_mut(|i| crate::actions::pressed(i, &key))
             && let Some(sk) = &mut self.docs[self.active].sketch
         {
-            sk.draft.mirror = !sk.draft.mirror;
+            if sk.draft.tool == Tool::Fillet {
+                sk.draft.swap_chamfer = !sk.draft.swap_chamfer;
+            } else {
+                sk.draft.mirror = !sk.draft.mirror;
+            }
             return;
         }
         for a in &ACTIONS {
@@ -16116,6 +16175,20 @@ mod tests {
         assert_eq!(taken(&v), Some((Some(4.0), 4.0)), "the chamfers' presets: the size 2 stood, the next larger");
         press(&mut v, egui::Key::ArrowUp);
         assert_eq!(taken(&v), Some((Some(2.0), 2.0)), "the chamfers' presets: around from the largest");
+        v.docs[v.active].sketch.as_mut().unwrap().draft.chamfer_presets = vec![(2., Some(3.)), (2., Some(5.))];
+        for expected in [3., 5., 3.] {
+            press(&mut v, egui::Key::ArrowUp);
+            assert_eq!(v.docs[v.active].sketch.as_ref().unwrap().draft.second.as_ref().unwrap().number, expected);
+        }
+        for swapped in [true, false] {
+            let mut h = egui_kittest::Harness::builder().build_ui(|ui| v.shortcuts(ui));
+            h.key_press(egui::Key::M);
+            h.run();
+            drop(h);
+            let draft = &v.docs[v.active].sketch.as_ref().unwrap().draft;
+            assert_eq!(draft.tool, Tool::Fillet);
+            assert_eq!(draft.swap_chamfer, swapped);
+        }
     }
 
     /// Constraints by hand: the plate is fully defined and its holes 50 apart, so concentric is
