@@ -36,15 +36,30 @@ use native_windows::NativeWindows;
 use stamp_placement::StampPlacement;
 use stamp_preview::StampPreview;
 
+/// Decodes the bundled application icon for window viewports.
+pub(crate) fn app_icon() -> Option<std::sync::Arc<egui::IconData>> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!("../../../assets/icon/datum.png").as_slice()));
+    let mut reader = decoder.read_info().ok()?;
+    let mut rgba = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut rgba).ok()?;
+    rgba.truncate(info.buffer_size());
+    Some(std::sync::Arc::new(egui::IconData { rgba, width: info.width, height: info.height }))
+}
+
 /// Opens the viewer window, on the model at `path` if given; models open from the window too.
 pub fn run(path: Option<PathBuf>) -> Result<(), String> {
     crate::log::install();
     crate::log::write("opening the window");
+    let mut viewport =
+        egui::ViewportBuilder::default().with_title(title(None, path.as_deref())).with_inner_size([1280.0, 800.0]).with_drag_and_drop(true);
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         // The window as it was left, size and place on the monitor (eframe keeps them); the first
         // time 1280 × 800 restored, opening maximized (see `Viewer::shown`).
-        viewport: egui::ViewportBuilder::default().with_title(title(None, path.as_deref())).with_inner_size([1280.0, 800.0]).with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
@@ -19641,5 +19656,14 @@ mod tests {
         assert_eq!(v.quitting, Some(true));
         assert!(v.docs[0].file_state.is_none(), "nothing written back yet");
         assert!(sent(&inbox).iter().any(|(c, _)| *c == "save"));
+    }
+
+    #[test]
+    fn bundled_app_icon_decodes_to_rgba() {
+        let icon = app_icon().unwrap();
+        assert_eq!((icon.width, icon.height), (128, 128));
+        assert_eq!(icon.rgba.len(), 128 * 128 * 4);
+        assert!(icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+        assert_eq!(icon.rgba[3], 0, "rounded corner should stay transparent");
     }
 }
