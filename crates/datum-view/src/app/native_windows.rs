@@ -233,6 +233,9 @@ impl WindowGeometry {
 /// its remembered one is applied.
 fn viewport_builder(title: &str, placement: &Placement, first_frame: bool) -> egui::ViewportBuilder {
     let mut builder = egui::ViewportBuilder::default().with_title(title.to_owned());
+    if let Some(icon) = super::app_icon() {
+        builder = builder.with_icon(icon);
+    }
     if first_frame {
         builder = builder.with_inner_size(placement.size).with_visible(false);
     }
