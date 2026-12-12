@@ -1,9 +1,11 @@
-//! Associative linear dimensions on drawing views.
+//! Associative dimensions on drawing views.
 
 use std::collections::BTreeMap;
 
-use datum_brep::{OrthographicProjection, ProjectedStraightEdge, TopoId};
-use datum_drawing::dimension::{AngularLine, DimensionEnd, DimensionLayout, DimensionLine, LinearDimension, LinearDirection};
+use datum_brep::{OrthographicProjection, ProjectedArc, ProjectedStraightEdge, TopoId};
+use datum_drawing::dimension::{
+    AngularLine, ArcLengthLine, DimensionEnd, DimensionLayout, DimensionLine, LinearDimension, LinearDirection, RadiusLine, RadiusStyle,
+};
 use datum_drawing::font::{FontFace, TextStyle};
 use datum_drawing::pdf::{Geometry, Stroke};
 use datum_drawing::sheet::{DimensionStyle, StandardTemplate};
@@ -74,10 +76,34 @@ pub struct AngularDimension {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArcLengthDimension {
+    #[serde(default, skip_serializing_if = "DimensionView::is_flat")]
+    pub view: DimensionView,
+    pub arc: String,
+    pub placement: [f64; 2],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RadiusDimension {
+    #[serde(default, skip_serializing_if = "DimensionView::is_flat")]
+    pub view: DimensionView,
+    pub arc: String,
+    /// Relative position along the circular edge, from 0 to 1.
+    pub fraction: f64,
+    pub placement: [f64; 2],
+    #[serde(default, skip_serializing_if = "RadiusStyle::is_short")]
+    pub line_style: RadiusStyle,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum DrawingAnnotation {
     Linear(DrawingDimension),
     Angular(AngularDimension),
+    ArcLength(ArcLengthDimension),
+    Radius(RadiusDimension),
 }
 
 impl DrawingAnnotation {
@@ -85,6 +111,8 @@ impl DrawingAnnotation {
         match self {
             Self::Linear(dimension) => dimension.view,
             Self::Angular(dimension) => dimension.view,
+            Self::ArcLength(dimension) => dimension.view,
+            Self::Radius(dimension) => dimension.view,
         }
     }
 
@@ -92,6 +120,17 @@ impl DrawingAnnotation {
         match self {
             Self::Linear(dimension) => dimension.placement,
             Self::Angular(dimension) => dimension.placement,
+            Self::ArcLength(dimension) => dimension.placement,
+            Self::Radius(dimension) => dimension.placement,
+        }
+    }
+
+    pub fn set_placement(&mut self, placement: [f64; 2]) {
+        match self {
+            Self::Linear(dimension) => dimension.placement = placement,
+            Self::Angular(dimension) => dimension.placement = placement,
+            Self::ArcLength(dimension) => dimension.placement = placement,
+            Self::Radius(dimension) => dimension.placement = placement,
         }
     }
 }
@@ -100,6 +139,8 @@ impl DrawingAnnotation {
 pub struct DimensionGeometry {
     targets: BTreeMap<(TopoId, AnchorKind), [[f64; 2]; 2]>,
     straight_edges: BTreeMap<TopoId, ProjectedStraightEdge>,
+    arcs: BTreeMap<TopoId, ProjectedArc>,
+    circles: Vec<(Vec2, f64)>,
     corners: BTreeMap<TopoId, [Vec2; 2]>,
     origin: [f64; 2],
     minimum: [f64; 2],
@@ -113,6 +154,8 @@ impl DimensionGeometry {
     pub(super) fn flat(flat: &Flat, origin: [f64; 2], scale: f64, template: &StandardTemplate, text_style: TextStyle) -> Self {
         let mut targets = BTreeMap::new();
         let mut corners = BTreeMap::new();
+        let mut arcs = BTreeMap::new();
+        let mut circles = Vec::new();
         let mut insert = |id, kind, points| {
             // An ambiguous topology reference cannot be picked or silently rebound.
             targets.entry((id, kind)).and_modify(|points| *points = None).or_insert(Some(points));
@@ -123,8 +166,15 @@ impl DimensionGeometry {
                     insert(id, AnchorKind::Start, [start.into(); 2]);
                     insert(id, AnchorKind::End, [end.into(); 2]);
                 }
-                FlatPiece::Arc { center, .. } | FlatPiece::Circle { center, .. } => {
+                FlatPiece::Arc { center, radius, start, end } => {
                     insert(id, AnchorKind::Center, [center.into(); 2]);
+                    let sweep = (end - start).rem_euclid(std::f64::consts::TAU);
+                    let arc = ProjectedArc { center, radius, start, sweep, visible: Vec::new() };
+                    arcs.entry(id).and_modify(|arc| *arc = None).or_insert(Some(arc));
+                }
+                FlatPiece::Circle { center, radius } => {
+                    insert(id, AnchorKind::Center, [center.into(); 2]);
+                    circles.push((center, radius));
                 }
                 _ => {}
             }
@@ -183,6 +233,8 @@ impl DimensionGeometry {
         Self {
             targets,
             straight_edges,
+            arcs: arcs.into_iter().filter_map(|(id, arc)| Some((id, arc?))).collect(),
+            circles,
             corners,
             origin,
             minimum: [0.0; 2],
@@ -226,6 +278,8 @@ impl DimensionGeometry {
         Self {
             targets,
             straight_edges: std::mem::take(&mut projection.straight_edges),
+            arcs: std::mem::take(&mut projection.arcs),
+            circles: projection.circles.clone(),
             corners,
             origin,
             minimum: minimum.into(),
@@ -260,6 +314,81 @@ impl DimensionGeometry {
 
     pub(super) fn layout_angle(&self, line: &AngularLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
         line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
+    }
+
+    pub(super) fn layout_arc_length(&self, line: &ArcLengthLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
+        line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
+    }
+
+    pub fn arc_targets(&self) -> impl Iterator<Item = (TopoId, Geometry)> + '_ {
+        self.arcs.iter().flat_map(|(&id, arc)| {
+            let exact = arc.visible.is_empty().then(|| Geometry::Arc {
+                center: self.sheet_point(arc.center.into()),
+                radius_mm: arc.radius / self.scale,
+                start_rad: arc.start,
+                sweep_rad: arc.sweep,
+            });
+            let visible = arc.visible.iter().map(|segment| {
+                let [from, to] = segment.map(|point| self.sheet_point(point.into()));
+                Geometry::Line { from, to }
+            });
+            exact.into_iter().chain(visible).map(move |geometry| (id, geometry))
+        })
+    }
+
+    pub(super) fn resolve_arc_length(&self, dimension: &ArcLengthDimension) -> Option<ArcLengthLine> {
+        let arc = self.arcs.get(&TopoId::parse(&dimension.arc)?)?;
+        let center = self.sheet_point(arc.center.into());
+        let [dx, dy] = std::array::from_fn(|i| dimension.placement[i] - center[i]);
+        let radius_mm = libm::hypot(dx, dy);
+        let source_radius_mm = arc.radius / self.scale;
+        let nominal_mm = arc.radius * arc.sweep;
+        if radius_mm == 0.0 || radius_mm == source_radius_mm || !(radius_mm * arc.sweep).is_finite() || !nominal_mm.is_finite() || nominal_mm <= 0.0 {
+            return None;
+        }
+        let concentric = self.arcs.values().any(|other| other.center == arc.center && other.radius != arc.radius)
+            || self.circles.iter().any(|&(center, radius)| center == arc.center && radius != arc.radius);
+        Some(ArcLengthLine { center, radius_mm, source_radius_mm, start_rad: arc.start, sweep_rad: arc.sweep, nominal_mm, concentric })
+    }
+
+    pub(super) fn layout_radius(&self, line: &RadiusLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
+        line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
+    }
+
+    /// Selects a ray through the visible portion nearest the pointer.
+    pub fn radius_fraction(&self, id: TopoId, point: [f64; 2]) -> Option<f64> {
+        let arc = self.arcs.get(&id)?;
+        let local = std::array::from_fn(|i| (point[i] - self.origin[i]) * self.scale + self.minimum[i]);
+        arc_fraction(arc, local.into())
+    }
+
+    pub(super) fn resolve_radius(&self, dimension: &RadiusDimension) -> Option<RadiusLine> {
+        let arc = self.arcs.get(&TopoId::parse(&dimension.arc)?)?;
+        let radius_mm = arc.radius / self.scale;
+        if !(0.0..=1.0).contains(&dimension.fraction)
+            || !dimension.placement.iter().all(|x| x.is_finite())
+            || !(radius_mm.is_finite() && radius_mm > 0.0)
+            || (dimension.line_style == RadiusStyle::Jogged && radius_mm <= self.style.arrow_length_mm + self.text_style.height_mm)
+        {
+            return None;
+        }
+        let angle = arc.start + dimension.fraction * arc.sweep;
+        let (sin, cos) = libm::sincos(angle);
+        let fraction = if arc.visible.is_empty() {
+            dimension.fraction
+        } else {
+            let source = Vec2::new(arc.center.x + arc.radius * cos, arc.center.y + arc.radius * sin);
+            arc_fraction(arc, source)?
+        };
+        let (sin, cos) = libm::sincos(arc.start + fraction * arc.sweep);
+        Some(RadiusLine {
+            center: self.sheet_point(arc.center.into()),
+            radius_mm,
+            direction: [cos, sin],
+            placement: dimension.placement,
+            nominal_mm: arc.radius,
+            line_style: dimension.line_style,
+        })
     }
 
     fn sheet_point(&self, [x, y]: [f64; 2]) -> [f64; 2] {
@@ -469,6 +598,38 @@ pub(super) fn stagger_sides(lines: &[(DimensionView, DimensionLine)], text_heigh
         }
     }
     sides
+}
+
+fn arc_fraction(arc: &ProjectedArc, point: Vec2) -> Option<f64> {
+    use std::f64::consts::TAU;
+
+    let projected = arc
+        .visible
+        .iter()
+        .filter_map(|&[a, b]| {
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let length = libm::hypot(dx, dy);
+            (length > 0.0).then(|| {
+                let along = [dx / length, dy / length];
+                let t = ((point.x - a.x) * along[0] + (point.y - a.y) * along[1]).clamp(0.0, length);
+                let near = Vec2::new(a.x + along[0] * t, a.y + along[1] * t);
+                (libm::hypot(near.x - point.x, near.y - point.y), near)
+            })
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(point, |(_, near)| near);
+    let (dx, dy) = (projected.x - arc.center.x, projected.y - arc.center.y);
+    if (dx == 0.0 && dy == 0.0) || arc.sweep <= 0.0 || !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    let offset = (libm::atan2(dy, dx) - arc.start).rem_euclid(TAU);
+    if offset <= arc.sweep {
+        Some(offset / arc.sweep)
+    } else if libm::cos(offset) >= libm::cos(offset - arc.sweep) {
+        Some(0.0)
+    } else {
+        Some(1.0)
+    }
 }
 
 fn supports(kind: AnchorKind, [from, to]: [[f64; 2]; 2], direction: LinearDirection) -> bool {

@@ -8,8 +8,8 @@ use std::path::Path;
 use datum_brep::orthographic_views;
 use datum_brep::{Body, TopoId, orthographic_projections};
 use datum_drawing::dimension::{
-    AngularLine, ArrowClearance, DimensionLayout, LinearDimension, LinearDirection, break_around_arrows, break_centerline, extension_overrun_mm,
-    text_gap_mm,
+    AngularLine, ArcLengthLine, ArrowClearance, DimensionLayout, LinearDimension, LinearDirection, RadiusLine, break_around_arrows, break_centerline,
+    extension_overrun_mm, text_gap_mm,
 };
 use datum_drawing::font::{FontStore, TextStyle};
 use datum_drawing::pdf::{Geometry, Stroke};
@@ -25,7 +25,7 @@ use serde_json::Value;
 use crate::{library, workspace};
 
 pub mod dimensions;
-use dimensions::{AngularDimension, DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, chain_ends, stagger_sides};
+use dimensions::{DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, chain_ends, stagger_sides};
 
 /// Loads a drawing standard template by `name` (e.g. `"ESKD"`) from the `library/drawing` cascade
 /// (project → program → built-in).
@@ -110,6 +110,8 @@ struct PlacedDimension {
 enum PlacedGeometry {
     Linear(LinearDimension, [Option<[[f64; 2]; 2]>; 2]),
     Angular(AngularLine),
+    ArcLength(ArcLengthLine),
+    Radius(RadiusLine),
 }
 
 #[derive(Default)]
@@ -142,6 +144,8 @@ impl DrawingPage {
         let geometry = match dimension {
             DrawingAnnotation::Linear(dimension) => PlacedGeometry::Linear(anchors.resolve(dimension)?, anchors.corner_guides(dimension)),
             DrawingAnnotation::Angular(dimension) => PlacedGeometry::Angular(anchors.resolve_angle(dimension)?),
+            DrawingAnnotation::ArcLength(dimension) => PlacedGeometry::ArcLength(anchors.resolve_arc_length(dimension)?),
+            DrawingAnnotation::Radius(dimension) => PlacedGeometry::Radius(anchors.resolve_radius(dimension)?),
         };
         Some(PlacedDimension { view, placement: dimension.placement(), geometry })
     }
@@ -161,7 +165,7 @@ impl DrawingPage {
             .enumerate()
             .filter_map(|(index, placed)| match &placed.geometry {
                 PlacedGeometry::Linear(dimension, _) => Some((index, (placed.view, dimension.line()?))),
-                PlacedGeometry::Angular(_) => None,
+                PlacedGeometry::Angular(_) | PlacedGeometry::ArcLength(_) | PlacedGeometry::Radius(_) => None,
             })
             .collect();
         let (indices, lines): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
@@ -169,6 +173,7 @@ impl DrawingPage {
         let sides = stagger_sides(&lines, geometry.text_style().height_mm);
         let mut linear_layouts = indices.into_iter().zip(lines.into_iter().zip(marks).zip(sides)).peekable();
         let mut arrow_masks: BTreeMap<_, Vec<ArrowClearance>> = BTreeMap::new();
+        let mut radii: BTreeMap<_, Vec<&RadiusLine>> = BTreeMap::new();
         let mut strokes = Vec::new();
         let mut numbers = Vec::with_capacity(layers.dimensions.len() + usize::from(extra.is_some()));
         for (index, placed) in dimensions.enumerate() {
@@ -181,6 +186,20 @@ impl DrawingPage {
                     (geometry.layout_lines(&line, ends, face, &mut strokes), side, guide_count)
                 }
                 PlacedGeometry::Angular(line) => (geometry.layout_angle(line, face, &mut strokes), 0.0, 0),
+                PlacedGeometry::ArcLength(line) => (geometry.layout_arc_length(line, face, &mut strokes), 0.0, 0),
+                PlacedGeometry::Radius(line) => {
+                    let neighbors = radii.entry(placed.view).or_default();
+                    if neighbors.iter().any(|other| {
+                        let [x, y] = line.direction;
+                        let [u, v] = other.direction;
+                        line.center == other.center && (x * v - y * u).abs() * line.radius_mm.min(other.radius_mm) <= geometry.width_mm()
+                    }) {
+                        overlay.blocked.push(placed.placement);
+                        continue;
+                    }
+                    neighbors.push(line);
+                    (geometry.layout_radius(line, face, &mut strokes), 0.0, 0)
+                }
             };
             let DimensionLayout { number, extension_lines, arrows } = layout;
             arrow_masks.entry(placed.view).or_default().extend(arrows.into_iter().flatten());
@@ -270,11 +289,13 @@ impl DrawingPage {
         Some(overlay)
     }
 
-    pub fn preview_angular_dimension(&self, dimension: &AngularDimension, fonts: &FontStore) -> Option<DimensionOverlay> {
-        let line = self.dimension_views.get(&dimension.view)?.resolve_angle(dimension)?;
-        let extra = PlacedDimension { view: dimension.view, placement: dimension.placement, geometry: PlacedGeometry::Angular(line) };
+    pub fn preview_annotation(&self, dimension: &DrawingAnnotation, fonts: &FontStore) -> Option<DimensionOverlay> {
+        if let DrawingAnnotation::Linear(dimension) = dimension {
+            return self.preview_dimension(dimension, fonts);
+        }
+        let extra = self.resolve_annotation(dimension)?;
         let mut overlay = self.layout_dimension_layers(Some(extra), fonts).ok()?;
-        overlay.placement = Some(dimension.placement);
+        overlay.placement = Some(dimension.placement());
         Some(overlay)
     }
 
@@ -1132,6 +1153,21 @@ mod tests {
         assert_eq!(geometry.resolve(&dimension).unwrap().nominal_mm, flat.size.x);
         assert!(geometry.corner_guides(&dimension)[0].is_some());
         assert!(targets.iter().any(|(_, kind, _)| *kind == AnchorKind::TangentBottom));
+        let (id, Geometry::Arc { center, radius_mm, .. }) = geometry.arc_targets().next().unwrap() else { panic!("expected an exact flat arc") };
+        let arc = dimensions::ArcLengthDimension { view: DimensionView::Flat, arc: format!("{id:?}"), placement: [center[0] + 10.0, center[1]] };
+        let resolved = geometry.resolve_arc_length(&arc).unwrap();
+        assert_eq!(radius_mm, 1.0);
+        assert_eq!(resolved.nominal_mm, std::f64::consts::PI);
+        let radius = dimensions::RadiusDimension {
+            view: DimensionView::Flat,
+            arc: arc.arc,
+            fraction: 0.5,
+            placement: [center[0] + 10.0, center[1]],
+            line_style: Default::default(),
+        };
+        let radius = geometry.resolve_radius(&radius).unwrap();
+        assert_eq!(radius.nominal_mm, 2.0);
+        assert_eq!(radius.radius_mm, 1.0);
     }
 
     #[test]
@@ -1190,7 +1226,222 @@ mod tests {
     }
 
     #[test]
+    fn arc_length_follows_the_fillet_after_reopening_and_matches_the_pdf() {
+        use dimensions::ArcLengthDimension;
+        use serde_json::json;
+
+        let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/edge-finish.json")).unwrap();
+        model["features"].as_array_mut().unwrap().push(json!({
+            "name": "drawing", "op": "drawing_sheet", "inputs": ["fillet"], "standard": "ESKD", "format": "A4"
+        }));
+        let fonts = repo_fonts();
+        let pages = |model: &Value| {
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let evaluation = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap()
+        };
+        let original = pages(&model);
+        let page = &original[0];
+        let (&view, geometry) = page.dimension_views.iter().find(|(_, geometry)| geometry.arc_targets().next().is_some()).unwrap();
+        let (id, Geometry::Line { from, .. }) = geometry.arc_targets().next().unwrap() else { panic!("expected a visible arc chord") };
+        let mut dimension = ArcLengthDimension { view, arc: format!("{id:?}"), placement: from };
+        dimension.placement[1] += 10.0;
+        let line = geometry.resolve_arc_length(&dimension).unwrap();
+        assert_eq!(line.nominal_mm, std::f64::consts::PI);
+        let outward = line.start_rad + line.sweep_rad / 2.0;
+        let (sin, cos) = libm::sincos(outward);
+        dimension.placement = [line.center[0] + 12.0 * cos, line.center[1] + 12.0 * sin];
+        let preview = page.preview_annotation(&DrawingAnnotation::ArcLength(dimension.clone()), &fonts).unwrap();
+        assert!(preview.can_place(page));
+        assert!(page.preview_texts(&preview).any(|(label, active)| active && label.text == "3,14"));
+        let strokes: Vec<_> = page.preview_strokes(&preview).map(|(stroke, _, _)| stroke).collect();
+        assert_eq!(
+            page.preview_strokes(&preview).filter(|(stroke, _, active)| *active && matches!(stroke.geometry, Geometry::Arc { .. })).count(),
+            2
+        );
+
+        let dir = std::env::temp_dir().join(format!("datum-arc-length-drawing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model_path = dir.join("model.json");
+        let pdf_path = dir.join("drawing.pdf");
+        std::fs::write(&model_path, model.to_string()).unwrap();
+        let mut session = crate::Session::default();
+        session.execute("open", &json!({ "path": model_path })).unwrap();
+        session.execute("add_drawing_dimension", &json!({ "sheet": "drawing", "dimension": dimension })).unwrap();
+        session.execute("save", &Value::Null).unwrap();
+        session.execute("open", &json!({ "path": model_path })).unwrap();
+        session.execute("export_pdf", &json!({ "path": pdf_path })).unwrap();
+        let (annotated, _) = session.drawing_pages().unwrap();
+        let page = &annotated[0];
+        let preview_pdf = datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &page.sheet, strokes: &strokes }], &fonts).unwrap();
+        assert_eq!(preview_pdf, std::fs::read(pdf_path).unwrap());
+
+        model["features"].as_array_mut().unwrap().last_mut().unwrap()["metadata"] = json!({(METADATA_KEY): [dimension]});
+        model["features"][2]["size"] = json!(3);
+        let resized = pages(&model);
+        let page = &resized[0];
+        assert!(page.unresolved_dimensions.is_empty());
+        assert!(page.sheet.texts.iter().any(|label| label.text == "4,71"));
+    }
+
+    fn radius_example_model() -> Value {
+        serde_json::json!({"format": "datum/1", "features": [
+            {"name": "outline", "op": "sketch", "sketch": {
+                "points": {"a": [-48, -14], "b": [48, -14], "base": [0, -5], "center": [0, 0]},
+                "lines": {"ab": {"from": "a", "to": "base"}, "bb": {"from": "base", "to": "b"}},
+                "arcs": {"ba": {"from": "a", "to": "b", "center": "center"}}
+            }},
+            {"name": "body", "op": "extrude", "inputs": ["outline"], "mode": "new", "z0": 0, "z1": 2},
+            {"name": "drawing", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4"}
+        ]})
+    }
+
+    #[test]
+    fn radius_styles_share_the_preview_and_pdf_and_follow_the_model() {
+        use datum_drawing::dimension::RadiusStyle;
+        use dimensions::RadiusDimension;
+        use serde_json::json;
+
+        let mut model = radius_example_model();
+        let fonts = repo_fonts();
+        let pages = |model: &Value| {
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let evaluation = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap()
+        };
+        let source = pages(&model);
+        let page = &source[0];
+        let view = DimensionView::Top;
+        let geometry = &page.dimension_views[&view];
+        let (id, _) = geometry.arc_targets().next().unwrap();
+        let mut dimension = RadiusDimension { view, arc: format!("{id:?}"), fraction: 0.73, placement: [0.0; 2], line_style: RadiusStyle::Short };
+        let line = geometry.resolve_radius(&dimension).unwrap();
+        let [x, y] = line.direction;
+        assert_eq!(line.nominal_mm, 50.0);
+        let example = std::env::temp_dir().join(format!("datum-radius-drawing-{}", std::process::id()));
+        std::fs::create_dir_all(&example).unwrap();
+        for (style, distance, offset, name) in [
+            (RadiusStyle::Short, 65.0, 10.0, "short-outside"),
+            (RadiusStyle::Short, 20.0, 0.0, "short-inside"),
+            (RadiusStyle::Center, 25.0, 0.0, "center"),
+            (RadiusStyle::Jogged, 28.0, 7.0, "jogged"),
+        ] {
+            dimension.line_style = style;
+            dimension.placement = [line.center[0] + distance * x - offset * y, line.center[1] + distance * y + offset * x];
+            let preview = page.preview_annotation(&DrawingAnnotation::Radius(dimension.clone()), &fonts).unwrap();
+            assert!(preview.can_place(page), "blocked placement: {name}");
+            assert!(page.preview_texts(&preview).any(|(label, active)| active && label.text == "R50"));
+            let active = page.preview_strokes(&preview).filter(|(_, _, active)| *active);
+            assert_eq!(active.filter(|(stroke, _, _)| matches!(stroke.geometry, Geometry::Triangle { .. })).count(), 1, "{name}");
+            let preview_strokes: Vec<_> = page.preview_strokes(&preview).map(|(stroke, _, _)| stroke).collect();
+
+            model["features"][2]["metadata"] = json!({(METADATA_KEY): [dimension]});
+            let saved = pages(&model);
+            let saved = &saved[0];
+            let pdf = |strokes| datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &saved.sheet, strokes }], &fonts).unwrap();
+            let exported = pdf(&saved.strokes);
+            assert!(pdf(&preview_strokes) == exported, "PDF differs: {name}");
+            std::fs::write(example.join(format!("{name}.pdf")), exported).unwrap();
+            std::fs::write(example.join(format!("{name}.json")), model.to_string()).unwrap();
+
+            let same_ray = saved.preview_annotation(&DrawingAnnotation::Radius(dimension.clone()), &fonts).unwrap();
+            assert!(!same_ray.can_place(saved));
+        }
+
+        model["features"][0]["sketch"]["points"]["a"] = json!([-72, -21]);
+        model["features"][0]["sketch"]["points"]["b"] = json!([72, -21]);
+        let resized = pages(&model);
+        let page = &resized[0];
+        assert!(page.unresolved_dimensions.is_empty());
+        assert!(page.sheet.texts.iter().any(|label| label.text == "R75"));
+    }
+
+    #[test]
+    fn radius_number_moves_to_a_shelf_and_back_when_the_arc_rotates() {
+        use datum_drawing::dimension::RadiusStyle;
+        use dimensions::RadiusDimension;
+        use serde_json::json;
+
+        let mut model = radius_example_model();
+        let fonts = repo_fonts();
+        let layout = |model: &Value| {
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let evaluation = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let initial = layout(&model);
+        let view = DimensionView::Top;
+        let geometry = &initial.dimension_views[&view];
+        let (id, _) = geometry.arc_targets().next().unwrap();
+        let mut radius = RadiusDimension { view, arc: format!("{id:?}"), fraction: 0.73, placement: [0.0; 2], line_style: RadiusStyle::Center };
+        let line = geometry.resolve_radius(&radius).unwrap();
+        radius.placement = std::array::from_fn(|i| line.center[i] + 25.0 * line.direction[i]);
+
+        let original_points = model["features"][0]["sketch"]["points"].clone();
+        let saved_annotation = json!({(METADATA_KEY): [radius]});
+        for rotated in [false, true, false] {
+            let mut points = original_points.clone();
+            if rotated {
+                for point in points.as_object_mut().unwrap().values_mut() {
+                    let x = point[0].as_f64().unwrap();
+                    let y = point[1].as_f64().unwrap();
+                    *point = json!([(24.0 * x + 7.0 * y) / 25.0, (-7.0 * x + 24.0 * y) / 25.0]);
+                }
+            }
+            model["features"][0]["sketch"]["points"] = points;
+            let page = layout(&model);
+            let line = page.dimension_views[&view].resolve_radius(&radius).unwrap();
+            let angle = libm::atan2(line.direction[1], line.direction[0]).to_degrees();
+            assert!(angle < 0.0);
+            assert_eq!(angle < -60.0, rotated, "radial line angle: {angle}");
+
+            let preview = page.preview_annotation(&DrawingAnnotation::Radius(radius.clone()), &fonts).unwrap();
+            assert!(preview.can_place(&page));
+            let (label, _) = page.preview_texts(&preview).find(|(_, active)| *active).unwrap();
+            assert_eq!(label.text, "R50");
+            if rotated {
+                assert_eq!(label.style.angle_deg, 0.0);
+                let lines: Vec<_> = page
+                    .preview_strokes(&preview)
+                    .filter_map(|(stroke, _, active)| match stroke.geometry {
+                        Geometry::Line { from, to } if active => Some([from, to]),
+                        _ => None,
+                    })
+                    .collect();
+                let [knee, _] = lines
+                    .iter()
+                    .copied()
+                    .find(|[from, to]| from[1] == to[1] && (from[0] - to[0]).abs() >= label.width_mm)
+                    .expect("expected a horizontal shelf wide enough for the radius label");
+                let [start, _] = lines
+                    .iter()
+                    .copied()
+                    .find(|[from, to]| *to == knee && from[1] != to[1])
+                    .expect("expected an inclined leader ending at the shelf");
+                let [run, rise] = std::array::from_fn(|i| (start[i] - knee[i]).abs());
+                assert!((run - rise).abs() < 1e-9, "expected a 45° leader, got a run of {run} mm and a rise of {rise} mm");
+            } else {
+                assert!((label.style.angle_deg - angle).abs() < 1e-9);
+            }
+
+            let mut saved_model = model.clone();
+            saved_model["features"][2]["metadata"] = saved_annotation.clone();
+            let saved = layout(&saved_model);
+            assert!(saved.unresolved_dimensions.is_empty());
+            assert!(saved.blocked_dimensions().is_empty());
+            assert_eq!(saved.sheet.texts.iter().find(|text| text.text == "R50"), Some(label));
+            let strokes: Vec<_> = page.preview_strokes(&preview).map(|(stroke, _, _)| stroke).collect();
+            let mut preview_sheet = page.sheet.clone();
+            preview_sheet.append_texts(vec![label.clone()]);
+            let preview_pdf = datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &preview_sheet, strokes: &strokes }], &fonts).unwrap();
+            let saved_pdf = datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &saved.sheet, strokes: &saved.strokes }], &fonts).unwrap();
+            assert!(preview_pdf == saved_pdf);
+        }
+    }
+
+    #[test]
     fn an_angular_dimension_follows_the_sector_and_exports_the_preview() {
+        use dimensions::AngularDimension;
         use serde_json::json;
 
         let model = json!({"format": "datum/1", "features": [
@@ -1226,7 +1477,7 @@ mod tests {
         dimension.placement[1] = tip_y - 10.0;
         assert_eq!(geometry.resolve_angle(&dimension).unwrap().sweep_rad.to_degrees(), 135.0);
         dimension.placement[1] = tip_y + 10.0;
-        let preview = page.preview_angular_dimension(&dimension, &fonts).unwrap();
+        let preview = page.preview_annotation(&DrawingAnnotation::Angular(dimension.clone()), &fonts).unwrap();
         assert!(preview.can_place(page));
         assert!(page.preview_texts(&preview).any(|(text, is_preview)| is_preview && text.text == "45°"));
         let strokes: Vec<_> = page.preview_strokes(&preview).map(|(stroke, _, _)| stroke).collect();
