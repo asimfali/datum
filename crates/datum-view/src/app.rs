@@ -7777,24 +7777,20 @@ impl Viewer {
         );
         close |= close_requested;
         if save {
-            match ed.parse(&self.i18n) {
+            match ed.save(self.settings.as_deref(), &self.i18n) {
                 Ok((fillet, chamfer)) => {
-                    let sections = [
-                        ("fillet_presets".to_string(), crate::settings::fillet_json(&fillet)),
-                        ("chamfer_presets".to_string(), crate::settings::chamfer_json(&chamfer)),
-                    ];
-                    match crate::settings::path().map(|p| crate::settings::save(&p, &sections)) {
-                        None => ed.error = Some(self.i18n.t("presets-no-file", "The settings file is not found").into()),
-                        Some(Err(e)) => ed.error = Some(e),
-                        Some(Ok(())) => {
-                            self.fillet_presets = fillet;
-                            self.chamfer_presets = chamfer;
-                            self.sync_preset_drafts();
-                            close = true;
-                        }
+                    self.fillet_presets = fillet;
+                    self.chamfer_presets = chamfer;
+                    self.sync_preset_drafts();
+                    if let Some(path) = &self.settings {
+                        crate::log::write(&format!("presets: verified {} chamfers in {}", self.chamfer_presets.len(), path.display()));
                     }
+                    close = true;
                 }
-                Err(e) => ed.error = Some(e),
+                Err(e) => {
+                    close = false;
+                    ed.error = Some(e);
+                }
             }
         }
         self.fillet_presets_editor = (!close).then_some(ed);
@@ -7805,7 +7801,7 @@ impl Viewer {
     /// menu does — and the sections it touched are written into `settings.json`; what the file
     /// cannot take is said under the table. The window belongs to the window, not to a document.
     fn settings_window(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
-        let path = crate::settings::path();
+        let path = self.settings_editor.as_ref().and(self.settings.as_ref()).cloned();
         self.settings_window_at(ctx, frame, path.as_deref());
     }
 
@@ -19197,6 +19193,46 @@ mod tests {
         assert_eq!(v.active, 0, "round");
         v.cycle_tab(-1);
         assert_eq!(v.active, 1, "back round");
+    }
+
+    #[test]
+    fn preset_ok_persists_both_chamfer_modes() {
+        let (mut v, _inbox) = viewer("parametric.json");
+        let dir = std::env::temp_dir().join(format!("datum-preset-ok-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        v.settings = Some(path.clone());
+        let ed = crate::presets::Editor::of(&v.fillet_presets, &v.chamfer_presets);
+        v.fillet_presets_editor = Some(ed);
+        let mut h = egui_kittest::Harness::builder().with_size([360., 420.]).build_ui_state(|ui, v: &mut Viewer| v.presets_window(ui.ctx(), None), v);
+        h.run();
+        for second in ["4", "30d"] {
+            h.get_all_by_label("Add").last().unwrap().click();
+            h.run();
+            for (from_end, value) in [(1, "2"), (0, second)] {
+                let fields = h.get_all_by_role(egui::accesskit::Role::TextInput).collect::<Vec<_>>();
+                fields[fields.len() - 1 - from_end].click();
+                h.run();
+                let fields = h.get_all_by_role(egui::accesskit::Role::TextInput).collect::<Vec<_>>();
+                fields[fields.len() - 1 - from_end].type_text(value);
+                h.run();
+            }
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        h.get_by_label("OK").click();
+        h.run();
+        assert!(h.state().fillet_presets_editor.as_ref().unwrap().error.as_ref().unwrap().contains("settings.json"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+        std::fs::remove_file(&path).unwrap();
+        h.get_by_label("OK").click();
+        h.run();
+        assert!(h.state().fillet_presets_editor.is_none());
+        let loaded = crate::settings::load(Some(&path));
+        assert_eq!(loaded.chamfer_presets, h.state().chamfer_presets);
+        let reopened = crate::presets::Editor::of(&loaded.fillet_presets, &loaded.chamfer_presets);
+        assert_eq!(reopened.chamfer, [("2".into(), "".into()), ("2".into(), "4".into()), ("2".into(), "30°".into()), ("4".into(), "".into())]);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// The settings window (D376): its action opens it, a second press closes it; it is the

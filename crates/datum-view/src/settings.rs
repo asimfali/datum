@@ -111,7 +111,7 @@ pub fn load(path: Option<&std::path::Path>) -> Settings {
     parse(&text)
 }
 
-fn parse(text: &str) -> Settings {
+pub(crate) fn parse(text: &str) -> Settings {
     let mut settings = Settings::default();
     let json: Json = match serde_json::from_str(text) {
         Ok(s) => s,
@@ -223,7 +223,8 @@ pub fn save(path: &std::path::Path, sections: &[(String, Json)]) -> Result<(), S
     let mut json: Json = match std::fs::read_to_string(path).map(|t| serde_json::from_str(&t)) {
         Ok(Ok(json)) => json,
         Ok(Err(e)) => return Err(format!("the file is not read, nothing written: {e}")),
-        Err(_) => serde_json::json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e.to_string()),
     };
     let Some(object) = json.as_object_mut() else {
         return Err("the file is not a JSON object, nothing written".into());

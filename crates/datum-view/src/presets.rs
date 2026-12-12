@@ -69,6 +69,30 @@ impl Editor {
         }
     }
 
+    /// Verify through the startup parser before dismissing the editor.
+    pub fn save(&self, path: Option<&std::path::Path>, i18n: &I18n) -> Result<Presets, String> {
+        let (fillet, chamfer) = self.parse(i18n)?;
+        let path = path.ok_or_else(|| i18n.t("presets-no-file", "The settings file is not found").to_string())?;
+        let sections = [
+            ("fillet_presets".to_string(), crate::settings::fillet_json(&fillet)),
+            ("chamfer_presets".to_string(), crate::settings::chamfer_json(&chamfer)),
+        ];
+        let failure = |reason: String| {
+            i18n.f(
+                "presets-save-error",
+                "Could not save presets to { $path }. { $reason }",
+                &[("path", &path.display().to_string()), ("reason", &reason)],
+            )
+        };
+        crate::settings::save(path, &sections).map_err(failure)?;
+        let text = std::fs::read_to_string(path).map_err(|e| failure(e.to_string()))?;
+        let saved = crate::settings::parse(&text);
+        if saved.fillet_presets != fillet || saved.chamfer_presets != chamfer {
+            return Err(failure(i18n.t("presets-mismatch", "The saved values differ from the entries.").to_string()));
+        }
+        Ok((saved.fillet_presets, saved.chamfer_presets))
+    }
+
     /// What the rows say: the presets, or why not (a row empty goes, one that is no positive
     /// number is said). Sorted, without repeats.
     pub fn parse(&self, i18n: &I18n) -> Result<Presets, String> {
