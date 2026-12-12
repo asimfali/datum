@@ -1,10 +1,11 @@
 //! Associative dimensions on drawing views.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use datum_brep::{OrthographicProjection, ProjectedArc, ProjectedStraightEdge, TopoId};
+use datum_brep::{OrthographicProjection, ProjectedArc, ProjectedCircle, ProjectedCylinder, ProjectedStraightEdge, TopoId};
 use datum_drawing::dimension::{
-    AngularLine, ArcLengthLine, DimensionEnd, DimensionLayout, DimensionLine, LinearDimension, LinearDirection, RadiusLine, RadiusStyle,
+    AngularLine, ArcLengthLine, DiameterLine, DiameterStyle, DimensionEnd, DimensionLayout, DimensionLine, LinearDimension, LinearDirection,
+    RadiusLine, RadiusStyle, RectSectionLine, SharedRadiusLine, SpherePrefix,
 };
 use datum_drawing::font::{FontFace, TextStyle};
 use datum_drawing::pdf::{Geometry, Stroke};
@@ -15,6 +16,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const METADATA_KEY: &str = "drawing.dimensions";
+pub const TECHNICAL_REQUIREMENTS_KEY: &str = "drawing.technical_requirements";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -64,6 +66,8 @@ pub struct DrawingDimension {
     pub anchors: [Anchor; 2],
     pub direction: LinearDirection,
     pub placement: [f64; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub square: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -84,6 +88,13 @@ pub struct ArcLengthDimension {
     pub placement: [f64; 2],
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RadiusAnchor {
+    pub arc: String,
+    pub fraction: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RadiusDimension {
@@ -95,6 +106,34 @@ pub struct RadiusDimension {
     pub placement: [f64; 2],
     #[serde(default, skip_serializing_if = "RadiusStyle::is_short")]
     pub line_style: RadiusStyle,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_arcs: Vec<RadiusAnchor>,
+    #[serde(default, skip_serializing_if = "SpherePrefix::is_none")]
+    pub sphere: SpherePrefix,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DiameterDimension {
+    #[serde(default, skip_serializing_if = "DimensionView::is_flat")]
+    pub view: DimensionView,
+    pub diameter_target: String,
+    pub fraction: f64,
+    pub placement: [f64; 2],
+    #[serde(default, skip_serializing_if = "DiameterStyle::is_inside")]
+    pub diameter_style: DiameterStyle,
+    #[serde(default, skip_serializing_if = "SpherePrefix::is_none")]
+    pub sphere: SpherePrefix,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RectSectionDimension {
+    #[serde(default, skip_serializing_if = "DimensionView::is_flat")]
+    pub view: DimensionView,
+    pub rect_edges: [String; 2],
+    pub fraction: f64,
+    pub placement: [f64; 2],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -104,6 +143,8 @@ pub enum DrawingAnnotation {
     Angular(AngularDimension),
     ArcLength(ArcLengthDimension),
     Radius(RadiusDimension),
+    Diameter(DiameterDimension),
+    RectSection(RectSectionDimension),
 }
 
 impl DrawingAnnotation {
@@ -113,6 +154,8 @@ impl DrawingAnnotation {
             Self::Angular(dimension) => dimension.view,
             Self::ArcLength(dimension) => dimension.view,
             Self::Radius(dimension) => dimension.view,
+            Self::Diameter(dimension) => dimension.view,
+            Self::RectSection(dimension) => dimension.view,
         }
     }
 
@@ -122,6 +165,8 @@ impl DrawingAnnotation {
             Self::Angular(dimension) => dimension.placement,
             Self::ArcLength(dimension) => dimension.placement,
             Self::Radius(dimension) => dimension.placement,
+            Self::Diameter(dimension) => dimension.placement,
+            Self::RectSection(dimension) => dimension.placement,
         }
     }
 
@@ -131,6 +176,8 @@ impl DrawingAnnotation {
             Self::Angular(dimension) => dimension.placement = placement,
             Self::ArcLength(dimension) => dimension.placement = placement,
             Self::Radius(dimension) => dimension.placement = placement,
+            Self::Diameter(dimension) => dimension.placement = placement,
+            Self::RectSection(dimension) => dimension.placement = placement,
         }
     }
 }
@@ -141,7 +188,11 @@ pub struct DimensionGeometry {
     straight_edges: BTreeMap<TopoId, ProjectedStraightEdge>,
     arcs: BTreeMap<TopoId, ProjectedArc>,
     circles: Vec<(Vec2, f64)>,
+    projected_circles: BTreeMap<TopoId, ProjectedCircle>,
+    cylinders: BTreeMap<TopoId, ProjectedCylinder>,
+    spheres: BTreeSet<TopoId>,
     corners: BTreeMap<TopoId, [Vec2; 2]>,
+    small_fillet_corners: BTreeMap<TopoId, Vec2>,
     origin: [f64; 2],
     minimum: [f64; 2],
     scale: f64,
@@ -154,8 +205,10 @@ impl DimensionGeometry {
     pub(super) fn flat(flat: &Flat, origin: [f64; 2], scale: f64, template: &StandardTemplate, text_style: TextStyle) -> Self {
         let mut targets = BTreeMap::new();
         let mut corners = BTreeMap::new();
+        let mut small_fillet_corners = BTreeMap::new();
         let mut arcs = BTreeMap::new();
         let mut circles = Vec::new();
+        let mut projected_circles = BTreeMap::new();
         let mut insert = |id, kind, points| {
             // An ambiguous topology reference cannot be picked or silently rebound.
             targets.entry((id, kind)).and_modify(|points| *points = None).or_insert(Some(points));
@@ -175,6 +228,7 @@ impl DimensionGeometry {
                 FlatPiece::Circle { center, radius } => {
                     insert(id, AnchorKind::Center, [center.into(); 2]);
                     circles.push((center, radius));
+                    projected_circles.insert(id, ProjectedCircle { center, radius, visible: Vec::new() });
                 }
                 _ => {}
             }
@@ -202,9 +256,15 @@ impl DimensionGeometry {
             if let (Some(a), Some(b)) = (side(before), side(after))
                 && let Some((point, ends)) = rounded_corner([a, b])
             {
-                let id = corner_id(flat.ids[index], [flat.ids[before], flat.ids[after]]);
+                let arc_id = flat.ids[index];
+                let id = corner_id(arc_id, [flat.ids[before], flat.ids[after]]);
                 insert(id, AnchorKind::RoundedCorner, [point.into(); 2]);
                 corners.insert(id, ends);
+                if let FlatPiece::Arc { radius, .. } = flat.pieces[index]
+                    && radius <= 1.0
+                {
+                    small_fillet_corners.insert(arc_id, point);
+                }
             }
         }
         for bend in &flat.bend_centers {
@@ -235,7 +295,11 @@ impl DimensionGeometry {
             straight_edges,
             arcs: arcs.into_iter().filter_map(|(id, arc)| Some((id, arc?))).collect(),
             circles,
+            projected_circles,
+            cylinders: BTreeMap::new(),
+            spheres: BTreeSet::new(),
             corners,
+            small_fillet_corners,
             origin,
             minimum: [0.0; 2],
             scale,
@@ -268,11 +332,15 @@ impl DimensionGeometry {
             }
         }
         let mut corners = BTreeMap::new();
+        let mut small_fillet_corners = BTreeMap::new();
         for (&id, &sides) in &projection.rounded_sides {
             if let Some((point, ends)) = rounded_corner(sides.map(|(_, points)| points)) {
-                let id = corner_id(id, sides.map(|(side, _)| side));
-                targets.insert((id, AnchorKind::RoundedCorner), [point.into(); 2]);
-                corners.insert(id, ends);
+                let corner = corner_id(id, sides.map(|(side, _)| side));
+                targets.insert((corner, AnchorKind::RoundedCorner), [point.into(); 2]);
+                corners.insert(corner, ends);
+                if projection.arcs.get(&id).is_some_and(|arc| arc.radius <= 1.0) {
+                    small_fillet_corners.insert(id, point);
+                }
             }
         }
         Self {
@@ -280,7 +348,11 @@ impl DimensionGeometry {
             straight_edges: std::mem::take(&mut projection.straight_edges),
             arcs: std::mem::take(&mut projection.arcs),
             circles: projection.circles.clone(),
+            projected_circles: std::mem::take(&mut projection.projected_circles),
+            cylinders: std::mem::take(&mut projection.cylinders),
+            spheres: std::mem::take(&mut projection.spheres),
             corners,
+            small_fillet_corners,
             origin,
             minimum: minimum.into(),
             scale,
@@ -321,7 +393,7 @@ impl DimensionGeometry {
     }
 
     pub fn arc_targets(&self) -> impl Iterator<Item = (TopoId, Geometry)> + '_ {
-        self.arcs.iter().flat_map(|(&id, arc)| {
+        let arcs = self.arcs.iter().flat_map(|(&id, arc)| {
             let exact = arc.visible.is_empty().then(|| Geometry::Arc {
                 center: self.sheet_point(arc.center.into()),
                 radius_mm: arc.radius / self.scale,
@@ -333,7 +405,20 @@ impl DimensionGeometry {
                 Geometry::Line { from, to }
             });
             exact.into_iter().chain(visible).map(move |geometry| (id, geometry))
-        })
+        });
+        let spheres = self.spheres.iter().filter_map(|&id| {
+            let circle = self.projected_circles.get(&id)?;
+            Some((
+                id,
+                Geometry::Arc {
+                    center: self.sheet_point(circle.center.into()),
+                    radius_mm: circle.radius / self.scale,
+                    start_rad: 0.0,
+                    sweep_rad: std::f64::consts::TAU,
+                },
+            ))
+        });
+        arcs.chain(spheres)
     }
 
     pub(super) fn resolve_arc_length(&self, dimension: &ArcLengthDimension) -> Option<ArcLengthLine> {
@@ -355,19 +440,121 @@ impl DimensionGeometry {
         line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
     }
 
+    pub(super) fn layout_shared_radius(&self, line: &SharedRadiusLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
+        line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
+    }
+
+    pub(super) fn layout_diameter(
+        &self,
+        line: &DiameterLine,
+        sphere: SpherePrefix,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
+        line.layout(sphere, self.style, self.width_mm, &self.text_style, face, strokes)
+    }
+
+    pub(super) fn layout_rect_section(&self, line: &RectSectionLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
+        line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
+    }
+
     /// Selects a ray through the visible portion nearest the pointer.
     pub fn radius_fraction(&self, id: TopoId, point: [f64; 2]) -> Option<f64> {
-        let arc = self.arcs.get(&id)?;
         let local = std::array::from_fn(|i| (point[i] - self.origin[i]) * self.scale + self.minimum[i]);
-        arc_fraction(arc, local.into())
+        if let Some(arc) = self.arcs.get(&id) {
+            return arc_fraction(arc, local.into());
+        }
+        if self.spheres.contains(&id)
+            && let Some(circle) = self.projected_circles.get(&id)
+        {
+            let (dx, dy) = (local[0] - circle.center.x, local[1] - circle.center.y);
+            if dx == 0.0 && dy == 0.0 {
+                return Some(0.0);
+            }
+            return Some(libm::atan2(dy, dx).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU);
+        }
+        None
+    }
+
+    pub fn arc_radius(&self, id: TopoId) -> Option<f64> {
+        self.arcs.get(&id).map(|arc| arc.radius)
+    }
+
+    pub fn small_fillet_corner(&self, id: TopoId) -> Option<Vec2> {
+        self.small_fillet_corners.get(&id).copied()
+    }
+
+    pub fn resolve_shared_radius(&self, dimension: &RadiusDimension) -> Option<SharedRadiusLine> {
+        if dimension.shared_arcs.is_empty() || !dimension.placement.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let primary = RadiusAnchor { arc: dimension.arc.clone(), fraction: dimension.fraction };
+        let mut tips = Vec::with_capacity(1 + dimension.shared_arcs.len());
+        let mut expected_radius = None;
+        for anchor in std::iter::once(&primary).chain(&dimension.shared_arcs) {
+            let id = TopoId::parse(&anchor.arc)?;
+            let arc = self.arcs.get(&id)?;
+            let radius_mm = arc.radius / self.scale;
+            if !(0.0..=1.0).contains(&anchor.fraction) || !(radius_mm.is_finite() && radius_mm > 0.0) {
+                return None;
+            }
+            match expected_radius {
+                None => expected_radius = Some(arc.radius),
+                Some(r0) if (arc.radius - r0).abs() > 1e-6 * r0.max(1.0) => return None,
+                Some(_) => {}
+            }
+            let tip = if let Some(&corner) = self.small_fillet_corners.get(&id) {
+                self.sheet_point(corner.into())
+            } else {
+                let angle = arc.start + anchor.fraction * arc.sweep;
+                let (sin, cos) = libm::sincos(angle);
+                let fraction = if arc.visible.is_empty() {
+                    anchor.fraction
+                } else {
+                    let source = Vec2::new(arc.center.x + arc.radius * cos, arc.center.y + arc.radius * sin);
+                    arc_fraction(arc, source)?
+                };
+                let (sin, cos) = libm::sincos(arc.start + fraction * arc.sweep);
+                let center = self.sheet_point(arc.center.into());
+                [center[0] + cos * radius_mm, center[1] + sin * radius_mm]
+            };
+            tips.push(tip);
+        }
+        Some(SharedRadiusLine { tips, placement: dimension.placement, nominal_mm: expected_radius? })
     }
 
     pub(super) fn resolve_radius(&self, dimension: &RadiusDimension) -> Option<RadiusLine> {
-        let arc = self.arcs.get(&TopoId::parse(&dimension.arc)?)?;
+        if !dimension.shared_arcs.is_empty() {
+            return None;
+        }
+        if !(0.0..=1.0).contains(&dimension.fraction) || !dimension.placement.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let id = TopoId::parse(&dimension.arc)?;
+        if self.spheres.contains(&id)
+            && let Some(circle) = self.projected_circles.get(&id)
+        {
+            let radius_mm = circle.radius / self.scale;
+            if !(radius_mm.is_finite() && radius_mm > 0.0)
+                || (dimension.line_style == RadiusStyle::Jogged && radius_mm <= self.style.arrow_length_mm + self.text_style.height_mm)
+            {
+                return None;
+            }
+            let (sin, cos) = libm::sincos(dimension.fraction * std::f64::consts::TAU);
+            return Some(RadiusLine {
+                center: self.sheet_point(circle.center.into()),
+                radius_mm,
+                direction: [cos, sin],
+                placement: dimension.placement,
+                nominal_mm: circle.radius,
+                line_style: dimension.line_style,
+                corner: None,
+                sphere: dimension.sphere,
+            });
+        }
+        let arc = self.arcs.get(&id)?;
         let radius_mm = arc.radius / self.scale;
-        if !(0.0..=1.0).contains(&dimension.fraction)
-            || !dimension.placement.iter().all(|x| x.is_finite())
-            || !(radius_mm.is_finite() && radius_mm > 0.0)
+        if !(radius_mm.is_finite() && radius_mm > 0.0)
             || (dimension.line_style == RadiusStyle::Jogged && radius_mm <= self.style.arrow_length_mm + self.text_style.height_mm)
         {
             return None;
@@ -388,7 +575,220 @@ impl DimensionGeometry {
             placement: dimension.placement,
             nominal_mm: arc.radius,
             line_style: dimension.line_style,
+            corner: self.small_fillet_corners.get(&id).map(|&p| self.sheet_point(p.into())),
+            sphere: dimension.sphere,
         })
+    }
+
+    pub fn diameter_targets(&self, style: DiameterStyle) -> Vec<(TopoId, Geometry)> {
+        let mut out = Vec::new();
+        if matches!(style, DiameterStyle::Inside | DiameterStyle::Outside | DiameterStyle::Broken) {
+            for (&id, circle) in &self.projected_circles {
+                out.push((
+                    id,
+                    Geometry::Arc {
+                        center: self.sheet_point(circle.center.into()),
+                        radius_mm: circle.radius / self.scale,
+                        start_rad: 0.0,
+                        sweep_rad: std::f64::consts::TAU,
+                    },
+                ));
+            }
+        }
+        if matches!(style, DiameterStyle::Outside | DiameterStyle::Stepped) {
+            for (&id, cyl) in &self.cylinders {
+                for segment in cyl.visible_sides.iter().flatten() {
+                    let [from, to] = segment.map(|point| self.sheet_point(point.into()));
+                    out.push((id, Geometry::Line { from, to }));
+                }
+            }
+        }
+        if style == DiameterStyle::Broken {
+            out.extend(self.arc_targets());
+        }
+        out
+    }
+
+    pub fn diameter_fraction(&self, id: TopoId, style: DiameterStyle, point: [f64; 2]) -> Option<f64> {
+        use std::f64::consts::TAU;
+
+        let local = Vec2::new((point[0] - self.origin[0]) * self.scale + self.minimum[0], (point[1] - self.origin[1]) * self.scale + self.minimum[1]);
+        if let Some(circle) = self.projected_circles.get(&id)
+            && matches!(style, DiameterStyle::Inside | DiameterStyle::Outside | DiameterStyle::Broken)
+        {
+            let (dx, dy) = (local.x - circle.center.x, local.y - circle.center.y);
+            if dx == 0.0 && dy == 0.0 {
+                return Some(0.0);
+            }
+            return Some(libm::atan2(dy, dx).rem_euclid(TAU) / TAU);
+        }
+        if style == DiameterStyle::Broken
+            && let Some(arc) = self.arcs.get(&id)
+        {
+            return arc_fraction(arc, local);
+        }
+        if matches!(style, DiameterStyle::Outside | DiameterStyle::Stepped)
+            && let Some(cyl) = self.cylinders.get(&id)
+        {
+            let (min_t, max_t) = cylinder_axial_bounds(cyl)?;
+            if max_t <= min_t {
+                return Some(0.5);
+            }
+            let t = (local.x - cyl.axis_origin.x) * cyl.axis_dir.x + (local.y - cyl.axis_origin.y) * cyl.axis_dir.y;
+            return Some(((t - min_t) / (max_t - min_t)).clamp(0.0, 1.0));
+        }
+        None
+    }
+
+    pub(super) fn resolve_diameter(&self, dimension: &DiameterDimension) -> Option<DiameterLine> {
+        use std::f64::consts::TAU;
+
+        if !(0.0..=1.0).contains(&dimension.fraction) || !dimension.placement.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let id = TopoId::parse(&dimension.diameter_target)?;
+        match dimension.diameter_style {
+            DiameterStyle::Inside => {
+                let circle = self.projected_circles.get(&id)?;
+                let radius_mm = circle.radius / self.scale;
+                if !(radius_mm.is_finite() && radius_mm > 0.0) {
+                    return None;
+                }
+                let (sin, cos) = libm::sincos(dimension.fraction * TAU);
+                Some(DiameterLine::Inside {
+                    center: self.sheet_point(circle.center.into()),
+                    radius_mm,
+                    direction: [cos, sin],
+                    placement: dimension.placement,
+                    nominal_mm: circle.radius * 2.0,
+                })
+            }
+            DiameterStyle::Outside => {
+                if let Some(circle) = self.projected_circles.get(&id) {
+                    let center = self.sheet_point(circle.center.into());
+                    let r = circle.radius;
+                    let dx = (dimension.placement[0] - center[0]).abs();
+                    let dy = (dimension.placement[1] - center[1]).abs();
+                    let (anchors, direction) = if dx >= dy {
+                        (
+                            [self.sheet_point([circle.center.x, circle.center.y - r]), self.sheet_point([circle.center.x, circle.center.y + r])],
+                            LinearDirection::Vertical,
+                        )
+                    } else {
+                        (
+                            [self.sheet_point([circle.center.x - r, circle.center.y]), self.sheet_point([circle.center.x + r, circle.center.y])],
+                            LinearDirection::Horizontal,
+                        )
+                    };
+                    return Some(DiameterLine::Outside(LinearDimension {
+                        anchors,
+                        direction,
+                        placement: dimension.placement,
+                        nominal_mm: r * 2.0,
+                        square: false,
+                    }));
+                }
+                let cyl = self.cylinders.get(&id)?;
+                let (min_t, max_t) = cylinder_axial_bounds(cyl)?;
+                let t = min_t + dimension.fraction * (max_t - min_t);
+                let normal = Vec2::new(-cyl.axis_dir.y, cyl.axis_dir.x);
+                let mid = Vec2::new(cyl.axis_origin.x + cyl.axis_dir.x * t, cyl.axis_origin.y + cyl.axis_dir.y * t);
+                let anchors = [-1.0, 1.0].map(|sign| self.sheet_point([mid.x + normal.x * sign * cyl.radius, mid.y + normal.y * sign * cyl.radius]));
+                let direction = if normal.x.abs() > 1.0 - 1e-6 {
+                    LinearDirection::Horizontal
+                } else if normal.y.abs() > 1.0 - 1e-6 {
+                    LinearDirection::Vertical
+                } else {
+                    LinearDirection::Aligned
+                };
+                Some(DiameterLine::Outside(LinearDimension {
+                    anchors,
+                    direction,
+                    placement: dimension.placement,
+                    nominal_mm: cyl.radius * 2.0,
+                    square: false,
+                }))
+            }
+            DiameterStyle::Broken => {
+                if let Some(circle) = self.projected_circles.get(&id) {
+                    let radius_mm = circle.radius / self.scale;
+                    if !(radius_mm.is_finite() && radius_mm > 0.0) {
+                        return None;
+                    }
+                    let (sin, cos) = libm::sincos(dimension.fraction * TAU);
+                    return Some(DiameterLine::Broken {
+                        center: self.sheet_point(circle.center.into()),
+                        radius_mm,
+                        direction: [cos, sin],
+                        placement: dimension.placement,
+                        nominal_mm: circle.radius * 2.0,
+                    });
+                }
+                let arc = self.arcs.get(&id)?;
+                let radius_mm = arc.radius / self.scale;
+                if !(radius_mm.is_finite() && radius_mm > 0.0) {
+                    return None;
+                }
+                let angle = arc.start + dimension.fraction * arc.sweep;
+                let (sin, cos) = libm::sincos(angle);
+                let fraction = if arc.visible.is_empty() {
+                    dimension.fraction
+                } else {
+                    let source = Vec2::new(arc.center.x + arc.radius * cos, arc.center.y + arc.radius * sin);
+                    arc_fraction(arc, source)?
+                };
+                let (sin, cos) = libm::sincos(arc.start + fraction * arc.sweep);
+                Some(DiameterLine::Broken {
+                    center: self.sheet_point(arc.center.into()),
+                    radius_mm,
+                    direction: [cos, sin],
+                    placement: dimension.placement,
+                    nominal_mm: arc.radius * 2.0,
+                })
+            }
+            DiameterStyle::Stepped => {
+                let cyl = self.cylinders.get(&id)?;
+                let normal = Vec2::new(-cyl.axis_dir.y, cyl.axis_dir.x);
+                let local_place = Vec2::new(
+                    (dimension.placement[0] - self.origin[0]) * self.scale + self.minimum[0],
+                    (dimension.placement[1] - self.origin[1]) * self.scale + self.minimum[1],
+                );
+                let signed = (local_place.x - cyl.axis_origin.x) * normal.x + (local_place.y - cyl.axis_origin.y) * normal.y;
+                let mut side_idx = usize::from(signed < 0.0);
+                if cyl.visible_sides[side_idx].is_empty() {
+                    side_idx = 1 - side_idx;
+                }
+                let segments = &cyl.visible_sides[side_idx];
+                if segments.is_empty() {
+                    return None;
+                }
+                let (min_t, max_t) = segments_axial_bounds(segments, cyl.axis_origin, cyl.axis_dir)?;
+                let t = min_t + dimension.fraction * (max_t - min_t);
+                let sign = if side_idx == 0 { 1.0 } else { -1.0 };
+                let tip_model = [
+                    cyl.axis_origin.x + cyl.axis_dir.x * t + normal.x * sign * cyl.radius,
+                    cyl.axis_origin.y + cyl.axis_dir.y * t + normal.y * sign * cyl.radius,
+                ];
+                Some(DiameterLine::Stepped {
+                    tip: self.sheet_point(tip_model),
+                    normal: [normal.x * sign, normal.y * sign],
+                    placement: dimension.placement,
+                    nominal_mm: cyl.radius * 2.0,
+                })
+            }
+        }
+    }
+
+    pub fn predominant_radius(&self, dimensioned_arcs: &BTreeSet<TopoId>) -> Option<(f64, usize)> {
+        let mut counts: BTreeMap<u64, (f64, usize)> = BTreeMap::new();
+        for (&id, arc) in &self.arcs {
+            if dimensioned_arcs.contains(&id) || !arc.radius.is_finite() || arc.radius <= 0.0 {
+                continue;
+            }
+            let key = (arc.radius * 1e6).round() as u64;
+            counts.entry(key).and_modify(|(_, count)| *count += 1).or_insert((arc.radius, 1));
+        }
+        counts.into_values().max_by(|(r_a, c_a), (r_b, c_b)| c_a.cmp(c_b).then_with(|| r_b.total_cmp(r_a)))
     }
 
     fn sheet_point(&self, [x, y]: [f64; 2]) -> [f64; 2] {
@@ -501,7 +901,49 @@ impl DimensionGeometry {
             direction: dimension.direction,
             placement: dimension.placement,
             nominal_mm,
+            square: dimension.square,
         })
+    }
+
+    pub fn edge_fraction(&self, id: TopoId, point: [f64; 2]) -> Option<f64> {
+        let edge = self.straight_edges.get(&id)?;
+        let [a, b] = edge.visible.first().copied().unwrap_or(edge.endpoints);
+        let [ax, ay] = self.sheet_point(a.into());
+        let [bx, by] = self.sheet_point(b.into());
+        let (dx, dy) = (bx - ax, by - ay);
+        let len_sq = dx * dx + dy * dy;
+        if len_sq == 0.0 {
+            return Some(0.5);
+        }
+        Some((((point[0] - ax) * dx + (point[1] - ay) * dy) / len_sq).clamp(0.0, 1.0))
+    }
+
+    fn rect_edges_resolved(&self, edges: &[String; 2]) -> Option<[(&ProjectedStraightEdge, f64); 2]> {
+        let [a, b] = edges.each_ref().map(|id| self.straight_edges.get(&TopoId::parse(id)?));
+        let (a, b) = (a?, b?);
+        let [p0, p1] = a.endpoints;
+        let [q0, q1] = b.endpoints;
+        let (da, db) = (Vec2::new(p1.x - p0.x, p1.y - p0.y), Vec2::new(q1.x - q0.x, q1.y - q0.y));
+        let (la, lb) = (libm::hypot(da.x, da.y), libm::hypot(db.x, db.y));
+        if la == 0.0 || lb == 0.0 {
+            return None;
+        }
+        let cos = (da.x * db.x + da.y * db.y).abs() / (la * lb);
+        (cos <= 1e-6).then_some([(a, la), (b, lb)])
+    }
+
+    pub fn rect_section_pair(&self, edges: &[String; 2]) -> bool {
+        self.rect_edges_resolved(edges).is_some()
+    }
+
+    pub(super) fn resolve_rect_section(&self, dimension: &RectSectionDimension) -> Option<RectSectionLine> {
+        if !(0.0..=1.0).contains(&dimension.fraction) || !dimension.placement.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let [(first, first_side_mm), (_, second_side_mm)] = self.rect_edges_resolved(&dimension.rect_edges)?;
+        let [a, b] = first.visible.first().copied().unwrap_or(first.endpoints);
+        let tip = Vec2::new(a.x + (b.x - a.x) * dimension.fraction, a.y + (b.y - a.y) * dimension.fraction);
+        Some(RectSectionLine { tip: self.sheet_point(tip.into()), placement: dimension.placement, first_side_mm, second_side_mm })
     }
 
     pub(super) fn corner_guides(&self, dimension: &DrawingDimension) -> [Option<[[f64; 2]; 2]>; 2] {
@@ -641,4 +1083,29 @@ fn supports(kind: AnchorKind, [from, to]: [[f64; 2]; 2], direction: LinearDirect
         LinearDirection::Vertical => from[1] == to[1] && from[0] != to[0],
         LinearDirection::Aligned => false,
     }
+}
+
+fn segments_axial_bounds(segments: &[[Vec2; 2]], origin: Vec2, dir: Vec2) -> Option<(f64, f64)> {
+    let mut min_t = f64::INFINITY;
+    let mut max_t = f64::NEG_INFINITY;
+    for &[a, b] in segments {
+        for p in [a, b] {
+            let t = (p.x - origin.x) * dir.x + (p.y - origin.y) * dir.y;
+            min_t = min_t.min(t);
+            max_t = max_t.max(t);
+        }
+    }
+    (min_t.is_finite() && max_t.is_finite()).then_some((min_t, max_t))
+}
+
+fn cylinder_axial_bounds(cyl: &ProjectedCylinder) -> Option<(f64, f64)> {
+    let mut min_t = f64::INFINITY;
+    let mut max_t = f64::NEG_INFINITY;
+    for side in &cyl.visible_sides {
+        if let Some((a, b)) = segments_axial_bounds(side, cyl.axis_origin, cyl.axis_dir) {
+            min_t = min_t.min(a);
+            max_t = max_t.max(b);
+        }
+    }
+    (min_t.is_finite() && max_t.is_finite()).then_some((min_t, max_t))
 }

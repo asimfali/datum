@@ -14,6 +14,7 @@ type EdgeSegment = (TopoId, Segment);
 struct Candidate {
     points: [Vec3; 2],
     incident_faces: [Option<Ix>; 2],
+    silhouette_faces: [Option<Ix>; 2],
     meridian: bool,
     edge: Option<Ix>,
 }
@@ -41,6 +42,22 @@ pub struct ProjectedArc {
     pub visible: Vec<[Vec2; 2]>,
 }
 
+/// A closed circular edge loop seen along its axis, in model millimetres.
+pub struct ProjectedCircle {
+    pub center: Vec2,
+    pub radius: f64,
+    pub visible: Vec<[Vec2; 2]>,
+}
+
+/// A circular cylinder whose axis lies in the view plane, with visible silhouette segments.
+pub struct ProjectedCylinder {
+    pub axis_origin: Vec2,
+    pub axis_dir: Vec2,
+    pub radius: f64,
+    /// Visible silhouette segments on +normal and -normal sides of `axis_dir`.
+    pub visible_sides: [Vec<[Vec2; 2]>; 2],
+}
+
 /// Visible linework and its dimensionable model references, in model millimetres.
 pub struct OrthographicProjection {
     pub lines: Vec<[Vec2; 2]>,
@@ -54,6 +71,9 @@ pub struct OrthographicProjection {
     pub rounded_sides: BTreeMap<TopoId, [EdgeSegment; 2]>,
     /// Circular contours seen along their axis, in model millimetres.
     pub circles: Vec<(Vec2, f64)>,
+    pub projected_circles: BTreeMap<TopoId, ProjectedCircle>,
+    pub cylinders: BTreeMap<TopoId, ProjectedCylinder>,
+    pub spheres: BTreeSet<TopoId>,
 }
 
 pub fn orthographic_views(body: &Body) -> Result<[Vec<Segment>; 3], BrepError> {
@@ -89,6 +109,7 @@ pub fn orthographic_projections(body: &Body) -> Result<[OrthographicProjection; 
         edges.extend(edge_points(body, index as Ix, chord).windows(2).map(|p| Candidate {
             points: [p[0], p[1]],
             incident_faces,
+            silhouette_faces: [None; 2],
             meridian: false,
             edge: Some(index as Ix),
         }));
@@ -245,17 +266,76 @@ fn visible_lines(
     for (face, sector) in sectors.iter().enumerate() {
         let Some(lines) = sector.and_then(|sector| sector.outline(project, chord)) else { continue };
         sector_faces[face] = true;
-        candidates.extend(lines.into_iter().map(|points| Candidate { points, incident_faces: [Some(face as Ix), None], meridian: true, edge: None }));
+        candidates.extend(lines.into_iter().map(|points| Candidate {
+            points,
+            incident_faces: [Some(face as Ix), None],
+            silhouette_faces: [None; 2],
+            meridian: true,
+            edge: None,
+        }));
+    }
+    let mut sphere_group: Vec<Option<u32>> = vec![None; body.faces().len()];
+    let mut next_sphere_group = 0_u32;
+    let mut sphere_groups_3d: BTreeMap<([u64; 3], u64), Vec<Ix>> = BTreeMap::new();
+    for (face_ix, face) in body.faces().iter().enumerate() {
+        let Surface::Torus(t) = face.surface else { continue };
+        if t.major != 0.0 || t.minor <= 0.0 {
+            continue;
+        }
+        let key = ([(t.center.x + 0.0).to_bits(), (t.center.y + 0.0).to_bits(), (t.center.z + 0.0).to_bits()], (t.minor + 0.0).to_bits());
+        sphere_groups_3d.entry(key).or_default().push(face_ix as Ix);
+    }
+    for (_, group_faces) in sphere_groups_3d {
+        let face_set: BTreeSet<Ix> = group_faces.iter().copied().collect();
+        let closed = !group_faces.is_empty()
+            && group_faces.iter().all(|&face| {
+                body.face_loops(face).all(|loop_ix| {
+                    body.loop_half_edges(loop_ix).all(|h| {
+                        let twin = body.half_edges()[h as usize].twin;
+                        let twin_face = body.loops()[body.half_edges()[twin as usize].loop_ix as usize].face;
+                        face_set.contains(&twin_face)
+                    })
+                })
+            });
+        if !closed {
+            continue;
+        }
+        let first_face = group_faces[0];
+        let Surface::Torus(t) = body.faces()[first_face as usize].surface else { continue };
+        let group_id = next_sphere_group;
+        next_sphere_group += 1;
+        for &face in &group_faces {
+            sector_faces[face as usize] = true;
+            sphere_group[face as usize] = Some(group_id);
+        }
+        let center3 = project(t.center);
+        let radius = t.minor;
+        let half = libm::acos((1.0 - chord / radius).clamp(-1.0, 1.0));
+        let steps = if half > 0.0 { (std::f64::consts::PI / half).ceil() as usize } else { 64 }.clamp(32, 512);
+        let mut prev = Vec3::new(center3.x + radius, center3.y, center3.z);
+        for i in 1..=steps {
+            let angle = (i as f64) * std::f64::consts::TAU / (steps as f64);
+            let (sin, cos) = libm::sincos(angle);
+            let next = Vec3::new(center3.x + radius * cos, center3.y + radius * sin, center3.z);
+            candidates.push(Candidate {
+                points: [prev, next],
+                incident_faces: [Some(first_face), None],
+                silhouette_faces: [Some(first_face), None],
+                meridian: true,
+                edge: None,
+            });
+            prev = next;
+        }
     }
     // A shared mesh side between front and back triangles is a silhouette, including within
     // curved faces where the body has no B-rep edge.
     candidates.extend(sides.chunk_by(|a, b| a.0 == b.0).filter_map(|group| {
         let (ends, first) = group[0];
-        (!sector_faces[triangles[first].face as usize]
-            && group[1..].iter().any(|&(_, index)| facing[first] != facing[index] && !sector_faces[triangles[index].face as usize]))
-        .then(|| Candidate {
+        let opposite = group[1..].iter().find(|&&(_, index)| facing[first] != facing[index] && !sector_faces[triangles[index].face as usize]);
+        (!sector_faces[triangles[first].face as usize]).then_some(opposite).flatten().map(|&(_, other)| Candidate {
             points: ends.map(|key| project(key.map(f64::from_bits).into())),
             incident_faces: [None; 2],
+            silhouette_faces: [Some(triangles[first].face), Some(triangles[other].face)],
             meridian: false,
             edge: None,
         })
@@ -263,8 +343,9 @@ fn visible_lines(
     candidates.retain(|edge| xy(edge.points[0]) != xy(edge.points[1]));
 
     let mut hidden = vec![Vec::new(); candidates.len()];
-    clip_candidates(&candidates, &front, chord, &mut hidden);
+    clip_candidates(&candidates, &front, &sphere_group, chord, &mut hidden);
     let mut lines = Vec::new();
+    let mut line_meta: Vec<(Option<TopoId>, [Option<Ix>; 2])> = Vec::new();
     let mut straight_edges = BTreeMap::new();
     let mut vertices = BTreeMap::new();
     let mut visible_edges = BTreeSet::new();
@@ -292,7 +373,10 @@ fn visible_lines(
                 let mut key = points.map(|p| [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()]);
                 key.sort_unstable();
                 if key[0] != key[1] && seen.insert(key) {
+                    let edge_id = edge.edge.map(|index| body.edges()[index as usize].id);
+                    let faces = if edge.edge.is_some() { edge.incident_faces } else { edge.silhouette_faces };
                     lines.push(points);
+                    line_meta.push((edge_id, faces));
                     if let Some(index) = edge.edge {
                         visible_edges.insert(index);
                         let source = &body.edges()[index as usize];
@@ -346,6 +430,7 @@ fn visible_lines(
     let mut rounded_sides = BTreeMap::new();
     let mut checked_loops = BTreeSet::new();
     let mut circles = Vec::new();
+    let mut projected_circles = BTreeMap::new();
     let mut circular_edges = BTreeSet::new();
     for &index in &visible_edges {
         let edge = &body.edges()[index as usize];
@@ -396,13 +481,223 @@ fn visible_lines(
                 let edges = body.loop_half_edges(loop_ix).map(|i| body.half_edges()[i as usize].edge);
                 if edges.clone().all(|index| visible_edges.contains(&index)) {
                     circles.push((center, radius));
+                    let mut loop_ids: Vec<_> = edges.clone().map(|index| body.edges()[index as usize].id).collect();
+                    loop_ids.sort_unstable();
+                    let mut derived = TopoId::derive("drawing.circle");
+                    for &id in &loop_ids {
+                        derived = derived.id(id);
+                    }
+                    let visible = loop_ids.iter().filter_map(|id| arcs.get(id)).flat_map(|arc| arc.visible.iter().copied()).collect();
+                    projected_circles.insert(derived.finish(), ProjectedCircle { center, radius, visible });
                 }
                 circular_edges.extend(edges.map(|index| body.edges()[index as usize].id));
             }
         }
     }
     arcs.retain(|id, _| !circular_edges.contains(id));
-    OrthographicProjection { lines, straight_edges, vertices, arcs, arc_centers, arc_tangencies, rounded_sides, circles }
+
+    // GOST 2.307-2011, fig. 47: replace visible fillets <= 1 mm with sharp corner extensions.
+    let mut small_fillets = BTreeSet::new();
+    for (&arc_id, &sides) in &rounded_sides {
+        let Some(arc) = arcs.get_mut(&arc_id) else { continue };
+        if arc.radius > 1.0 {
+            continue;
+        }
+        let [[a, b], [c, d]] = sides.map(|(_, pts)| pts);
+        if b == d || parallel2d(a, b, c, d) {
+            continue;
+        }
+        let t = orient2d_det(c, d, b) / (orient2d_det(c, d, a) - orient2d_det(c, d, b));
+        let s = orient2d_det(a, b, d) / (orient2d_det(a, b, c) - orient2d_det(a, b, d));
+        let corner = Vec2::new(b.x + (b.x - a.x) * t, b.y + (b.y - a.y) * t);
+        if t > 0.0 && s > 0.0 && corner.x.is_finite() && corner.y.is_finite() {
+            small_fillets.insert(arc_id);
+            let replacements = [[b, corner], [d, corner]];
+            arc.visible = replacements.to_vec();
+            for segment in replacements {
+                let mut key = segment.map(|p| [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()]);
+                key.sort_unstable();
+                if key[0] != key[1] && seen.insert(key) {
+                    lines.push(segment);
+                    line_meta.push((None, [None; 2]));
+                }
+            }
+        }
+    }
+    if !small_fillets.is_empty() {
+        let mut kept_lines = Vec::with_capacity(lines.len());
+        let mut kept_meta = Vec::with_capacity(line_meta.len());
+        for (segment, meta) in lines.into_iter().zip(line_meta) {
+            if meta.0.is_none_or(|id| !small_fillets.contains(&id)) {
+                kept_lines.push(segment);
+                kept_meta.push(meta);
+            }
+        }
+        lines = kept_lines;
+        line_meta = kept_meta;
+    }
+
+    let mut cylinders = BTreeMap::new();
+    let tol = (4.0 * chord).max(0.1);
+    struct CylinderPart {
+        face_id: TopoId,
+        axis_origin: Vec2,
+        axis_dir: Vec2,
+        radius: f64,
+        t_min: f64,
+        t_max: f64,
+        visible_sides: [Vec<[Vec2; 2]>; 2],
+    }
+    type CylKey = (i64, i64, i64, i64);
+    let mut cyl_groups: BTreeMap<CylKey, Vec<CylinderPart>> = BTreeMap::new();
+    for (face_ix, face) in body.faces().iter().enumerate() {
+        let Surface::Cylinder(cyl) = face.surface else { continue };
+        let axis = project(cyl.axis);
+        if axis.z != 0.0 {
+            continue;
+        }
+        let axis_len = libm::hypot(axis.x, axis.y);
+        if axis_len == 0.0 {
+            continue;
+        }
+        let mut axis_dir = Vec2::new(axis.x / axis_len, axis.y / axis_len);
+        if axis_dir.x < 0.0 || (axis_dir.x == 0.0 && axis_dir.y < 0.0) {
+            axis_dir = Vec2::new(-axis_dir.x, -axis_dir.y);
+        }
+        let normal = Vec2::new(-axis_dir.y, axis_dir.x);
+        let raw_origin = xy(project(cyl.origin));
+        let perp = raw_origin.x * normal.x + raw_origin.y * normal.y;
+        let axis_origin = Vec2::new(normal.x * perp, normal.y * perp);
+        let mut visible_sides = [Vec::new(), Vec::new()];
+        let mut t_min = f64::INFINITY;
+        let mut t_max = f64::NEG_INFINITY;
+        for (&[a, b], &(_, faces)) in lines.iter().zip(&line_meta) {
+            if !faces.contains(&Some(face_ix as Ix)) {
+                continue;
+            }
+            let d = Vec2::new(b.x - a.x, b.y - a.y);
+            let len = libm::hypot(d.x, d.y);
+            if len == 0.0 || (d.x * axis_dir.y - d.y * axis_dir.x).abs() / len > 1e-3 {
+                continue;
+            }
+            let mid = Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+            let signed = (mid.x - axis_origin.x) * normal.x + (mid.y - axis_origin.y) * normal.y;
+            if (signed.abs() - cyl.radius).abs() <= tol {
+                for p in [a, b] {
+                    let t = p.x * axis_dir.x + p.y * axis_dir.y;
+                    t_min = t_min.min(t);
+                    t_max = t_max.max(t);
+                }
+                visible_sides[usize::from(signed < 0.0)].push([a, b]);
+            }
+        }
+        if !visible_sides[0].is_empty() || !visible_sides[1].is_empty() {
+            let quant = |v: f64| (v * 1e6).round() as i64;
+            let key = (quant(axis_dir.x), quant(axis_dir.y), quant(perp), quant(cyl.radius));
+            cyl_groups.entry(key).or_default().push(CylinderPart {
+                face_id: face.id,
+                axis_origin,
+                axis_dir,
+                radius: cyl.radius,
+                t_min,
+                t_max,
+                visible_sides,
+            });
+        }
+    }
+    for (_, mut parts) in cyl_groups {
+        parts.sort_by(|a, b| a.t_min.total_cmp(&b.t_min).then(a.t_max.total_cmp(&b.t_max)).then(a.face_id.cmp(&b.face_id)));
+        struct MergedCylinder {
+            face_ids: Vec<TopoId>,
+            axis_origin: Vec2,
+            axis_dir: Vec2,
+            radius: f64,
+            t_max: f64,
+            visible_sides: [Vec<[Vec2; 2]>; 2],
+        }
+        let mut merged: Vec<MergedCylinder> = Vec::new();
+        for part in parts {
+            if let Some(last) = merged.last_mut()
+                && part.t_min <= last.t_max + tol
+            {
+                last.face_ids.push(part.face_id);
+                last.t_max = last.t_max.max(part.t_max);
+                for (target, src) in last.visible_sides.iter_mut().zip(part.visible_sides) {
+                    for seg in src {
+                        if !target.contains(&seg) {
+                            target.push(seg);
+                        }
+                    }
+                }
+            } else {
+                merged.push(MergedCylinder {
+                    face_ids: vec![part.face_id],
+                    axis_origin: part.axis_origin,
+                    axis_dir: part.axis_dir,
+                    radius: part.radius,
+                    t_max: part.t_max,
+                    visible_sides: part.visible_sides,
+                });
+            }
+        }
+        for MergedCylinder { mut face_ids, axis_origin, axis_dir, radius, visible_sides, .. } in merged {
+            face_ids.sort_unstable();
+            let mut derived = TopoId::derive("drawing.cylinder");
+            for id in &face_ids {
+                derived = derived.id(*id);
+            }
+            cylinders.insert(derived.finish(), ProjectedCylinder { axis_origin, axis_dir, radius, visible_sides });
+        }
+    }
+
+    type SphereGroup = (Vec2, f64, Vec<TopoId>, Vec<[Vec2; 2]>);
+    let mut spheres = BTreeSet::new();
+    let mut sphere_groups: BTreeMap<([u64; 2], u64), SphereGroup> = BTreeMap::new();
+    for (face_ix, face) in body.faces().iter().enumerate() {
+        let Surface::Torus(t) = face.surface else { continue };
+        if t.major != 0.0 || t.minor <= 0.0 {
+            continue;
+        }
+        let center = xy(project(t.center));
+        let key = ([(center.x + 0.0).to_bits(), (center.y + 0.0).to_bits()], (t.minor + 0.0).to_bits());
+        let entry = sphere_groups.entry(key).or_insert_with(|| (center, t.minor, Vec::new(), Vec::new()));
+        entry.2.push(face.id);
+        for (&segment, &(_, faces)) in lines.iter().zip(&line_meta) {
+            if faces.contains(&Some(face_ix as Ix)) {
+                entry.3.push(segment);
+            }
+        }
+    }
+    for (_, (center, radius, mut face_ids, visible)) in sphere_groups {
+        if visible.is_empty() {
+            continue;
+        }
+        face_ids.sort_unstable();
+        let mut derived = TopoId::derive("drawing.sphere");
+        for id in &face_ids {
+            derived = derived.id(*id);
+        }
+        let sphere_id = derived.finish();
+        if !circles.iter().any(|&(c, r)| c == center && r == radius) {
+            circles.push((center, radius));
+        }
+        projected_circles.insert(sphere_id, ProjectedCircle { center, radius, visible });
+        spheres.insert(sphere_id);
+    }
+
+    OrthographicProjection {
+        lines,
+        straight_edges,
+        vertices,
+        arcs,
+        arc_centers,
+        arc_tangencies,
+        rounded_sides,
+        circles,
+        projected_circles,
+        cylinders,
+        spheres,
+    }
 }
 
 fn visible_tangencies(center: Vec2, radius: f64, [mut from, mut to]: Segment, extrema: &mut [Option<Vec2>; 4]) {
@@ -426,7 +721,7 @@ fn bounds(points: &[Vec3]) -> Box2 {
         .fold((xy(points[0]), xy(points[0])), |(a, b), p| (Vec2::new(a.x.min(p.x), a.y.min(p.y)), Vec2::new(b.x.max(p.x), b.y.max(p.y))))
 }
 
-fn clip_candidates(candidates: &[Candidate], triangles: &[Triangle], chord: f64, hidden: &mut [Vec<[f64; 2]>]) {
+fn clip_candidates(candidates: &[Candidate], triangles: &[Triangle], sphere_group: &[Option<u32>], chord: f64, hidden: &mut [Vec<[f64; 2]>]) {
     let edges: Vec<_> = candidates.iter().map(|e| bounds(&e.points)).collect();
     let faces: Vec<_> = triangles.iter().map(|t| bounds(&t.points)).collect();
     let mut events: Vec<_> =
@@ -436,7 +731,7 @@ fn clip_candidates(candidates: &[Candidate], triangles: &[Triangle], chord: f64,
     let mut active_faces: Vec<usize> = Vec::new();
     let mut clip = |e: usize, f: usize| {
         if overlap(edges[e], faces[f])
-            && let Some(interval) = hidden_interval(&candidates[e], &triangles[f], chord)
+            && let Some(interval) = hidden_interval(&candidates[e], &triangles[f], sphere_group, chord)
         {
             hidden[e].push(interval);
         }
@@ -458,9 +753,12 @@ fn clip_candidates(candidates: &[Candidate], triangles: &[Triangle], chord: f64,
     }
 }
 
-fn hidden_interval(edge: &Candidate, triangle: &Triangle, chord: f64) -> Option<[f64; 2]> {
+fn hidden_interval(edge: &Candidate, triangle: &Triangle, sphere_group: &[Option<u32>], chord: f64) -> Option<[f64; 2]> {
     let [a, b, c] = triangle.points;
-    let incident = edge.incident_faces.contains(&Some(triangle.face));
+    let incident = edge.incident_faces.contains(&Some(triangle.face))
+        || (edge.meridian
+            && edge.incident_faces[0]
+                .is_some_and(|f| sphere_group[f as usize].is_some() && sphere_group[f as usize] == sphere_group[triangle.face as usize]));
     if (incident && (!triangle.curved || edge.meridian)) || edge.points.iter().all(|p| triangle.points.contains(p)) {
         return None;
     }
@@ -504,21 +802,21 @@ mod tests {
     #[test]
     fn clips_only_the_middle_of_a_line_behind_a_face() {
         let points = [Vec3::new(-2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)];
-        let edge = Candidate { points, incident_faces: [None; 2], meridian: false, edge: None };
+        let edge = Candidate { points, incident_faces: [None; 2], silhouette_faces: [None; 2], meridian: false, edge: None };
         let face = Triangle { points: [Vec3::new(-1.0, -1.0, 1.0), Vec3::new(1.0, -1.0, 1.0), Vec3::new(0.0, 1.0, 1.0)], face: 0, curved: false };
-        assert_eq!(hidden_interval(&edge, &face, 0.0), Some([0.375, 0.625]));
+        assert_eq!(hidden_interval(&edge, &face, &[], 0.0), Some([0.375, 0.625]));
         let nearer = Candidate { points: points.map(|p| Vec3::new(p.x, p.y, 2.0)), ..edge };
-        assert_eq!(hidden_interval(&nearer, &face, 0.0), None);
+        assert_eq!(hidden_interval(&nearer, &face, &[], 0.0), None);
     }
 
     #[test]
     fn an_incident_rim_uses_the_mesh_chord_without_ignoring_nearer_surfaces() {
         let points = [Vec3::new(-2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)];
-        let edge = Candidate { points, incident_faces: [Some(0), None], meridian: false, edge: None };
+        let edge = Candidate { points, incident_faces: [Some(0), None], silhouette_faces: [None; 2], meridian: false, edge: None };
         let mut face =
             Triangle { points: [Vec3::new(-1.0, -1.0, 0.25), Vec3::new(1.0, -1.0, 0.25), Vec3::new(0.0, 1.0, 0.25)], face: 0, curved: true };
-        assert_eq!(hidden_interval(&edge, &face, 0.5), None);
+        assert_eq!(hidden_interval(&edge, &face, &[], 0.5), None);
         face.face = 1;
-        assert_eq!(hidden_interval(&edge, &face, 0.5), Some([0.375, 0.625]));
+        assert_eq!(hidden_interval(&edge, &face, &[], 0.5), Some([0.375, 0.625]));
     }
 }
