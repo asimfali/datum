@@ -1,10 +1,10 @@
 use datum_brep::TopoId;
-use datum_drawing::dimension::{DiameterStyle, LinearDirection, RadiusStyle, SpherePrefix};
+use datum_drawing::dimension::{DiameterStyle, LinearDirection, RadiusStyle, SlopeFormat, SpherePrefix};
 use datum_drawing::pdf::Geometry;
 use datum_model::drawing::DrawingPage;
 use datum_model::drawing::dimensions::{
     Anchor, AnchorKind, AngularDimension, ArcLengthDimension, DiameterDimension, DimensionView, DrawingAnnotation, DrawingDimension, RadiusAnchor,
-    RadiusDimension, RectSectionDimension,
+    RadiusDimension, RectSectionDimension, SlopeDimension,
 };
 use egui::Pos2;
 
@@ -21,6 +21,7 @@ enum Mode {
     SharedRadius,
     Diameter(DiameterStyle),
     RectSection,
+    Slope(SlopeFormat),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,12 +30,12 @@ enum Target {
     Edge(TopoId),
     Arc(TopoId),
     Diameter(TopoId),
-    RectEdge(TopoId),
+    LeaderEdge(TopoId),
 }
 
 impl Target {
     fn is_segment(self) -> bool {
-        matches!(self, Self::Edge(_) | Self::Arc(_) | Self::Diameter(_) | Self::RectEdge(_) | Self::Anchor(_, AnchorKind::Bend))
+        matches!(self, Self::Edge(_) | Self::Arc(_) | Self::Diameter(_) | Self::LeaderEdge(_) | Self::Anchor(_, AnchorKind::Bend))
     }
 }
 
@@ -42,11 +43,12 @@ enum Step {
     First,
     Second { sheet: String, view: DimensionView, first: Target },
     SecondRadius { sheet: String, view: DimensionView, arc: TopoId, fraction: f64 },
-    SecondRect { sheet: String, view: DimensionView, first_edge: TopoId, fraction: f64 },
+    SecondLeader { sheet: String, view: DimensionView, first_edge: TopoId, fraction: f64 },
     Place { sheet: String, view: DimensionView, first: Target, second: Option<Target> },
     PlaceRadius { sheet: String, view: DimensionView, arc: TopoId, fraction: f64 },
     PlaceSharedRadius { sheet: String, view: DimensionView, first: (TopoId, f64), second: (TopoId, f64) },
     PlaceDiameter { sheet: String, view: DimensionView, target: TopoId, fraction: f64 },
+    PlaceSlope { sheet: String, view: DimensionView, edge: TopoId, opposite: Option<TopoId>, fraction: f64 },
     PlaceRect { sheet: String, view: DimensionView, edges: [TopoId; 2], fraction: f64 },
 }
 
@@ -60,12 +62,13 @@ pub(super) struct DimensionTool {
     step: Step,
     invalid_pair: bool,
     square: bool,
+    direct: bool,
     sphere: SpherePrefix,
 }
 
 impl DimensionTool {
     fn new(mode: Mode) -> Self {
-        Self { mode, step: Step::First, invalid_pair: false, square: false, sphere: SpherePrefix::None }
+        Self { mode, step: Step::First, invalid_pair: false, square: false, direct: false, sphere: SpherePrefix::None }
     }
 }
 
@@ -83,11 +86,14 @@ impl DrawingView {
                 (Mode::ArcLength, i18n.t("drawing-dimension-arc-length", "Arc length")),
                 (Mode::Radius(RadiusStyle::Short), i18n.t("drawing-dimension-radius", "Radius")),
                 (Mode::Diameter(DiameterStyle::Inside), i18n.t("drawing-dimension-diameter", "Diameter")),
+                (Mode::Slope(SlopeFormat::Ratio), i18n.t("drawing-slope", "Slope")),
+                (Mode::Slope(SlopeFormat::Taper), i18n.t("drawing-taper", "Taper")),
                 (Mode::RectSection, i18n.t("drawing-dimension-rect-section", "Rectangle")),
             ] {
                 let active = self.dimension.as_ref().is_some_and(|tool| {
                     tool.mode == mode
                         || matches!((tool.mode, mode), (Mode::Radius(_) | Mode::SharedRadius, Mode::Radius(_)))
+                        || matches!((tool.mode, mode), (Mode::Slope(SlopeFormat::Percent | SlopeFormat::PerMille), Mode::Slope(SlopeFormat::Ratio)))
                         || matches!((tool.mode, mode), (Mode::Diameter(_), Mode::Diameter(_)))
                 });
                 if ui.selectable_label(active, label).clicked() {
@@ -96,7 +102,21 @@ impl DrawingView {
             }
         });
         if let Some(tool) = &mut self.dimension {
-            if matches!(tool.mode, Mode::Linear(_)) {
+            if let Mode::Slope(format) = tool.mode {
+                ui.horizontal_wrapped(|ui| {
+                    let direct_label = if format == SlopeFormat::Taper {
+                        i18n.t("drawing-taper-direct", "Above axis")
+                    } else {
+                        for (format, label) in [(SlopeFormat::Ratio, "1:n"), (SlopeFormat::Percent, "%"), (SlopeFormat::PerMille, "‰")] {
+                            ui.selectable_value(&mut tool.mode, Mode::Slope(format), label);
+                        }
+                        ui.separator();
+                        i18n.t("drawing-slope-direct", "At surface")
+                    };
+                    ui.selectable_value(&mut tool.direct, false, i18n.t("drawing-slope-shelf", "On shelf"));
+                    ui.selectable_value(&mut tool.direct, true, direct_label);
+                });
+            } else if matches!(tool.mode, Mode::Linear(_)) {
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut tool.square, i18n.t("drawing-dimension-square", "Square"));
                 });
@@ -159,6 +179,15 @@ impl DrawingView {
                 Step::First if matches!(tool.mode, Mode::Radius(_)) => i18n.t("drawing-radius-first", "Click the arc where the arrow should point."),
                 Step::First if tool.mode == Mode::SharedRadius => i18n.t("drawing-radius-shared-first", "Click the first circular arc."),
                 Step::First if matches!(tool.mode, Mode::Diameter(_)) => i18n.t("drawing-diameter-first", "Click a circle, arc, or cylinder edge."),
+                Step::First if tool.direct && matches!(tool.mode, Mode::Slope(_)) => {
+                    i18n.t("drawing-slope-direct-first", "Select an inclined straight edge.")
+                }
+                Step::First if matches!(tool.mode, Mode::Slope(_)) => {
+                    i18n.t("drawing-slope-first", "Click an inclined straight edge at the arrow tip.")
+                }
+                Step::SecondLeader { .. } if tool.mode == Mode::Slope(SlopeFormat::Taper) => {
+                    i18n.t("drawing-taper-second", "Select the opposite generator of the horizontal cone.")
+                }
                 Step::First if tool.mode == Mode::RectSection => {
                     i18n.t("drawing-rect-first", "Click the first side of the rectangular cross-section.")
                 }
@@ -169,10 +198,10 @@ impl DrawingView {
                     i18n.t("drawing-radius-shared-invalid", "Choose a different arc with the same radius.")
                 }
                 Step::SecondRadius { .. } => i18n.t("drawing-radius-shared-second", "Click a second arc of equal radius on the same view."),
-                Step::SecondRect { .. } if tool.invalid_pair => {
+                Step::SecondLeader { .. } if tool.invalid_pair => {
                     i18n.t("drawing-rect-invalid", "Choose a perpendicular straight edge on the same view.")
                 }
-                Step::SecondRect { .. } => i18n.t("drawing-rect-second", "Click the perpendicular side of the rectangle."),
+                Step::SecondLeader { .. } => i18n.t("drawing-rect-second", "Click the perpendicular side of the rectangle."),
                 Step::Second { .. } if tool.mode == Mode::Angular => {
                     i18n.t("drawing-angle-second", "Click a nonparallel straight edge on the same view.")
                 }
@@ -184,7 +213,10 @@ impl DrawingView {
                     i18n.t("drawing-radius-place", "Position the radius label and click to place it.")
                 }
                 Step::PlaceDiameter { .. } => i18n.t("drawing-diameter-place", "Move the pointer to position the diameter and click to place it."),
-                Step::PlaceRect { .. } => i18n.t("drawing-rect-place", "Position the callout shelf and click to place it."),
+                Step::PlaceSlope { .. } if tool.direct => {
+                    i18n.t("drawing-slope-direct-place", "Move the pointer along the segment and click to place the label.")
+                }
+                Step::PlaceSlope { .. } | Step::PlaceRect { .. } => i18n.t("drawing-rect-place", "Position the callout shelf and click to place it."),
                 Step::Place { .. } if tool.mode == Mode::ArcLength => {
                     i18n.t("drawing-arc-length-place", "Move the pointer to set the dimension arc radius, then click to place it.")
                 }
@@ -232,15 +264,18 @@ impl DimensionTool {
             Step::First => (None, [None, None]),
             Step::Second { sheet, view, first } if *sheet == page.name => (Some(*view), [Some(*first), None]),
             Step::SecondRadius { sheet, view, arc, .. } if *sheet == page.name => (Some(*view), [Some(Target::Arc(*arc)), None]),
-            Step::SecondRect { sheet, view, first_edge, .. } if *sheet == page.name => (Some(*view), [Some(Target::RectEdge(*first_edge)), None]),
+            Step::SecondLeader { sheet, view, first_edge, .. } if *sheet == page.name => (Some(*view), [Some(Target::LeaderEdge(*first_edge)), None]),
             Step::Place { sheet, view, first, second } if *sheet == page.name => (Some(*view), [Some(*first), *second]),
             Step::PlaceRadius { sheet, view, arc, .. } if *sheet == page.name => (Some(*view), [Some(Target::Arc(*arc)), None]),
             Step::PlaceSharedRadius { sheet, view, first, second } if *sheet == page.name => {
                 (Some(*view), [Some(Target::Arc(first.0)), Some(Target::Arc(second.0))])
             }
             Step::PlaceDiameter { sheet, view, target, .. } if *sheet == page.name => (Some(*view), [Some(Target::Diameter(*target)), None]),
+            Step::PlaceSlope { sheet, view, edge, opposite, .. } if *sheet == page.name => {
+                (Some(*view), [Some(Target::LeaderEdge(*edge)), opposite.map(Target::LeaderEdge)])
+            }
             Step::PlaceRect { sheet, view, edges, .. } if *sheet == page.name => {
-                (Some(*view), [Some(Target::RectEdge(edges[0])), Some(Target::RectEdge(edges[1]))])
+                (Some(*view), [Some(Target::LeaderEdge(edges[0])), Some(Target::LeaderEdge(edges[1]))])
             }
             _ => return None,
         };
@@ -248,7 +283,12 @@ impl DimensionTool {
         let mut score = (true, PICK_RADIUS_SQ);
         let placing = matches!(
             self.step,
-            Step::Place { .. } | Step::PlaceRadius { .. } | Step::PlaceSharedRadius { .. } | Step::PlaceDiameter { .. } | Step::PlaceRect { .. }
+            Step::Place { .. }
+                | Step::PlaceRadius { .. }
+                | Step::PlaceSharedRadius { .. }
+                | Step::PlaceDiameter { .. }
+                | Step::PlaceRect { .. }
+                | Step::PlaceSlope { .. }
         );
         let mut target_at = |view, target: Target, path: &[Pos2]| {
             let from = path[0];
@@ -287,9 +327,14 @@ impl DimensionTool {
                         target_at(view, Target::Edge(id), &positions.map(&screen));
                     }
                 }
+                Mode::Slope(_) => {
+                    for (id, positions) in geometry.slope_targets() {
+                        target_at(view, Target::LeaderEdge(id), &positions.map(&screen));
+                    }
+                }
                 Mode::RectSection => {
                     for (id, positions) in geometry.angular_targets() {
-                        target_at(view, Target::RectEdge(id), &positions.map(&screen));
+                        target_at(view, Target::LeaderEdge(id), &positions.map(&screen));
                     }
                 }
                 Mode::ArcLength | Mode::Radius(_) | Mode::SharedRadius => {
@@ -353,17 +398,38 @@ impl DimensionTool {
                         let fraction = page.dimension_views[&view].diameter_fraction(id, style, placement)?;
                         Step::PlaceDiameter { sheet, view, target: id, fraction }
                     }
-                    (Mode::RectSection, Target::RectEdge(first_edge)) => {
+                    (Mode::Slope(format), Target::LeaderEdge(edge)) => {
+                        let fraction = page.dimension_views[&view].slope_fraction(edge, placement)?;
+                        if format == SlopeFormat::Taper {
+                            Step::SecondLeader { sheet, view, first_edge: edge, fraction }
+                        } else {
+                            Step::PlaceSlope { sheet, view, edge, opposite: None, fraction }
+                        }
+                    }
+                    (Mode::RectSection, Target::LeaderEdge(first_edge)) => {
                         let fraction = page.dimension_views[&view].edge_fraction(first_edge, placement)?;
-                        Step::SecondRect { sheet, view, first_edge, fraction }
+                        Step::SecondLeader { sheet, view, first_edge, fraction }
                     }
                     (Mode::ArcLength, _) => Step::Place { sheet, view, first, second: None },
                     _ => Step::Second { sheet, view, first },
                 };
             }
-            Step::SecondRect { view, first_edge, fraction, .. } if clicked => {
-                let (picked_view, Target::RectEdge(second_edge)) = target()? else { return None };
+            Step::SecondLeader { view, first_edge, fraction, .. } if clicked => {
+                let (picked_view, Target::LeaderEdge(second_edge)) = target()? else { return None };
                 let geometry = &page.dimension_views[&picked_view];
+                if self.mode == Mode::Slope(SlopeFormat::Taper) {
+                    self.invalid_pair = picked_view != *view || geometry.taper_gradient(*first_edge, second_edge).is_none();
+                    if !self.invalid_pair {
+                        self.step = Step::PlaceSlope {
+                            sheet: page.name.clone(),
+                            view: *view,
+                            edge: *first_edge,
+                            opposite: Some(second_edge),
+                            fraction: *fraction,
+                        };
+                    }
+                    return None;
+                }
                 let pair = [format!("{first_edge:?}"), format!("{second_edge:?}")];
                 self.invalid_pair = picked_view != *view || second_edge == *first_edge || !geometry.rect_section_pair(&pair);
                 if !self.invalid_pair {
@@ -398,6 +464,7 @@ impl DimensionTool {
                     DrawingAnnotation::ArcLength(_)
                     | DrawingAnnotation::Radius(_)
                     | DrawingAnnotation::Diameter(_)
+                    | DrawingAnnotation::Slope(_)
                     | DrawingAnnotation::RectSection(_) => return None,
                 };
                 if !self.invalid_pair {
@@ -439,6 +506,19 @@ impl DimensionTool {
                     placement,
                     diameter_style,
                     sphere: self.sphere,
+                });
+                return Some(Placement { dimension, confirmed: clicked });
+            }
+            Step::PlaceSlope { view, edge, opposite, fraction, .. } => {
+                let Mode::Slope(format) = self.mode else { return None };
+                let dimension = DrawingAnnotation::Slope(SlopeDimension {
+                    view: *view,
+                    direct: self.direct,
+                    slope_edge: format!("{edge:?}"),
+                    opposite: opposite.map(|id| format!("{id:?}")),
+                    fraction: *fraction,
+                    placement,
+                    format,
                 });
                 return Some(Placement { dimension, confirmed: clicked });
             }
@@ -513,6 +593,76 @@ mod tests {
             assert_eq!(dimension.placement, placement);
             tool.finish();
             assert!(matches!(tool.step, Step::First));
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn slope_and_taper_follow_visible_generators_after_json_roundtrip() {
+        let model = serde_json::json!({"format":"datum/1","features":[
+            {"name":"outline","op":"sketch","sketch":{
+                "points":{"a":[0,-2],"b":[40,0],"c":[40,20],"d":[0,22]},
+                "lines":{"ab":{"from":"a","to":"b"},"bc":{"from":"b","to":"c"},"cd":{"from":"c","to":"d"},"da":{"from":"d","to":"a"}}}},
+            {"name":"body","op":"extrude","inputs":["outline"],"mode":"new","z0":0,"z1":2},
+            {"name":"drawing","op":"drawing_sheet","inputs":["body"],"standard":"ESKD","format":"A4"}
+        ]});
+        let mut graph = datum_model::parse(&model.to_string()).unwrap();
+        let evaluation = datum_graph::Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let pages = datum_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+        let page = &pages[0];
+        let geometry = &page.dimension_views[&DimensionView::Top];
+        let mut edges: Vec<_> = geometry.slope_targets().collect();
+        assert_eq!(edges.len(), 2);
+        edges.sort_by(|(_, a), (_, b)| b[0][1].total_cmp(&a[0][1]));
+        let middle = |[a, b]: [[f64; 2]; 2]| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+        let first = middle(edges[0].1);
+        let second = middle(edges[1].1);
+        assert_eq!(geometry.taper_gradient(edges[1].0, edges[0].0), Some(-0.1));
+        assert_eq!(geometry.taper_gradient(edges[0].0, edges[0].0), None);
+        let screen = |[x, y]: [f64; 2]| egui::pos2((x * 10.0) as f32, (y * 10.0) as f32);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for direct in [false, true] {
+                for (format, text) in
+                    [(SlopeFormat::Ratio, "⌳1:20"), (SlopeFormat::Percent, "⌳5%"), (SlopeFormat::PerMille, "⌳50‰"), (SlopeFormat::Taper, "⌲1:10")]
+                {
+                    let mut tool = DimensionTool::new(Mode::Slope(format));
+                    assert!(!tool.direct);
+                    tool.direct = direct;
+                    let mut pick = |point| tool.on_page(page, ui.painter(), screen, Some((screen(point), point)), true);
+                    assert!(pick(first).is_none());
+                    if format == SlopeFormat::Taper {
+                        assert!(pick(second).is_none());
+                    }
+                    let cursor = if direct { [first[0] + 2.0, first[1]] } else { [first[0] + 10.0, first[1] + 10.0] };
+                    let placement = pick(cursor).unwrap();
+                    assert!(placement.confirmed);
+                    let json = serde_json::to_string(&placement.dimension).unwrap();
+                    let dimension: DrawingAnnotation = serde_json::from_str(&json).unwrap();
+                    let DrawingAnnotation::Slope(slope) = &dimension else { panic!("expected slope or taper") };
+                    assert_eq!(slope.direct, direct);
+                    assert_eq!(slope.placement, cursor);
+                    let preview = page.preview_annotation(&dimension, &fonts).unwrap();
+                    let (label, _) = page.preview_texts(&preview).find(|(t, active)| *active && t.text == text).unwrap();
+                    if direct && format != SlopeFormat::Taper {
+                        assert_eq!(format!("{:.2}", label.style.angle_deg), "-2.86");
+                    } else {
+                        assert_eq!(label.style.angle_deg, 0.0);
+                    }
+                    let metadata = std::collections::BTreeMap::from([(
+                        datum_model::drawing::dimensions::METADATA_KEY.to_owned(),
+                        serde_json::json!([dimension]),
+                    )]);
+                    graph.set_metadata(graph.find("drawing").unwrap(), metadata);
+                    let saved = datum_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+                    let saved = &saved[0];
+                    assert!(saved.sheet.texts.contains(label));
+                    let strokes: Vec<_> = page.preview_strokes(&preview).map(|(stroke, _, _)| stroke).collect();
+                    let export = |strokes| datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &saved.sheet, strokes }], &fonts).unwrap();
+                    assert_eq!(export(&strokes), export(&saved.strokes));
+                }
+            }
         });
         output.textures_delta.clear();
     }

@@ -320,7 +320,7 @@ impl DimensionLine {
             span,
             stagger_side: 0.0,
             shelf_side: 1.0,
-            slide_along_line: true,
+            movement: NumberMovement::Slide,
             arc_mark: false,
             needs_shelf: straight_number_needs_shelf(along),
         };
@@ -488,7 +488,7 @@ impl RadiusLine {
                 span,
                 stagger_side: 0.0,
                 shelf_side: if ray[0] >= 0.0 { 1.0 } else { -1.0 },
-                slide_along_line: false,
+                movement: NumberMovement::Fixed,
                 arc_mark: false,
                 needs_shelf,
             };
@@ -567,7 +567,7 @@ impl RadiusLine {
             span,
             stagger_side: 0.0,
             shelf_side,
-            slide_along_line: false,
+            movement: NumberMovement::Fixed,
             arc_mark: false,
             needs_shelf,
         };
@@ -631,11 +631,103 @@ impl SharedRadiusLine {
             span: shelf_len,
             stagger_side: 0.0,
             shelf_side: 1.0,
-            slide_along_line: false,
+            movement: NumberMovement::Fixed,
             arc_mark: false,
             needs_shelf: false,
         };
         DimensionLayout { number, extension_lines: 0, arrows }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SlopeFormat {
+    #[default]
+    Ratio,
+    Percent,
+    PerMille,
+    Taper,
+}
+
+pub struct SlopeLine {
+    pub tip: [f64; 2],
+    pub placement: [f64; 2],
+    /// Rise/run for a slope or diameter change/length for a taper.
+    pub gradient: f64,
+    pub rises_right: bool,
+    /// Visible surface or cone axis in sheet coordinates, ordered from left to right.
+    pub baseline: Option<[[f64; 2]; 2]>,
+}
+
+impl SlopeLine {
+    pub fn layout(
+        &self,
+        format: SlopeFormat,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> Option<DimensionLayout> {
+        // The tip points towards the lower or narrower end of the profile.
+        let symbol = match (format, self.rises_right) {
+            (SlopeFormat::Taper, true) => '\u{e031}',
+            (SlopeFormat::Taper, false) => '⌲',
+            (_, true) => '\u{e030}',
+            (_, false) => '⌳',
+        };
+        if !face.has_glyph(symbol) {
+            return None;
+        }
+        // Preserve small nonzero inclinations below the usual two decimal places.
+        let number = |value: f64| {
+            let rounded = length_text(value);
+            if rounded == "0" { value.to_string().replace('.', ",") } else { rounded }
+        };
+        let text = match format {
+            SlopeFormat::Percent => format!("{}%", number(self.gradient * 100.0)),
+            SlopeFormat::PerMille => format!("{}‰", number(self.gradient * 1000.0)),
+            SlopeFormat::Ratio | SlopeFormat::Taper => format!("1:{}", number(self.gradient.recip())),
+        };
+        let text = format!("{symbol}{text}");
+        if let Some([a, b]) = self.baseline {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let span = libm::hypot(dx, dy);
+            let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+            let gap = text_gap_mm(text_style.height_mm);
+            let margin = width / 2.0 + gap;
+            if !(span.is_finite() && dx > 0.0 && span >= 2.0 * margin) {
+                return None;
+            }
+            let along = [dx / span, dy / span];
+            let projected = (self.placement[0] - a[0]) * along[0] + (self.placement[1] - a[1]) * along[1];
+            let distance = projected.clamp(margin, span - margin) - width / 2.0;
+            let anchor = [a[0] + distance * along[0] - gap * along[1], a[1] + distance * along[1] + gap * along[0]];
+            let number = DimensionNumber {
+                label: PlacedText {
+                    text,
+                    anchor,
+                    width_mm: width,
+                    style: TextStyle { angle_deg: libm::atan2(dy, dx).to_degrees(), ..text_style.clone() },
+                    align: Align::Center,
+                    compressed: false,
+                },
+                middle: self.placement,
+                along,
+                span,
+                stagger_side: 0.0,
+                shelf_side: 1.0,
+                movement: NumberMovement::Direct,
+                arc_mark: false,
+                needs_shelf: false,
+            };
+            return Some(DimensionLayout { number, extension_lines: 0, arrows: Vec::new() });
+        }
+        // Keep the shelf leader at 45 degrees even when the cursor is near the tip.
+        let [dx, dy] = std::array::from_fn(|i| self.placement[i] - self.tip[i]);
+        let rise = dy.abs().max(style.arrow_length_mm);
+        let knee = [self.tip[0] + rise.copysign(dx), self.tip[1] + rise.copysign(dy)];
+        Some(callout(self.tip, knee, text, style, width_mm, text_style, face, strokes))
     }
 }
 
@@ -648,48 +740,62 @@ impl RectSectionLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
-        let gap = text_gap_mm(text_style.height_mm);
-        let arrow_length = style.arrow_length_mm;
         let text = format!("{}×{}", length_text(self.first_side_mm), length_text(self.second_side_mm));
-        let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
-        let shelf_len = label_width + 2.0 * gap;
-        let y = self.placement[1];
-        let knee = [self.placement[0], y];
-        let dir = if self.placement[0] >= self.tip[0] { 1.0 } else { -1.0 };
-        let end = [knee[0] + dir * shelf_len, y];
-        let left = knee[0].min(end[0]);
-        let right = knee[0].max(end[0]);
-        let dx = knee[0] - self.tip[0];
-        let dy = knee[1] - self.tip[1];
-        let len = libm::hypot(dx, dy);
-        let mut arrows = Vec::with_capacity(1);
-        if len > 0.0 {
-            let ray = [dx / len, dy / len];
-            let base = [self.tip[0] + ray[0] * arrow_length, self.tip[1] + ray[1] * arrow_length];
-            arrows.push(draw_arrow(strokes, self.tip, base, ray, arrow_length, style, width_mm));
-            line_segment(strokes, base, knee, width_mm);
-        }
-        line_segment(strokes, [left, y], [right, y], width_mm);
-        let number = DimensionNumber {
-            label: PlacedText {
-                text,
-                anchor: [left + gap, y + gap],
-                width_mm: label_width,
-                style: TextStyle { angle_deg: 0.0, ..text_style.clone() },
-                align: Align::Center,
-                compressed: false,
-            },
-            middle: [(left + right) * 0.5, y],
-            along: [1.0, 0.0],
-            span: shelf_len,
-            stagger_side: 0.0,
-            shelf_side: 1.0,
-            slide_along_line: false,
-            arc_mark: false,
-            needs_shelf: false,
-        };
-        DimensionLayout { number, extension_lines: 0, arrows }
+        callout(self.tip, self.placement, text, style, width_mm, text_style, face, strokes)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn callout(
+    tip: [f64; 2],
+    placement: [f64; 2],
+    text: String,
+    style: DimensionStyle,
+    width_mm: f64,
+    text_style: &TextStyle,
+    face: &FontFace,
+    strokes: &mut Vec<Stroke<'static>>,
+) -> DimensionLayout {
+    let gap = text_gap_mm(text_style.height_mm);
+    let arrow_length = style.arrow_length_mm;
+    let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+    let shelf_len = label_width + 2.0 * gap;
+    let y = placement[1];
+    let knee = [placement[0], y];
+    let dir = if placement[0] >= tip[0] { 1.0 } else { -1.0 };
+    let end = [knee[0] + dir * shelf_len, y];
+    let left = knee[0].min(end[0]);
+    let right = knee[0].max(end[0]);
+    let dx = knee[0] - tip[0];
+    let dy = knee[1] - tip[1];
+    let len = libm::hypot(dx, dy);
+    let mut arrows = Vec::with_capacity(1);
+    if len > 0.0 {
+        let ray = [dx / len, dy / len];
+        let base = [tip[0] + ray[0] * arrow_length, tip[1] + ray[1] * arrow_length];
+        arrows.push(draw_arrow(strokes, tip, base, ray, arrow_length, style, width_mm));
+        line_segment(strokes, base, knee, width_mm);
+    }
+    line_segment(strokes, [left, y], [right, y], width_mm);
+    let number = DimensionNumber {
+        label: PlacedText {
+            text,
+            anchor: [left + gap, y + gap],
+            width_mm: label_width,
+            style: TextStyle { angle_deg: 0.0, ..text_style.clone() },
+            align: Align::Center,
+            compressed: false,
+        },
+        middle: [(left + right) * 0.5, y],
+        along: [1.0, 0.0],
+        span: shelf_len,
+        stagger_side: 0.0,
+        shelf_side: 1.0,
+        movement: NumberMovement::Fixed,
+        arc_mark: false,
+        needs_shelf: false,
+    };
+    DimensionLayout { number, extension_lines: 0, arrows }
 }
 
 impl DiameterLine {
@@ -785,7 +891,7 @@ impl DiameterLine {
                     span: num_span,
                     stagger_side: 0.0,
                     shelf_side: if lateral == 0.0 { 1.0 } else { lateral.signum() },
-                    slide_along_line: false,
+                    movement: NumberMovement::Fixed,
                     arc_mark: false,
                     needs_shelf,
                 };
@@ -846,7 +952,7 @@ impl DiameterLine {
                     span,
                     stagger_side: 0.0,
                     shelf_side: if lateral == 0.0 { 1.0 } else { lateral.signum() },
-                    slide_along_line: true,
+                    movement: NumberMovement::Slide,
                     arc_mark: false,
                     needs_shelf,
                 };
@@ -884,7 +990,7 @@ impl DiameterLine {
                     span,
                     stagger_side: 0.0,
                     shelf_side: 1.0,
-                    slide_along_line: true,
+                    movement: NumberMovement::Slide,
                     arc_mark: false,
                     needs_shelf,
                 };
@@ -978,7 +1084,7 @@ impl DimensionArc {
             span,
             stagger_side: 0.0,
             shelf_side: arc_side.map_or(1.0, |side| if sin >= 0.0 { side } else { -side }),
-            slide_along_line: false,
+            movement: NumberMovement::Fixed,
             arc_mark: arc_side.is_some(),
             needs_shelf: angle_deg.abs() >= 60.0,
         };
@@ -1014,6 +1120,14 @@ pub struct DimensionLayout {
     pub arrows: Vec<ArrowClearance>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum NumberMovement {
+    Slide,
+    Fixed,
+    /// Explicitly placed at the surface or axis, without a fallback leader.
+    Direct,
+}
+
 /// A number ready to place once all non-breakable drawing strokes are known.
 pub struct DimensionNumber {
     label: PlacedText,
@@ -1022,7 +1136,7 @@ pub struct DimensionNumber {
     span: f64,
     stagger_side: f64,
     shelf_side: f64,
-    slide_along_line: bool,
+    movement: NumberMovement,
     arc_mark: bool,
     needs_shelf: bool,
 }
@@ -1046,10 +1160,10 @@ impl DimensionNumber {
         annotations: &mut Vec<Stroke<'static>>,
         masks: &mut Vec<SheetClearance>,
     ) -> Option<PlacedText> {
-        let Self { mut label, middle, along, span, stagger_side, shelf_side, slide_along_line, arc_mark, needs_shelf } = self;
+        let Self { mut label, middle, along, span, stagger_side, shelf_side, movement, arc_mark, needs_shelf } = self;
         let gap = text_gap_mm(label.style.height_mm);
         let mut mask = SheetClearance::for_text(&label, face)?;
-        let mark = arc_mark.then(|| {
+        let arc = arc_mark.then(|| {
             let half_sweep = std::f64::consts::FRAC_PI_6;
             let radius_mm = label.width_mm.min(label.style.height_mm);
             let peak = mask.bounds[1][1] + radius_mm * (1.0 - libm::cos(half_sweep));
@@ -1057,7 +1171,7 @@ impl DimensionNumber {
             (label.width_mm / 2.0, peak - radius_mm, half_sweep, radius_mm)
         });
         let draw_mark = |mask: &SheetClearance, annotations: &mut Vec<Stroke<'static>>| {
-            if let Some((x, y, half_sweep, radius_mm)) = mark {
+            if let Some((x, y, half_sweep, radius_mm)) = arc {
                 annotations.push(Stroke {
                     geometry: Geometry::Arc {
                         center: [mask.anchor[0] + x * mask.cos - y * mask.sin, mask.anchor[1] + x * mask.sin + y * mask.cos],
@@ -1088,9 +1202,9 @@ impl DimensionNumber {
         let diameter = libm::hypot(frame.w, frame.h);
         // Bound the number of candidates even for profiles with very small lettering.
         let step = gap.max(diameter / 512.0);
-        let room = (span - label.width_mm) / 2.0 - gap;
+        let room = (span - (label.width_mm + 2.0 * gap)) / 2.0;
         if room >= 0.0 && !needs_shelf {
-            let limit = if slide_along_line { room.min(diameter) } else { 0.0 };
+            let limit = if movement == NumberMovement::Slide { room.min(diameter) } else { 0.0 };
             let preferred = (label.width_mm / 2.0 + gap).min(limit) * stagger_side;
             let stagger = (preferred != 0.0).then_some(preferred);
             for offset in stagger.into_iter().chain(offsets(limit, step)) {
@@ -1105,10 +1219,13 @@ impl DimensionNumber {
             }
         }
 
+        if movement == NumberMovement::Direct {
+            return None;
+        }
         label.style.angle_deg = 0.0;
         let mask = SheetClearance { sin: 0.0, cos: 1.0, ..mask };
         let rise = label.style.height_mm;
-        let max_offset = if slide_along_line { (span / 2.0).min(diameter) } else { 0.0 };
+        let max_offset = if movement == NumberMovement::Slide { (span / 2.0).min(diameter) } else { 0.0 };
         let shelf_length = label.width_mm + 2.0 * gap;
         let tangent = (span / 4.0).min(gap);
         for avoid_crossing in [true, false] {
@@ -1895,6 +2012,52 @@ mod tests {
         let rect = SheetRect { x: 25.0, y: -10.0, w: 30.0, h: 30.0 };
         assert!(stroke_intersects_rect(line_stroke([10.0, 0.0], [30.0, 0.0], 0.25), rect));
         assert!(!stroke_intersects_rect(line_stroke([10.0, 0.0], [20.0, 0.0], 0.25), rect));
+    }
+
+    #[test]
+    fn direct_slope_stays_on_the_segment_without_a_fallback_shelf() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&style).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+        let mut strokes = Vec::new();
+        let mut layout = |end, placement| {
+            let line = SlopeLine { tip: [0.0; 2], placement, gradient: 0.05, rises_right: true, baseline: Some([[0.0; 2], end]) };
+            line.layout(SlopeFormat::Ratio, DimensionStyle::default(), 0.25, &style, face, &mut strokes)
+        };
+        assert!(layout([2.0, 0.1], [1.0, 0.0]).is_none());
+        let mut masks = Vec::new();
+        let mut marks = Vec::new();
+        let mut place = || layout([40.0, 2.0], [100.0, 5.0]).unwrap().number.place(face, 0.25, frame, &[], &[], 0..0, &mut marks, &mut masks);
+        let label = place().unwrap();
+        assert!(label.anchor[0] > 0.0 && label.anchor[0] + label.width_mm < 40.0);
+        assert!(label.style.angle_deg > 0.0);
+        assert!(place().is_none());
+        assert!(strokes.is_empty() && marks.is_empty());
+    }
+
+    #[test]
+    fn slope_sign_follows_the_surface_and_survives_placement() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&style).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+        for (format, expected) in
+            [(SlopeFormat::Ratio, "1:20"), (SlopeFormat::Percent, "5%"), (SlopeFormat::PerMille, "50‰"), (SlopeFormat::Taper, "1:20")]
+        {
+            for rises_right in [false, true] {
+                let line = SlopeLine { tip: [0.0; 2], placement: [20.0; 2], gradient: 0.05, rises_right, baseline: None };
+                let mut strokes = Vec::new();
+                let layout = line.layout(format, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
+                let layout = layout.unwrap();
+                let mut marks = Vec::new();
+                let label = layout.number.place(face, 0.25, frame, &strokes, &[], 0..strokes.len(), &mut marks, &mut Vec::new()).unwrap();
+                let symbols = if format == SlopeFormat::Taper { ['⌲', '\u{e031}'] } else { ['⌳', '\u{e030}'] };
+                let symbol = symbols[usize::from(rises_right)];
+                assert_eq!(label.text, format!("{symbol}{expected}"));
+                assert!(marks.is_empty());
+            }
+        }
     }
 
     #[test]
