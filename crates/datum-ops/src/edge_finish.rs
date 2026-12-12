@@ -55,6 +55,19 @@ pub(crate) fn corner(vertex: Vec2, neighbors: [Vec2; 2], size: f64, mode: EdgeMo
     Ok((points, arc))
 }
 
+fn finish_vertices(feature: TopoId) -> [[TopoId; 2]; 2] {
+    [0, 1].map(|i| [0, 1].map(|j| TopoId::derive("edge_finish.vertex").id(feature).index(i).index(j).finish()))
+}
+
+fn finish_scope(feature: TopoId, edge: TopoId, count: usize) -> TopoId {
+    if count == 1 { feature } else { TopoId::derive("edge_finish.selection").id(feature).id(edge).finish() }
+}
+
+/// The two new cap edges for each target returned by edge_finish_targets.
+pub fn edge_finish_cap_edges(feature: TopoId, targets: &[TopoId]) -> impl Iterator<Item = TopoId> + '_ {
+    targets.iter().flat_map(move |&edge| finish_vertices(finish_scope(feature, edge, targets.len())).map(|[a, b]| TopoId::edge(a, b)))
+}
+
 /// Finish a straight edge where two planes meet between parallel end faces.
 pub(crate) fn finish(feature: TopoId, body: &Body, edge: TopoId, size: f64, mode: EdgeMode) -> Result<Body, BrepError> {
     let bad = || BrepError::Unsupported("edge finish: expected a convex straight edge between parallel planar caps".into());
@@ -203,10 +216,7 @@ pub(crate) fn finish(feature: TopoId, body: &Body, edge: TopoId, size: f64, mode
             }
         }
     }
-    let ids = [
-        [0u64, 1].map(|j| TopoId::derive("edge_finish.vertex").id(feature).index(0).index(j).finish()),
-        [0u64, 1].map(|j| TopoId::derive("edge_finish.vertex").id(feature).index(1).index(j).finish()),
-    ];
+    let ids = finish_vertices(feature);
     let mut vertices: Vec<_> = body.vertices().iter().filter(|v| !ends.iter().any(|&i| body.vertices()[i as usize].id == v.id)).copied().collect();
     for k in 0..2 {
         for j in 0..2 {
@@ -387,8 +397,8 @@ pub(crate) fn finish_many(feature: TopoId, body: &Body, edges: &[TopoId], size: 
         return finish(feature, body, edges[0], size, mode);
     }
     let mut result = body.clone();
-    for edge in edges {
-        let scoped = TopoId::derive("edge_finish.selection").id(feature).id(edge).finish();
+    for &edge in &edges {
+        let scoped = finish_scope(feature, edge, edges.len());
         result = finish(scoped, &result, edge, size, mode)?;
     }
     Ok(result)
