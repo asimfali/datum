@@ -18,6 +18,7 @@ pub enum LinearDirection {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LinearMark {
+    Ordinate,
     Plain,
     Square,
     Chamfer45,
@@ -173,17 +174,19 @@ pub struct DimensionLine {
     pub span: f64,
     nominal_mm: f64,
     mark: LinearMark,
+    ordinate_origin: Option<usize>,
 }
 
 impl LinearDimension {
     pub fn line(&self) -> Option<DimensionLine> {
         let [mut a, mut b] = self.anchors;
         let mut delta = [b[0] - a[0], b[1] - a[1]];
-        if match self.direction {
+        let reversed = match self.direction {
             LinearDirection::Horizontal => delta[0] < 0.0,
             LinearDirection::Vertical => delta[1] < 0.0,
             LinearDirection::Aligned => delta[0] < 0.0 || (delta[0] == 0.0 && delta[1] < 0.0),
-        } {
+        };
+        if reversed {
             std::mem::swap(&mut a, &mut b);
             delta = delta.map(|v| -v);
         }
@@ -222,11 +225,53 @@ impl LinearDimension {
             span,
             nominal_mm: self.nominal_mm,
             mark: self.mark,
+            ordinate_origin: (self.mark == LinearMark::Ordinate).then_some(usize::from(reversed)),
         })
     }
 }
 
 impl DimensionLine {
+    /// Use the source anchors so moving an inclined line does not change its projected midpoint.
+    pub fn midpoint_projection(&self) -> f64 {
+        let [a, b] = self.anchors;
+        a[0].midpoint(b[0]) * self.along[0] + a[1].midpoint(b[1]) * self.along[1]
+    }
+
+    pub fn ordinate_origin(&self) -> Option<usize> {
+        self.ordinate_origin
+    }
+
+    /// Read each coordinate along its extension, beyond the end of the stroke (figure 67).
+    pub fn ordinate_number(&self, end: usize, value: f64, style: &TextStyle, face: &FontFace) -> DimensionNumber {
+        let text = length_text(value);
+        let width = face.measure_width_mm(&text, style.height_mm, style.width_factor);
+        let mut anchor = self.tips[end];
+        let axis = usize::from(self.along[0] != 0.0);
+        let gap = text_gap_mm(style.height_mm);
+        let offset = extension_overrun_mm(style.height_mm) + gap;
+        let [min, max] = face.ink_bounds_mm(&text, style).unwrap_or([[0.0; 2], [width, style.height_mm]]);
+        anchor[axis] += if anchor[axis] < self.anchors[end][axis] { -offset - max[0] } else { offset - min[0] };
+        anchor[1 - axis] += if axis == 1 { style.height_mm / 2.0 } else { -style.height_mm / 2.0 };
+        DimensionNumber {
+            label: PlacedText {
+                text,
+                anchor,
+                width_mm: width,
+                style: TextStyle { angle_deg: if axis == 1 { 90.0 } else { 0.0 }, ..style.clone() },
+                align: Align::Center,
+                compressed: false,
+            },
+            middle: self.tips[end],
+            along: [self.along[1], self.along[0]],
+            span: width + 2.0 * gap,
+            stagger_side: 0.0,
+            shelf_side: 1.0,
+            movement: NumberMovement::Direct,
+            arc_mark: false,
+            needs_shelf: false,
+        }
+    }
+
     /// Appends extension lines, the dimension line and its end marks, then prepares the number.
     pub fn layout(
         &self,
@@ -265,7 +310,10 @@ impl DimensionLine {
         };
 
         let overrun = extension_overrun_mm(text_style.height_mm);
-        for (anchor, tip) in anchors.into_iter().zip(tips) {
+        for ((anchor, tip), end) in anchors.into_iter().zip(tips).zip(ends) {
+            if self.ordinate_origin.is_some() && matches!(end, DimensionEnd::SharedDot) {
+                continue;
+            }
             let level = (tip[0] - anchor[0]) * normal[0] + (tip[1] - anchor[1]) * normal[1];
             let end = if level < 0.0 { -overrun } else { overrun };
             let end = offset(tip, 0.0, end);
@@ -274,7 +322,7 @@ impl DimensionLine {
         }
 
         let length = style.arrow_length_mm;
-        let outside = span < style.min_inside_span_mm();
+        let outside = self.ordinate_origin.is_none() && span < style.min_inside_span_mm();
         let inset = if outside { -length } else { length };
         let signs = [1.0, -1.0];
         let bases: [_; 2] = std::array::from_fn(|i| offset(tips[i], signs[i] * inset, 0.0));
@@ -290,10 +338,6 @@ impl DimensionLine {
             }
         }
 
-        let text = if self.mark == LinearMark::Chamfer45 { chamfer_text(nominal_mm) } else { format!("{prefix}{}", length_text(nominal_mm)) };
-        let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
-        let gap = text_gap_mm(text_style.height_mm);
-        let angle_deg = libm::atan2(along[1], along[0]).to_degrees();
         let mut arrows = Vec::with_capacity(2);
         for (i, ((end, tip), base)) in ends.into_iter().zip(tips).zip(bases).enumerate() {
             match end {
@@ -313,6 +357,14 @@ impl DimensionLine {
             arrows.push(draw_arrow(strokes, tip, base, along, signs[i] * inset, style, width_mm));
         }
 
+        if let Some(origin) = self.ordinate_origin {
+            let number = self.ordinate_number(1 - origin, nominal_mm, text_style, face);
+            return DimensionLayout { number, extension_lines, arrows };
+        }
+        let text = if self.mark == LinearMark::Chamfer45 { chamfer_text(nominal_mm) } else { format!("{prefix}{}", length_text(nominal_mm)) };
+        let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+        let gap = text_gap_mm(text_style.height_mm);
+        let angle_deg = libm::atan2(along[1], along[0]).to_degrees();
         let number = DimensionNumber {
             label: PlacedText {
                 text,
@@ -369,6 +421,10 @@ fn draw_arrow(
 }
 
 impl AngularLine {
+    pub fn bisector_rad(&self) -> f64 {
+        (self.start_rad + self.sweep_rad / 2.0).rem_euclid(std::f64::consts::TAU)
+    }
+
     pub fn layout(
         &self,
         style: DimensionStyle,
@@ -1036,6 +1092,8 @@ fn circular_point(center: [f64; 2], angle: f64, radius: f64) -> [f64; 2] {
     [center[0] + radius * cos, center[1] + radius * sin]
 }
 
+const ARC_SHELF_ANGLE_DEG: f64 = 60.0;
+
 struct DimensionArc {
     center: [f64; 2],
     radius_mm: f64,
@@ -1115,9 +1173,9 @@ impl DimensionArc {
             span,
             stagger_side: 0.0,
             shelf_side: arc_side.map_or(1.0, |side| if sin >= 0.0 { side } else { -side }),
-            movement: NumberMovement::Fixed,
+            movement: if arc_side.is_some() { NumberMovement::Fixed } else { NumberMovement::Angular { center, radius_mm } },
             arc_mark: arc_side.is_some(),
-            needs_shelf: angle_deg.abs() >= 60.0,
+            needs_shelf: angle_deg.abs() >= ARC_SHELF_ANGLE_DEG,
         };
         DimensionLayout { number, extension_lines, arrows: arrows.into_iter().flatten().collect() }
     }
@@ -1154,6 +1212,10 @@ pub struct DimensionLayout {
 #[derive(Clone, Copy, PartialEq)]
 enum NumberMovement {
     Slide,
+    Angular {
+        center: [f64; 2],
+        radius_mm: f64,
+    },
     Fixed,
     /// Explicitly placed at the surface or axis, without a fallback leader.
     Direct,
@@ -1173,9 +1235,8 @@ pub struct DimensionNumber {
 }
 
 impl DimensionNumber {
-    pub fn with_stagger(mut self, side: f64) -> Self {
+    pub fn set_stagger(&mut self, side: f64) {
         self.stagger_side = side;
-        self
     }
 
     /// Keep the dimension line fixed. Move just the number, adding a shelf when needed.
@@ -1236,15 +1297,33 @@ impl DimensionNumber {
         let room = (span - (label.width_mm + 2.0 * gap)) / 2.0;
         if room >= 0.0 && !needs_shelf {
             let limit = if movement == NumberMovement::Slide { room.min(diameter) } else { 0.0 };
-            let preferred = (label.width_mm / 2.0 + gap).min(limit) * stagger_side;
+            let preferred = (label.width_mm / 2.0 + gap).min(room.min(diameter)) * stagger_side;
             let stagger = (preferred != 0.0).then_some(preferred);
             for offset in stagger.into_iter().chain(offsets(limit, step)) {
-                let anchor = std::array::from_fn(|i| label.anchor[i] + along[i] * offset);
-                let candidate = SheetClearance { anchor, ..mask };
+                let mut candidate = mask;
+                let mut angle_deg = label.style.angle_deg;
+                if let NumberMovement::Angular { center, radius_mm } = movement
+                    && offset != 0.0
+                {
+                    // Rotate the baseline and its clearance together about the vertex.
+                    let delta = offset / radius_mm;
+                    angle_deg += delta.to_degrees();
+                    if angle_deg.abs() >= ARC_SHELF_ANGLE_DEG {
+                        continue;
+                    }
+                    let (sin, cos) = libm::sincos(delta);
+                    let x = label.anchor[0] - center[0];
+                    let y = label.anchor[1] - center[1];
+                    candidate.anchor = [center[0] + x * cos - y * sin, center[1] + x * sin + y * cos];
+                    (candidate.sin, candidate.cos) = libm::sincos(angle_deg.to_radians());
+                } else {
+                    candidate.anchor = std::array::from_fn(|i| label.anchor[i] + along[i] * offset);
+                }
                 if clear(&candidate, annotations, &mut spans) {
                     draw_mark(&candidate, annotations);
                     masks.push(candidate);
-                    label.anchor = anchor;
+                    label.anchor = candidate.anchor;
+                    label.style.angle_deg = angle_deg;
                     return Some(label);
                 }
             }

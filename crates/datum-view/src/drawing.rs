@@ -130,7 +130,7 @@ impl Preview {
                         && let Some(resolved) = overlay.placement
                     {
                         placement.dimension.set_placement(resolved);
-                        tool.finish();
+                        tool.finish(resolved);
                         pick = Some(DrawingAction::AddDimension(page, placement.dimension));
                     }
                 }

@@ -248,8 +248,8 @@ impl DrawingPage {
             .collect();
         let (indices, lines): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
         let marks = chain_ends(&lines, geometry.min_inside_span_mm());
-        let sides = stagger_sides(&lines, geometry.text_style().height_mm);
-        let mut linear_layouts = indices.into_iter().zip(lines.into_iter().zip(marks).zip(sides)).peekable();
+        let mut labels = Vec::with_capacity(lines.len());
+        let mut linear_layouts = indices.into_iter().zip(lines.into_iter().zip(marks)).peekable();
         let view_bounds: BTreeMap<DimensionView, SheetRect> = layers
             .contour_views
             .iter()
@@ -298,15 +298,29 @@ impl DrawingPage {
         let mut numbers = Vec::with_capacity(layers.dimensions.len() + usize::from(extra.is_some()));
         for (index, placed) in dimensions.enumerate() {
             let start = strokes.len();
-            let (layout, side, guide_count) = match &placed.geometry {
+            let mut zero = None;
+            let mut aligned = None;
+            let (layout, guide_count) = match &placed.geometry {
                 PlacedGeometry::Linear(dimension, guides) => {
-                    let Some((_, (((_, line), ends), side))) = linear_layouts.next_if(|(line_index, _)| *line_index == index) else { continue };
+                    let Some((_, ((_, line), ends))) = linear_layouts.next_if(|(line_index, _)| *line_index == index) else { continue };
                     geometry.layout_corner_guides(dimension, *guides, &mut strokes);
                     let guide_count = strokes.len() - start;
-                    (geometry.layout_lines(&line, ends, face, &mut strokes), side, guide_count)
+                    if let Some(origin) = line.ordinate_origin()
+                        && matches!(ends[origin], datum_drawing::dimension::DimensionEnd::Dot)
+                    {
+                        zero = Some(line.ordinate_number(origin, 0.0, geometry.text_style(), face));
+                    }
+                    let layout = geometry.layout_lines(&line, ends, face, &mut strokes);
+                    if line.ordinate_origin().is_none() {
+                        aligned = Some(dimensions::AlignedLabel::linear(placed.view, &line, numbers.len()));
+                    }
+                    (layout, guide_count)
                 }
-                PlacedGeometry::Angular(line) => (geometry.layout_angle(line, face, &mut strokes), 0.0, 0),
-                PlacedGeometry::ArcLength(line) => (geometry.layout_arc_length(line, face, &mut strokes), 0.0, 0),
+                PlacedGeometry::Angular(line) => {
+                    aligned = Some(dimensions::AlignedLabel::angular(placed.view, line, numbers.len()));
+                    (geometry.layout_angle(line, face, &mut strokes), 0)
+                }
+                PlacedGeometry::ArcLength(line) => (geometry.layout_arc_length(line, face, &mut strokes), 0),
                 PlacedGeometry::Radius(line) => {
                     let neighbors = radii.entry(placed.view).or_default();
                     if neighbors.iter().any(|other| {
@@ -318,9 +332,9 @@ impl DrawingPage {
                         continue;
                     }
                     neighbors.push(line);
-                    (geometry.layout_radius(line, face, &mut strokes), 0.0, 0)
+                    (geometry.layout_radius(line, face, &mut strokes), 0)
                 }
-                PlacedGeometry::SharedRadius(line) => (geometry.layout_shared_radius(line, face, &mut strokes), 0.0, 0),
+                PlacedGeometry::SharedRadius(line) => (geometry.layout_shared_radius(line, face, &mut strokes), 0),
                 PlacedGeometry::Diameter(line, sphere) => {
                     if let DiameterLine::Inside { center, radius_mm, direction, .. } | DiameterLine::Broken { center, radius_mm, direction, .. } =
                         *line
@@ -335,7 +349,7 @@ impl DrawingPage {
                         }
                         neighbors.push((center, direction, radius_mm));
                     }
-                    (geometry.layout_diameter(line, *sphere, face, &mut strokes), 0.0, 0)
+                    (geometry.layout_diameter(line, *sphere, face, &mut strokes), 0)
                 }
                 PlacedGeometry::Slope(line, format) => {
                     let Some(layout) = geometry.layout_slope(line, *format, face, &mut strokes) else {
@@ -348,10 +362,10 @@ impl DrawingPage {
                         let radius = (right - left) / 2.0;
                         strokes.push(centerline([left + radius, y], radius, false, geometry.width_mm()));
                     }
-                    (layout, 0.0, 0)
+                    (layout, 0)
                 }
-                PlacedGeometry::Chamfer(_, line) => (geometry.layout_chamfer(line, face, &mut strokes), 0.0, 0),
-                PlacedGeometry::RectSection(line) => (geometry.layout_rect_section(line, face, &mut strokes), 0.0, 0),
+                PlacedGeometry::Chamfer(_, line) => (geometry.layout_chamfer(line, face, &mut strokes), 0),
+                PlacedGeometry::RectSection(line) => (geometry.layout_rect_section(line, face, &mut strokes), 0),
             };
             let forbidden_rects: Vec<SheetRect> =
                 view_bounds.iter().filter(|&(&v, _)| v != placed.view).map(|(_, &r)| r).chain(layers.reserved_rects.iter().copied()).collect();
@@ -367,8 +381,12 @@ impl DrawingPage {
             }
             let DimensionLayout { number, extension_lines, arrows } = layout;
             arrow_masks.entry(placed.view).or_default().extend(arrows);
+            labels.extend(aligned);
+            if let Some(zero) = zero {
+                numbers.push((zero, placed.placement, false, placed.view, start..start, 0, forbidden_rects.clone()));
+            }
             numbers.push((
-                number.with_stagger(side),
+                number,
                 placed.placement,
                 index == layers.dimensions.len(),
                 placed.view,
@@ -378,6 +396,9 @@ impl DrawingPage {
             ));
         }
 
+        for (index, side) in stagger_sides(&mut labels, geometry.text_style().height_mm) {
+            numbers[index].0.set_stagger(side);
+        }
         let arrows = |view| arrow_masks.get(&view).map_or(&[][..], Vec::as_slice);
         let mut spans = Vec::new();
         for (view, range) in &layers.contour_views {
@@ -448,8 +469,11 @@ impl DrawingPage {
         let mut distance = geometry.width_mm() * 3.0;
         let mut snapped = None;
         // Snap only an adjoining interval on the same view, within three line widths on paper.
-        for placed in self.dimensions.dimensions.iter().filter(|placed| placed.view == dimension.view) {
+        for placed in self.dimensions.dimensions.iter().filter(|placed| !dimension.from_zero && placed.view == dimension.view) {
             let PlacedGeometry::Linear(neighbor, _) = &placed.geometry else { continue };
+            if neighbor.mark == LinearMark::Ordinate {
+                continue;
+            }
             let mut candidate = dimension.clone();
             match dimension.direction {
                 LinearDirection::Horizontal => candidate.placement[1] = neighbor.placement[1],
@@ -1133,6 +1157,7 @@ mod tests {
             anchors: [anchor(a), anchor(b)],
             direction: LinearDirection::Horizontal,
             placement: [0.0, y],
+            from_zero: false,
             square: false,
         };
         let set = |graph: &mut Graph, dimensions: Value| {
@@ -1200,6 +1225,7 @@ mod tests {
             anchors: [anchor(from), anchor(to)],
             direction: LinearDirection::Horizontal,
             placement: [0.0, y],
+            from_zero: false,
             square: false,
         };
         let set = |graph: &mut Graph, dims: &[DrawingDimension]| {
@@ -1285,6 +1311,7 @@ mod tests {
             anchors: [anchor(inset), anchor(72.0 - inset)],
             direction: LinearDirection::Horizontal,
             placement: [0.0, bottom - height],
+            from_zero: false,
             square: false,
         };
         let set = |graph: &mut Graph, dimensions: &[DrawingDimension]| {
@@ -1313,6 +1340,37 @@ mod tests {
         assert!(offset(&numbers[1]) < -1.0);
         assert!(offset(&numbers[2]).abs() < 1e-9);
         assert!(offset(&numbers[3]) > 1.0);
+
+        // A common edge does not make the numbers neighbours (figure 5a).
+        let from_left = |x, height| DrawingDimension { anchors: [anchor(0.0), anchor(x)], ..dimension(0.0, height) };
+        set(&mut graph, &[from_left(20.0, 11.0), from_left(52.0, 19.0), from_left(62.0, 27.0)]);
+        let nested = pages(&graph);
+        let texts = &nested[0].sheet.texts;
+        for (number, x) in texts[texts.len() - 3..].iter().zip([20.0, 52.0, 62.0]) {
+            assert!((number.anchor[0] + number.width_mm / 2.0 - (left + x / 2.0)).abs() < 1e-9);
+        }
+
+        // The same anchors on one ordinate line share one zero, in either direction.
+        for reverse in [false, true] {
+            let ordinate = |x| DrawingDimension {
+                from_zero: true,
+                anchors: if reverse { [anchor(72.0), anchor(72.0 - x)] } else { [anchor(0.0), anchor(x)] },
+                ..dimension(0.0, 11.0)
+            };
+            set(&mut graph, &[ordinate(52.0)]);
+            let first = pages(&graph);
+            let preview = first[0].preview_dimension(&ordinate(20.0), &fonts).unwrap();
+            assert!(preview.can_place(&first[0]));
+            set(&mut graph, &[ordinate(52.0), ordinate(20.0)]);
+            let both = pages(&graph);
+            let texts = &both[0].sheet.texts;
+            assert!(first[0].preview_texts(&preview).map(|(text, _)| text).eq(texts));
+            let labels = &texts[texts.len() - 3..];
+            assert_eq!(labels.iter().map(|text| text.text.as_str()).collect::<Vec<_>>(), ["0", "52", "20"]);
+            assert!(labels.iter().all(|text| text.style.angle_deg == 90.0 && text.anchor[1] < bottom - 11.0));
+            let sign = if reverse { -1.0 } else { 1.0 };
+            assert!((labels[1].anchor[0] - labels[0].anchor[0] - sign * 52.0).abs() < 1e-9);
+        }
     }
 
     #[test]
@@ -1351,6 +1409,7 @@ mod tests {
             anchors: [anchor(vertices().min_by(x_cmp).unwrap()), anchor(vertices().max_by(x_cmp).unwrap())],
             direction: LinearDirection::Horizontal,
             placement: [0.0, center[1] + 6.25],
+            from_zero: false,
             square: false,
         };
         let preview = page.preview_dimension(&dimension, &fonts).unwrap();
@@ -1445,6 +1504,7 @@ mod tests {
             anchors: [Anchor { id: format!("{id:?}"), kind: AnchorKind::RoundedCorner }, Anchor { id: format!("{other:?}"), kind }],
             direction: LinearDirection::Horizontal,
             placement: [10.0, 40.0],
+            from_zero: false,
             square: false,
         };
         assert_eq!(geometry.resolve(&dimension).unwrap().nominal_mm, flat.size.x);
@@ -1502,6 +1562,7 @@ mod tests {
             anchors: [Anchor { id: format!("{id:?}"), kind: AnchorKind::RoundedCorner }, Anchor { id: format!("{tangent_id:?}"), kind }],
             direction,
             placement: [corner[0], corner[1].max(tangent[1]) + 10.0],
+            from_zero: false,
             square: false,
         };
         let initial = geometry.resolve(&dimension).unwrap();
@@ -1784,7 +1845,7 @@ mod tests {
                 Anchor { id: format!("{id:?}"), kind }
             });
             let linear = |direction, placement| {
-                DrawingAnnotation::Linear(DrawingDimension { view, anchors: anchors.clone(), direction, placement, square: false })
+                DrawingAnnotation::Linear(DrawingDimension { view, anchors: anchors.clone(), direction, placement, from_zero: false, square: false })
             };
             let horizontal = linear(Horizontal, [x - 8., y - 13.]);
             let vertical = linear(Vertical, [x - 14., y - 8.]);
@@ -1814,6 +1875,62 @@ mod tests {
                         page.sheet.texts.iter().map(|t| &t.text).collect::<Vec<_>>()
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn angular_numbers_stagger_only_on_a_shared_inclined_bisector() {
+        use dimensions::AngularDimension;
+        use serde_json::json;
+
+        let t = libm::tan(15.0_f64.to_radians());
+        let model = json!({"format":"datum/1","features":[
+            {"name":"part","op":"prism","polygon":[[0,0],[25,0],[25,25.0*t],[16,16.0*t],[16.0*t,16],[25.0*t,25],[0,25]],"z0":0,"z1":3},
+            {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"landscape"}
+        ]});
+        let mut graph = crate::parse(&model.to_string()).unwrap();
+        let fonts = repo_fonts();
+        let evaluator = Evaluator::default();
+        let pages = |graph: &Graph| layout_graph_sheets(graph, &evaluator.evaluate(graph), None, &BTreeMap::new(), &fonts).unwrap();
+        let blank = pages(&graph);
+        let view = DimensionView::Top;
+        let geometry = &blank[0].dimension_views[&view];
+        let edges: Vec<_> = geometry.angular_targets().collect();
+        let edge = |angle: i32| {
+            let length = |[a, b]: [[f64; 2]; 2]| libm::hypot(b[1] - a[1], b[0] - a[0]);
+            let (id, _) = edges
+                .iter()
+                .filter(|(_, [a, b])| {
+                    let slope = libm::atan2(b[1] - a[1], b[0] - a[0]).to_degrees().rem_euclid(180.0);
+                    slope.round() as i32 == angle
+                })
+                .max_by(|a, b| length(a.1).total_cmp(&length(b.1)))
+                .unwrap();
+            format!("{id:?}")
+        };
+        let origin = edges.iter().flat_map(|(_, points)| points).min_by(|a, b| (a[0] + a[1]).total_cmp(&(b[0] + b[1]))).unwrap();
+        let sector = |a, b, r| AngularDimension { view, edges: [edge(a), edge(b)], placement: origin.map(|x| x + r) };
+        let outer = sector(0, 90, 31.0);
+        for (start, expected) in [(15, "60°"), (0, "75°")] {
+            let inner = sector(start, 75, 25.0);
+            let set =
+                |graph: &mut Graph, values| graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), values)]));
+            set(&mut graph, json!([inner]));
+            let partial = pages(&graph);
+            let preview = partial[0].preview_annotation(&DrawingAnnotation::Angular(outer.clone()), &fonts).unwrap();
+            assert!(preview.can_place(&partial[0]));
+            set(&mut graph, json!([inner, outer]));
+            let both = pages(&graph);
+            let texts = &both[0].sheet.texts;
+            assert!(partial[0].preview_texts(&preview).map(|(t, _)| t).eq(texts));
+            let [a, b] = &texts[texts.len() - 2..] else { unreachable!() };
+            assert_eq!([a.text.as_str(), b.text.as_str()], [expected, "90°"]);
+            if start == 15 {
+                assert!(a.style.angle_deg < -45.0 && b.style.angle_deg > -45.0);
+            } else {
+                assert!((a.style.angle_deg + 52.5).abs() < 1e-9);
+                assert!((b.style.angle_deg + 45.0).abs() < 1e-9);
             }
         }
     }
@@ -1897,6 +2014,7 @@ mod tests {
             anchors: [anchor(center), anchor(corner)],
             direction: LinearDirection::Horizontal,
             placement: [90.0, 95.0],
+            from_zero: false,
             square: false,
         };
         let original = top.resolve(&dimension).unwrap();
@@ -2221,6 +2339,7 @@ mod tests {
             anchors: [anchor(points.iter().min_by(y_order).unwrap()), anchor(points.iter().max_by(y_order).unwrap())],
             direction: LinearDirection::Vertical,
             placement: [a[0] + text_gap_mm(text_height) + text_height / 2.0, a[1]],
+            from_zero: false,
             square: false,
         };
         graph.set_metadata(graph.find("unfold").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), json!([dimension]))]));
@@ -2282,6 +2401,7 @@ mod tests {
             anchors: [anchor(points.iter().min_by(y_order).unwrap()), anchor(points.iter().max_by(y_order).unwrap())],
             direction: LinearDirection::Vertical,
             placement: [30.0, 48.0],
+            from_zero: false,
             square: false,
         };
         let nominal = geometry.resolve(&dimension).unwrap().nominal_mm;
@@ -2291,6 +2411,7 @@ mod tests {
             anchors: [anchor(bends.first().unwrap()), anchor(bends.last().unwrap())],
             direction: LinearDirection::Vertical,
             placement: [220.0, 90.0],
+            from_zero: false,
             square: false,
         };
         assert!(geometry.resolve(&bend_dimension).unwrap().nominal_mm > 0.0);
@@ -2818,6 +2939,7 @@ mod tests {
             anchors: [Anchor { id: format!("{:?}", v_bot.0), kind: v_bot.1 }, Anchor { id: format!("{:?}", v_top.0), kind: v_top.1 }],
             direction: LinearDirection::Vertical,
             placement: [left_x - 10.0, (v_bot.2[0][1] + v_top.2[0][1]) * 0.5],
+            from_zero: false,
             square: true,
         };
 

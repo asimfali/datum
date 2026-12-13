@@ -40,6 +40,14 @@ impl Target {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Series {
+    Single,
+    Baseline,
+    Ordinate,
+    Chain,
+}
+
 enum Step {
     First,
     Second { sheet: String, view: DimensionView, first: Target },
@@ -60,6 +68,8 @@ pub(super) struct Placement {
 
 pub(super) struct DimensionTool {
     mode: Mode,
+    series: Series,
+    ordinate_placement: Option<[f64; 2]>,
     step: Step,
     invalid_pair: bool,
     square: bool,
@@ -70,7 +80,17 @@ pub(super) struct DimensionTool {
 
 impl DimensionTool {
     fn new(mode: Mode) -> Self {
-        Self { mode, step: Step::First, invalid_pair: false, square: false, omitted: false, direct: false, sphere: SpherePrefix::None }
+        Self {
+            mode,
+            series: Series::Single,
+            ordinate_placement: None,
+            step: Step::First,
+            invalid_pair: false,
+            square: false,
+            omitted: false,
+            direct: false,
+            sphere: SpherePrefix::None,
+        }
     }
 }
 
@@ -121,11 +141,27 @@ impl DrawingView {
                 });
             } else if tool.mode == Mode::Chamfer {
                 if ui.checkbox(&mut tool.omitted, i18n.t("drawing-chamfer-omit", "Omit chamfer (leg ≤ 1 mm on paper)")).changed() {
-                    tool.finish();
+                    tool.reset();
                 }
-            } else if matches!(tool.mode, Mode::Linear(_)) {
+            } else if matches!(tool.mode, Mode::Linear(_) | Mode::Angular) {
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut tool.square, i18n.t("drawing-dimension-square", "Square"));
+                    let previous = tool.series;
+                    ui.selectable_value(&mut tool.series, Series::Single, i18n.t("drawing-series-single", "Single"));
+                    ui.selectable_value(&mut tool.series, Series::Baseline, i18n.t("drawing-series-base", "Common base"));
+                    if matches!(tool.mode, Mode::Linear(LinearDirection::Horizontal | LinearDirection::Vertical)) {
+                        ui.selectable_value(&mut tool.series, Series::Ordinate, i18n.t("drawing-series-ordinate", "From zero"));
+                    }
+                    ui.selectable_value(&mut tool.series, Series::Chain, i18n.t("drawing-series-chain", "Chain"));
+                    if previous != tool.series {
+                        tool.ordinate_placement = None;
+                    }
+                    if ui.add_enabled(!matches!(tool.step, Step::First), egui::Button::new(i18n.t("drawing-series-restart", "Start over"))).clicked()
+                    {
+                        tool.reset();
+                    }
+                    if matches!(tool.mode, Mode::Linear(_)) && tool.series != Series::Ordinate {
+                        ui.checkbox(&mut tool.square, i18n.t("drawing-dimension-square", "Square"));
+                    }
                 });
             } else if matches!(tool.mode, Mode::Radius(_) | Mode::SharedRadius) {
                 ui.horizontal_wrapped(|ui| {
@@ -234,6 +270,9 @@ impl DrawingView {
                 Step::Place { .. } if tool.mode == Mode::Angular => {
                     i18n.t("drawing-angle-place", "Move the pointer into the sector to measure and click to place the arc.")
                 }
+                Step::Place { .. } if tool.ordinate_placement.is_some() => {
+                    i18n.t("drawing-ordinate-place", "Click to confirm the dimension on the common line.")
+                }
                 Step::Place { .. } => i18n.t("drawing-dimension-place", "Move the pointer to position the dimension, then click to place it."),
             };
             ui.label(hint);
@@ -242,16 +281,42 @@ impl DrawingView {
 }
 
 impl DimensionTool {
-    pub(super) fn finish(&mut self) {
-        self.step = Step::First;
+    pub(super) fn finish(&mut self, placement: [f64; 2]) {
+        let step = self.reset();
+        if let Step::Place { sheet, view, first, second: Some(second) } = step {
+            let first = match self.series {
+                Series::Single => return,
+                Series::Baseline => first,
+                Series::Ordinate => {
+                    self.ordinate_placement = Some(placement);
+                    first
+                }
+                Series::Chain => second,
+            };
+            self.step = Step::Second { sheet, view, first };
+        }
+    }
+
+    fn reset(&mut self) -> Step {
+        self.ordinate_placement = None;
         self.invalid_pair = false;
+        std::mem::replace(&mut self.step, Step::First)
     }
 
     fn dimension(&self, view: DimensionView, first: Target, second: Option<Target>, placement: [f64; 2]) -> Option<DrawingAnnotation> {
         match (self.mode, first, second) {
             (Mode::Linear(direction), Target::Anchor(a, a_kind), Some(Target::Anchor(b, b_kind))) => {
                 let anchors = [Anchor { id: format!("{a:?}"), kind: a_kind }, Anchor { id: format!("{b:?}"), kind: b_kind }];
-                Some(DrawingAnnotation::Linear(DrawingDimension { view, anchors, direction, placement, square: self.square }))
+                let from_zero = self.series == Series::Ordinate;
+                let placement = self.ordinate_placement.unwrap_or(placement);
+                Some(DrawingAnnotation::Linear(DrawingDimension {
+                    view,
+                    anchors,
+                    direction,
+                    placement,
+                    square: self.square && !from_zero,
+                    from_zero,
+                }))
             }
             (Mode::Angular, Target::Edge(a), Some(Target::Edge(b))) => {
                 Some(DrawingAnnotation::Angular(AngularDimension { view, edges: [format!("{a:?}"), format!("{b:?}")], placement }))
@@ -576,6 +641,34 @@ mod tests {
     use datum_drawing::font::FontStore;
 
     #[test]
+    fn ordinate_keeps_the_origin_and_snapped_placement_until_reset() {
+        let anchor = |name| Target::Anchor(TopoId::derive(name).finish(), AnchorKind::Center);
+        let origin = anchor("origin");
+        let view = DimensionView::Top;
+        for direction in [LinearDirection::Horizontal, LinearDirection::Vertical] {
+            let mut tool = DimensionTool::new(Mode::Linear(direction));
+            tool.series = Series::Ordinate;
+            tool.square = true;
+            tool.step = Step::Place { sheet: "drawing".into(), view, first: origin, second: Some(anchor("first")) };
+            let snapped = [120.0, 60.0];
+            tool.finish(snapped);
+            let Step::Second { first, .. } = tool.step else { panic!("expected the previous origin") };
+            assert!(first == origin);
+            let cursor = [95.0, 48.0];
+            let next = |tool: &DimensionTool| {
+                let Some(DrawingAnnotation::Linear(dimension)) = tool.dimension(view, first, Some(anchor("next")), cursor) else {
+                    panic!("expected an ordinate")
+                };
+                assert!(dimension.from_zero && !dimension.square);
+                dimension.placement
+            };
+            assert_eq!(next(&tool), snapped);
+            tool.reset();
+            assert_eq!(next(&tool), cursor);
+        }
+    }
+
+    #[test]
     fn places_a_dimension_between_two_bend_axes() {
         let graph = datum_model::parse(include_str!("../../../../examples/sheet_drawing_a4.json")).unwrap();
         let evaluation = datum_graph::Evaluator::default().evaluate(&graph);
@@ -611,7 +704,7 @@ mod tests {
             };
             assert_eq!(dimension.anchors.map(|anchor| anchor.kind), [AnchorKind::Bend; 2]);
             assert_eq!(dimension.placement, placement);
-            tool.finish();
+            tool.finish(placement);
             assert!(matches!(tool.step, Step::First));
         });
         output.textures_delta.clear();
@@ -843,6 +936,7 @@ mod tests {
         let other_view = middle(page.dimension_views[&DimensionView::Front].angular_targets().next().unwrap().1);
         let placement = [85.0, 74.0];
         let mut tool = DimensionTool::new(Mode::Angular);
+        tool.series = Series::Baseline;
         let screen = |[x, y]: [f64; 2]| egui::pos2((x * 10.0) as f32, (y * 10.0) as f32);
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -857,6 +951,10 @@ mod tests {
             assert_eq!(dimension.view, DimensionView::Top);
             assert_eq!(dimension.edges, [format!("{horizontal_id:?}"), format!("{vertical_id:?}")]);
             assert_eq!(dimension.placement, placement);
+            tool.finish(placement);
+            assert!(tool.on_page(page, ui.painter(), screen, Some((screen(other_view), other_view)), true).is_none());
+            assert!(matches!(&tool.step, Step::Second { sheet, view: DimensionView::Top, first: Target::Edge(id) }
+                if sheet == &page.name && *id == horizontal_id));
         });
         output.textures_delta.clear();
     }
@@ -927,7 +1025,7 @@ mod tests {
                     }
                     _ => panic!("expected the selected dimension type"),
                 }
-                tool.finish();
+                tool.finish(placement);
                 assert!(matches!(tool.step, Step::First));
             }
         });
@@ -936,6 +1034,12 @@ mod tests {
 
     #[test]
     fn clicking_two_points_and_the_paper_places_a_horizontal_dimension() {
+        for series in [Series::Single, Series::Baseline, Series::Chain] {
+            horizontal_dimension(series);
+        }
+    }
+
+    fn horizontal_dimension(series: Series) {
         use super::super::{DrawingAction, Preview};
 
         let graph = datum_model::parse(include_str!("../../../../examples/sheet_drawing_a4.json")).unwrap();
@@ -955,6 +1059,7 @@ mod tests {
         points.sort_by(|a, b| a[0].total_cmp(&b[0]));
 
         let mut view = DrawingView { dimension: Some(DimensionTool::new(Mode::Linear(LinearDirection::Horizontal))), ..DrawingView::default() };
+        view.dimension.as_mut().unwrap().series = series;
         let ctx = egui::Context::default();
         let bounds = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1100.0, 650.0));
         let input = |events| egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() };
@@ -1033,6 +1138,31 @@ mod tests {
         assert_eq!(target.name, page.name);
         assert_eq!(dimension.direction, LinearDirection::Horizontal);
         assert!((dimension.placement[1] - placement[1]).abs() < 1e-3);
+
+        let tool = view.dimension.as_mut().unwrap();
+        let previous = match series {
+            Series::Single => {
+                assert!(matches!(tool.step, Step::First));
+                return;
+            }
+            Series::Baseline | Series::Ordinate => 0,
+            Series::Chain => 1,
+        };
+        let middle = points.iter().copied().find(|p| p[0] > points[0][0] && p[0] < points.last().unwrap()[0]).unwrap();
+        let _ = ctx.run_ui(input(Vec::new()), |ui| {
+            let pick = |tool: &mut DimensionTool, at| tool.on_page(page, ui.painter(), screen, Some((screen(at), at)), true);
+            let repeated = if previous == 0 { points[0] } else { *points.last().unwrap() };
+            assert!(pick(tool, repeated).is_none());
+            assert!(tool.invalid_pair);
+            let Some(Placement { dimension: DrawingAnnotation::Linear(next), confirmed: false }) = pick(tool, middle) else {
+                panic!("expected a second dimension preview");
+            };
+            assert_eq!(next.anchors[0].id, dimension.anchors[previous].id);
+            assert_eq!(next.view, dimension.view);
+            tool.reset();
+            assert!(matches!(tool.step, Step::First));
+            assert!(!tool.invalid_pair);
+        });
     }
 
     #[test]

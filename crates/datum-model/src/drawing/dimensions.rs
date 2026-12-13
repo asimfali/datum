@@ -68,6 +68,8 @@ pub struct DrawingDimension {
     pub placement: [f64; 2],
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub square: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_zero: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -889,8 +891,11 @@ impl DimensionGeometry {
         }
         let mut rays: [(f64, usize); 4] = std::array::from_fn(|index| {
             let edge = index / 2;
-            let [from, to] = edges[edge].endpoints;
-            let angle = libm::atan2(to.y - from.y, to.x - from.x) + (index % 2) as f64 * PI;
+            // Compute both directions directly. Adding PI to a rounded angle can
+            // move the bisector of a symmetric pair by one representable value.
+            let [a, b] = edges[edge].endpoints;
+            let (from, to) = if index % 2 == 0 { (a, b) } else { (b, a) };
+            let angle = libm::atan2(to.y - from.y, to.x - from.x);
             (angle.rem_euclid(TAU), edge)
         });
         rays.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -953,7 +958,16 @@ impl DimensionGeometry {
             direction: dimension.direction,
             placement: dimension.placement,
             nominal_mm,
-            mark: if dimension.square { LinearMark::Square } else { LinearMark::Plain },
+            mark: if dimension.from_zero {
+                if dimension.square || dimension.direction == LinearDirection::Aligned {
+                    return None;
+                }
+                LinearMark::Ordinate
+            } else if dimension.square {
+                LinearMark::Square
+            } else {
+                LinearMark::Plain
+            },
         })
     }
 
@@ -1161,18 +1175,28 @@ fn rounded_corner([[a, b], [c, d]]: [[Vec2; 2]; 2]) -> Option<(Vec2, [Vec2; 2])>
     (t > 0.0 && s > 0.0 && point.x.is_finite() && point.y.is_finite()).then_some((point, [b, d]))
 }
 
+fn coordinate_key(value: f64) -> u64 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
 /// Marks the common ends of consecutive collinear dimensions when either span is too short for two arrows.
 pub(super) fn chain_ends(lines: &[(DimensionView, DimensionLine)], min_inside_span_mm: f64) -> Vec<[DimensionEnd; 2]> {
-    let key = |point: [f64; 2]| point.map(|coordinate| if coordinate == 0.0 { 0 } else { coordinate.to_bits() });
+    let key = |point: [f64; 2]| point.map(coordinate_key);
     let mut junctions = Vec::with_capacity(2 * lines.len());
+    let mut origins = BTreeSet::new();
+    let mut ends = vec![[DimensionEnd::Arrow; 2]; lines.len()];
     for (index, (view, line)) in lines.iter().enumerate() {
+        if let Some(origin) = line.ordinate_origin() {
+            ends[index][origin] =
+                if origins.insert((*view, key(line.along), key(line.tips[origin]))) { DimensionEnd::Dot } else { DimensionEnd::SharedDot };
+            continue;
+        }
         for (end, tip) in line.tips.into_iter().enumerate() {
             junctions.push(((*view, key(line.along), key(tip)), end, index));
         }
     }
     junctions.sort_unstable();
 
-    let mut ends = vec![[DimensionEnd::Arrow; 2]; lines.len()];
     for matching in junctions.chunk_by(|a, b| a.0 == b.0) {
         if let [(_, 0, following), (_, 1, preceding)] = matching
             && lines[*preceding].1.span.min(lines[*following].1.span) < min_inside_span_mm
@@ -1184,36 +1208,51 @@ pub(super) fn chain_ends(lines: &[(DimensionView, DimensionLine)], min_inside_sp
     ends
 }
 
-/// Preferred sides of the midpoint for nearby parallel numbers (GOST 2.307-2011, figure 31).
-pub(super) fn stagger_sides(lines: &[(DimensionView, DimensionLine)], text_height_mm: f64) -> Vec<f64> {
-    let mut positions: Vec<_> = lines
-        .iter()
-        .enumerate()
-        .map(|(index, (view, line))| {
-            let [dx, dy] = line.along;
-            let [x, y] = line.tips[0];
-            let start = x * dx + y * dy;
-            (*view, x * -dy + y * dx, start, start + line.span, index)
-        })
-        .collect();
-    positions.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2)).then(a.4.cmp(&b.4)));
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum LabelAxis {
+    Normal { direction: [u64; 2], projection: u64 },
+    Ray { vertex: [u64; 2], angle: u64 },
+}
 
+pub(super) struct AlignedLabel {
+    view: DimensionView,
+    axis: LabelAxis,
+    level: f64,
+    index: usize,
+    side: f64,
+}
+
+impl AlignedLabel {
+    pub(super) fn linear(view: DimensionView, line: &DimensionLine, index: usize) -> Self {
+        let [dx, dy] = line.along;
+        let [x, y] = line.tips[0];
+        let projection = line.midpoint_projection();
+        let axis = LabelAxis::Normal { direction: line.along.map(coordinate_key), projection: coordinate_key(projection) };
+        Self { view, axis, level: x * -dy + y * dx, index, side: 0.0 }
+    }
+
+    pub(super) fn angular(view: DimensionView, line: &AngularLine, index: usize) -> Self {
+        let axis = LabelAxis::Ray { vertex: line.center.map(coordinate_key), angle: coordinate_key(line.bisector_rad()) };
+        Self { view, axis, level: line.radius_mm, index, side: 0.0 }
+    }
+}
+
+/// Stagger only numbers that share a normal or a radial ray through their midpoints.
+pub(super) fn stagger_sides(labels: &mut [AlignedLabel], text_height_mm: f64) -> impl Iterator<Item = (usize, f64)> {
+    labels.sort_unstable_by(|a, b| a.view.cmp(&b.view).then(a.axis.cmp(&b.axis)).then(a.level.total_cmp(&b.level)).then(a.index.cmp(&b.index)));
     let max_gap = 3.0 * text_height_mm;
-    let mut sides = vec![0.0; lines.len()];
-    for (position, &(view, level, start, end, index)) in positions.iter().enumerate() {
-        let neighbor = positions[..position]
-            .iter()
-            .rev()
-            .take_while(|other| other.0 == view && level - other.1 <= max_gap)
-            .find(|other| other.1 < level && other.2 < end && start < other.3 && lines[other.4].1.along == lines[index].1.along);
-        if let Some(&(_, _, _, _, neighbor)) = neighbor {
-            if sides[neighbor] == 0.0 {
-                sides[neighbor] = -1.0;
+    for group in labels.chunk_by_mut(|a, b| a.view == b.view && a.axis == b.axis) {
+        for i in 1..group.len() {
+            let gap = group[i].level - group[i - 1].level;
+            if gap > 0.0 && gap <= max_gap {
+                if group[i - 1].side == 0.0 {
+                    group[i - 1].side = -1.0;
+                }
+                group[i].side = -group[i - 1].side;
             }
-            sides[index] = -sides[neighbor];
         }
     }
-    sides
+    labels.iter().map(|label| (label.index, label.side))
 }
 
 fn arc_fraction(arc: &ProjectedArc, point: Vec2) -> Option<f64> {
