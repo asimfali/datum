@@ -10,3 +10,6 @@
 
 # Python bytecode from ad-hoc scripts
 __pycache__/
+
+# Local renders for the visual drawing checks (regenerable, see skill eskd-visual-check)
+/render/
