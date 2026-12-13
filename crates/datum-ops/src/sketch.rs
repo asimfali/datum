@@ -429,7 +429,7 @@ pub fn parallel(a: Vec3, b: Vec3) -> bool {
 
 /// Whether `x`, worked out from coordinates up to `size`, is no more than the bits a bend's turn
 /// and a plane's normal leave (D229).
-pub(crate) fn within_rounding(x: f64, size: f64) -> bool {
+pub fn within_rounding(x: f64, size: f64) -> bool {
     x.abs() <= 64.0 * f64::EPSILON * size
 }
 

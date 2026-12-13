@@ -136,6 +136,8 @@ pub enum DiameterStyle {
     Outside,
     Broken,
     Stepped,
+    /// A leader with the number of matching holes and their diameter.
+    Holes,
 }
 
 impl DiameterStyle {
@@ -1076,6 +1078,28 @@ fn callout(
 }
 
 impl DiameterLine {
+    /// A single leader identifies all identical holes in the pattern.
+    pub fn layout_holes(
+        &self,
+        count: u32,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
+        let (tip, placement, nominal_mm) = match *self {
+            Self::Inside { center, radius_mm, direction, placement, nominal_mm }
+            | Self::Broken { center, radius_mm, direction, placement, nominal_mm } => {
+                (std::array::from_fn(|i| center[i] + direction[i] * radius_mm), placement, nominal_mm)
+            }
+            Self::Outside(ref linear) => (linear.anchors[0], linear.placement, linear.nominal_mm),
+            Self::Stepped { tip, placement, nominal_mm, .. } => (tip, placement, nominal_mm),
+        };
+        let text = format!("{count} отв. ⌀{}", style.format_length(nominal_mm));
+        callout(tip, placement, text, style, width_mm, text_style, face, strokes)
+    }
+
     pub fn layout(
         &self,
         sphere: SpherePrefix,
@@ -1957,6 +1981,23 @@ mod tests {
         let frame = SheetRect { x: -200.0, y: -200.0, w: 400.0, h: 400.0 };
         let label = number.place(face, 0.35, frame, &[], &[], 0..usize::MAX, &mut strokes, &mut Vec::new()).unwrap();
         (strokes, label)
+    }
+
+    #[test]
+    fn pattern_count_and_diameter_share_a_single_shelf() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let style = DimensionStyle::default();
+        let text_style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let mut strokes = Vec::new();
+        let hole = DiameterLine::Inside { center: [0.0; 2], radius_mm: 8.0, direction: [1.0, 0.0], placement: [20.0, 10.0], nominal_mm: 8.0 };
+        let layout = hole.layout_holes(5, style, 0.35, &text_style, face, &mut strokes);
+        assert_eq!(layout.number.label.text, "5 отв. ⌀8");
+        assert_eq!(layout.arrows.len(), 1);
+        let Geometry::Line { from, to } = strokes.last().unwrap().geometry else { panic!("expected shelf") };
+        assert_eq!(from, [20.0, 10.0]);
+        assert_eq!(to[1], from[1]);
+        assert!(to[0] - from[0] > layout.number.label.width_mm);
     }
 
     #[test]
