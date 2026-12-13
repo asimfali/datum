@@ -31,6 +31,8 @@ pub struct LinearDimension {
     pub placement: [f64; 2],
     pub nominal_mm: f64,
     pub mark: LinearMark,
+    /// Reference size of a closed chain: the number carries a `*` (GOST 2.307-2011, 4.13, 4.4а).
+    pub reference: bool,
 }
 
 /// A selected sector between two straight edges, in sheet millimetres and radians.
@@ -40,6 +42,10 @@ pub struct AngularLine {
     pub start_rad: f64,
     pub sweep_rad: f64,
     pub extensions_from: [f64; 2],
+    /// Angular ordinate series from a common zero ray (GOST 2.307-2011, 5.50, fig. 68).
+    /// `start_rad` is the zero ray and `sweep_rad` runs from it to the measured ray.
+    pub from_zero: bool,
+    pub reference: bool,
 }
 
 /// An arc length measured in the model, with both radii expressed on the sheet.
@@ -170,6 +176,7 @@ pub struct DimensionLine {
     pub span: f64,
     nominal_mm: f64,
     mark: LinearMark,
+    reference: bool,
     ordinate_origin: Option<usize>,
 }
 
@@ -221,6 +228,7 @@ impl LinearDimension {
             span,
             nominal_mm: self.nominal_mm,
             mark: self.mark,
+            reference: self.reference,
             ordinate_origin: (self.mark == LinearMark::Ordinate).then_some(usize::from(reversed)),
         })
     }
@@ -239,7 +247,7 @@ impl DimensionLine {
 
     /// Read each coordinate along its extension, beyond the end of the stroke (figure 67).
     pub fn ordinate_number(&self, end: usize, value: f64, style: DimensionStyle, text_style: &TextStyle, face: &FontFace) -> DimensionNumber {
-        let text = style.format_length(value);
+        let text = format!("{}{}", style.format_length(value), if self.reference { "*" } else { "" });
         let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let mut anchor = self.tips[end];
         let axis = usize::from(self.along[0] != 0.0);
@@ -360,8 +368,12 @@ impl DimensionLine {
             let number = self.ordinate_number(1 - origin, nominal_mm, style, text_style, face);
             return DimensionLayout { number, extension_lines, arrows };
         }
-        let text =
-            if self.mark == LinearMark::Chamfer45 { chamfer_text(style, nominal_mm) } else { format!("{prefix}{}", style.format_length(nominal_mm)) };
+        let star = if self.reference { "*" } else { "" };
+        let text = if self.mark == LinearMark::Chamfer45 {
+            format!("{}{star}", chamfer_text(style, nominal_mm))
+        } else {
+            format!("{prefix}{}{star}", style.format_length(nominal_mm))
+        };
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let gap = style.text_gap(text_style.height_mm);
         let angle_deg = libm::atan2(along[1], along[0]).to_degrees();
@@ -442,7 +454,10 @@ impl AngularLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
-        let Self { center, radius_mm, start_rad, sweep_rad, extensions_from } = *self;
+        if self.from_zero {
+            return self.layout_from_zero(style, width_mm, text_style, face, strokes);
+        }
+        let Self { center, radius_mm, start_rad, sweep_rad, extensions_from, .. } = *self;
         let point = |angle, radius| circular_point(center, angle, radius);
         let angles = [start_rad, start_rad + sweep_rad];
         let overrun = style.extension(text_style.height_mm);
@@ -455,7 +470,160 @@ impl AngularLine {
             }
         }
         let arc = DimensionArc { center, radius_mm, start_rad, sweep_rad };
-        arc.layout(style, width_mm, text_style, face, strokes, CircularNumber { text: angle_text(sweep_rad), extension_lines, arc_side: None })
+        let text = format!("{}{}", angle_text(sweep_rad), if self.reference { "*" } else { "" });
+        arc.layout(style, width_mm, text_style, face, strokes, CircularNumber { text, extension_lines, arc_side: None }, [true, true])
+    }
+
+    /// The `0°` mark at the start of the common arc of an angular ordinate series (figure 68).
+    pub fn zero_number(&self, style: DimensionStyle, text_style: &TextStyle, face: &FontFace) -> DimensionNumber {
+        self.ray_number(self.start_rad, "0°".into(), style, text_style, face)
+    }
+
+    /// The filled mark at the start of the common dimension arc (GOST 2.307-2011, 5.50, fig. 68).
+    pub fn zero_mark(&self) -> [f64; 2] {
+        circular_point(self.center, self.start_rad, self.radius_mm)
+    }
+
+    /// A number at the end of the radial extension at `angle`, read along it (figure 68).
+    fn ray_number(&self, angle: f64, text: String, style: DimensionStyle, text_style: &TextStyle, face: &FontFace) -> DimensionNumber {
+        let gap = style.text_gap(text_style.height_mm);
+        let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+        let [min, max] = face.ink_bounds_mm(&text, text_style).unwrap_or([[0.0; 2], [width, text_style.height_mm]]);
+        let (sin, cos) = libm::sincos(angle);
+        // Keep the baseline in (-90°, 90°]: a leftward or downward ray is read inwards.
+        let direction_deg = angle.rem_euclid(std::f64::consts::TAU).to_degrees();
+        let s = if direction_deg > 90.0 && direction_deg <= 270.0 { -1.0 } else { 1.0 };
+        let along = [s * cos, s * sin];
+        let normal = [-along[1], along[0]];
+        let tip = circular_point(self.center, angle, self.radius_mm);
+        let offset = style.extension(text_style.height_mm) + gap;
+        // The ink sits past the tip in the outward ray direction; when read inwards its
+        // far edge meets that offset, as the linear ordinate places a number.
+        let tip_out = tip[0] * cos + tip[1] * sin;
+        let along_mm = if s > 0.0 { tip_out + offset - min[0] } else { -(tip_out + offset + max[0]) };
+        // Centre the ink on the radial extension line through the tip.
+        let normal_mm = tip[0] * normal[0] + tip[1] * normal[1] - (min[1] + max[1]) / 2.0;
+        let anchor = [along_mm * along[0] + normal_mm * normal[0], along_mm * along[1] + normal_mm * normal[1]];
+        let angle_deg = libm::atan2(along[1], along[0]).to_degrees();
+        DimensionNumber {
+            rules: style.number_rules(gap),
+            label: PlacedText {
+                element: DrawingElement::DimensionText,
+                text,
+                anchor,
+                width_mm: width,
+                style: TextStyle { angle_deg, ..text_style.clone() },
+                align: Align::Center,
+                compressed: false,
+            },
+            middle: tip,
+            along,
+            span: (self.radius_mm * self.sweep_rad.abs()).max(width + 2.0 * gap),
+            stagger_side: 0.0,
+            shelf_side: 1.0,
+            movement: NumberMovement::Direct,
+            arc_mark: false,
+            needs_shelf: false,
+        }
+    }
+
+    /// A number too steep to read radially goes on a horizontal shelf above the arc,
+    /// joined to it by a short leader (the 75° and 105° numbers of figure 68).
+    #[allow(clippy::too_many_arguments)]
+    fn shelf_number(
+        &self,
+        angle: f64,
+        text: String,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionNumber {
+        let gap = style.text_gap(text_style.height_mm);
+        let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+        let [min, max] = face.ink_bounds_mm(&text, text_style).unwrap_or([[0.0; 2], [width, text_style.height_mm]]);
+        let tip = circular_point(self.center, angle, self.radius_mm);
+        let (sin, _) = libm::sincos(angle);
+        let up = if sin >= 0.0 { 1.0 } else { -1.0 };
+        let rise = 2.0 * text_style.height_mm;
+        let shelf_y = tip[1] + up * rise;
+        let shelf_len = width + 2.0 * gap;
+        let left = tip[0];
+        let right = left + shelf_len;
+        strokes.push(Stroke { element: DrawingElement::DimensionLine, ..line_stroke(tip, [tip[0], shelf_y], width_mm) });
+        strokes.push(Stroke { element: DrawingElement::DimensionLine, ..line_stroke([left, shelf_y], [right, shelf_y], width_mm) });
+        let anchor_y = if up > 0.0 { shelf_y + gap - min[1] } else { shelf_y - gap - max[1] };
+        DimensionNumber {
+            rules: style.number_rules(gap),
+            label: PlacedText {
+                element: DrawingElement::DimensionText,
+                text,
+                anchor: [left + gap, anchor_y],
+                width_mm: width,
+                style: TextStyle { angle_deg: 0.0, ..text_style.clone() },
+                align: Align::Center,
+                compressed: false,
+            },
+            middle: tip,
+            along: [1.0, 0.0],
+            span: shelf_len,
+            stagger_side: 0.0,
+            shelf_side: 1.0,
+            movement: NumberMovement::Direct,
+            arc_mark: false,
+            needs_shelf: false,
+        }
+    }
+
+    /// An ordinate series member: the common arc from the zero ray to the measured ray at
+    /// the shared radius, one arrow at the measured ray, and its number on the extension.
+    fn layout_from_zero(
+        &self,
+        style: DimensionStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
+        let Self { center, radius_mm, start_rad, sweep_rad, extensions_from, .. } = *self;
+        let point = |angle, radius| circular_point(center, angle, radius);
+        let (start, sweep, extensions) = if sweep_rad >= 0.0 {
+            (start_rad, sweep_rad, extensions_from)
+        } else {
+            (start_rad + sweep_rad, -sweep_rad, [extensions_from[1], extensions_from[0]])
+        };
+        let overrun = style.extension(text_style.height_mm);
+        let mut extension_lines = 0;
+        for (angle, from) in [start, start + sweep].into_iter().zip(extensions) {
+            let to = radius_mm + if from > radius_mm { -overrun } else { overrun };
+            if from != to {
+                extension_segment(strokes, point(angle, from), point(angle, to.max(0.0)), width_mm);
+                extension_lines += 1;
+            }
+        }
+        let arc = DimensionArc { center, radius_mm, start_rad: start, sweep_rad: sweep };
+        // One arrow at the measured ray, pointing along the counting direction. The start
+        // mark is a dot with `0°`, never an arrow (figure 68).
+        let arrows = if sweep_rad >= 0.0 { [false, true] } else { [true, false] };
+        let mut layout =
+            arc.layout(style, width_mm, text_style, face, strokes, CircularNumber { text: String::new(), extension_lines, arc_side: None }, arrows);
+        let star = if self.reference { "*" } else { "" };
+        let text = format!("{}{star}", angle_text(sweep.abs()));
+        let measured = start_rad + sweep_rad;
+        let (sin, cos) = libm::sincos(measured);
+        let direction_deg = measured.rem_euclid(std::f64::consts::TAU).to_degrees();
+        let s = if direction_deg > 90.0 && direction_deg <= 270.0 { -1.0 } else { 1.0 };
+        let reading_deg = libm::atan2(s * sin, s * cos).to_degrees();
+        // A reading angle exactly at the limit stays radial (the 60° number of figure 68);
+        // only a steeper radial direction takes a shelf. The tolerance is a display
+        // threshold, not a geometric predicate.
+        layout.number = if reading_deg.abs() > style.shelf_angle_deg + 1e-6 {
+            self.shelf_number(measured, text, style, width_mm, text_style, face, strokes)
+        } else {
+            self.ray_number(measured, text, style, text_style, face)
+        };
+        layout
     }
 }
 
@@ -506,6 +674,7 @@ impl ArcLengthLine {
                 extension_lines: 2 + usize::from(disambiguate),
                 arc_side: Some((radius_mm - source_radius_mm).signum()),
             },
+            [true, true],
         )
     }
 }
@@ -1135,6 +1304,7 @@ struct CircularNumber {
 }
 
 impl DimensionArc {
+    #[allow(clippy::too_many_arguments)]
     fn layout(
         self,
         style: DimensionStyle,
@@ -1143,6 +1313,7 @@ impl DimensionArc {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
         number: CircularNumber,
+        arrows: [bool; 2],
     ) -> DimensionLayout {
         let CircularNumber { text, extension_lines, arc_side } = number;
         let Self { center, radius_mm, start_rad, sweep_rad } = self;
@@ -1153,16 +1324,22 @@ impl DimensionArc {
         let span = radius_mm * sweep_rad;
         let length = style.arrow_length_mm;
         let outside = span < style.min_inside_span_mm();
-        let trim = if outside { 0.0 } else { length / radius_mm };
+        // Trim the arc only where an arrow is drawn; the zero end of an ordinate series
+        // keeps the common arc touching its `0°` mark (figure 68).
+        let trims = [if arrows[0] && !outside { length / radius_mm } else { 0.0 }, if arrows[1] && !outside { length / radius_mm } else { 0.0 }];
         strokes.push(Stroke {
             element: DrawingElement::DimensionLine,
-            geometry: Geometry::Arc { center, radius_mm, start_rad: start_rad + trim, sweep_rad: sweep_rad - 2.0 * trim },
+            geometry: Geometry::Arc { center, radius_mm, start_rad: start_rad + trims[0], sweep_rad: sweep_rad - trims[0] - trims[1] },
             width_mm,
             dash_mm: &[],
             dash_phase_mm: 0.0,
             round_caps: false,
         });
-        let arrows: [Option<ArrowClearance>; 2] = std::array::from_fn(|index| {
+        let arrow_marks: [Option<ArrowClearance>; 2] = std::array::from_fn(|index| {
+            if !arrows[index] {
+                return None;
+            }
+            let trim = trims[index];
             let angle = angles[index];
             let tip = point(angle, radius_mm);
             let inward = if index == 0 { 1.0 } else { -1.0 };
@@ -1207,7 +1384,7 @@ impl DimensionArc {
             arc_mark: arc_side.is_some(),
             needs_shelf: angle_deg.abs() >= style.shelf_angle_deg,
         };
-        DimensionLayout { number, extension_lines, arrows: arrows.into_iter().flatten().collect() }
+        DimensionLayout { number, extension_lines, arrows: arrow_marks.into_iter().flatten().collect() }
     }
 }
 
@@ -1783,6 +1960,48 @@ mod tests {
     }
 
     #[test]
+    fn reference_sizes_carry_an_asterisk_after_the_number() {
+        let dimension = LinearDimension {
+            anchors: [[0.0, 0.0], [40.0, 0.0]],
+            direction: LinearDirection::Horizontal,
+            placement: [0.0, 10.0],
+            nominal_mm: 40.0,
+            mark: LinearMark::Plain,
+            reference: true,
+        };
+        let (_, label) = layout(dimension);
+        assert_eq!(label.text, "40*");
+
+        let ordinate = LinearDimension {
+            anchors: [[0.0, 0.0], [40.0, 0.0]],
+            direction: LinearDirection::Horizontal,
+            placement: [0.0, 10.0],
+            nominal_mm: 40.0,
+            mark: LinearMark::Ordinate,
+            reference: true,
+        };
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text).unwrap();
+        assert_eq!(ordinate.line().unwrap().ordinate_number(1, 40.0, DimensionStyle::default(), &text, face).label.text, "40*");
+
+        let angular = AngularLine {
+            center: [0.0; 2],
+            radius_mm: 40.0,
+            start_rad: 0.0,
+            sweep_rad: std::f64::consts::FRAC_PI_4,
+            extensions_from: [0.0; 2],
+            from_zero: false,
+            reference: true,
+        };
+        let mut strokes = Vec::new();
+        let DimensionLayout { number, .. } = angular.layout(DimensionStyle::default(), 0.35, &text, face, &mut strokes);
+        let frame = SheetRect { x: -200.0, y: -200.0, w: 400.0, h: 400.0 };
+        let label = number.place(face, 0.35, frame, &[], &[], 0..usize::MAX, &mut strokes, &mut Vec::new()).unwrap();
+        assert_eq!(label.text, "45°*");
+    }
+
+    #[test]
     fn radius_shelves_follow_the_shaded_sector_of_straight_dimensions() {
         let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
         let style = TextStyle::gost_regular(3.5);
@@ -1930,6 +2149,7 @@ mod tests {
             placement: [30.0, 25.0],
             nominal_mm: 40.0,
             mark: LinearMark::Plain,
+            reference: false,
         };
         let mut strokes = Vec::new();
         let DimensionLayout { number, .. } =
@@ -1977,6 +2197,7 @@ mod tests {
             placement: [0., 10.],
             nominal_mm: 15.38,
             mark: LinearMark::Plain,
+            reference: false,
         };
         let line = dimension.line().unwrap();
         let mut strokes = Vec::new();
@@ -2007,6 +2228,7 @@ mod tests {
                 placement: [12., 0.],
                 nominal_mm: 5.,
                 mark: LinearMark::Plain,
+                reference: false,
             });
             let bases: Vec<_> = strokes
                 .iter()
@@ -2027,6 +2249,7 @@ mod tests {
             placement: [12.0, 0.0],
             nominal_mm: 12.34,
             mark: LinearMark::Plain,
+            reference: false,
         });
         assert_eq!(label.text, "12,34");
         assert_eq!(label.style.angle_deg, 0.0);
@@ -2052,6 +2275,7 @@ mod tests {
             placement: [14.0, 12.0],
             nominal_mm: 1234.56,
             mark: LinearMark::Plain,
+            reference: false,
         });
         assert_eq!(label.text, "1234,56");
         assert!(matches!(strokes[2].geometry, Geometry::Line { from: [12.5, 12.0], to: [15.5, 12.0] }));
@@ -2072,6 +2296,7 @@ mod tests {
             placement: [18.0, 24.0],
             nominal_mm: 20.62,
             mark: LinearMark::Plain,
+            reference: false,
         });
         assert_eq!(label.style.angle_deg, 0.0);
     }
@@ -2084,6 +2309,7 @@ mod tests {
             placement: [0.0, 12.0],
             nominal_mm: 8.0,
             mark: LinearMark::Plain,
+            reference: false,
         });
         assert_eq!(strokes.len(), 5);
         assert!(matches!(strokes[2].geometry, Geometry::Line { from: [12.5, 12.0], to: [15.5, 12.0] }));
@@ -2098,6 +2324,7 @@ mod tests {
                 placement: [4.0, -3.0],
                 nominal_mm: 40.0,
                 mark: LinearMark::Plain,
+                reference: false,
             });
             assert_eq!(label.text, "40");
             assert_eq!(label.style.height_mm, 3.5);
@@ -2243,6 +2470,7 @@ mod tests {
             placement: [2.0, 10.0],
             nominal_mm: 4.0,
             mark: LinearMark::Plain,
+            reference: false,
         };
         let mut strokes = vec![line_stroke([0.0, 12.0], [20.0, 12.0], 0.25)];
         let own_start = strokes.len();
@@ -2329,6 +2557,7 @@ mod tests {
             placement: [-15.0, 0.0],
             nominal_mm: 18.0,
             mark: LinearMark::Plain,
+            reference: false,
         });
         let mut strokes = Vec::new();
         let layout = sphere_d.layout(SpherePrefix::Word, DimensionStyle::default(), 0.25, &style, face, &mut strokes);
@@ -2341,6 +2570,7 @@ mod tests {
             placement: [-15.0, 0.0],
             nominal_mm: 30.0,
             mark: LinearMark::Square,
+            reference: false,
         };
         let mut strokes = Vec::new();
         let layout = square.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.25, &style, face, &mut strokes);

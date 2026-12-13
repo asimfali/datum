@@ -148,7 +148,7 @@ impl DrawingView {
                     let previous = tool.series;
                     ui.selectable_value(&mut tool.series, Series::Single, i18n.t("drawing-series-single", "Single"));
                     ui.selectable_value(&mut tool.series, Series::Baseline, i18n.t("drawing-series-base", "Common base"));
-                    if matches!(tool.mode, Mode::Linear(LinearDirection::Horizontal | LinearDirection::Vertical)) {
+                    if matches!(tool.mode, Mode::Linear(LinearDirection::Horizontal | LinearDirection::Vertical) | Mode::Angular) {
                         ui.selectable_value(&mut tool.series, Series::Ordinate, i18n.t("drawing-series-ordinate", "From zero"));
                     }
                     ui.selectable_value(&mut tool.series, Series::Chain, i18n.t("drawing-series-chain", "Chain"));
@@ -316,10 +316,19 @@ impl DimensionTool {
                     placement,
                     square: self.square && !from_zero,
                     from_zero,
+                    reference: false,
                 }))
             }
             (Mode::Angular, Target::Edge(a), Some(Target::Edge(b))) => {
-                Some(DrawingAnnotation::Angular(AngularDimension { view, edges: [format!("{a:?}"), format!("{b:?}")], placement }))
+                let from_zero = self.series == Series::Ordinate;
+                let placement = self.ordinate_placement.unwrap_or(placement);
+                Some(DrawingAnnotation::Angular(AngularDimension {
+                    view,
+                    edges: [format!("{a:?}"), format!("{b:?}")],
+                    placement,
+                    from_zero,
+                    reference: false,
+                }))
             }
             (Mode::Chamfer, Target::Edge(id), None) => {
                 Some(DrawingAnnotation::Chamfer(ChamferDimension { view, omitted: self.omitted, chamfer_edge: format!("{id:?}"), placement }))

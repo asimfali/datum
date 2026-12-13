@@ -1978,12 +1978,19 @@ impl Session {
         &self.graph
     }
 
-    fn add_drawing_dimension(&mut self, sheet: &str, dimension: crate::drawing::dimensions::DrawingAnnotation) -> Result<Value, String> {
+    fn add_drawing_dimension(&mut self, sheet: &str, mut dimension: crate::drawing::dimensions::DrawingAnnotation) -> Result<Value, String> {
         use crate::drawing::dimensions::METADATA_KEY;
         let ix = self.find(sheet)?;
         let (pages, _) = self.drawing_pages()?;
-        if !pages.iter().find(|page| page.name == sheet).is_some_and(|page| page.dimension_resolves(&dimension)) {
+        let Some(page) = pages.iter().find(|page| page.name == sheet) else {
             return Err(format!("drawing dimension has invalid anchors on sheet `{sheet}`"));
+        };
+        if !page.dimension_resolves(&dimension) {
+            return Err(format!("drawing dimension has invalid anchors on sheet `{sheet}`"));
+        }
+        // A member that closes a chain is a reference size automatically (GOST 2.307-2011, 4.13).
+        if page.annotation_closes_chain(&dimension) {
+            dimension.set_reference(true);
         }
         let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
         if metadata.contains_key(crate::drawing::TABLE_KEY) {
