@@ -59,6 +59,7 @@ pub(crate) fn language_problem() -> String {
 
 pub(crate) const THEME_PROBLEM: &str = "`theme`: system, light or dark (the system's stands)";
 pub(crate) const ZOOM_PROBLEM: &str = "`table`: `zoom` from 0.5 to 4 (1 stands)";
+pub(crate) const UI_FONT_SIZE_PROBLEM: &str = "`ui`: `font_size` from 10 to 28 (14 stands)";
 
 /// Why the `i`th fillet preset is not one, as the settings file says it.
 pub(crate) fn fillet_problem(i: usize) -> String {
@@ -83,6 +84,10 @@ pub struct Settings {
     pub theme: Option<egui::ThemePreference>,
     /// The table editor's zoom.
     pub table_zoom: f32,
+    /// Optional UI font file name in `fonts/` (`None` = first slanted font).
+    pub ui_font: Option<String>,
+    /// Interface text height (capital height in points/pixels).
+    pub ui_font_size: f32,
     /// The fillet tool's presets (D283): the radiuses, sorted, without repeats; empty: none.
     pub fillet_presets: Vec<f64>,
     /// The chamfers' presets of the same tool (D283): the sizes, sorted, without repeats. A pair
@@ -98,6 +103,8 @@ impl Default for Settings {
             language: None,
             theme: None,
             table_zoom: 1.0,
+            ui_font: None,
+            ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
             fillet_presets: vec![2.0, 5.0],
             chamfer_presets: vec![(2.0, None), (4.0, None)],
             problems: Vec::new(),
@@ -122,7 +129,7 @@ pub(crate) fn parse(text: &str) -> Settings {
     };
     settings.problems = sections
         .keys()
-        .filter(|k| !["keys", "language", "theme", "table", "metadata_presets", "fillet_presets", "chamfer_presets"].contains(&k.as_str()))
+        .filter(|k| !["keys", "language", "theme", "table", "ui", "metadata_presets", "fillet_presets", "chamfer_presets"].contains(&k.as_str()))
         .map(|k| format!("`{k}`: no such section"))
         .collect();
     match sections.get("language").map(|l| l.as_str().filter(|c| crate::i18n::known(c))) {
@@ -139,6 +146,25 @@ pub(crate) fn parse(text: &str) -> Settings {
         None => {}
         Some(Some(zoom)) => settings.table_zoom = zoom as f32,
         Some(None) => settings.problems.push(ZOOM_PROBLEM.into()),
+    }
+    if let Some(ui_sec) = sections.get("ui") {
+        if let Some(font_val) = ui_sec.get("font")
+            && !font_val.is_null()
+        {
+            match font_val.as_str().map(str::trim) {
+                Some("" | "auto") => settings.ui_font = None,
+                Some(name) => settings.ui_font = Some(name.to_string()),
+                None => settings.problems.push("`ui`: `font` must be a font file name or `auto`".into()),
+            }
+        }
+        if let Some(size_val) = ui_sec.get("font_size")
+            && !size_val.is_null()
+        {
+            match size_val.as_f64().filter(|s| s.is_finite() && (10.0..=28.0).contains(s)) {
+                Some(size) => settings.ui_font_size = size as f32,
+                None => settings.problems.push(UI_FONT_SIZE_PROBLEM.into()),
+            }
+        }
     }
     // The fillet tool's presets (D283): positive numbers; what is not one is said, what is, stays.
     match sections.get("fillet_presets") {
@@ -450,6 +476,21 @@ mod tests {
         let Settings { table_zoom, problems, .. } = parse(&json!({"table": {"zoom": 10}}).to_string());
         assert_eq!(table_zoom, 1.0);
         assert!(problems.join("\n").contains("`table`: `zoom` from 0.5 to 4"), "{problems:?}");
+    }
+
+    #[test]
+    fn ui_font_and_size_are_parsed_and_validated() {
+        let def = parse("{}");
+        assert_eq!(def.ui_font, None);
+        assert_eq!(def.ui_font_size, crate::fonts::DEFAULT_UI_FONT_SIZE);
+        let custom = parse(&json!({"ui": {"font": "GOST2.304-81TypeB-Regular.ttf", "font_size": 16}}).to_string());
+        assert!(custom.problems.is_empty());
+        assert_eq!(custom.ui_font.as_deref(), Some("GOST2.304-81TypeB-Regular.ttf"));
+        assert_eq!(custom.ui_font_size, 16.0);
+        let bad = parse(&json!({"ui": {"font": "auto", "font_size": 40}}).to_string());
+        assert_eq!(bad.ui_font, None);
+        assert_eq!(bad.ui_font_size, crate::fonts::DEFAULT_UI_FONT_SIZE);
+        assert!(bad.problems.join("\n").contains("`ui`: `font_size` from 10 to 28"));
     }
 
     /// The fillet tool's presets (D283): radiuses and chamfer sizes, positive numbers; sorted and

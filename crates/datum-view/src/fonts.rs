@@ -21,6 +21,10 @@ pub const REGULAR_FAMILY: &str = "GOST 2.304-81 Type B";
 pub const SLANTED_FAMILY: &str = "GOST 2.304-81 Type B Slanted";
 
 const SETTINGS_FAMILY: &str = "Settings GOST";
+const UI_FONT_DATA: &str = "UI Font";
+
+/// Default interface text height (capital height in points/pixels).
+pub const DEFAULT_UI_FONT_SIZE: f32 = 14.0;
 
 /// The bundled fonts, loaded once; `None` when `fonts/` is missing or broken: the window then
 /// keeps its ordinary font (one warning is written to the log).
@@ -111,39 +115,78 @@ fn egui_family(slant: Slant) -> FontFamily {
     )
 }
 
-/// Registers both bundled GOST faces in `ctx` as families of their own, the defaults kept.
-pub fn register(ctx: &egui::Context) {
-    let Some(store) = store() else { return };
-    let mut definitions = FontDefinitions::default();
-    for (slant, name) in [(Slant::Regular, REGULAR_FAMILY), (Slant::Slanted, SLANTED_FAMILY)] {
-        let Ok(face) = store.resolve(DEFAULT_FONT_FAMILY, slant) else { continue };
-        definitions.font_data.insert(name.to_owned(), Arc::new(FontData::from_owned(face.bytes().to_vec())));
-        definitions.families.insert(egui_family(slant), vec![name.to_owned()]);
-    }
-    if definitions.font_data.contains_key(SLANTED_FAMILY) {
-        let mut fonts = vec![SLANTED_FAMILY.to_owned()];
-        fonts.extend(definitions.families[&FontFamily::Proportional].iter().cloned());
-        definitions.families.insert(FontFamily::Name(SETTINGS_FAMILY.into()), fonts);
-    }
-    ctx.set_fonts(definitions);
+/// Sorted list of font file names available in `fonts/` directories for the UI.
+pub fn available_ui_fonts() -> Vec<String> {
+    let Some(store) = store() else { return Vec::new() };
+    let mut names: Vec<String> = store.faces().iter().map(|face| face.file_name().to_string()).collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
-/// Applies the table's slanted face to the settings controls, with fallback for missing glyphs.
-pub fn style_settings(ctx: &egui::Context) -> Option<Arc<egui::Style>> {
-    let metrics = default_face()?.metrics();
-    let family = FontFamily::Name(SETTINGS_FAMILY.into());
-    if !ctx.fonts_mut(|fonts| fonts.families().contains(&family)) {
-        return None;
+fn resolve_ui_face(ui_font: Option<&str>) -> Option<&'static FontFace> {
+    let store = store()?;
+    let requested = ui_font.map(str::trim).filter(|s| !s.is_empty() && *s != "auto");
+    if let Some(name) = requested
+        && let Some(face) = store.faces().iter().find(|face| face.file_name() == name)
+    {
+        return Some(face);
     }
-    let previous = ctx.global_style();
+    store.faces().iter().find(|face| face.slant() == Slant::Slanted).or_else(|| store.faces().first()).map(|arc| arc.as_ref())
+}
+
+fn base_definitions() -> FontDefinitions {
+    let mut definitions = FontDefinitions::default();
+    if let Some(store) = store() {
+        for (slant, name) in [(Slant::Regular, REGULAR_FAMILY), (Slant::Slanted, SLANTED_FAMILY)] {
+            let Ok(face) = store.resolve(DEFAULT_FONT_FAMILY, slant) else { continue };
+            definitions.font_data.insert(name.to_owned(), Arc::new(FontData::from_owned(face.bytes().to_vec())));
+            definitions.families.insert(egui_family(slant), vec![name.to_owned()]);
+        }
+        if definitions.font_data.contains_key(SLANTED_FAMILY) {
+            let mut fonts = vec![SLANTED_FAMILY.to_owned()];
+            fonts.extend(definitions.families[&FontFamily::Proportional].iter().cloned());
+            definitions.families.insert(FontFamily::Name(SETTINGS_FAMILY.into()), fonts);
+        }
+    }
+    definitions
+}
+
+/// Registers both bundled GOST faces in `ctx` as families of their own, keeping default UI fonts.
+#[cfg(test)]
+pub fn register(ctx: &egui::Context) {
+    ctx.set_fonts(base_definitions());
+}
+
+/// Registers drawing fonts and configures `FontFamily::Proportional` + global text sizes
+/// using `ui_font` (or the first slanted font in `fonts/` by default) and `ui_font_size`.
+pub fn register_with_ui(ctx: &egui::Context, ui_font: Option<&str>, ui_font_size: f32) {
+    let mut definitions = base_definitions();
+    let ui_face = resolve_ui_face(ui_font);
+    if let Some(face) = ui_face {
+        definitions.font_data.insert(UI_FONT_DATA.to_owned(), Arc::new(FontData::from_owned(face.bytes().to_vec())));
+        if let Some(prop) = definitions.families.get_mut(&FontFamily::Proportional) {
+            prop.insert(0, UI_FONT_DATA.to_owned());
+        }
+    }
+    ctx.set_fonts(definitions);
+
+    let base_styles = egui::Style::default().text_styles;
+    let size = if ui_font_size.is_finite() { ui_font_size.clamp(10.0, 28.0) } else { DEFAULT_UI_FONT_SIZE };
+    let scale_factor = size / DEFAULT_UI_FONT_SIZE;
+    let metrics = ui_face.map(FontFace::metrics);
     ctx.global_style_mut(|style| {
-        for font in style.text_styles.values_mut() {
-            // egui sizes the em square. Use the actual capital height for settings text.
-            font.size = metrics.em_size_mm(f64::from(font.size.max(14.0))) as f32;
-            font.family = family.clone();
+        for (text_style, font_id) in &mut style.text_styles {
+            let base_pt = base_styles.get(text_style).map_or(DEFAULT_UI_FONT_SIZE, |f| f.size);
+            let target_h = f64::from(base_pt * scale_factor);
+            font_id.size = metrics.map_or(target_h as f32, |m| m.em_size_mm(target_h) as f32);
         }
     });
-    Some(previous)
+}
+
+/// Kept for compatibility with settings window setup; UI font and size are applied globally by [`register_with_ui`].
+pub fn style_settings(_ctx: &egui::Context) -> Option<Arc<egui::Style>> {
+    None
 }
 
 /// The layout job of `text` drawn one character at a time, coloured by [`TextShape`]'s fallback

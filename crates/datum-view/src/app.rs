@@ -73,11 +73,11 @@ pub fn run(path: Option<PathBuf>) -> Result<(), String> {
             let info = rs.adapter.get_info();
             let adapter = format!("{} ({:?})", info.name, info.backend);
             crate::log::write(&format!("window on {adapter}"));
-            crate::fonts::register(&cc.egui_ctx);
             let maximized = cc.storage.and_then(|s| s.get_string(MAXIMIZED)).is_none_or(|m| m == "true");
             let kept = |key| cc.storage.and_then(|s| s.get_string(key)).unwrap_or_default();
             let project = serde_json::from_str::<Option<PathBuf>>(&kept(PROJECT)).ok().flatten().filter(|p| is_project(p));
             let mut viewer = Viewer::new(path, project, cc.egui_ctx.clone(), adapter);
+            crate::fonts::register_with_ui(&cc.egui_ctx, viewer.ui_font.as_deref(), viewer.ui_font_size);
             viewer.maximized = maximized;
             viewer.native_windows = NativeWindows::load(cc.storage);
             viewer.recent = serde_json::from_str(&kept(RECENT)).unwrap_or_default();
@@ -1755,6 +1755,8 @@ struct Viewer {
     /// The settings window's tab (D377): the keys, or the interface; kept while the window is
     /// reopened in the session.
     settings_tab: crate::table::SettingsSection,
+    ui_font: Option<String>,
+    ui_font_size: f32,
     drawing_settings: Option<drawing_settings::DrawingSettings>,
     /// Frames drawn so far, up to two: the window is maximized once it is shown (after the
     /// first), if it was left so. Asked of the window as it is made, Windows drops it when eframe
@@ -2836,8 +2838,17 @@ impl Viewer {
     fn new(path: Option<PathBuf>, project: Option<PathBuf>, ctx: egui::Context, adapter: String) -> Self {
         let doc = Document::spawn(path.as_deref(), project.clone(), false, &ctx);
         let settings = crate::settings::path();
-        let crate::settings::Settings { keys, language, theme, table_zoom, fillet_presets, chamfer_presets, problems: settings_problems } =
-            crate::settings::load(settings.as_deref());
+        let crate::settings::Settings {
+            keys,
+            language,
+            theme,
+            table_zoom,
+            ui_font,
+            ui_font_size,
+            fillet_presets,
+            chamfer_presets,
+            problems: settings_problems,
+        } = crate::settings::load(settings.as_deref());
         for p in &settings_problems {
             crate::log::write(&format!("settings: {p}"));
         }
@@ -2908,6 +2919,8 @@ impl Viewer {
             settings_editor: None,
             settings_capture: None,
             settings_tab: Default::default(),
+            ui_font,
+            ui_font_size,
             drawing_settings: None,
             shown: 0,
             maximized: false,
@@ -7845,6 +7858,12 @@ impl Viewer {
             match (section, column, row) {
                 (SettingsSection::Interface, 1, 1) => crate::i18n::languages().into_iter().map(|(code, _)| code.to_string()).collect(),
                 (SettingsSection::Interface, 1, 2) => crate::settings::THEMES.iter().map(|(word, _)| (*word).to_string()).collect(),
+                (SettingsSection::Interface, 1, 6) => {
+                    let mut opts = vec!["auto".to_string()];
+                    opts.extend(crate::fonts::available_ui_fonts());
+                    opts
+                }
+                (SettingsSection::Interface, 1, 7) => ["12", "13", "14", "15", "16", "18", "20"].into_iter().map(str::to_string).collect(),
                 _ => Vec::new(),
             }
         };
@@ -7974,6 +7993,8 @@ impl Viewer {
             language: &self.language,
             theme: crate::settings::word(self.theme),
             table_zoom: self.table_zoom,
+            ui_font: self.ui_font.as_deref(),
+            ui_font_size: self.ui_font_size,
             fillet_presets: &self.fillet_presets,
             chamfer_presets: &self.chamfer_presets,
             file,
@@ -8062,6 +8083,16 @@ impl Viewer {
                     self.sync_preset_drafts();
                     touched.insert("chamfer_presets");
                 }
+                Change::UiFont(font) => {
+                    self.ui_font = font;
+                    crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size);
+                    touched.insert("ui");
+                }
+                Change::UiFontSize(size) => {
+                    self.ui_font_size = size;
+                    crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size);
+                    touched.insert("ui");
+                }
             }
         }
         let sections: Vec<(String, Json)> = touched.into_iter().map(|name| (name.to_string(), self.settings_section(name))).collect();
@@ -8083,6 +8114,10 @@ impl Viewer {
             "language" => json!(self.language),
             "theme" => json!(crate::settings::word(self.theme)),
             "table" => json!({"zoom": self.table_zoom}),
+            "ui" => json!({
+                "font": self.ui_font.as_deref().unwrap_or("auto"),
+                "font_size": self.ui_font_size,
+            }),
             "fillet_presets" => crate::settings::fillet_json(&self.fillet_presets),
             "chamfer_presets" => crate::settings::chamfer_json(&self.chamfer_presets),
             _ => unreachable!("a section the window does not write"),
@@ -12886,6 +12921,8 @@ mod tests {
             settings_editor: None,
             settings_capture: None,
             settings_tab: Default::default(),
+            ui_font: None,
+            ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
             drawing_settings: None,
             shown: 0,
             maximized: false,

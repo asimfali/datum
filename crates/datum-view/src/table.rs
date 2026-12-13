@@ -1335,6 +1335,8 @@ pub struct SettingsState<'a> {
     /// The theme's word, as `settings.json` writes it: `system`, `light` or `dark`.
     pub theme: &'a str,
     pub table_zoom: f32,
+    pub ui_font: Option<&'a str>,
+    pub ui_font_size: f32,
     pub fillet_presets: &'a [f64],
     pub chamfer_presets: &'a [crate::presets::ChamferPreset],
     /// The settings file; none: there is none yet.
@@ -1400,7 +1402,7 @@ fn settings_keys(ctx: &egui::Context, keys: &Keys, i18n: &I18n) -> Table {
 
 /// A row for each of the interface's own settings, and the settings file.
 fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
-    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), 7);
+    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), 9);
     settings_header(&mut t, i18n);
     let fillet: Vec<String> = cur.fillet_presets.iter().map(|r| crate::settings::point(*r)).collect();
     let chamfer: Vec<String> = cur
@@ -1417,6 +1419,8 @@ fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
         (i18n.t("settings-zoom", "Table zoom"), crate::settings::point(f64::from(cur.table_zoom)), "table.zoom"),
         (i18n.t("settings-fillet-presets", "Fillet presets"), fillet.join(", "), "fillet_presets"),
         (i18n.t("settings-chamfer-presets", "Chamfer presets"), chamfer.join(", "), "chamfer_presets"),
+        (i18n.t("settings-ui-font", "Interface font"), cur.ui_font.unwrap_or("auto").to_string(), "ui.font"),
+        (i18n.t("settings-ui-font-size", "Interface font size"), crate::settings::point(f64::from(cur.ui_font_size)), "ui.font_size"),
     ];
     for (k, (label, value, name)) in rows.into_iter().enumerate() {
         let r = 1 + k;
@@ -1424,7 +1428,7 @@ fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
         t.set(r, 1, value);
         t.set(r, 3, name);
     }
-    let file = 6;
+    let file = 8;
     t.set(file, 0, i18n.t("settings-file", "File"));
     t.set(
         file,
@@ -1440,7 +1444,7 @@ pub fn editable_settings(section: SettingsSection, row: usize, column: usize) ->
     column == 1
         && match section {
             SettingsSection::Keys => (1..=ACTIONS.len()).contains(&row),
-            SettingsSection::Interface => (1..=5).contains(&row),
+            SettingsSection::Interface => (1..=7).contains(&row),
             SettingsSection::Drawings => false,
         }
 }
@@ -1454,6 +1458,8 @@ pub enum Change {
     Zoom(f32),
     Fillet(Vec<f64>),
     Chamfer(Vec<crate::presets::ChamferPreset>),
+    UiFont(Option<String>),
+    UiFontSize(f32),
 }
 
 /// The numbers of a settings cell's list, a comma apart: each with a point, as the file writes
@@ -1487,7 +1493,7 @@ fn chamfer_sizes(text: &str) -> Result<Vec<crate::presets::ChamferPreset>, usize
 /// nothing; only the value column of the section's table is read. The edits come in that table's
 /// rows.
 pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState, edits: &[Edit], i18n: &I18n) -> (Vec<Change>, Option<String>) {
-    use crate::settings::{THEME_PROBLEM, ZOOM_PROBLEM};
+    use crate::settings::{THEME_PROBLEM, UI_FONT_SIZE_PROBLEM, ZOOM_PROBLEM};
     let mut changes = Vec::new();
     let mut error = None;
     for (row, column, text) in edits {
@@ -1557,6 +1563,29 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                         None
                     }
                 },
+                6 => {
+                    if text.is_empty() || text == "auto" {
+                        cur.ui_font.is_some().then_some(Change::UiFont(None))
+                    } else {
+                        let available = crate::fonts::available_ui_fonts();
+                        if !available.is_empty() && !available.iter().any(|f| f == text) {
+                            error = Some(format!("`{text}` not found in fonts/"));
+                            None
+                        } else {
+                            (cur.ui_font != Some(text)).then(|| Change::UiFont(Some(text.to_string())))
+                        }
+                    }
+                }
+                7 => {
+                    let size = text.replace(',', ".").parse::<f64>().ok().filter(|s| s.is_finite() && (10.0..=28.0).contains(s));
+                    match size {
+                        Some(s) => ((s as f32) != cur.ui_font_size).then_some(Change::UiFontSize(s as f32)),
+                        None => {
+                            error = Some(UI_FONT_SIZE_PROBLEM.to_string());
+                            None
+                        }
+                    }
+                }
                 _ => continue,
             },
         };
@@ -1587,6 +1616,8 @@ mod tests {
             language: "ru",
             theme: "dark",
             table_zoom: 1.5,
+            ui_font: None,
+            ui_font_size: 14.0,
             fillet_presets: &[2.0, 5.0],
             chamfer_presets: &[(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))],
             file: None,
@@ -1653,6 +1684,8 @@ mod tests {
             language: "ru",
             theme: "dark",
             table_zoom: 1.5,
+            ui_font: None,
+            ui_font_size: 14.0,
             fillet_presets: &[2.0, 5.0],
             chamfer_presets: &[(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))],
             file: None,
@@ -1669,19 +1702,21 @@ mod tests {
         assert!(editable_settings(SettingsSection::Keys, 1, 1) && editable_settings(SettingsSection::Keys, ACTIONS.len(), 1));
         assert!(!editable_settings(SettingsSection::Keys, 0, 1) && !editable_settings(SettingsSection::Keys, save, 0));
         let interface = settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default());
-        assert_eq!(interface.rows().len(), 7);
+        assert_eq!(interface.rows().len(), 9);
         assert_eq!(row(&interface, 0), ["Action", "Key", "Where", "Name in file"]);
         assert_eq!(row(&interface, 1), ["Language", "ru", "", "language"]);
         assert_eq!(row(&interface, 2), ["Theme", "dark", "", "theme"]);
         assert_eq!(row(&interface, 3), ["Table zoom", "1.5", "", "table.zoom"]);
         assert_eq!(row(&interface, 4), ["Fillet presets", "2, 5", "", "fillet_presets"]);
         assert_eq!(row(&interface, 5), ["Chamfer presets", "2, 2x4", "", "chamfer_presets"]);
-        assert_eq!(row(&interface, 6), ["File", "no file yet, one is made at the first edit", "", ""]);
-        assert!(editable_settings(SettingsSection::Interface, 1, 1) && editable_settings(SettingsSection::Interface, 5, 1));
-        assert!(!editable_settings(SettingsSection::Interface, 6, 1), "the file's row is not edited");
+        assert_eq!(row(&interface, 6), ["Interface font", "auto", "", "ui.font"]);
+        assert_eq!(row(&interface, 7), ["Interface font size", "14", "", "ui.font_size"]);
+        assert_eq!(row(&interface, 8), ["File", "no file yet, one is made at the first edit", "", ""]);
+        assert!(editable_settings(SettingsSection::Interface, 1, 1) && editable_settings(SettingsSection::Interface, 7, 1));
+        assert!(!editable_settings(SettingsSection::Interface, 8, 1), "the file's row is not edited");
         let file = std::path::Path::new("/tmp/settings.json");
         let state = SettingsState { file: Some(file), ..state };
-        assert_eq!(settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default()).cell(6, 1), "/tmp/settings.json");
+        assert_eq!(settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default()).cell(8, 1), "/tmp/settings.json");
     }
 
     /// The search filters the rows of its own tab only (D377): an action's name is not in the
@@ -1717,7 +1752,9 @@ mod tests {
         let (changes, error) = run(SettingsSection::Keys, &[(save, 1, "Hyper+Q")]);
         assert!(changes.is_empty() && error.unwrap().contains("is not a key"));
         assert_eq!(run(SettingsSection::Keys, &[(save, 0, "x"), (0, 1, "x")]).0, [], "only the value column of the action rows");
-        assert_eq!(run(SettingsSection::Interface, &[(6, 1, "x")]).0, [], "the file's row is not edited");
+        assert_eq!(run(SettingsSection::Interface, &[(8, 1, "x")]).0, [], "the file's row is not edited");
+        assert_eq!(run(SettingsSection::Interface, &[(7, 1, "16")]).0, [Change::UiFontSize(16.0)]);
+        assert!(run(SettingsSection::Interface, &[(7, 1, "50")]).1.unwrap().contains("10 to 28"));
         let interface = SettingsSection::Interface;
         assert_eq!(run(interface, &[(1, 1, "en")]).0, [Change::Language("en".into())]);
         assert!(run(interface, &[(1, 1, "klingon")]).1.unwrap().contains("`language`: one of"));
