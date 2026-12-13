@@ -27,12 +27,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Restore git commit timestamps
+        shell: bash
+        run: if command -v python3 >/dev/null 2>&1; then python3 .github/scripts/restore-git-mtime.py; else python .github/scripts/restore-git-mtime.py; fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          key: v1-${{ hashFiles('Cargo.toml') }}
+          key: v2-${{ hashFiles('Cargo.toml') }}
           cache-workspace-crates: true
       - run: scripts/check.sh
         shell: bash
@@ -48,6 +53,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Restore git commit timestamps
+        shell: bash
+        run: if command -v python3 >/dev/null 2>&1; then python3 .github/scripts/restore-git-mtime.py; else python .github/scripts/restore-git-mtime.py; fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -56,7 +66,7 @@ jobs:
           # rust-cache keys on the dependencies only; a profile change (opt-level of the
           # dependencies) then restored a "full match" built with other flags, and every
           # dependency was rebuilt on every run without the cache ever being refreshed.
-          key: v1-${{ hashFiles('Cargo.toml') }}
+          key: v2-${{ hashFiles('Cargo.toml') }}
           cache-workspace-crates: true
       # Apply this after the cache restore to reuse the existing third-party dependency cache.
       - name: Use opt-level 1 for datum-ops on Windows
