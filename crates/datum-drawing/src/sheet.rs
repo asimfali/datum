@@ -150,6 +150,10 @@ fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
 /// Style-driven cell border weight resolved through the drawing standard (no local mm overrides).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -262,6 +266,8 @@ pub struct CellTemplate {
     pub min_width_factor: Option<f64>,
     #[serde(default)]
     pub align: Align,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub angle_deg: f64,
 }
 
 /// A grid-based table template for a title block or side stamp.
@@ -455,6 +461,12 @@ fn validate_table(name: &str, table: &TableTemplate) -> Result<(), SheetError> {
             return Err(SheetError::InvalidTemplate(format!(
                 "table `{name}` cell ({}, {}) span {}×{} exceeds {}×{} grid",
                 cell.row, cell.col, cell.row_span, cell.col_span, rows, cols
+            )));
+        }
+        if !matches!(cell.angle_deg as i32, 0 | 90 | 180 | 270) || cell.angle_deg.fract() != 0.0 {
+            return Err(SheetError::InvalidTemplate(format!(
+                "table `{name}` cell ({}, {}) angle_deg must be 0, 90, 180 or 270 degrees",
+                cell.row, cell.col
             )));
         }
     }
@@ -719,6 +731,13 @@ fn place_table_block(
         let span = Span { row: cell.row, col: cell.col, row_span: cell.row_span, col_span: cell.col_span };
         let Some(rect) = grid.span(span) else { continue };
 
+        let cell_rot = (cell.angle_deg as i32).rem_euclid(360);
+        let effective_angle = (rotation_deg + cell.angle_deg).rem_euclid(360.0);
+        let local_rect = match cell_rot {
+            90 | 270 => datum_table::Rect { x: 0.0, y: 0.0, w: rect.h, h: rect.w },
+            _ => datum_table::Rect { x: 0.0, y: 0.0, w: rect.w, h: rect.h },
+        };
+
         let nominal_wf = cell.width_factor.unwrap_or(template.text.width_factor);
         let min_wf = cell.min_width_factor.unwrap_or(template.text.min_width_factor);
         let height_mm = cell.height_mm.unwrap_or(template.text.height_mm);
@@ -730,7 +749,7 @@ fn place_table_block(
             height_mm,
             width_factor: nominal_wf,
             min_width_factor: Some(min_wf),
-            angle_deg: rotation_deg,
+            angle_deg: effective_angle,
         };
 
         if let Some(rich) = &cell.rich {
@@ -738,12 +757,17 @@ fn place_table_block(
             if resolved.is_empty() {
                 continue;
             }
-            let laid = layout_rich_text(&resolved, rect, &base_style, cell.align, thin_mm, fonts)?;
+            let laid = layout_rich_text(&resolved, local_rect, &base_style, cell.align, thin_mm, fonts)?;
             for line in laid.lines {
-                lines_out.push(SheetLine { from: xform.point(line.from), to: xform.point(line.to), stroke: line.stroke, width_mm: line.width_mm });
+                lines_out.push(SheetLine {
+                    from: xform.point(map_cell_point(rect, cell_rot, line.from)),
+                    to: xform.point(map_cell_point(rect, cell_rot, line.to)),
+                    stroke: line.stroke,
+                    width_mm: line.width_mm,
+                });
             }
             for mut text in laid.texts {
-                text.anchor = xform.point(text.anchor);
+                text.anchor = xform.point(map_cell_point(rect, cell_rot, text.anchor));
                 texts_out.push(text);
             }
             continue;
@@ -757,30 +781,30 @@ fn place_table_block(
         let face = fonts.resolve_style(&base_style)?;
 
         let cell_pieces = pieces(trimmed);
-        let pad = datum_table::PAD.min(rect.w * 0.15);
-        let available_w = (rect.w - 2.0 * pad).max(0.1);
+        let pad = datum_table::PAD.min(local_rect.w * 0.15);
+        let available_w = (local_rect.w - 2.0 * pad).max(0.1);
 
         let style = fit_cell_text(face, &cell_pieces, base_style, available_w)?;
         let compressed = style.width_factor < nominal_wf - 1e-9;
         let small_style = TextStyle { height_mm: style.height_mm * datum_table::STACK, ..style.clone() };
 
         let measure = |text: &str, h: f64| -> f64 { face.measure_width_mm(text, h, style.width_factor) };
-        let mut laid = place(&cell_pieces, rect, style.height_mm, &measure);
+        let mut laid = place(&cell_pieces, local_rect, style.height_mm, &measure);
 
-        // Compute content span to apply Left / Center / Right alignment inside `rect`.
+        // Compute content span to apply Left / Center / Right alignment inside `local_rect`.
         let content_min_x = laid.boxes.iter().map(|b| b.rect.x).fold(f64::INFINITY, f64::min);
         let content_max_x = laid.boxes.iter().map(|b| b.rect.x + b.rect.w).fold(f64::NEG_INFINITY, f64::max);
         let content_w = if content_max_x > content_min_x { content_max_x - content_min_x } else { 0.0 };
         let target_x = match cell.align {
-            Align::Left => rect.x + pad,
-            Align::Center => rect.x + (rect.w - content_w) * 0.5,
-            Align::Right => rect.x + rect.w - pad - content_w,
+            Align::Left => local_rect.x + pad,
+            Align::Center => local_rect.x + (local_rect.w - content_w) * 0.5,
+            Align::Right => local_rect.x + local_rect.w - pad - content_w,
         };
         let dx = if content_min_x.is_finite() { target_x - content_min_x } else { 0.0 };
 
         for bar in &mut laid.bars {
-            let p0 = [bar[0][0] + dx, bar[0][1]];
-            let p1 = [bar[1][0] + dx, bar[1][1]];
+            let p0 = map_cell_point(rect, cell_rot, [bar[0][0] + dx, bar[0][1]]);
+            let p1 = map_cell_point(rect, cell_rot, [bar[1][0] + dx, bar[1][1]]);
             lines_out.push(SheetLine { from: xform.point(p0), to: xform.point(p1), stroke: StrokeKind::Thin, width_mm: thin_mm });
         }
 
@@ -804,7 +828,7 @@ fn place_table_block(
             let by_bottom = boxed.rect.y + boxed.rect.h;
             texts_out.push(PlacedText {
                 text: text_str.to_string(),
-                anchor: xform.point([bx, by_bottom]),
+                anchor: xform.point(map_cell_point(rect, cell_rot, [bx, by_bottom])),
                 width_mm: item_w,
                 style: item_style,
                 align: cell.align,
@@ -814,6 +838,16 @@ fn place_table_block(
     }
 
     Ok(())
+}
+
+fn map_cell_point(rect: datum_table::Rect, cell_rot: i32, local: [f64; 2]) -> [f64; 2] {
+    let [vx, vy] = local;
+    match cell_rot {
+        90 => [rect.x + vy, rect.y + rect.h - vx],
+        180 => [rect.x + rect.w - vx, rect.y + rect.h - vy],
+        270 => [rect.x + rect.w - vy, rect.y + vx],
+        _ => [rect.x + vx, rect.y + vy],
+    }
 }
 
 /// Compresses the cell text horizontally, then reduces its height if it still overflows.
@@ -1566,6 +1600,7 @@ mod tests {
                     width_factor: None,
                     min_width_factor: None,
                     align: Align::Center,
+                    angle_deg: 0.0,
                 },
                 CellTemplate {
                     row: 0,
@@ -1581,6 +1616,7 @@ mod tests {
                     width_factor: None,
                     min_width_factor: None,
                     align: Align::Center,
+                    angle_deg: 0.0,
                 },
             ],
         };
@@ -1634,6 +1670,7 @@ mod tests {
             width_factor: None,
             min_width_factor: None,
             align: Align::Left,
+            angle_deg: 0.0,
         });
         tpl.title_blocks.insert("rich_form".into(), tb);
         let props = BTreeMap::from([("t".into(), "2,0".into())]);
@@ -1667,6 +1704,7 @@ mod tests {
                 width_factor: None,
                 min_width_factor: None,
                 align: Align::Center,
+                angle_deg: 0.0,
             },
             CellTemplate {
                 row: 0,
@@ -1682,6 +1720,7 @@ mod tests {
                 width_factor: None,
                 min_width_factor: None,
                 align: Align::Center,
+                angle_deg: 0.0,
             },
         ];
         // Add 250 body rows, including a 2-row merged group at rows 12..14.
@@ -1703,6 +1742,7 @@ mod tests {
                     width_factor: None,
                     min_width_factor: None,
                     align: Align::Center,
+                    angle_deg: 0.0,
                 });
             }
             cells.push(CellTemplate {
@@ -1719,6 +1759,7 @@ mod tests {
                 width_factor: None,
                 min_width_factor: None,
                 align: Align::Left,
+                angle_deg: 0.0,
             });
         }
         let table = TableTemplate {
@@ -1763,6 +1804,65 @@ mod tests {
         .unwrap();
         let pdf =
             crate::pdf::export(&[crate::pdf::Page { sheet: &l1, strokes: &[] }, crate::pdf::Page { sheet: &l2, strokes: &[] }], &fonts).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn rotated_cell_text_lays_out_vertically_and_exports_to_pdf() {
+        let mut tpl = eskd_template();
+        let fonts = bundled_fonts();
+        let table = TableTemplate {
+            columns_mm: vec![8.0, 50.0],
+            rows_mm: vec![25.0],
+            header_rows: 1,
+            thin_h: Vec::new(),
+            thin_v: Vec::new(),
+            cells: vec![
+                CellTemplate {
+                    row: 0,
+                    col: 0,
+                    row_span: 1,
+                    col_span: 1,
+                    text: "Поз.".into(),
+                    rich: None,
+                    borders: None,
+                    height_mm: Some(3.5),
+                    slant: None,
+                    bold: None,
+                    width_factor: None,
+                    min_width_factor: None,
+                    align: Align::Center,
+                    angle_deg: 90.0,
+                },
+                CellTemplate {
+                    row: 0,
+                    col: 1,
+                    row_span: 1,
+                    col_span: 1,
+                    text: "Наименование".into(),
+                    rich: None,
+                    borders: None,
+                    height_mm: Some(3.5),
+                    slant: None,
+                    bold: None,
+                    width_factor: Some(0.8),
+                    min_width_factor: Some(0.6),
+                    align: Align::Center,
+                    angle_deg: 0.0,
+                },
+            ],
+        };
+        tpl.title_blocks.insert("spec_header".into(), table);
+        let spec =
+            SheetSpec { format: "A4".into(), orientation: None, title_block: Some("spec_header".into()), gap_mm: None, properties: BTreeMap::new() };
+        let laid = layout_sheet(&tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        let pos = laid.texts.iter().find(|t| t.text == "Поз.").unwrap();
+        assert_eq!(pos.style.angle_deg, 90.0);
+        assert_eq!(pos.style.height_mm, 3.5);
+        assert!(!pos.compressed);
+        let name = laid.texts.iter().find(|t| t.text == "Наименование").unwrap();
+        assert_eq!(name.style.width_factor, 0.8);
+        let pdf = crate::pdf::export(&[crate::pdf::Page { sheet: &laid, strokes: &[] }], &fonts).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
     }
 }

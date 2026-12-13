@@ -222,12 +222,23 @@ pub fn show_table_designer(ui: &mut egui::Ui, state: &mut TableDesignerState, ta
             }
             let font_px = (cell.height_mm.unwrap_or(3.5) as f32 * zoom * 0.9).clamp(8.0, 24.0);
             let srect = Rect::from_min_max(to_screen([cr.x, cr.y]), to_screen([cr.x + cr.w, cr.y + cr.h]));
-            let (pos, align) = match cell.align {
-                Align::Left => (Pos2::new(srect.min.x + 4.0, srect.center().y), Align2::LEFT_CENTER),
-                Align::Center => (srect.center(), Align2::CENTER_CENTER),
-                Align::Right => (Pos2::new(srect.max.x - 4.0, srect.center().y), Align2::RIGHT_CENTER),
-            };
-            painter.text(pos, align, label, FontId::proportional(font_px), Color32::from_rgb(20, 20, 20));
+            if cell.angle_deg != 0.0 {
+                let galley = painter.layout_no_wrap(label, FontId::proportional(font_px), Color32::from_rgb(20, 20, 20));
+                let angle_rad = -(cell.angle_deg as f32).to_radians();
+                let (sin, cos) = (angle_rad.sin(), angle_rad.cos());
+                let half = galley.size() * 0.5;
+                let rotated_half = Vec2::new(half.x * cos - half.y * sin, half.x * sin + half.y * cos);
+                let mut shape = egui::epaint::TextShape::new(srect.center() - rotated_half, galley, Color32::from_rgb(20, 20, 20));
+                shape.angle = angle_rad;
+                painter.add(shape);
+            } else {
+                let (pos, align) = match cell.align {
+                    Align::Left => (Pos2::new(srect.min.x + 4.0, srect.center().y), Align2::LEFT_CENTER),
+                    Align::Center => (srect.center(), Align2::CENTER_CENTER),
+                    Align::Right => (Pos2::new(srect.max.x - 4.0, srect.center().y), Align2::RIGHT_CENTER),
+                };
+                painter.text(pos, align, label, FontId::proportional(font_px), Color32::from_rgb(20, 20, 20));
+            }
         }
 
         if response.clicked()
@@ -279,6 +290,40 @@ pub fn show_table_designer(ui: &mut egui::Ui, state: &mut TableDesignerState, ta
         let mut bold = cell.bold.unwrap_or(false);
         if ui.checkbox(&mut bold, i18n.t("rich-text-bold", "Bold")).changed() {
             cell.bold = Some(bold);
+            changed = true;
+        }
+
+        ui.separator();
+        ui.label(i18n.t("table-designer-rotation", "Rotation"));
+        for deg in [0.0, 90.0, 180.0, 270.0] {
+            let active = (cell.angle_deg - deg).abs() < 0.5;
+            if ui.selectable_label(active, format!("{deg:.0}°")).clicked() {
+                cell.angle_deg = deg;
+                changed = true;
+            }
+        }
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        let mut custom_wf = cell.width_factor.is_some();
+        if ui.checkbox(&mut custom_wf, i18n.t("table-designer-width-factor", "Width factor")).changed() {
+            cell.width_factor = if custom_wf { Some(0.8) } else { None };
+            changed = true;
+        }
+        if let Some(wf) = &mut cell.width_factor
+            && ui.add(egui::DragValue::new(wf).range(0.4..=1.5).speed(0.05).fixed_decimals(2)).changed()
+        {
+            changed = true;
+        }
+
+        let mut custom_min_wf = cell.min_width_factor.is_some();
+        if ui.checkbox(&mut custom_min_wf, i18n.t("table-designer-min-width-factor", "Min auto compression")).changed() {
+            cell.min_width_factor = if custom_min_wf { Some(0.65) } else { None };
+            changed = true;
+        }
+        if let Some(min_wf) = &mut cell.min_width_factor
+            && ui.add(egui::DragValue::new(min_wf).range(0.4..=1.0).speed(0.05).fixed_decimals(2)).changed()
+        {
             changed = true;
         }
     });
@@ -375,6 +420,7 @@ fn ensure_cell(table: &mut TableTemplate, at: (usize, usize)) -> usize {
         width_factor: None,
         min_width_factor: None,
         align: Align::Left,
+        angle_deg: 0.0,
     });
     table.cells.len() - 1
 }
@@ -407,6 +453,7 @@ fn merge_range(table: &mut TableTemplate, row: usize, col: usize, row_span: usiz
         width_factor: None,
         min_width_factor: None,
         align: Align::Center,
+        angle_deg: 0.0,
     });
 }
 

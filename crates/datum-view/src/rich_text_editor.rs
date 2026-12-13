@@ -170,6 +170,16 @@ pub fn show_rich_text_editor(ui: &mut egui::Ui, state: &mut RichTextEditorState,
             style.slant = Some(if slanted { Slant::Slanted } else { Slant::Regular });
             changed = true;
         }
+        let mut custom_wf = style.width_factor.is_some();
+        if ui.checkbox(&mut custom_wf, i18n.t("rich-text-width-factor", "Compression")).changed() {
+            style.width_factor = if custom_wf { Some(0.8) } else { None };
+            changed = true;
+        }
+        if let Some(wf) = &mut style.width_factor
+            && ui.add(egui::DragValue::new(wf).range(0.4..=1.5).speed(0.05).fixed_decimals(2)).changed()
+        {
+            changed = true;
+        }
     });
 
     // Special symbols + dynamic fields side by side.
