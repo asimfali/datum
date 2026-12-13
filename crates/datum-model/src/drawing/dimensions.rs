@@ -1,5 +1,6 @@
 //! Associative dimensions on drawing views.
 
+use super::coordinate_key;
 use std::collections::{BTreeMap, BTreeSet};
 
 use datum_brep::{OrthographicProjection, ProjectedArc, ProjectedCircle, ProjectedCylinder, ProjectedStraightEdge, TopoId};
@@ -235,6 +236,195 @@ impl DrawingAnnotation {
     }
 }
 
+struct Hole {
+    id: TopoId,
+    point: [f64; 2],
+    face: Option<TopoId>,
+    radius: f64,
+}
+
+pub(super) struct PitchCircle {
+    pub circle: ProjectedCircle,
+    pub angles: Vec<f64>,
+}
+
+#[derive(Default)]
+struct HolePatterns {
+    rings: BTreeMap<TopoId, PitchCircle>,
+    axes: BTreeMap<TopoId, ProjectedStraightEdge>,
+    radial: BTreeMap<[u64; 2], f64>,
+    counts: BTreeMap<TopoId, u32>,
+    centers: BTreeMap<[u64; 2], Option<usize>>,
+    grids: Vec<[Vec<f64>; 2]>,
+}
+
+impl HolePatterns {
+    // A complete regular polygon has its centroid at the pitch centre.
+    // Check every station, including the closing interval, before grouping.
+    fn circular_row(&mut self, holes: &[Hole], circles: &[(Vec2, f64)]) {
+        use datum_ops::within_rounding;
+        use std::f64::consts::TAU;
+        if holes.len() < 3 {
+            return;
+        }
+        let origin = holes[0].point;
+        let center: [f64; 2] = std::array::from_fn(|axis| {
+            let sum = holes.iter().fold(0., |sum, h| sum + (h.point[axis] - origin[axis]));
+            origin[axis] + sum / holes.len() as f64
+        });
+        let distance = |[x, y]: [f64; 2]| libm::hypot(x - center[0], y - center[1]);
+        let radius = holes.iter().map(|h| distance(h.point)).fold(0., f64::max);
+        if radius == 0. || !radius.is_finite() {
+            return;
+        }
+        let mut members = Vec::new();
+        for h in holes {
+            let r = distance(h.point);
+            if within_rounding(r, radius) {
+                continue;
+            }
+            if !within_rounding(r - radius, radius) {
+                return;
+            }
+            let angle = libm::atan2(h.point[1] - center[1], h.point[0] - center[0]);
+            members.push((angle, h));
+        }
+        let n = members.len();
+        if n < 3 {
+            return;
+        }
+        let concentric = circles.iter().filter(|(p, _)| within_rounding(distance((*p).into()), radius)).max_by(|a, b| a.1.total_cmp(&b.1));
+        // Prefer a 2x2 grid for an axis-aligned square without a concentric contour.
+        if n == 4 && (0..2).all(|i| members.iter().filter(|(_, h)| h.point[i] == members[0].1.point[i]).count() == 2) && concentric.is_none() {
+            return;
+        }
+        members.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let pitch = TAU / n as f64;
+        if members.iter().enumerate().any(|(i, (angle, _))| !within_rounding((members[(i + 1) % n].0 - angle).rem_euclid(TAU) - pitch, TAU)) {
+            return;
+        }
+        let min = members.iter().map(|(_, h)| h.radius).fold(f64::INFINITY, f64::min);
+        let equal = members.iter().all(|(_, h)| within_rounding(h.radius - min, min));
+        let Ok(count) = u32::try_from(n) else { return };
+        let mut ids = Vec::with_capacity(n);
+        let mut angles = Vec::with_capacity(n);
+        for (angle, h) in members {
+            if equal {
+                self.counts.insert(h.id, count);
+            }
+            self.radial.insert(h.point.map(coordinate_key), angle);
+            let ray = TopoId::derive("drawing.pitch_radius").id(h.id).finish();
+            let visible = [-1., 1.].map(|sign| {
+                Vec2::new(
+                    h.point[0] + sign * h.radius * (h.point[0] - center[0]) / radius,
+                    h.point[1] + sign * h.radius * (h.point[1] - center[1]) / radius,
+                )
+            });
+            self.axes.insert(ray, ProjectedStraightEdge { endpoints: [center.into(), h.point.into()], visible: vec![visible] });
+            ids.push(h.id);
+            angles.push(angle);
+        }
+        ids.sort_unstable();
+        let id = ids.into_iter().fold(TopoId::derive("drawing.pitch_circle"), |key, id| key.id(id)).finish();
+        let circle = ProjectedCircle { center: center.into(), radius, visible: Vec::new() };
+        if let Some(&(origin, r)) = concentric {
+            for (axis, dir) in [(0, Vec2::new(r, 0.)), (1, Vec2::new(0., r))] {
+                let key = TopoId::derive("drawing.pitch_axis").id(id).index(axis).finish();
+                let ends = [-1., 1.].map(|sign| Vec2::new(origin.x + sign * dir.x, origin.y + sign * dir.y));
+                self.axes.insert(key, ProjectedStraightEdge { endpoints: ends, visible: vec![ends] });
+            }
+        }
+        self.rings.insert(id, PitchCircle { circle, angles });
+    }
+
+    // A full Cartesian product is required. A missing or displaced cell must
+    // never be inferred from its neighbours or from the original feature.
+    fn detect(holes: impl Iterator<Item = (Option<TopoId>, TopoId, Vec2, f64)>, circles: &[(Vec2, f64)]) -> Self {
+        // Reconstructed arcs can differ in their last bits (D229). Compare
+        // against the smallest radius, never chain through intermediate sizes.
+        let mut candidates: Vec<_> = holes
+            .map(|(face, id, center, radius)| {
+                let point = [center.x, center.y].map(|v| if v == 0.0 { 0.0 } else { v });
+                Hole { id, point, face, radius }
+            })
+            .collect();
+        candidates.sort_unstable_by(|a, b| a.face.cmp(&b.face).then(a.radius.total_cmp(&b.radius)).then(a.id.cmp(&b.id)));
+        let mut result = Self::default();
+        for face in candidates.chunk_by(|a, b| a.face == b.face) {
+            result.circular_row(face, circles);
+        }
+        candidates.retain(|h| !result.radial.contains_key(&h.point.map(coordinate_key)));
+        let mut remaining = candidates.as_mut_slice();
+        while let Some(&Hole { face, radius, .. }) = remaining.first() {
+            let n = 1 + remaining[1..].iter().take_while(|h| h.face == face && datum_ops::within_rounding(h.radius - radius, radius)).count();
+            let (holes, rest) = remaining.split_at_mut(n);
+            remaining = rest;
+            if holes.len() < 4 {
+                continue;
+            }
+            holes.sort_unstable_by(|a, b| a.point[0].total_cmp(&b.point[0]).then(a.point[1].total_cmp(&b.point[1])));
+            if holes.windows(2).any(|w| w[0].point == w[1].point) {
+                continue;
+            }
+            let axes: [Vec<_>; 2] = std::array::from_fn(|i| {
+                let mut values: Vec<_> = holes.iter().map(|h| h.point[i]).collect();
+                if i == 1 {
+                    values.sort_unstable_by(f64::total_cmp);
+                }
+                values.dedup();
+                values
+            });
+            if axes[0].len().checked_mul(axes[1].len()) != Some(holes.len())
+                || axes.iter().any(|axis| axis.len() < 2 || axis.windows(2).any(|w| w[1] - w[0] != axis[1] - axis[0]))
+            {
+                continue;
+            }
+            let Ok(count) = u32::try_from(holes.len()) else { continue };
+            for &Hole { id, point, .. } in holes.iter() {
+                result.counts.insert(id, count);
+                result.centers.entry(point.map(coordinate_key)).and_modify(|entry| *entry = None).or_insert(Some(result.grids.len()));
+            }
+            result.grids.push(axes);
+        }
+        result
+    }
+
+    fn pitch(&self, [a, b]: [[f64; 2]; 2], direction: LinearDirection) -> Option<(usize, f64)> {
+        let axis = match direction {
+            LinearDirection::Horizontal => 0,
+            LinearDirection::Vertical => 1,
+            LinearDirection::Aligned => return None,
+        };
+        let grid = |p: [f64; 2]| self.centers.get(&p.map(coordinate_key)).copied().flatten();
+        let index = grid(a)?;
+        if index != grid(b)? || a[1 - axis] != b[1 - axis] {
+            return None;
+        }
+        let values = &self.grids[index][axis];
+        let last = values.len() - 1;
+        (last > 1 && a[axis].min(b[axis]) == values[0] && a[axis].max(b[axis]) == values[last]).then(|| (last, values[1] - values[0]))
+    }
+}
+
+#[cfg(test)]
+mod hole_pattern_tests {
+    use super::*;
+
+    #[test]
+    fn a_square_grid_needs_a_concentric_contour_to_be_a_circular_row() {
+        let holes = [[1., 1.], [-1., 1.], [-1., -1.], [1., -1.]].map(|p| {
+            let id = TopoId::derive("test.hole").index(f64::to_bits(p[0])).index(f64::to_bits(p[1])).finish();
+            (None, id, Vec2::from(p), 0.1)
+        });
+        let grid = HolePatterns::detect(holes.into_iter(), &[]);
+        assert_eq!(grid.grids.len(), 1);
+        assert!(grid.rings.is_empty());
+        let circular = HolePatterns::detect(holes.into_iter(), &[(Vec2::default(), 3.)]);
+        assert_eq!(circular.rings.len(), 1);
+        assert!(circular.grids.is_empty());
+    }
+}
+
 /// Selectable points and straight bend axes. Positions are in model or blank millimetres.
 pub struct DimensionGeometry {
     targets: BTreeMap<(TopoId, AnchorKind), [[f64; 2]; 2]>,
@@ -243,6 +433,7 @@ pub struct DimensionGeometry {
     chamfer_legs: BTreeMap<TopoId, Option<f64>>,
     arcs: BTreeMap<TopoId, ProjectedArc>,
     circles: Vec<(Vec2, f64)>,
+    hole_patterns: HolePatterns,
     projected_circles: BTreeMap<TopoId, ProjectedCircle>,
     cylinders: BTreeMap<TopoId, ProjectedCylinder>,
     spheres: BTreeSet<TopoId>,
@@ -353,6 +544,13 @@ impl DimensionGeometry {
             straight_edges,
             chamfer_legs: BTreeMap::new(),
             arcs: arcs.into_iter().filter_map(|(id, arc)| Some((id, arc?))).collect(),
+            hole_patterns: HolePatterns::detect(
+                flat.pieces.iter().enumerate().filter_map(|(i, piece)| {
+                    let FlatPiece::Circle { center, radius } = *piece else { return None };
+                    (!flat.outer.contains(&i)).then(|| (None, flat.ids[i], center, radius))
+                }),
+                &circles,
+            ),
             circles,
             projected_circles,
             cylinders: BTreeMap::new(),
@@ -411,6 +609,13 @@ impl DimensionGeometry {
             straight_edges: std::mem::take(&mut projection.straight_edges),
             arcs: std::mem::take(&mut projection.arcs),
             circles: projection.circles.clone(),
+            hole_patterns: HolePatterns::detect(
+                projection.hole_faces.iter().map(|(&id, &face)| {
+                    let circle = &projection.projected_circles[&id];
+                    (Some(face), id, circle.center, circle.radius)
+                }),
+                &projection.circles,
+            ),
             projected_circles: std::mem::take(&mut projection.projected_circles),
             cylinders: std::mem::take(&mut projection.cylinders),
             spheres: std::mem::take(&mut projection.spheres),
@@ -455,8 +660,31 @@ impl DimensionGeometry {
         }
     }
 
+    pub(super) fn hole_centers<'a>(&'a self, faces: &'a BTreeMap<TopoId, TopoId>) -> impl Iterator<Item = (Option<TopoId>, Vec2)> + 'a {
+        faces.iter().map(|(id, &face)| (Some(face), self.projected_circles[id].center))
+    }
+
+    pub(super) fn rings(&self) -> impl Iterator<Item = &PitchCircle> {
+        self.hole_patterns.rings.values()
+    }
+
+    pub(super) fn radial_angle(&self, key: &[u64; 2]) -> Option<f64> {
+        self.hole_patterns.radial.get(key).copied()
+    }
+
+    pub(super) fn circles(&self) -> &[(Vec2, f64)] {
+        &self.circles
+    }
+
     pub(super) fn circle_radius_at(&self, point: [f64; 2]) -> Option<f64> {
         self.circles.iter().find_map(|&(center, radius)| (self.sheet_point(center.into()) == point).then_some(radius))
+    }
+
+    pub(super) fn grid_pitch(&self, d: &DrawingDimension) -> Option<(usize, f64)> {
+        if d.square || d.from_zero || d.anchors.iter().any(|a| a.kind != AnchorKind::Center) {
+            return None;
+        }
+        self.hole_patterns.pitch([self.anchor_point(&d.anchors[0])?, self.anchor_point(&d.anchors[1])?], d.direction)
     }
 
     pub(super) fn layout_lines(
@@ -554,11 +782,16 @@ impl DimensionGeometry {
         &self,
         line: &DiameterLine,
         sphere: SpherePrefix,
+        holes: Option<u32>,
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout(sphere, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout = if let Some(count) = holes {
+            line.layout_holes(count, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+        } else {
+            line.layout(sphere, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+        };
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
@@ -712,10 +945,23 @@ impl DimensionGeometry {
         })
     }
 
+    fn diameter_circle(&self, id: TopoId, style: DiameterStyle) -> Option<&ProjectedCircle> {
+        self.projected_circles.get(&id).or_else(|| {
+            if style != DiameterStyle::Inside {
+                return None;
+            }
+            Some(&self.hole_patterns.rings.get(&id)?.circle)
+        })
+    }
+
     pub fn diameter_targets(&self, style: DiameterStyle) -> Vec<(TopoId, Geometry)> {
         let mut out = Vec::new();
-        if matches!(style, DiameterStyle::Inside | DiameterStyle::Outside | DiameterStyle::Broken) {
-            for (&id, circle) in &self.projected_circles {
+        if matches!(style, DiameterStyle::Inside | DiameterStyle::Outside | DiameterStyle::Broken | DiameterStyle::Holes) {
+            let rings = self.hole_patterns.rings.iter().filter(|_| style == DiameterStyle::Inside).map(|(id, r)| (id, &r.circle));
+            for (&id, circle) in self.projected_circles.iter().chain(rings) {
+                if style == DiameterStyle::Holes && !self.hole_patterns.counts.contains_key(&id) {
+                    continue;
+                }
                 out.push((
                     id,
                     Geometry::Arc {
@@ -745,8 +991,8 @@ impl DimensionGeometry {
         use std::f64::consts::TAU;
 
         let local = Vec2::new((point[0] - self.origin[0]) * self.scale + self.minimum[0], (point[1] - self.origin[1]) * self.scale + self.minimum[1]);
-        if let Some(circle) = self.projected_circles.get(&id)
-            && matches!(style, DiameterStyle::Inside | DiameterStyle::Outside | DiameterStyle::Broken)
+        if let Some(circle) = self.diameter_circle(id, style)
+            && matches!(style, DiameterStyle::Inside | DiameterStyle::Outside | DiameterStyle::Broken | DiameterStyle::Holes)
         {
             let (dx, dy) = (local.x - circle.center.x, local.y - circle.center.y);
             if dx == 0.0 && dy == 0.0 {
@@ -772,6 +1018,10 @@ impl DimensionGeometry {
         None
     }
 
+    pub(super) fn hole_count(&self, d: &DiameterDimension) -> Option<u32> {
+        self.hole_patterns.counts.get(&TopoId::parse(&d.diameter_target)?).copied()
+    }
+
     pub(super) fn resolve_diameter(&self, dimension: &DiameterDimension) -> Option<DiameterLine> {
         use std::f64::consts::TAU;
 
@@ -780,8 +1030,8 @@ impl DimensionGeometry {
         }
         let id = TopoId::parse(&dimension.diameter_target)?;
         match dimension.diameter_style {
-            DiameterStyle::Inside => {
-                let circle = self.projected_circles.get(&id)?;
+            DiameterStyle::Inside | DiameterStyle::Holes => {
+                let circle = self.diameter_circle(id, dimension.diameter_style)?;
                 let radius_mm = circle.radius / self.scale;
                 if !(radius_mm.is_finite() && radius_mm > 0.0) {
                     return None;
@@ -942,14 +1192,23 @@ impl DimensionGeometry {
             .map(|(&(id, kind), &points)| (id, kind, points.map(|p| self.sheet_point(p))))
     }
 
+    fn edge_segments<'a>(&'a self, edges: &'a BTreeMap<TopoId, ProjectedStraightEdge>) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + 'a {
+        edges.iter().flat_map(move |(&id, edge)| edge.visible.iter().map(move |segment| (id, segment.map(|p| self.sheet_point(p.into())))))
+    }
+
+    pub fn straight_targets(&self) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
+        self.edge_segments(&self.straight_edges)
+    }
+
     pub fn angular_targets(&self) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
-        self.straight_edges
-            .iter()
-            .flat_map(move |(&id, edge)| edge.visible.iter().map(move |segment| (id, segment.map(|p| self.sheet_point(p.into())))))
+        self.straight_targets().chain(self.edge_segments(&self.hole_patterns.axes))
     }
 
     fn angular_lines(&self, edges: &[String; 2]) -> Option<[&ProjectedStraightEdge; 2]> {
-        let [a, b] = edges.each_ref().map(|id| self.straight_edges.get(&TopoId::parse(id)?));
+        let [a, b] = edges.each_ref().map(|id| {
+            let key = TopoId::parse(id)?;
+            self.straight_edges.get(&key).or_else(|| self.hole_patterns.axes.get(&key))
+        });
         let (a, b) = (a?, b?);
         let [p, q] = a.endpoints;
         let [r, s] = b.endpoints;
@@ -1114,7 +1373,7 @@ impl DimensionGeometry {
     }
 
     pub fn chamfer_targets(&self, omitted: bool) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
-        self.angular_targets().filter(move |(id, _)| self.chamfer_edge(*id, omitted).is_some())
+        self.straight_targets().filter(move |(id, _)| self.chamfer_edge(*id, omitted).is_some())
     }
 
     pub(super) fn resolve_chamfer(&self, dimension: &ChamferDimension) -> Option<LinearDimension> {
@@ -1137,7 +1396,7 @@ impl DimensionGeometry {
     }
 
     pub fn slope_targets(&self) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
-        self.angular_targets().filter(|(id, _)| self.incline(*id).is_some())
+        self.straight_targets().filter(|(id, _)| self.incline(*id).is_some())
     }
 
     // Opposite generators of a horizontal cone must span a common axial interval.
@@ -1219,7 +1478,10 @@ impl DimensionGeometry {
     }
 
     fn rect_edges_resolved(&self, edges: &[String; 2]) -> Option<[(&ProjectedStraightEdge, f64); 2]> {
-        let [a, b] = edges.each_ref().map(|id| self.straight_edges.get(&TopoId::parse(id)?));
+        let [a, b] = edges.each_ref().map(|id| {
+            let key = TopoId::parse(id)?;
+            self.straight_edges.get(&key).or_else(|| self.hole_patterns.axes.get(&key))
+        });
         let (a, b) = (a?, b?);
         let [p0, p1] = a.endpoints;
         let [q0, q1] = b.endpoints;
@@ -1286,10 +1548,6 @@ fn rounded_corner([[a, b], [c, d]]: [[Vec2; 2]; 2]) -> Option<(Vec2, [Vec2; 2])>
     let s = orient2d_det(a, b, d) / (orient2d_det(a, b, c) - orient2d_det(a, b, d));
     let point = Vec2::new(b.x + (b.x - a.x) * t, b.y + (b.y - a.y) * t);
     (t > 0.0 && s > 0.0 && point.x.is_finite() && point.y.is_finite()).then_some((point, [b, d]))
-}
-
-fn coordinate_key(value: f64) -> u64 {
-    if value == 0.0 { 0 } else { value.to_bits() }
 }
 
 /// Marks the common ends of consecutive collinear dimensions when either span is too short for two arrows.

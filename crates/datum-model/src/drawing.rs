@@ -128,6 +128,7 @@ struct DimensionLayers {
 }
 
 struct PlacedDimension {
+    grid_pitch: Option<(usize, f64)>,
     view: DimensionView,
     placement: [f64; 2],
     geometry: PlacedGeometry,
@@ -140,7 +141,7 @@ enum PlacedGeometry {
     ArcLength(ArcLengthLine),
     Radius(RadiusLine),
     SharedRadius(SharedRadiusLine),
-    Diameter(DiameterLine, SpherePrefix),
+    Diameter(DiameterLine, SpherePrefix, Option<u32>),
     Chamfer(usize, ChamferCallout),
     RectSection(RectSectionLine),
     Slope(SlopeLine, SlopeFormat),
@@ -235,11 +236,22 @@ impl DrawingPage {
                 PlacedGeometry::SharedRadius(anchors.resolve_shared_radius(dimension)?)
             }
             DrawingAnnotation::Radius(dimension) => PlacedGeometry::Radius(anchors.resolve_radius(dimension)?),
-            DrawingAnnotation::Diameter(dimension) => PlacedGeometry::Diameter(anchors.resolve_diameter(dimension)?, dimension.sphere),
+            DrawingAnnotation::Diameter(d) => {
+                let count = if d.diameter_style == datum_drawing::dimension::DiameterStyle::Holes {
+                    if d.sphere != SpherePrefix::None {
+                        return None;
+                    }
+                    Some(anchors.hole_count(d)?)
+                } else {
+                    None
+                };
+                PlacedGeometry::Diameter(anchors.resolve_diameter(d)?, d.sphere, count)
+            }
             DrawingAnnotation::Slope(d) => PlacedGeometry::Slope(anchors.resolve_slope(d)?, d.format),
             DrawingAnnotation::RectSection(dimension) => PlacedGeometry::RectSection(anchors.resolve_rect_section(dimension)?),
         };
-        Some(PlacedDimension { view, placement: dimension.placement(), geometry })
+        let grid_pitch = if let DrawingAnnotation::Linear(d) = dimension { anchors.grid_pitch(d) } else { None };
+        Some(PlacedDimension { grid_pitch, view, placement: dimension.placement(), geometry })
     }
 
     pub(crate) fn dimension_resolves(&self, dimension: &DrawingAnnotation) -> bool {
@@ -351,7 +363,7 @@ impl DrawingPage {
                 | PlacedGeometry::ArcLength(_)
                 | PlacedGeometry::Radius(_)
                 | PlacedGeometry::SharedRadius(_)
-                | PlacedGeometry::Diameter(_, _)
+                | PlacedGeometry::Diameter(..)
                 | PlacedGeometry::Slope(..)
                 | PlacedGeometry::Chamfer(..)
                 | PlacedGeometry::RectSection(_) => None,
@@ -424,7 +436,7 @@ impl DrawingPage {
                     {
                         zero = Some(line.ordinate_number(origin, 0.0, geometry.style, geometry.text_style(), face));
                     }
-                    let layout = geometry.layout_lines(pitches.get(&index).copied(), &line, ends, face, &mut strokes);
+                    let layout = geometry.layout_lines(pitches.get(&index).copied().or(placed.grid_pitch), &line, ends, face, &mut strokes);
                     if line.ordinate_origin().is_none() {
                         aligned = Some(dimensions::AlignedLabel::linear(placed.view, &line, numbers.len()));
                     }
@@ -466,7 +478,7 @@ impl DrawingPage {
                     (geometry.layout_radius(line, face, &mut strokes), 0)
                 }
                 PlacedGeometry::SharedRadius(line) => (geometry.layout_shared_radius(line, face, &mut strokes), 0),
-                PlacedGeometry::Diameter(line, sphere) => {
+                PlacedGeometry::Diameter(line, sphere, holes) => {
                     if let DiameterLine::Inside { center, radius_mm, direction, .. } | DiameterLine::Broken { center, radius_mm, direction, .. } =
                         *line
                     {
@@ -480,7 +492,7 @@ impl DrawingPage {
                         }
                         neighbors.push((center, direction, radius_mm));
                     }
-                    (geometry.layout_diameter(line, *sphere, face, &mut strokes), 0)
+                    (geometry.layout_diameter(line, *sphere, *holes, face, &mut strokes), 0)
                 }
                 PlacedGeometry::Slope(line, format) => {
                     let Some(layout) = geometry.layout_slope(line, *format, face, &mut strokes) else {
@@ -669,8 +681,12 @@ impl DrawingPage {
         let mut measured = snapped.unwrap_or(resolved);
         measured.reference |= self.annotation_closes_chain(&DrawingAnnotation::Linear(dimension.clone()));
         let placement = measured.placement;
-        let extra =
-            PlacedDimension { view: dimension.view, placement, geometry: PlacedGeometry::Linear(measured, geometry.corner_guides(dimension)) };
+        let extra = PlacedDimension {
+            grid_pitch: geometry.grid_pitch(dimension),
+            view: dimension.view,
+            placement,
+            geometry: PlacedGeometry::Linear(measured, geometry.corner_guides(dimension)),
+        };
         let mut overlay = self.layout_dimension_layers(Some(extra), fonts).ok()?;
         overlay.placement = Some(placement);
         Some(overlay)
@@ -1056,15 +1072,11 @@ fn layout_body(body: &Body, area: SheetRect, template: &StandardTemplate, fonts:
             let axis = centerline(center, size.y / (2. * scale), true, centerline_layer.width_mm, centerline_layer.dash_mm);
             page.dimensions.masked_lines.push((axis, None));
         }
-        page.dimension_views.insert(view, DimensionGeometry::orthographic(&mut projection, [x, y], min, scale, template, style.clone()));
-        page.dimensions.masked_lines.extend(
-            circle_centerlines(
-                projection.circles.into_iter().map(|(center, radius)| (point(center), radius / scale)),
-                centerline_layer.width_mm,
-                centerline_layer.dash_mm,
-            )
-            .map(|stroke| (stroke, None)),
-        );
+        let geometry = DimensionGeometry::orthographic(&mut projection, [x, y], min, scale, template, style.clone());
+        let holes = geometry.hole_centers(&projection.hole_faces);
+        let symmetry = (view == DimensionView::Top).then_some(page.dimensions.top_row_axis).flatten();
+        page.dimensions.masked_lines.extend(circle_centerlines(&geometry, holes, point, scale, symmetry).map(|stroke| (stroke, None)));
+        page.dimension_views.insert(view, geometry);
         let start = page.dimensions.contours.len();
         page.dimensions.contours.extend(projection.lines.into_iter().map(|[a, b]| {
             (
@@ -1116,7 +1128,6 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
     let point = |p: Vec2| [x + p.x / scale, y + p.y / scale];
     let style = view_text_style(template);
     let contour = template.resolved_layer(DrawingElement::Contour);
-    let centerline_layer = template.resolved_layer(DrawingElement::Centerline);
     let bend_up = (DrawingElement::BendUp, template.resolved_layer(DrawingElement::BendUp));
     let bend_down = (DrawingElement::BendDown, template.resolved_layer(DrawingElement::BendDown));
     let flat_geometry = DimensionGeometry::flat(flat, [x, y], scale, template, style.clone());
@@ -1148,11 +1159,11 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
         flat_strokes(piece, point, scale, (DrawingElement::Contour, contour), &mut piece_strokes);
         dimensions.contours.extend(piece_strokes.drain(..).map(|stroke| (stroke, source_id)));
     }
-    let circles = flat.pieces.iter().filter_map(|piece| match piece {
-        FlatPiece::Circle { center, radius } => Some((point(*center), radius / scale)),
+    let holes = flat.pieces.iter().enumerate().filter_map(|(i, piece)| match piece {
+        FlatPiece::Circle { center, .. } if !flat.outer.contains(&i) => Some((None, *center)),
         _ => None,
     });
-    dimensions.masked_lines.extend(circle_centerlines(circles, centerline_layer.width_mm, centerline_layer.dash_mm).map(|stroke| (stroke, None)));
+    dimensions.masked_lines.extend(circle_centerlines(&flat_geometry, holes, point, scale, None).map(|stroke| (stroke, None)));
     dimensions.contour_views.push((DimensionView::Flat, 0..dimensions.contours.len()));
     let mut used = [false; 2];
     let mut bend_layer = |direction| {
@@ -1201,6 +1212,7 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
             },
         ]
         .map(|dimension| PlacedDimension {
+            grid_pitch: None,
             view: DimensionView::Flat,
             placement: dimension.placement,
             geometry: PlacedGeometry::Linear(dimension, [None; 2]),
@@ -1377,18 +1389,96 @@ fn centerline(center: [f64; 2], radius: f64, vertical: bool, width_mm: f64, dash
     Stroke { element: DrawingElement::Centerline, geometry, width_mm, dash_mm, dash_phase_mm, round_caps: false }
 }
 
-fn circle_centerlines(circles: impl Iterator<Item = ([f64; 2], f64)>, width_mm: f64, dash: &'static [f64]) -> impl Iterator<Item = Stroke<'static>> {
-    let mut outer_radii = BTreeMap::<_, f64>::new();
-    for (center, radius) in circles {
-        let key = center.map(|coordinate| (coordinate + 0.0).to_bits());
-        let outer = outer_radii.entry(key).or_insert(radius);
+fn circle_centerlines(
+    geometry: &DimensionGeometry,
+    holes: impl Iterator<Item = (Option<TopoId>, Vec2)>,
+    point: impl Fn(Vec2) -> [f64; 2],
+    scale: f64,
+    symmetry: Option<f64>,
+) -> impl Iterator<Item = Stroke<'static>> {
+    let layer = geometry.centerline();
+    let key = |p: Vec2| [p.x, p.y].map(coordinate_key);
+    let mut marks = BTreeMap::new();
+    for &(center, radius) in geometry.circles() {
+        let (outer, _) = marks.entry(key(center)).or_insert((radius, 0));
         *outer = outer.max(radius);
     }
-
-    outer_radii.into_iter().flat_map(move |(center, radius)| {
+    let mut strokes = Vec::with_capacity(2 * marks.len());
+    for (&center, (radius, index)) in &mut marks {
         let [x, y] = center.map(f64::from_bits);
-        [false, true].map(|vertical| centerline([x, y], radius, vertical, width_mm, dash))
-    })
+        let p = point(Vec2::new(x, y));
+        if let Some(angle) = geometry.radial_angle(&center) {
+            let (sin, cos) = libm::sincos(angle);
+            let mut mark = centerline(p, *radius / scale, false, layer.width_mm, layer.dash_mm);
+            let Geometry::Line { to, .. } = mark.geometry else { unreachable!() };
+            let end = to[0] - p[0];
+            mark.geometry = Geometry::Line { from: [p[0] - cos * end, p[1] - sin * end], to: [p[0] + cos * end, p[1] + sin * end] };
+            strokes.push(mark);
+            continue;
+        }
+        *index = strokes.len();
+        strokes.extend([false, true].map(|vertical| centerline(p, *radius / scale, vertical, layer.width_mm, layer.dash_mm)));
+    }
+
+    // Link adjacent marks by face and centre coordinate only. Diameters and
+    // pattern membership do not affect these axes, even for partial rows.
+    let mut rows = BTreeMap::new();
+    for (face, center) in holes {
+        let coords = key(center);
+        if geometry.radial_angle(&coords).is_some() {
+            continue;
+        }
+        let Some(&(_, index)) = marks.get(&coords) else { continue };
+        for axis in 0..2 {
+            let Geometry::Line { from, to } = strokes[index + axis].geometry else { unreachable!() };
+            if axis == 1 && symmetry == Some(from[0]) {
+                continue;
+            }
+            rows.entry((face, axis, coords[1 - axis])).or_insert_with(Vec::new).push((from, to));
+        }
+    }
+    let dash = layer.dash_mm;
+    let period = dash.iter().sum::<f64>();
+    // Restart the dash phase halfway between stations so the long dash
+    // crosses every radial mark, regardless of the pitch circumference.
+    for ring in geometry.rings() {
+        let center = point(ring.circle.center);
+        let radius_mm = ring.circle.radius / scale;
+        let sweep_rad = std::f64::consts::TAU / ring.angles.len() as f64;
+        let dash_phase_mm = if dash.is_empty() { 0. } else { ((dash[0] - radius_mm * sweep_rad) / 2.).rem_euclid(period) };
+        for angle in &ring.angles {
+            strokes.push(Stroke {
+                element: DrawingElement::Centerline,
+                geometry: Geometry::Arc { center, radius_mm, start_rad: angle - sweep_rad / 2., sweep_rad },
+                width_mm: layer.width_mm,
+                dash_mm: dash,
+                dash_phase_mm,
+                round_caps: false,
+            });
+        }
+    }
+    for ((_, axis, _), mut row) in rows {
+        row.sort_unstable_by(|a, b| a.0[axis].total_cmp(&b.0[axis]));
+        for pair in row.windows(2) {
+            let from = pair[0].1;
+            let to = pair[1].0;
+            let gap = to[axis] - from[axis];
+            if gap <= 0. {
+                continue;
+            }
+            // Centre the short dash in the gap between the two solid crosses.
+            let phase = if dash.is_empty() { 0. } else { ((period + dash[0] - gap) / 2.).rem_euclid(period) };
+            strokes.push(Stroke {
+                element: DrawingElement::Centerline,
+                geometry: Geometry::Line { from, to },
+                width_mm: layer.width_mm,
+                dash_mm: dash,
+                dash_phase_mm: phase,
+                round_caps: false,
+            });
+        }
+    }
+    strokes.into_iter()
 }
 
 fn dimension_anchors(pieces: &[FlatPiece]) -> Option<[Vec2; 4]> {
@@ -1878,6 +1968,284 @@ mod tests {
         let page = &annotated[0];
         let pdf = |strokes| datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &page.sheet, strokes }], &fonts).unwrap();
         assert_eq!(pdf(&preview_strokes), pdf(&page.strokes));
+    }
+
+    #[test]
+    fn circular_holes_follow_station_geometry_and_pitch_diameter() {
+        use datum_drawing::dimension::DiameterStyle;
+        use dimensions::DiameterDimension;
+        use serde_json::json;
+        let fonts = repo_fonts();
+        let page = |source: &Value| {
+            let graph = crate::parse(&source.to_string()).unwrap();
+            let eval = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let view = DimensionView::Top;
+        let mut pages = Vec::new();
+        for n in [12, 4] {
+            let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/sheet_circular_pattern.json")).unwrap();
+            let features = model["features"].as_array_mut().unwrap();
+            let input = if n == 12 {
+                features[4]["sketch"]["points"]["p"] = json!([17, 0]);
+                features[6]["circular"]["count"] = json!(n);
+                "pattern1"
+            } else {
+                features.pop();
+                let sketch = &mut features[4]["sketch"];
+                *sketch = json!({"points":{"hub":[0,0]},"circles":{"bore":{"center":"hub","diameter":12}}});
+                let d = 17.5 * std::f64::consts::FRAC_1_SQRT_2;
+                for (i, p) in [[d, d], [-d, d], [-d, -d], [d, -d]].iter().enumerate() {
+                    sketch["points"][format!("p{i}")] = json!(p);
+                    sketch["circles"][format!("c{i}")] = json!({"center":format!("p{i}"),"diameter":4});
+                }
+                "cut1"
+            };
+            features.push(json!({"name":"drawing","op":"drawing_sheet","standard":"ESKD","format":"A4","inputs":[input]}));
+            let initial = page(&model);
+            let geometry = &initial.dimension_views[&view];
+            let holes = geometry.diameter_targets(DiameterStyle::Holes);
+            assert_eq!(holes.len(), n, "{:?}", geometry.circles());
+            let targets = geometry.diameter_targets(DiameterStyle::Inside);
+            let pitch = geometry.rings().next().unwrap();
+            let (pitch_id, Geometry::Arc { center, radius_mm, .. }) =
+                targets.iter().find(|(_, g)| matches!(g, Geometry::Arc{radius_mm,..} if *radius_mm>15. && *radius_mm<20.)).unwrap()
+            else {
+                panic!()
+            };
+            let (hole_id, Geometry::Arc { center: hole, .. }) = holes
+                .iter()
+                .filter(|(_, g)| matches!(g,Geometry::Arc{center:p,..} if p[0]>center[0] && p[1]>center[1]))
+                .max_by(|a, b| {
+                    let score = |g: &Geometry| match g {
+                        Geometry::Arc { center, .. } => center[0] + center[1],
+                        _ => 0.,
+                    };
+                    score(&a.1).total_cmp(&score(&b.1))
+                })
+                .unwrap()
+            else {
+                panic!()
+            };
+            let label = DiameterDimension {
+                view,
+                diameter_target: format!("{hole_id:?}"),
+                fraction: if n == 4 { 0. } else { 1. / 6. },
+                placement: if n == 4 { [hole[0] + 22., hole[1] - 4.] } else { [hole[0] + 12., hole[1] + 12. * libm::sqrt(3.)] },
+                diameter_style: DiameterStyle::Holes,
+                sphere: SpherePrefix::None,
+            };
+            let fraction = if n == 12 { 1. / 24. } else { 1. / 12. };
+            let (sin, cos) = libm::sincos(fraction * std::f64::consts::TAU);
+            let placement = [center[0] - cos * 46., center[1] - sin * 46.];
+            let diameter = DiameterDimension {
+                view,
+                diameter_target: format!("{pitch_id:?}"),
+                fraction,
+                placement,
+                diameter_style: DiameterStyle::Inside,
+                sphere: SpherePrefix::None,
+            };
+            assert_eq!(
+                geometry.resolve_diameter(&diameter).map(|line| match line {
+                    DiameterLine::Inside { nominal_mm, .. } => nominal_mm,
+                    _ => 0.,
+                }),
+                Some(2. * pitch.circle.radius)
+            );
+            assert!(datum_ops::within_rounding(*radius_mm - if n == 4 { 17.5 } else { 17. }, *radius_mm));
+            assert_eq!(
+                initial.strokes.iter().filter(|s| s.element == DrawingElement::Centerline && matches!(s.geometry, Geometry::Arc { .. })).count(),
+                n
+            );
+            let mut dimensions = vec![json!(label), json!(diameter)];
+            if n == 4 {
+                let vertical = geometry.angular_targets().find(|(_, [a, b])| a[0] == center[0] && b[0] == center[0]).unwrap().0;
+                let ray =
+                    geometry.angular_targets().find(|(_, [a, b])| a[0] > center[0] && a[1] > center[1] && b[0] > a[0] && b[1] > a[1]).unwrap().0;
+                dimensions.push(json!(dimensions::AngularDimension {
+                    view,
+                    edges: [format!("{vertical:?}"), format!("{ray:?}")],
+                    placement: [center[0] + 12., center[1] + 30.],
+                    from_zero: false,
+                    reference: false
+                }));
+            }
+            model["features"].as_array_mut().unwrap().last_mut().unwrap()["metadata"] = json!({(METADATA_KEY):dimensions});
+            let drawn = page(&model);
+            let labels: Vec<_> = drawn.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+            if n == 4 {
+                assert!(labels.contains(&"45°"), "{labels:?}");
+            }
+            assert!(labels.contains(&format!("{n} отв. ⌀4").as_str()), "{labels:?}");
+            assert!(labels.contains(&format!("⌀{}", geometry.style.format_length(pitch.circle.radius * 2.)).as_str()), "{labels:?}");
+            assert!(drawn.unresolved_dimensions.is_empty());
+            pages.push(drawn);
+            if n == 12 {
+                let mut flat = model.clone();
+                let features = flat["features"].as_array_mut().unwrap();
+                features.pop();
+                features.push(json!({"op":"unfold","name":"flat","inputs":["pattern1"],"face":"38be82401c2aee62fb8866e88be8ce1e","k_factor":0.44}));
+                features.push(json!({"op":"drawing_sheet","name":"drawing","inputs":["flat"],"standard":"ESKD","format":"A4"}));
+                let flat = page(&flat);
+                assert_eq!(flat.dimension_views[&DimensionView::Flat].diameter_targets(DiameterStyle::Holes).len(), n);
+                model["features"][4]["sketch"]["points"]["p"] = json!([18, 0]);
+                let resized = page(&model);
+                assert!(resized.unresolved_dimensions.is_empty());
+                assert!(resized.sheet.texts.iter().any(|t| t.text == "⌀36"));
+                model["features"][6]["circular"]["angle"] = json!(300);
+            } else {
+                model["features"][4]["sketch"]["circles"]["c1"]["diameter"] = json!(6);
+                let mixed = page(&model);
+                assert_eq!(mixed.dimension_views[&view].rings().count(), 1);
+                assert_eq!(mixed.unresolved_dimensions, vec![label.placement]);
+                model["features"][4]["sketch"]["points"]["p1"] = json!([-11, 12]);
+            }
+            let broken = page(&model);
+            assert!(broken.dimension_views[&view].rings().next().is_none());
+            assert_eq!(broken.unresolved_dimensions.len(), dimensions.len());
+        }
+        let sheets: Vec<_> = pages.iter().map(|p| datum_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }).collect();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-ring.pdf"), datum_drawing::pdf::export(&sheets, &fonts).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn hole_grid_on_a_plate_without_a_pattern_operation() {
+        use datum_drawing::dimension::DiameterStyle;
+        use dimensions::{Anchor, AnchorKind, DiameterDimension};
+        use serde_json::json;
+
+        let mut model: Value = serde_json::from_str(&plate_row_source(&[-30., 0., 30., -30., 0., 30.])).unwrap();
+        for i in 0..6 {
+            model["features"][0]["sketch"]["points"][format!("h{i}")][1] = json!(if i < 3 { -7. } else { 7. });
+        }
+        let fonts = repo_fonts();
+        let page = |source: &Value| {
+            let graph = crate::parse(&source.to_string()).unwrap();
+            layout_graph_sheets(&graph, &Evaluator::default().evaluate(&graph), None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let initial = page(&model);
+        let view = DimensionView::Top;
+        let geometry = &initial.dimension_views[&view];
+        let holes = geometry.diameter_targets(DiameterStyle::Holes);
+        assert_eq!(holes.len(), 6);
+        let mut centers: Vec<_> = geometry.targets(LinearDirection::Horizontal).filter(|(_, kind, _)| *kind == AnchorKind::Center).collect();
+        centers.sort_by(|a, b| a.2[0][1].total_cmp(&b.2[0][1]).then(a.2[0][0].total_cmp(&b.2[0][0])));
+        centers.dedup_by_key(|p| p.2[0]);
+        assert_eq!(centers.len(), 6);
+        let linear = |i: usize, j: usize, placement| DrawingDimension {
+            view,
+            anchors: [i, j].map(|k| Anchor { id: format!("{:?}", centers[k].0), kind: AnchorKind::Center }),
+            direction: LinearDirection::Horizontal,
+            placement,
+            from_zero: false,
+            square: false,
+            reference: false,
+        };
+        let [x, y] = centers[0].2[0];
+        let [right, _] = centers[2].2[0];
+        let (id, _) = holes.iter().find(|(_, g)| matches!(g,Geometry::Arc{center,..} if *center==[right,y])).unwrap();
+        let diameter = DiameterDimension {
+            view,
+            diameter_target: format!("{id:?}"),
+            fraction: 0.875,
+            placement: [right + 17., y - 17.],
+            diameter_style: DiameterStyle::Holes,
+            sphere: SpherePrefix::None,
+        };
+        let overall = linear(2, 0, [x + 30., y - 27.]);
+        assert_eq!(geometry.grid_pitch(&overall), Some((2, 30.)));
+        assert_eq!(geometry.grid_pitch(&linear(0, 5, [x, y])), None);
+        let vertical = DrawingDimension { direction: LinearDirection::Vertical, ..linear(0, 3, [x - 24., y]) };
+        model["features"][2]["metadata"] = json!({(METADATA_KEY):[diameter,linear(0,1,[x+15.,y-17.]),overall,vertical]});
+        let drawn = page(&model);
+        let labels: Vec<_> = drawn.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(labels.contains(&"6 отв. ⌀6") && labels.contains(&"2×30=60") && labels.contains(&"14"), "{labels:?}");
+        let check_axes = |page: &DrawingPage| {
+            // Each pair of neighbours must be connected, including the column
+            // already covered by the symmetry axis on the uniform plate.
+            for (a, b) in [(0, 1), (1, 2), (3, 4), (4, 5), (0, 3), (1, 4), (2, 5)] {
+                let p = centers[a].2[0];
+                let q = centers[b].2[0];
+                let axis = usize::from(p[0] == q[0]);
+                let mid = f64::midpoint(p[axis], q[axis]);
+                let links = page.strokes.iter().filter(|s| s.element==DrawingElement::Centerline
+                    && matches!(s.geometry,Geometry::Line{from,to} if from[1-axis]==p[1-axis] && to[1-axis]==p[1-axis] && from[axis]<mid && mid<to[axis])).count();
+                assert_eq!(links, 1, "axis between {p:?} and {q:?}");
+            }
+        };
+        check_axes(&drawn);
+        model["features"][0]["sketch"]["circles"]["c0"]["diameter"] = json!(6.00001);
+        assert_eq!(page(&model).unresolved_dimensions, vec![diameter.placement]);
+        model["features"][0]["sketch"]["circles"]["c0"]["diameter"] = json!(8.);
+        model["features"][2]["metadata"] = json!({(METADATA_KEY):[linear(0,1,[x+15.,y-17.]),overall,vertical]});
+        let mixed = page(&model);
+        check_axes(&mixed);
+        for (name, p) in [("grid", &drawn), ("mixed", &mixed)] {
+            let pdf = datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap();
+            std::fs::write(std::env::temp_dir().join(format!("datum-eskd-{name}.pdf")), pdf).unwrap();
+        }
+    }
+
+    #[test]
+    fn hole_grid_follows_geometry_and_loses_the_group_on_an_irregular_blank() {
+        use datum_drawing::dimension::DiameterStyle;
+        use dimensions::{Anchor, AnchorKind, DiameterDimension};
+        use serde_json::json;
+
+        let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/sheet_pattern_cuts.json")).unwrap();
+        model["features"].as_array_mut().unwrap().push(json!({
+            "name":"drawing", "op":"drawing_sheet", "inputs":["blank"], "standard":"ESKD", "format":"A4"
+        }));
+        let fonts = repo_fonts();
+        let page = |model: &Value| {
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let evaluation = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let initial = page(&model);
+        let view = DimensionView::Flat;
+        let geometry = &initial.dimension_views[&view];
+        let holes = geometry.diameter_targets(DiameterStyle::Holes);
+        let centers: Vec<_> = geometry.targets(LinearDirection::Horizontal).filter(|(_, kind, _)| *kind == AnchorKind::Center).collect();
+        assert_eq!(holes.len(), 6, "{centers:?}");
+        let (id, Geometry::Arc { center, .. }) = holes[0] else { panic!() };
+        let diameter = DrawingAnnotation::Diameter(DiameterDimension {
+            view,
+            diameter_target: format!("{id:?}"),
+            fraction: 0.125,
+            placement: [center[0] + 30., center[1] + 30.],
+            diameter_style: DiameterStyle::Holes,
+            sphere: SpherePrefix::None,
+        });
+        let mut corners = centers;
+        corners.sort_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0]).then(a.2[0][1].total_cmp(&b.2[0][1])));
+        let a = &corners[0];
+        let axis = usize::from(corners[2].2[0][0] == a.2[0][0]);
+        let b = &corners[if axis == 0 { 4 } else { 2 }];
+        let dimension = DrawingDimension {
+            view,
+            anchors: [a, b].map(|&(id, kind, _)| Anchor { id: format!("{id:?}"), kind }),
+            direction: if axis == 0 { LinearDirection::Horizontal } else { LinearDirection::Vertical },
+            placement: a.2[0].map(|v| v - 25.),
+            from_zero: false,
+            square: false,
+            reference: false,
+        };
+        assert_eq!(geometry.grid_pitch(&dimension), Some((2, 14.)));
+        model["features"].as_array_mut().unwrap().last_mut().unwrap()["metadata"] = json!({(METADATA_KEY):[diameter,dimension]});
+        let drawn = page(&model);
+        let labels: Vec<_> = drawn.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(labels.contains(&"6 отв. ⌀10") && labels.contains(&"2×14=28"), "{labels:?}");
+        let grid = model["features"].as_array().unwrap().iter().position(|f| f["name"] == "grid").unwrap();
+        for change in [json!({"cell":[1,0],"suppressed":true}), json!({"cell":[1,0],"offset":[1,0]})] {
+            model["features"][grid]["instances"] = json!([change]);
+            let changed = page(&model);
+            let geometry = &changed.dimension_views[&view];
+            assert!(geometry.diameter_targets(DiameterStyle::Holes).is_empty());
+            assert_eq!(geometry.grid_pitch(&dimension), None);
+            assert!(!changed.dimension_resolves(&diameter));
+        }
     }
 
     #[test]

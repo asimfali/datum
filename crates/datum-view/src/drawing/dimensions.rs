@@ -197,12 +197,17 @@ impl DrawingView {
                         (DiameterStyle::Inside, i18n.t("drawing-diameter-inside", "Inside")),
                         (DiameterStyle::Outside, i18n.t("drawing-diameter-outside", "Outside")),
                         (DiameterStyle::Broken, i18n.t("drawing-diameter-broken", "Broken")),
+                        (DiameterStyle::Holes, i18n.t("drawing-diameter-holes", "Hole group")),
                         (DiameterStyle::Stepped, i18n.t("drawing-diameter-stepped", "Stepped")),
                     ] {
                         if ui.selectable_value(style, variant, label).changed() {
                             tool.step = Step::First;
                             tool.invalid_pair = false;
                         }
+                    }
+                    if *style == DiameterStyle::Holes {
+                        tool.sphere = SpherePrefix::None;
+                        return;
                     }
                     ui.separator();
                     ui.label(i18n.t("drawing-sphere-prefix", "Sphere"));
@@ -236,7 +241,7 @@ impl DrawingView {
                     i18n.t("drawing-rect-first", "Click the first side of the rectangular cross-section.")
                 }
                 Step::First if tool.mode == Mode::ArcLength => i18n.t("drawing-arc-length-first", "Click a visible circular arc."),
-                Step::First if tool.mode == Mode::Angular => i18n.t("drawing-angle-first", "Click a straight edge on a drawing view."),
+                Step::First if tool.mode == Mode::Angular => i18n.t("drawing-angle-first", "Click a straight edge or a pitch circle axis."),
                 Step::First => i18n.t("drawing-dimension-first", "Click an orange point or a bend axis that highlights on hover."),
                 Step::SecondRadius { .. } if tool.invalid_pair => {
                     i18n.t("drawing-radius-shared-invalid", "Choose a different arc with the same radius.")
@@ -247,7 +252,7 @@ impl DrawingView {
                 }
                 Step::SecondLeader { .. } => i18n.t("drawing-rect-second", "Click the perpendicular side of the rectangle."),
                 Step::Second { .. } if tool.mode == Mode::Angular => {
-                    i18n.t("drawing-angle-second", "Click a nonparallel straight edge on the same view.")
+                    i18n.t("drawing-angle-second", "Click a nonparallel edge or axis on the same view.")
                 }
                 Step::Second { .. } if tool.invalid_pair => {
                     i18n.t("drawing-dimension-invalid", "Choose a different second anchor for this direction.")
@@ -426,7 +431,7 @@ impl DimensionTool {
                     }
                 }
                 Mode::RectSection => {
-                    for (id, positions) in geometry.angular_targets() {
+                    for (id, positions) in geometry.straight_targets() {
                         target_at(view, Target::LeaderEdge(id), &positions.map(&screen));
                     }
                 }

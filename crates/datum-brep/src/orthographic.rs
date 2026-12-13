@@ -72,6 +72,8 @@ pub struct OrthographicProjection {
     /// Circular contours seen along their axis, in model millimetres.
     pub circles: Vec<(Vec2, f64)>,
     pub projected_circles: BTreeMap<TopoId, ProjectedCircle>,
+    /// Fully visible circular hole rims and the front-facing planar faces they pierce.
+    pub hole_faces: BTreeMap<TopoId, TopoId>,
     pub cylinders: BTreeMap<TopoId, ProjectedCylinder>,
     pub spheres: BTreeSet<TopoId>,
 }
@@ -349,11 +351,17 @@ fn visible_lines(
     let mut straight_edges = BTreeMap::new();
     let mut vertices = BTreeMap::new();
     let mut visible_edges = BTreeSet::new();
+    let mut clipped_edges = vec![false; body.edges().len()];
     let mut visible_ends = vec![[false; 2]; body.edges().len()];
     let mut arcs = BTreeMap::new();
     let mut arc_tangencies = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for (edge, intervals) in candidates.iter().zip(&mut hidden) {
+        if let Some(index) = edge.edge
+            && !intervals.is_empty()
+        {
+            clipped_edges[index as usize] = true;
+        }
         intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
         let [a, b] = edge.points.map(xy);
         let at = |t| if t == 1.0 { b } else { Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t) };
@@ -431,6 +439,7 @@ fn visible_lines(
     let mut checked_loops = BTreeSet::new();
     let mut circles = Vec::new();
     let mut projected_circles = BTreeMap::new();
+    let mut hole_faces = BTreeMap::new();
     let mut circular_edges = BTreeSet::new();
     for &index in &visible_edges {
         let edge = &body.edges()[index as usize];
@@ -488,7 +497,21 @@ fn visible_lines(
                         derived = derived.id(id);
                     }
                     let visible = loop_ids.iter().filter_map(|id| arcs.get(id)).flat_map(|arc| arc.visible.iter().copied()).collect();
-                    projected_circles.insert(derived.finish(), ProjectedCircle { center, radius, visible });
+                    let id = derived.finish();
+                    let face = &body.faces()[body.loops()[loop_ix as usize].face as usize];
+                    // A boss also has an inner loop at its foot. Only a concave wall bounds a bore.
+                    if loop_ix != face.first_loop
+                        && face.surface.plane().is_some_and(|plane| project(plane.normal).z > 0.0)
+                        && body.loop_half_edges(loop_ix).all(|h| {
+                            let half = &body.half_edges()[h as usize];
+                            let twin = &body.half_edges()[half.twin as usize];
+                            let wall = &body.faces()[body.loops()[twin.loop_ix as usize].face as usize];
+                            !clipped_edges[half.edge as usize] && matches!(wall.surface, Surface::Cylinder(c) if !c.convex)
+                        })
+                    {
+                        hole_faces.insert(id, face.id);
+                    }
+                    projected_circles.insert(id, ProjectedCircle { center, radius, visible });
                 }
                 circular_edges.extend(edges.map(|index| body.edges()[index as usize].id));
             }
@@ -695,6 +718,7 @@ fn visible_lines(
         rounded_sides,
         circles,
         projected_circles,
+        hole_faces,
         cylinders,
         spheres,
     }
@@ -798,6 +822,29 @@ fn hidden_interval(edge: &Candidate, triangle: &Triangle, sphere_group: &[Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_inner_circle_of_a_washer_is_a_hole_on_the_visible_cap() {
+        use crate::{ProfileArc, ProfileLoop, Region, extrude};
+        let circle = |tag, radius| {
+            let id = |k| TopoId::derive(tag).index(k).finish();
+            ProfileLoop {
+                points: [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)].map(|(x, y)| Vec2::new(x * radius, y * radius)).to_vec(),
+                vertices: (0..4).map(|k| [id(k), id(k + 4)]).collect(),
+                sides: (8..12).map(id).collect(),
+                arcs: vec![Some(ProfileArc { center: Vec2::default(), ccw: true }); 4],
+            }
+        };
+        let caps = ["bottom", "top"].map(|tag| TopoId::derive(tag).finish());
+        let region = Region { outer: circle("outer", 8.), holes: vec![circle("inner", 2.)], caps };
+        let body = extrude(&[region], 0., 1.).unwrap();
+        let [front, top, left] = orthographic_projections(&body).unwrap();
+        assert!(front.hole_faces.is_empty() && left.hole_faces.is_empty());
+        assert_eq!(top.hole_faces.len(), 1);
+        let (rim, face) = top.hole_faces.first_key_value().unwrap();
+        assert_eq!(*face, caps[1]);
+        assert_eq!(top.projected_circles[rim].radius, 2.);
+    }
 
     #[test]
     fn clips_only_the_middle_of_a_line_behind_a_face() {
