@@ -385,6 +385,8 @@ pub struct StandardTemplate {
     #[serde(default)]
     pub multiples: Option<MultiplesSpec>,
     pub title_blocks: BTreeMap<String, TableTemplate>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tables: BTreeMap<String, TableTemplate>,
     #[serde(default)]
     pub side_stamps: Vec<SideStampTemplate>,
 }
@@ -422,7 +424,7 @@ impl StandardTemplate {
         if !self.title_blocks.contains_key(&self.default_title_block) {
             return Err(SheetError::InvalidTemplate(format!("`default_title_block` `{}` not in `title_blocks`", self.default_title_block)));
         }
-        for (name, table) in &self.title_blocks {
+        for (name, table) in self.title_blocks.iter().chain(&self.tables) {
             validate_table(name, table)?;
         }
         for stamp in &self.side_stamps {
@@ -1463,6 +1465,18 @@ mod tests {
 
     fn bundled_fonts() -> FontStore {
         FontStore::load_dirs(&[repo_root().join("fonts")]).unwrap()
+    }
+
+    #[test]
+    fn standard_tables_round_trip_and_validate_their_grid() {
+        let mut standard = eskd_template();
+        assert!(standard.tables.is_empty());
+        assert!(serde_json::to_value(&standard).unwrap().get("tables").is_none());
+        standard.tables.insert("Bends".into(), standard.title_blocks["form1"].clone());
+        let encoded = serde_json::to_string(&standard).unwrap();
+        assert_eq!(StandardTemplate::from_json(&encoded).unwrap(), standard);
+        standard.tables.get_mut("Bends").unwrap().columns_mm.clear();
+        assert!(standard.validate().unwrap_err().to_string().contains("Bends"));
     }
 
     #[test]

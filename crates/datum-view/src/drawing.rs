@@ -7,7 +7,7 @@ use datum_brep::TopoId;
 use datum_drawing::font::FontStore;
 use datum_drawing::pdf::Geometry;
 use datum_model::drawing::dimensions::{DrawingAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
-use datum_model::drawing::{DimensionOverlay, DrawingPage, TABLE_KEY};
+use datum_model::drawing::{DimensionOverlay, DrawingPage, STANDARD_KEY, TABLE_KEY};
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
 use crate::canvas::Canvas;
@@ -22,7 +22,7 @@ pub type PreviewResult = Arc<Result<Preview, String>>;
 
 #[derive(Default)]
 pub struct Cache {
-    values: Vec<(TopoId, Option<datum_graph::ValueRef>, [Option<serde_json::Value>; 2])>,
+    values: Vec<(TopoId, Option<datum_graph::ValueRef>, [Option<serde_json::Value>; 3])>,
     preview: Option<PreviewResult>,
 }
 
@@ -46,7 +46,7 @@ impl Cache {
                 (
                     nodes[index].id,
                     evaluated[index].as_ref().ok().cloned(),
-                    [METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY].map(|key| nodes[index].metadata.get(key).cloned()),
+                    [METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY, STANDARD_KEY].map(|key| nodes[index].metadata.get(key)),
                 )
             })
             .collect();
@@ -56,7 +56,7 @@ impl Cache {
             && values.len() == self.values.len()
             && values.iter().zip(&self.values).all(|((id, value, metadata), (old_id, old_value, old_metadata))| {
                 id == old_id
-                    && metadata == old_metadata
+                    && metadata.iter().zip(old_metadata).all(|(new, old)| *new == old.as_ref())
                     && match (value, old_value) {
                         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                         (None, None) => true,
@@ -67,7 +67,7 @@ impl Cache {
             return preview.clone();
         }
         let preview = Arc::new(Preview::new(session));
-        self.values = values;
+        self.values = values.into_iter().map(|(id, value, metadata)| (id, value, metadata.map(|v| v.cloned()))).collect();
         self.preview = Some(preview.clone());
         preview
     }
@@ -350,6 +350,26 @@ pub(crate) fn path_distance_sq(at: Pos2, path: &[Pos2]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_refreshes_after_accepting_a_standard_and_undoing_it() {
+        use serde_json::json;
+        let mut session = datum_model::Session::default();
+        session.execute("add", &json!({"name":"sheet","op":"drawing_sheet","standard":"ESKD","format":"A4"})).unwrap();
+        let mut snapshot = session.graph().nodes()[0].metadata[STANDARD_KEY].clone();
+        snapshot["strokes_mm"]["thick"] = json!(0.99);
+        session.execute("edit_metadata", &json!({"name":"sheet","target":"feature","set":{(STANDARD_KEY):snapshot}})).unwrap();
+        let mut cache = Cache::default();
+        let changed = |cache: &mut Cache, s: &datum_model::Session| {
+            let preview = cache.update(s);
+            !preview.as_ref().as_ref().unwrap().pages[0].standard_changes.as_ref().unwrap().is_empty()
+        };
+        assert!(changed(&mut cache, &session));
+        session.execute("update_sheet_standard", &json!({"sheet":"sheet"})).unwrap();
+        assert!(!changed(&mut cache, &session));
+        session.execute("undo", &json!({})).unwrap();
+        assert!(changed(&mut cache, &session));
+    }
 
     #[test]
     fn preview_tracks_sheet_metadata_and_independent_table_parameters() {

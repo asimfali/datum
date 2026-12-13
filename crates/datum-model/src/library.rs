@@ -358,13 +358,23 @@ fn read_json(file: &Path) -> Result<Value, String> {
 }
 
 fn is_drawing_bundle(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == MANIFEST) && read_json(path).is_ok_and(|json| json["frame"].is_string())
+    path.file_name().is_some_and(|name| name == MANIFEST)
+        && read_json(path).is_ok_and(|json| json["frame"].is_string() || json["parent"]["template"].is_string())
 }
 
 fn read_drawing_bundle(manifest: &Path) -> Result<Value, String> {
     let folder = manifest.parent().ok_or("drawing standard has no folder")?;
     let text = std::fs::read_to_string(manifest).map_err(|e| e.to_string())?;
-    standard_files::assemble(&text, |name| std::fs::read_to_string(folder.join(name)).map_err(|e| format!("{name}: {e}")))
+    let assemble = |folder: &Path, text: &str| {
+        standard_files::assemble(text, |name| std::fs::read_to_string(folder.join(name)).map_err(|e| format!("{name}: {e}")))
+    };
+    let mut standard = assemble(folder, &text)?;
+    if let Some(parent) = standard.get_mut("parent") {
+        let path = folder.join(standard_files::PARENT_MANIFEST);
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        parent["template"] = assemble(&folder.join("parent"), &text)?;
+    }
+    Ok(standard)
 }
 
 // A Cargo build runs two directories below the editable source library.
@@ -386,11 +396,7 @@ pub fn check(level: &str, e: &Value) -> Result<(), String> {
         "rule" => return check_rule(e),
         "part" => return check_part(e),
         "tool" => return check_tool(e),
-        "drawing" => {
-            return serde_json::from_value::<datum_drawing::sheet::StandardTemplate>(e.clone())
-                .map_err(|err| err.to_string())
-                .and_then(|t| t.validate().map_err(|err| err.to_string()));
-        }
+        "drawing" => return crate::drawing::resolve_standard(e).map(|_| ()),
         "table" => {
             let table: datum_drawing::sheet::TableTemplate = serde_json::from_value(e["table"].clone()).map_err(|err| format!("`table`: {err}"))?;
             if table.columns_mm.is_empty() || table.rows_mm.is_empty() {
@@ -1550,97 +1556,141 @@ pub fn save(level: &str, element: &Value, was: Option<&str>, group: Option<&str>
     Ok(path)
 }
 
-/// Saves a new drawing standard as a folder, or updates the settings of the selected
-/// on-disk standard. An existing single-file standard keeps its format.
+/// New standards use folders. A legacy standalone file stays in place.
 pub fn save_drawing_settings(element: &Value, existing: Option<&Entry>, project: Option<&Path>) -> Result<PathBuf, String> {
     check("drawing", element)?;
-    if let Some(path) = existing.and_then(|entry| entry.file.as_ref()) {
-        let mut saved = read_json(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        saved["strokes_mm"] = element["strokes_mm"].clone();
-        if let Some(dimensions) = element.get("dimensions") {
-            if path.file_name().is_some_and(|name| name == MANIFEST) && saved["frame"].is_string() {
-                let current = read_drawing_bundle(path)?;
-                if current.get("dimensions") != Some(dimensions) {
-                    let folder = path.parent().ok_or("drawing standard has no folder")?;
-                    let file = saved["dimensions"].as_str().unwrap_or("dimensions.json");
-                    write(&folder.join(file), dimensions)?;
-                    saved["dimensions"] = json!(file);
-                }
-            } else {
-                saved["dimensions"] = dimensions.clone();
-            }
-        }
-        if existing.and_then(|entry| entry.element.get("title_blocks")) != element.get("title_blocks")
-            && let Some(title_blocks) = element.get("title_blocks").and_then(Value::as_object)
-        {
-            if path.file_name().is_some_and(|name| name == MANIFEST) && saved["frame"].is_string() {
-                let current = read_drawing_bundle(path)?;
-                if current.get("title_blocks") != element.get("title_blocks") {
-                    let folder = path.parent().ok_or("drawing standard has no folder")?;
-                    let saved_forms = saved.get_mut("title_blocks").and_then(Value::as_object_mut);
-                    if let Some(saved_forms) = saved_forms {
-                        for (index, (name, form)) in title_blocks.iter().enumerate() {
-                            if current.get("title_blocks").and_then(|tb| tb.get(name)) == Some(form) {
-                                continue;
-                            }
-                            let file = saved_forms
-                                .get(name)
-                                .and_then(Value::as_str)
-                                .map_or_else(|| file_name(&format!("title-{index}-{name}")), str::to_string);
-                            write(&folder.join(&file), form)?;
-                            saved_forms.insert(name.clone(), json!(file));
-                        }
-                    }
-                }
-            } else {
-                saved["title_blocks"] = json!(title_blocks);
-            }
-        }
-        write(path, &saved)?;
-        return Ok(path.clone());
-    }
+    let old = existing.and_then(|entry| entry.file.as_deref());
     let name = element["name"].as_str().unwrap_or_default();
-    if load("drawing", project).get(name).is_some() {
-        return Err(format!("drawing standard `{name}` already exists"));
-    }
-    let base = level_folder("drawing", project)?;
+    let base = if let Some(path) = old {
+        let folder = path.parent().ok_or("drawing standard has no folder")?;
+        if is_drawing_bundle(path) {
+            let mut disk = read_drawing_bundle(path)?;
+            if let Some(entry) = existing {
+                apply_settings(&mut disk, &entry.element, element)?;
+            }
+            check("drawing", &disk)?;
+            return write_drawing_bundle(folder, &disk);
+        }
+        if element.get("parent").is_none() {
+            write(path, element)?;
+            return Ok(path.to_owned());
+        }
+        folder.to_owned()
+    } else {
+        if load("drawing", project).get(name).is_some() {
+            return Err(format!("drawing standard `{name}` already exists"));
+        }
+        level_folder("drawing", project)?
+    };
     let filename = file_name(name);
     let stem = Path::new(&filename).file_stem().ok_or("drawing standard needs a folder name")?;
+    if stem.to_string_lossy().starts_with('.') {
+        return Err("drawing standard folder cannot start with a dot".into());
+    }
     let folder = base.join(stem);
     std::fs::create_dir_all(&base).map_err(|error| format!("{}: {error}", base.display()))?;
     std::fs::create_dir(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
-    let outcome = write_drawing_bundle(&folder, element);
+    let outcome = write_drawing_bundle(&folder, element).and_then(|manifest| {
+        if let Some(path) = old {
+            // Keep the original out of the library scan, inside the new bundle.
+            std::fs::rename(path, folder.join("original.json.bak")).map_err(|e| e.to_string())?;
+        }
+        Ok(manifest)
+    });
     if outcome.is_err() {
         let _ = std::fs::remove_dir_all(&folder);
     }
     outcome
 }
 
-fn write_drawing_bundle(folder: &Path, element: &Value) -> Result<PathBuf, String> {
-    let mut manifest = element.as_object().cloned().ok_or("drawing standard must be an object")?;
-    let frame = manifest.remove("margins_mm").ok_or("missing drawing frame")?;
-    write(&folder.join("frame.json"), &frame)?;
-    manifest.insert("frame".into(), json!("frame.json"));
-    if let Some(dimensions) = manifest.remove("dimensions") {
-        write(&folder.join("dimensions.json"), &dimensions)?;
-        manifest.insert("dimensions".into(), json!("dimensions.json"));
+// Preserve unrelated component edits made on disk while the dialog was open.
+fn apply_settings(disk: &mut Value, before: &Value, after: &Value) -> Result<(), String> {
+    if before == after || disk == after {
+        return Ok(());
     }
-    let forms = manifest.get_mut("title_blocks").and_then(Value::as_object_mut).ok_or("missing title blocks")?;
-    for (index, (name, form)) in forms.iter_mut().enumerate() {
-        let file = file_name(&format!("title-{index}-{name}"));
-        write(&folder.join(&file), form)?;
-        *form = json!(file);
+    if disk == before {
+        *disk = after.clone();
+        return Ok(());
     }
-    if let Some(stamps) = manifest.get_mut("side_stamps").and_then(Value::as_array_mut) {
-        for (index, stamp) in stamps.iter_mut().enumerate() {
-            let name = stamp["name"].as_str().unwrap_or_default();
-            let file = file_name(&format!("stamp-{index}-{name}"));
-            write(&folder.join(&file), stamp)?;
-            *stamp = json!(file);
+    let (Some(current), Some(old), Some(new)) = (disk.as_object_mut(), before.as_object(), after.as_object()) else {
+        return Err("drawing setting changed on disk, reopen settings".into());
+    };
+    for (key, value) in new {
+        if old.get(key) != Some(value) {
+            apply_settings(current.entry(key).or_insert(Value::Null), &before[key], value)?;
         }
     }
+    for (key, value) in old {
+        if !new.contains_key(key) && current.get(key) == Some(value) {
+            current.remove(key);
+        }
+    }
+    Ok(())
+}
+
+fn write_drawing_bundle(folder: &Path, element: &Value) -> Result<PathBuf, String> {
     let path = folder.join(MANIFEST);
-    write(&path, &Value::Object(manifest))?;
+    let previous = if path.exists() {
+        read_drawing_bundle(&path)?;
+        read_json(&path)?
+    } else {
+        Value::Null
+    };
+    let mut manifest = element.clone();
+    let (sections, old) = if let Some(parent) = manifest.get_mut("parent") {
+        let parent_path = folder.join(standard_files::PARENT_MANIFEST);
+        if !parent_path.exists() || read_drawing_bundle(&parent_path)? != parent["template"] {
+            write_drawing_bundle(&folder.join("parent"), &parent["template"])?;
+        }
+        parent["template"] = json!(standard_files::PARENT_MANIFEST);
+        (&mut manifest["overrides"], &previous["overrides"])
+    } else {
+        (&mut manifest, &previous)
+    };
+    let fields = sections.as_object_mut().ok_or("drawing standard must be an object")?;
+    let mut used = BTreeSet::new();
+    let mut component = |value: &mut Value, reference: &Value, default: String| -> Result<(), String> {
+        let mut file = reference.as_str().unwrap_or(&default).to_owned();
+        if reference.is_null() {
+            let mut suffix = 1;
+            while folder.join(&file).exists() || used.contains(&file.to_lowercase()) {
+                file = format!("{}-{suffix}.json", default.trim_end_matches(".json"));
+                suffix += 1;
+            }
+        }
+        let target = folder.join(&file);
+        if !used.insert(file.to_lowercase()) {
+            return Err(format!("drawing component filename conflict: {file}"));
+        }
+        if !target.exists() || read_json(&target)? != *value {
+            write(&target, value)?;
+        }
+        *value = json!(file);
+        Ok(())
+    };
+    if let Some(mut frame) = fields.remove("margins_mm") {
+        component(&mut frame, &old["frame"], "frame.json".into())?;
+        fields.insert("frame".into(), frame);
+    }
+    if let Some(dimensions) = fields.get_mut("dimensions") {
+        component(dimensions, &old["dimensions"], "dimensions.json".into())?;
+    }
+    for (key, prefix) in [("title_blocks", "title"), ("tables", "table")] {
+        if let Some(forms) = fields.get_mut(key).and_then(Value::as_object_mut) {
+            for (index, (name, form)) in forms.iter_mut().enumerate() {
+                component(form, &old[key][name], file_name(&format!("{prefix}-{index}-{name}")))?;
+            }
+        }
+    }
+    if let Some(stamps) = fields.get_mut("side_stamps").and_then(Value::as_array_mut) {
+        for (index, stamp) in stamps.iter_mut().enumerate() {
+            let name = stamp["name"].as_str().unwrap_or_default();
+            component(stamp, &old["side_stamps"][index], file_name(&format!("stamp-{index}-{name}")))?;
+        }
+    }
+    if previous != manifest {
+        write(&path, &manifest)?;
+    }
     Ok(path)
 }
 

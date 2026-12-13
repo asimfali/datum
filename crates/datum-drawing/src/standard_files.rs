@@ -1,36 +1,56 @@
 //! Composition of a drawing standard from a manifest and its component files.
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 pub const MANIFEST: &str = "standard.json";
 
-/// Expands file references into the same JSON shape as a standalone standard.
+pub const PARENT_MANIFEST: &str = "parent/standard.json";
+
+/// Expands a standalone manifest or just the local components of a derived one.
+/// The parent bundle is read separately at a fixed location.
 pub fn assemble(manifest: &str, mut read: impl FnMut(&str) -> Result<String, String>) -> Result<Value, String> {
-    let mut standard: Map<String, Value> = serde_json::from_str(manifest).map_err(|e| e.to_string())?;
-    let mut component = |reference: &Value| {
+    let mut standard: Value = serde_json::from_str(manifest).map_err(|e| e.to_string())?;
+    let derived = standard.get("parent").is_some();
+    let sections = if derived {
+        if standard["parent"]["template"] != PARENT_MANIFEST {
+            return Err("invalid parent manifest".into());
+        }
+        &mut standard["overrides"]
+    } else {
+        &mut standard
+    };
+    let fields = sections.as_object_mut().ok_or("expected standard sections")?;
+    let mut component = |reference: &mut Value| -> Result<(), String> {
         let name = reference.as_str().ok_or("expected a component filename")?;
         if name.starts_with('.') || !name.ends_with(".json") || name.contains(['/', '\\', ':']) || name == MANIFEST {
             return Err(format!("invalid component filename `{name}`"));
         }
         let text = read(name)?;
-        serde_json::from_str::<Value>(&text).map_err(|e| format!("{name}: {e}"))
+        *reference = serde_json::from_str(&text).map_err(|e| format!("{name}: {e}"))?;
+        Ok(())
     };
-    let frame = component(&standard.remove("frame").ok_or("missing frame reference")?)?;
-    standard.insert("margins_mm".into(), frame);
-    if let Some(reference) = standard.remove("dimensions") {
-        standard.insert("dimensions".into(), component(&reference)?);
+    if let Some(mut frame) = fields.remove("frame") {
+        component(&mut frame)?;
+        fields.insert("margins_mm".into(), frame);
+    } else if !derived {
+        return Err("missing frame reference".into());
     }
-    let forms = standard.get_mut("title_blocks").and_then(Value::as_object_mut).ok_or("missing title_blocks references")?;
-    for reference in forms.values_mut() {
-        *reference = component(reference)?;
+    if let Some(reference) = fields.get_mut("dimensions") {
+        component(reference)?;
     }
-    if let Some(value) = standard.get_mut("side_stamps") {
-        let stamps = value.as_array_mut().ok_or("side_stamps must be an array of references")?;
-        for reference in stamps {
-            *reference = component(reference)?;
+    for key in ["title_blocks", "tables"] {
+        if let Some(forms) = fields.get_mut(key) {
+            for reference in forms.as_object_mut().ok_or_else(|| format!("invalid {key} references"))?.values_mut() {
+                component(reference)?;
+            }
         }
     }
-    Ok(Value::Object(standard))
+    if let Some(value) = fields.get_mut("side_stamps") {
+        for reference in value.as_array_mut().ok_or("side_stamps must be an array of references")? {
+            component(reference)?;
+        }
+    }
+    Ok(standard)
 }
 
 pub fn built_in_eskd() -> Result<Value, String> {

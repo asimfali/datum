@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use datum_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParagraph};
-use datum_drawing::sheet::{DimensionArrow, DimensionStyle, Strokes, TableTemplate};
+use datum_drawing::sheet::{DimensionArrow, DimensionStyle, StandardTemplate, Strokes, TableTemplate};
+use datum_model::drawing::{edited_standard, resolve_standard, updated_parent};
 use datum_model::library::{self, Library, Source};
 use serde_json::json;
 
@@ -25,8 +26,25 @@ enum SaveScope {
 
 #[derive(Clone, PartialEq, Eq)]
 enum TableTarget {
+    TitleBlock(String),
     Standard(String),
     Library(String),
+}
+
+impl TableTarget {
+    fn label(&self, i18n: &I18n) -> String {
+        match self {
+            Self::TitleBlock(name) => name.clone(),
+            Self::Standard(name) => format!("[{}] {name}", i18n.t("drawing-settings-standard-tag", "Standard")),
+            Self::Library(name) => format!("[{}] {name}", i18n.t("drawing-settings-lib-tag", "Lib")),
+        }
+    }
+}
+
+struct ParentUpdate {
+    element: serde_json::Value,
+    changes: Vec<String>,
+    before: StandardTemplate,
 }
 
 pub(super) struct DrawingSettings {
@@ -36,11 +54,14 @@ pub(super) struct DrawingSettings {
     section: DrawingSettingsSection,
     save_scope: SaveScope,
     name: String,
+    selected_strokes: Option<Strokes>,
+    parent_update: Option<ParentUpdate>,
     strokes: Strokes,
     dimensions: DimensionStyle,
     title_blocks: BTreeMap<String, TableTemplate>,
+    tables: BTreeMap<String, TableTemplate>,
     table_library: Library,
-    custom_table: Option<(String, TableTemplate)>,
+    custom_table: Option<TableTemplate>,
     table_target: TableTarget,
     new_table_name: String,
     save_table_name: String,
@@ -71,12 +92,15 @@ impl DrawingSettings {
                 section: DrawingSettingsSection::Parameters,
                 save_scope: if project.is_some() { SaveScope::Project } else { SaveScope::Program },
                 name: String::new(),
+                selected_strokes: None,
+                parent_update: None,
                 strokes: Strokes { thick: 0.0, thin: 0.0 },
                 dimensions: DimensionStyle::default(),
                 title_blocks: BTreeMap::new(),
+                tables: BTreeMap::new(),
                 table_library: library::load("table", project),
                 custom_table: None,
-                table_target: TableTarget::Standard(String::new()),
+                table_target: TableTarget::TitleBlock(String::new()),
                 new_table_name: String::new(),
                 save_table_name: String::new(),
                 table_designer: TableDesignerState::default(),
@@ -90,7 +114,7 @@ impl DrawingSettings {
                 text_block_editor: TextBlockEditorState::default(),
                 result: None,
             };
-            settings.select(selected);
+            settings.select(selected, false);
             settings
         });
         let Some(entry) = state.library.entries.get(state.selected) else {
@@ -109,7 +133,7 @@ impl DrawingSettings {
             });
         });
         if selected != state.selected {
-            state.select(selected);
+            state.select(selected, false);
         }
         ui.horizontal(|ui| {
             ui.selectable_value(&mut state.section, DrawingSettingsSection::Parameters, i18n.t("drawing-settings-sec-params", "Parameters"));
@@ -118,15 +142,53 @@ impl DrawingSettings {
         });
         ui.separator();
 
+        let mut accept_parent = false;
         match state.section {
             DrawingSettingsSection::Parameters => {
+                let selected = &state.library.entries[state.selected];
+                let (parent, base) = if state.name.trim() != selected.name() {
+                    (Some(selected.name()), state.selected_strokes)
+                } else {
+                    let accepted = &selected.element["parent"]["template"];
+                    (accepted["name"].as_str(), serde_json::from_value(accepted["strokes_mm"].clone()).ok())
+                };
+                if let Some(parent) = parent {
+                    ui.label(format!("{} · {parent}", i18n.t("drawing-settings-parent", "Parent standard")));
+                }
+                if let Some(update) = &state.parent_update {
+                    ui.label(i18n.t("drawing-settings-parent-available", "Parent standard changes"));
+                    egui::ScrollArea::vertical().id_salt("parent-change-list").max_height(132.0).show(ui, |ui| {
+                        for change in &update.changes {
+                            ui.label(change);
+                        }
+                    });
+                    let before = &update.before;
+                    let unchanged = state.name.trim() == before.name
+                        && state.strokes == before.strokes_mm
+                        && state.dimensions == before.dimensions
+                        && state.tables == before.tables
+                        && state.title_blocks == before.title_blocks;
+                    accept_parent =
+                        ui.add_enabled(unchanged, egui::Button::new(i18n.t("drawing-settings-parent-update", "Update parent in standard"))).clicked();
+                    if !unchanged {
+                        ui.weak(i18n.t("drawing-settings-parent-dirty", "Save your standard edits before updating its parent."));
+                    }
+                }
                 egui::Grid::new("drawing-standard-settings").show(ui, |ui| {
-                    ui.label(i18n.t("drawing-settings-thick", "Main line, mm"));
-                    ui.add(egui::DragValue::new(&mut state.strokes.thick).speed(0.01).min_decimals(2));
-                    ui.end_row();
-                    ui.label(i18n.t("drawing-settings-thin", "Thin line, mm"));
-                    ui.add(egui::DragValue::new(&mut state.strokes.thin).speed(0.01).min_decimals(2));
-                    ui.end_row();
+                    for (label, width, inherited) in [
+                        (i18n.t("drawing-settings-thick", "Main line, mm"), &mut state.strokes.thick, base.map(|s| s.thick)),
+                        (i18n.t("drawing-settings-thin", "Thin line, mm"), &mut state.strokes.thin, base.map(|s| s.thin)),
+                    ] {
+                        ui.label(label);
+                        ui.add(egui::DragValue::new(width).speed(0.01).min_decimals(2));
+                        if let Some(value) = inherited
+                            && *width != value
+                            && ui.small_button(i18n.t("drawing-settings-inherit", "Inherit")).clicked()
+                        {
+                            *width = value;
+                        }
+                        ui.end_row();
+                    }
                     ui.label(i18n.t("drawing-settings-dimension-bold", "Bold dimension numbers"));
                     ui.checkbox(&mut state.dimensions.bold, "");
                     ui.end_row();
@@ -156,28 +218,27 @@ impl DrawingSettings {
             DrawingSettingsSection::Tables => {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(i18n.t("drawing-settings-table-select", "Table"));
-                    let current_label = match &state.table_target {
-                        TableTarget::Standard(name) => name.clone(),
-                        TableTarget::Library(name) => format!("[{}] {name}", i18n.t("drawing-settings-lib-tag", "Lib")),
-                    };
-                    egui::ComboBox::from_id_salt("drawing-table-select").selected_text(current_label).show_ui(ui, |ui| {
-                        for name in state.title_blocks.keys() {
-                            if ui.selectable_label(state.table_target == TableTarget::Standard(name.clone()), name).clicked() {
-                                state.table_target = TableTarget::Standard(name.clone());
+                    egui::ComboBox::from_id_salt("drawing-table-select").selected_text(state.table_target.label(i18n)).show_ui(ui, |ui| {
+                        let forms = state.title_blocks.keys().cloned().map(TableTarget::TitleBlock);
+                        let tables = state.tables.keys().cloned().map(TableTarget::Standard);
+                        for target in forms.chain(tables) {
+                            if ui.selectable_label(state.table_target == target, target.label(i18n)).clicked() {
+                                state.save_table_name = match &target {
+                                    TableTarget::TitleBlock(name) | TableTarget::Standard(name) | TableTarget::Library(name) => name.clone(),
+                                };
+                                state.table_target = target;
                                 state.custom_table = None;
-                                state.save_table_name = name.clone();
                                 state.table_designer = TableDesignerState::default();
                             }
                         }
                         for entry in &state.table_library.entries {
-                            let name = entry.name().to_string();
-                            let label = format!("[{}] {name}", i18n.t("drawing-settings-lib-tag", "Lib"));
-                            if ui.selectable_label(state.table_target == TableTarget::Library(name.clone()), label).clicked()
+                            let target = TableTarget::Library(entry.name().to_owned());
+                            if ui.selectable_label(state.table_target == target, target.label(i18n)).clicked()
                                 && let Ok(tpl) = serde_json::from_value::<TableTemplate>(entry.element["table"].clone())
                             {
-                                state.table_target = TableTarget::Library(name.clone());
-                                state.custom_table = Some((name.clone(), tpl));
-                                state.save_table_name = name;
+                                state.table_target = target;
+                                state.custom_table = Some(tpl);
+                                state.save_table_name = entry.name().to_owned();
                                 state.table_designer = TableDesignerState::default();
                             }
                         }
@@ -199,7 +260,7 @@ impl DrawingSettings {
                             cells: Vec::new(),
                         };
                         state.table_target = TableTarget::Library(new_name.clone());
-                        state.custom_table = Some((new_name.clone(), tpl));
+                        state.custom_table = Some(tpl);
                         state.save_table_name = new_name;
                         state.new_table_name.clear();
                         state.table_designer = TableDesignerState::default();
@@ -212,16 +273,25 @@ impl DrawingSettings {
                     ui.add(egui::TextEdit::singleline(&mut state.save_table_name).desired_width(140.0));
                     let save_name = state.save_table_name.trim().to_string();
                     let active_tpl = match &state.table_target {
-                        TableTarget::Standard(name) => state.title_blocks.get(name).cloned(),
-                        TableTarget::Library(_) => state.custom_table.as_ref().map(|(_, t)| t.clone()),
+                        TableTarget::TitleBlock(name) => state.title_blocks.get(name),
+                        TableTarget::Standard(name) => state.tables.get(name),
+                        TableTarget::Library(_) => state.custom_table.as_ref(),
                     };
+                    let can_save = !save_name.is_empty() && active_tpl.is_some();
                     if ui
                         .add_enabled(
-                            !save_name.is_empty() && active_tpl.is_some(),
-                            egui::Button::new(i18n.t("drawing-settings-table-save", "Save table")),
+                            can_save && !state.tables.contains_key(&save_name),
+                            egui::Button::new(i18n.t("drawing-settings-table-include", "Add to standard")),
                         )
                         .clicked()
                         && let Some(tpl) = active_tpl
+                    {
+                        state.tables.insert(save_name.clone(), tpl.clone());
+                        state.table_target = TableTarget::Standard(save_name);
+                        state.custom_table = None;
+                        state.result = None;
+                    } else if ui.add_enabled(can_save, egui::Button::new(i18n.t("drawing-settings-table-save", "Save to library"))).clicked()
+                        && let Some(tpl) = active_tpl.cloned()
                     {
                         let target_project = (state.save_scope == SaveScope::Project).then_some(state.project.as_deref()).flatten();
                         let overwrite = state.table_library.get(&save_name);
@@ -229,25 +299,24 @@ impl DrawingSettings {
                         let res = library::save_element("table", &element, overwrite, target_project);
                         if res.is_ok() {
                             state.table_library = library::load("table", state.project.as_deref());
-                            state.table_target = TableTarget::Library(save_name.clone());
-                            state.custom_table = Some((save_name, tpl));
+                            state.table_target = TableTarget::Library(save_name);
+                            state.custom_table = Some(tpl);
                         }
                         state.result = Some(res);
                     }
                 });
 
                 ui.separator();
-                match &state.table_target {
+                let table = match &state.table_target {
+                    TableTarget::TitleBlock(name) => state.title_blocks.get_mut(name),
                     TableTarget::Standard(name) => {
-                        if let Some(table) = state.title_blocks.get_mut(name) {
-                            show_table_designer(ui, &mut state.table_designer, table, state.strokes, i18n);
-                        }
+                        ui.weak(i18n.t("drawing-settings-table-included", "Save the standard to keep this table with it."));
+                        state.tables.get_mut(name)
                     }
-                    TableTarget::Library(_) => {
-                        if let Some((_, table)) = &mut state.custom_table {
-                            show_table_designer(ui, &mut state.table_designer, table, state.strokes, i18n);
-                        }
-                    }
+                    TableTarget::Library(_) => state.custom_table.as_mut(),
+                };
+                if let Some(table) = table {
+                    show_table_designer(ui, &mut state.table_designer, table, state.strokes, i18n);
                 }
             }
             DrawingSettingsSection::Text => {
@@ -370,23 +439,30 @@ impl DrawingSettings {
             egui::Button::new(i18n.t("drawing-settings-save", "Save standard")),
         );
         let mut saved = false;
-        if save.clicked() {
-            let mut standard = entry.element.clone();
-            standard["name"] = json!(name);
-            standard["strokes_mm"] = json!(state.strokes);
-            standard["dimensions"] = json!(state.dimensions);
-            if !state.title_blocks.is_empty() {
-                standard["title_blocks"] = json!(state.title_blocks);
-            }
-            let result = library::save_drawing_settings(&standard, overwrite.then_some(entry), state.project.as_deref());
+        if save.clicked() || accept_parent {
+            let standard = if let Some(update) = state.parent_update.as_ref().filter(|_| accept_parent) {
+                Ok(update.element.clone())
+            } else {
+                resolve_standard(&entry.element).and_then(|mut edited| {
+                    edited.name = name.to_owned();
+                    edited.strokes_mm = state.strokes;
+                    edited.dimensions = state.dimensions;
+                    edited.title_blocks.clone_from(&state.title_blocks);
+                    edited.tables.clone_from(&state.tables);
+                    edited_standard(&entry.element, edited)
+                })
+            };
+            let result = standard.and_then(|element| library::save_drawing_settings(&element, overwrite.then_some(entry), state.project.as_deref()));
             if result.is_ok() {
                 state.library = library::load("drawing", state.project.as_deref());
                 if let Some(index) = state.library.entries.iter().position(|entry| entry.name() == name) {
-                    state.select(index);
+                    state.select(index, true);
                 }
                 saved = true;
             }
-            state.result = Some(result);
+            if !saved || state.result.is_none() {
+                state.result = Some(result);
+            }
         }
         match &state.result {
             Some(Ok(path)) => {
@@ -400,19 +476,39 @@ impl DrawingSettings {
         saved
     }
 
-    fn select(&mut self, index: usize) {
+    fn select(&mut self, index: usize, preserve_library_draft: bool) {
         self.selected = index;
         self.result = None;
+        self.parent_update = None;
         if let Some(entry) = self.library.entries.get(index) {
             self.name = match entry.source {
                 Source::BuiltIn => String::new(),
                 _ => entry.name().to_owned(),
             };
-            self.dimensions = serde_json::from_value(entry.element["dimensions"].clone()).unwrap_or_default();
-            self.strokes = serde_json::from_value(entry.element["strokes_mm"].clone()).unwrap_or(Strokes { thick: 0.0, thin: 0.0 });
-            self.title_blocks = serde_json::from_value(entry.element["title_blocks"].clone()).unwrap_or_default();
+            let template = match resolve_standard(&entry.element) {
+                Ok(template) => template,
+                Err(error) => {
+                    self.result = Some(Err(error));
+                    return;
+                }
+            };
+            if entry.element.get("parent").is_some() {
+                match updated_parent(&entry.element, &self.library) {
+                    Ok(Some((element, changes))) => self.parent_update = Some(ParentUpdate { element, changes, before: template.clone() }),
+                    Ok(None) => {}
+                    Err(error) => self.result = Some(Err(error)),
+                }
+            }
+            self.dimensions = template.dimensions;
+            self.selected_strokes = Some(template.strokes_mm);
+            self.strokes = template.strokes_mm;
+            self.title_blocks = template.title_blocks;
+            self.tables = template.tables;
+            if preserve_library_draft && self.custom_table.is_some() {
+                return;
+            }
             let first = self.title_blocks.keys().next().cloned().unwrap_or_default();
-            self.table_target = TableTarget::Standard(first.clone());
+            self.table_target = TableTarget::TitleBlock(first.clone());
             self.custom_table = None;
             self.save_table_name = first;
             self.table_designer = TableDesignerState::default();

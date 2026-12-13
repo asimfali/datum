@@ -12449,10 +12449,68 @@ impl Viewer {
             }
         };
         let command = ui
-            .horizontal(|ui| {
+            .horizontal_wrapped(|ui| {
                 if ui.button(self.i18n.t("table-fill-new-sheet", "Add A4 sheet for table (ESKD)")).clicked() {
                     let name = free_feature_name(&model.inspect, "table_sheet");
                     return Some(("add", json!({"name":name,"op":"drawing_sheet","standard":"ESKD","format":"A4","title_block":"form2"})));
+                }
+                if !preview.pages.is_empty() {
+                    let i18n = &self.i18n;
+                    let title = if preview.pages.iter().any(|page| page.standard_changes.as_ref().is_ok_and(|changes| !changes.is_empty())) {
+                        i18n.t("sheet-standard-available", "Sheet standard · Update available")
+                    } else {
+                        i18n.t("sheet-standard", "Sheet standard")
+                    };
+                    let mut update = None;
+                    ui.menu_button(title, |ui| {
+                        ui.set_max_width(440.0);
+                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            let mut shown = BTreeSet::new();
+                            for page in &preview.pages {
+                                if !shown.insert(&page.name) {
+                                    continue;
+                                }
+                                if shown.len() > 1 {
+                                    ui.separator();
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(&page.name);
+                                    egui::ComboBox::from_id_salt(("sheet-standard", &page.name)).selected_text(&page.standard_name).show_ui(
+                                        ui,
+                                        |ui| {
+                                            for name in page.available_standards.iter() {
+                                                let selected = name == &page.standard_name;
+                                                if ui.selectable_label(selected, name).clicked() && !selected {
+                                                    update = Some(("update_sheet_standard", json!({"sheet":page.name,"standard":name})));
+                                                    ui.close();
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                                match &page.standard_changes {
+                                    Err(error) => {
+                                        ui.colored_label(ui.visuals().error_fg_color, error);
+                                    }
+                                    Ok(changes) if changes.is_empty() => {
+                                        ui.weak(i18n.t("sheet-standard-current", "Up to date"));
+                                    }
+                                    Ok(changes) => {
+                                        if ui.button(i18n.t("sheet-standard-update", "Update")).clicked() {
+                                            update = Some(("update_sheet_standard", json!({"sheet":page.name})));
+                                            ui.close();
+                                        }
+                                        for change in changes {
+                                            ui.add(egui::Label::new(change).wrap());
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    if update.is_some() {
+                        return update;
+                    }
                 }
                 table_fill::show(ui, &mut doc.table_fill, &preview.pages, &self.i18n, || {
                     datum_model::workspace::project_of(doc.path.as_deref(), self.project.as_deref())

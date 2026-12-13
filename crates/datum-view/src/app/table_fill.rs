@@ -31,6 +31,12 @@ pub(super) fn show(
                 if ui.button(&page.name).clicked() {
                     let mut templates = Vec::new();
                     if page.linked_table.is_none() {
+                        for (name, template) in page.standard_tables.iter() {
+                            if template.header_rows < template.rows_mm.len() {
+                                let label = format!("[{}] {name}", i18n.t("drawing-settings-standard-tag", "Standard"));
+                                templates.push((label, template.clone(), None));
+                            }
+                        }
                         for entry in datum_model::library::load("table", project().as_deref()).entries {
                             if let Ok(template) = serde_json::from_value::<TableTemplate>(entry.element["table"].clone())
                                 && template.header_rows < template.rows_mm.len()
