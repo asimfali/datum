@@ -60,6 +60,8 @@ pub(crate) fn language_problem() -> String {
 pub(crate) const THEME_PROBLEM: &str = "`theme`: system, light or dark (the system's stands)";
 pub(crate) const ZOOM_PROBLEM: &str = "`table`: `zoom` from 0.5 to 4 (1 stands)";
 pub(crate) const UI_FONT_SIZE_PROBLEM: &str = "`ui`: `font_size` from 10 to 28 (14 stands)";
+pub const DEFAULT_VIEW_MM: f64 = 100.0;
+pub(crate) const DEFAULT_VIEW_PROBLEM: &str = "`ui`: `default_view_mm` from 1 to 1000000 (100 stands)";
 
 /// Why the `i`th fillet preset is not one, as the settings file says it.
 pub(crate) fn fillet_problem(i: usize) -> String {
@@ -88,6 +90,8 @@ pub struct Settings {
     pub ui_font: Option<String>,
     /// Interface text height (capital height in points/pixels).
     pub ui_font_size: f32,
+    /// Default empty-document / sketch view span in millimetres.
+    pub default_view_mm: f64,
     /// The fillet tool's presets (D283): the radiuses, sorted, without repeats; empty: none.
     pub fillet_presets: Vec<f64>,
     /// The chamfers' presets of the same tool (D283): the sizes, sorted, without repeats. A pair
@@ -105,6 +109,7 @@ impl Default for Settings {
             table_zoom: 1.0,
             ui_font: None,
             ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
+            default_view_mm: DEFAULT_VIEW_MM,
             fillet_presets: vec![2.0, 5.0],
             chamfer_presets: vec![(2.0, None), (4.0, None)],
             problems: Vec::new(),
@@ -163,6 +168,14 @@ pub(crate) fn parse(text: &str) -> Settings {
             match size_val.as_f64().filter(|s| s.is_finite() && (10.0..=28.0).contains(s)) {
                 Some(size) => settings.ui_font_size = size as f32,
                 None => settings.problems.push(UI_FONT_SIZE_PROBLEM.into()),
+            }
+        }
+        if let Some(view_val) = ui_sec.get("default_view_mm")
+            && !view_val.is_null()
+        {
+            match view_val.as_f64().filter(|v| v.is_finite() && (1.0..=1_000_000.0).contains(v)) {
+                Some(v) => settings.default_view_mm = v,
+                None => settings.problems.push(DEFAULT_VIEW_PROBLEM.into()),
             }
         }
     }
@@ -483,14 +496,18 @@ mod tests {
         let def = parse("{}");
         assert_eq!(def.ui_font, None);
         assert_eq!(def.ui_font_size, crate::fonts::DEFAULT_UI_FONT_SIZE);
-        let custom = parse(&json!({"ui": {"font": "GOST2.304-81TypeB-Regular.ttf", "font_size": 16}}).to_string());
+        assert_eq!(def.default_view_mm, DEFAULT_VIEW_MM);
+        let custom = parse(&json!({"ui": {"font": "GOST2.304-81TypeB-Regular.ttf", "font_size": 16, "default_view_mm": 5000}}).to_string());
         assert!(custom.problems.is_empty());
         assert_eq!(custom.ui_font.as_deref(), Some("GOST2.304-81TypeB-Regular.ttf"));
         assert_eq!(custom.ui_font_size, 16.0);
-        let bad = parse(&json!({"ui": {"font": "auto", "font_size": 40}}).to_string());
+        assert_eq!(custom.default_view_mm, 5000.0);
+        let bad = parse(&json!({"ui": {"font": "auto", "font_size": 40, "default_view_mm": 0}}).to_string());
         assert_eq!(bad.ui_font, None);
         assert_eq!(bad.ui_font_size, crate::fonts::DEFAULT_UI_FONT_SIZE);
+        assert_eq!(bad.default_view_mm, DEFAULT_VIEW_MM);
         assert!(bad.problems.join("\n").contains("`ui`: `font_size` from 10 to 28"));
+        assert!(bad.problems.join("\n").contains("`ui`: `default_view_mm` from 1 to 1000000"));
     }
 
     /// The fillet tool's presets (D283): radiuses and chamfer sizes, positive numbers; sorted and

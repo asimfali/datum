@@ -1337,6 +1337,7 @@ pub struct SettingsState<'a> {
     pub table_zoom: f32,
     pub ui_font: Option<&'a str>,
     pub ui_font_size: f32,
+    pub default_view_mm: f64,
     pub fillet_presets: &'a [f64],
     pub chamfer_presets: &'a [crate::presets::ChamferPreset],
     /// The settings file; none: there is none yet.
@@ -1402,7 +1403,7 @@ fn settings_keys(ctx: &egui::Context, keys: &Keys, i18n: &I18n) -> Table {
 
 /// A row for each of the interface's own settings, and the settings file.
 fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
-    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), 9);
+    let mut t = Table::new(SETTINGS_WIDTHS.to_vec(), 10);
     settings_header(&mut t, i18n);
     let fillet: Vec<String> = cur.fillet_presets.iter().map(|r| crate::settings::point(*r)).collect();
     let chamfer: Vec<String> = cur
@@ -1421,6 +1422,7 @@ fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
         (i18n.t("settings-chamfer-presets", "Chamfer presets"), chamfer.join(", "), "chamfer_presets"),
         (i18n.t("settings-ui-font", "Interface font"), cur.ui_font.unwrap_or("auto").to_string(), "ui.font"),
         (i18n.t("settings-ui-font-size", "Interface font size"), crate::settings::point(f64::from(cur.ui_font_size)), "ui.font_size"),
+        (i18n.t("settings-default-view-mm", "Default view span, mm"), crate::settings::point(cur.default_view_mm), "ui.default_view_mm"),
     ];
     for (k, (label, value, name)) in rows.into_iter().enumerate() {
         let r = 1 + k;
@@ -1428,7 +1430,7 @@ fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
         t.set(r, 1, value);
         t.set(r, 3, name);
     }
-    let file = 8;
+    let file = 9;
     t.set(file, 0, i18n.t("settings-file", "File"));
     t.set(
         file,
@@ -1444,7 +1446,7 @@ pub fn editable_settings(section: SettingsSection, row: usize, column: usize) ->
     column == 1
         && match section {
             SettingsSection::Keys => (1..=ACTIONS.len()).contains(&row),
-            SettingsSection::Interface => (1..=7).contains(&row),
+            SettingsSection::Interface => (1..=8).contains(&row),
             SettingsSection::Drawings => false,
         }
 }
@@ -1460,6 +1462,7 @@ pub enum Change {
     Chamfer(Vec<crate::presets::ChamferPreset>),
     UiFont(Option<String>),
     UiFontSize(f32),
+    DefaultViewMm(f64),
 }
 
 /// The numbers of a settings cell's list, a comma apart: each with a point, as the file writes
@@ -1493,7 +1496,7 @@ fn chamfer_sizes(text: &str) -> Result<Vec<crate::presets::ChamferPreset>, usize
 /// nothing; only the value column of the section's table is read. The edits come in that table's
 /// rows.
 pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState, edits: &[Edit], i18n: &I18n) -> (Vec<Change>, Option<String>) {
-    use crate::settings::{THEME_PROBLEM, UI_FONT_SIZE_PROBLEM, ZOOM_PROBLEM};
+    use crate::settings::{DEFAULT_VIEW_PROBLEM, THEME_PROBLEM, UI_FONT_SIZE_PROBLEM, ZOOM_PROBLEM};
     let mut changes = Vec::new();
     let mut error = None;
     for (row, column, text) in edits {
@@ -1586,6 +1589,16 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                         }
                     }
                 }
+                8 => {
+                    let view_mm = text.replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite() && (1.0..=1_000_000.0).contains(v));
+                    match view_mm {
+                        Some(v) => (v != cur.default_view_mm).then_some(Change::DefaultViewMm(v)),
+                        None => {
+                            error = Some(DEFAULT_VIEW_PROBLEM.to_string());
+                            None
+                        }
+                    }
+                }
                 _ => continue,
             },
         };
@@ -1618,6 +1631,7 @@ mod tests {
             table_zoom: 1.5,
             ui_font: None,
             ui_font_size: 14.0,
+            default_view_mm: 100.0,
             fillet_presets: &[2.0, 5.0],
             chamfer_presets: &[(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))],
             file: None,
@@ -1686,6 +1700,7 @@ mod tests {
             table_zoom: 1.5,
             ui_font: None,
             ui_font_size: 14.0,
+            default_view_mm: 100.0,
             fillet_presets: &[2.0, 5.0],
             chamfer_presets: &[(2.0, None), (2.0, Some(crate::presets::Dimension::Length(4.0)))],
             file: None,
@@ -1702,7 +1717,7 @@ mod tests {
         assert!(editable_settings(SettingsSection::Keys, 1, 1) && editable_settings(SettingsSection::Keys, ACTIONS.len(), 1));
         assert!(!editable_settings(SettingsSection::Keys, 0, 1) && !editable_settings(SettingsSection::Keys, save, 0));
         let interface = settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default());
-        assert_eq!(interface.rows().len(), 9);
+        assert_eq!(interface.rows().len(), 10);
         assert_eq!(row(&interface, 0), ["Action", "Key", "Where", "Name in file"]);
         assert_eq!(row(&interface, 1), ["Language", "ru", "", "language"]);
         assert_eq!(row(&interface, 2), ["Theme", "dark", "", "theme"]);
@@ -1711,12 +1726,13 @@ mod tests {
         assert_eq!(row(&interface, 5), ["Chamfer presets", "2, 2x4", "", "chamfer_presets"]);
         assert_eq!(row(&interface, 6), ["Interface font", "auto", "", "ui.font"]);
         assert_eq!(row(&interface, 7), ["Interface font size", "14", "", "ui.font_size"]);
-        assert_eq!(row(&interface, 8), ["File", "no file yet, one is made at the first edit", "", ""]);
-        assert!(editable_settings(SettingsSection::Interface, 1, 1) && editable_settings(SettingsSection::Interface, 7, 1));
-        assert!(!editable_settings(SettingsSection::Interface, 8, 1), "the file's row is not edited");
+        assert_eq!(row(&interface, 8), ["Default view span, mm", "100", "", "ui.default_view_mm"]);
+        assert_eq!(row(&interface, 9), ["File", "no file yet, one is made at the first edit", "", ""]);
+        assert!(editable_settings(SettingsSection::Interface, 1, 1) && editable_settings(SettingsSection::Interface, 8, 1));
+        assert!(!editable_settings(SettingsSection::Interface, 9, 1), "the file's row is not edited");
         let file = std::path::Path::new("/tmp/settings.json");
         let state = SettingsState { file: Some(file), ..state };
-        assert_eq!(settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default()).cell(8, 1), "/tmp/settings.json");
+        assert_eq!(settings(&ctx, &keys, &state, SettingsSection::Interface, &I18n::default()).cell(9, 1), "/tmp/settings.json");
     }
 
     /// The search filters the rows of its own tab only (D377): an action's name is not in the
@@ -1752,9 +1768,11 @@ mod tests {
         let (changes, error) = run(SettingsSection::Keys, &[(save, 1, "Hyper+Q")]);
         assert!(changes.is_empty() && error.unwrap().contains("is not a key"));
         assert_eq!(run(SettingsSection::Keys, &[(save, 0, "x"), (0, 1, "x")]).0, [], "only the value column of the action rows");
-        assert_eq!(run(SettingsSection::Interface, &[(8, 1, "x")]).0, [], "the file's row is not edited");
+        assert_eq!(run(SettingsSection::Interface, &[(9, 1, "x")]).0, [], "the file's row is not edited");
         assert_eq!(run(SettingsSection::Interface, &[(7, 1, "16")]).0, [Change::UiFontSize(16.0)]);
         assert!(run(SettingsSection::Interface, &[(7, 1, "50")]).1.unwrap().contains("10 to 28"));
+        assert_eq!(run(SettingsSection::Interface, &[(8, 1, "5000")]).0, [Change::DefaultViewMm(5000.0)]);
+        assert!(run(SettingsSection::Interface, &[(8, 1, "0")]).1.unwrap().contains("1 to 1000000"));
         let interface = SettingsSection::Interface;
         assert_eq!(run(interface, &[(1, 1, "en")]).0, [Change::Language("en".into())]);
         assert!(run(interface, &[(1, 1, "klingon")]).1.unwrap().contains("`language`: one of"));

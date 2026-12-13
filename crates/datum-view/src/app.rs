@@ -76,7 +76,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), String> {
             let maximized = cc.storage.and_then(|s| s.get_string(MAXIMIZED)).is_none_or(|m| m == "true");
             let kept = |key| cc.storage.and_then(|s| s.get_string(key)).unwrap_or_default();
             let project = serde_json::from_str::<Option<PathBuf>>(&kept(PROJECT)).ok().flatten().filter(|p| is_project(p));
-            let mut viewer = Viewer::new(path, project, cc.egui_ctx.clone(), adapter);
+            let mut viewer = Viewer::new(path, project, cc.egui_ctx.clone());
             crate::fonts::register_with_ui(&cc.egui_ctx, viewer.ui_font.as_deref(), viewer.ui_font_size);
             viewer.maximized = maximized;
             viewer.native_windows = NativeWindows::load(cc.storage);
@@ -425,9 +425,6 @@ struct Model {
     /// Library records were changed in this rebuild: the tables read them again.
     records: bool,
     stamp: Option<(Json, Option<StampPreview>)>,
-    /// Milliseconds the rebuild and the scene (meshes, vertices) took.
-    rebuild_ms: f64,
-    scene_ms: f64,
     /// The feature each body of the scene is of, and the feature that began it: its part's key.
     bodies: Vec<String>,
     begun: Vec<String>,
@@ -789,7 +786,6 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
     while let Ok(first) = requests.recv() {
         let mut pending = vec![first];
         pending.extend(requests.try_iter());
-        let start = std::time::Instant::now();
         let mut latest: BTreeMap<String, Json> = BTreeMap::new();
         let (mut error, mut opened, mut closed) = (None, false, false);
         let mut wrote: Option<PathBuf> = None;
@@ -938,8 +934,6 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 Err(e) => error = Some(e),
             }
         }
-        let rebuild_ms = start.elapsed().as_secs_f64() * 1e3;
-        let start = std::time::Instant::now();
         let flats = session.flats();
         if opened || closed || records || wrote.is_some() {
             drawing_cache = crate::drawing::Cache::default();
@@ -994,7 +988,6 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
         if let Some((params, _)) = &preview {
             preview_bodies(&session, &params["inputs"], &mut picture);
         }
-        let scene_ms = start.elapsed().as_secs_f64() * 1e3;
         let Picture {
             scene,
             geometry,
@@ -1034,8 +1027,6 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 wrote,
                 records,
                 stamp,
-                rebuild_ms,
-                scene_ms,
                 bodies,
                 begun,
                 solids,
@@ -1673,11 +1664,6 @@ struct Viewer {
     /// The renderer holds that same Arc, so resetting the renderer must reset this too.
     drawn: Option<Drawn>,
     element_highlight: Option<ElementHighlight>,
-    /// Smoothed time between frames, and of the window's own work in a frame, milliseconds.
-    frame_ms: f64,
-    ui_ms: f64,
-    /// The GPU drawing the view and its API: a software one explains a slow frame.
-    adapter: String,
     native_windows: NativeWindows,
     /// The library's materials and rules the tables show, read when one opens and after the
     /// commands it sent were run; the new material's and the new rule's cells as typed so far; and
@@ -1757,6 +1743,7 @@ struct Viewer {
     settings_tab: crate::table::SettingsSection,
     ui_font: Option<String>,
     ui_font_size: f32,
+    default_view_mm: f64,
     drawing_settings: Option<drawing_settings::DrawingSettings>,
     /// Frames drawn so far, up to two: the window is maximized once it is shown (after the
     /// first), if it was left so. Asked of the window as it is made, Windows drops it when eframe
@@ -2835,8 +2822,7 @@ enum Quit {
 }
 
 impl Viewer {
-    fn new(path: Option<PathBuf>, project: Option<PathBuf>, ctx: egui::Context, adapter: String) -> Self {
-        let doc = Document::spawn(path.as_deref(), project.clone(), false, &ctx);
+    fn new(path: Option<PathBuf>, project: Option<PathBuf>, ctx: egui::Context) -> Self {
         let settings = crate::settings::path();
         let crate::settings::Settings {
             keys,
@@ -2845,10 +2831,15 @@ impl Viewer {
             table_zoom,
             ui_font,
             ui_font_size,
+            default_view_mm,
             fillet_presets,
             chamfer_presets,
             problems: settings_problems,
         } = crate::settings::load(settings.as_deref());
+        let mut doc = Document::spawn(path.as_deref(), project.clone(), false, &ctx);
+        if path.is_none() {
+            doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(default_view_mm) };
+        }
         for p in &settings_problems {
             crate::log::write(&format!("settings: {p}"));
         }
@@ -2869,9 +2860,6 @@ impl Viewer {
             texture: None,
             drawn: None,
             element_highlight: None,
-            frame_ms: 0.0,
-            ui_ms: 0.0,
-            adapter,
             native_windows: NativeWindows::default(),
             materials: Vec::new(),
             rules: Vec::new(),
@@ -2921,6 +2909,7 @@ impl Viewer {
             settings_tab: Default::default(),
             ui_font,
             ui_font_size,
+            default_view_mm,
             drawing_settings: None,
             shown: 0,
             maximized: false,
@@ -3256,7 +3245,9 @@ impl Viewer {
 
     /// A new empty tab, activated: its own thread and channels.
     fn new_tab(&mut self, ctx: &egui::Context) {
-        self.docs.push(Document::spawn(None, None, self.docs[self.active].camera.perspective, ctx));
+        let mut doc = Document::spawn(None, None, self.docs[self.active].camera.perspective, ctx);
+        doc.camera = Camera { perspective: doc.camera.perspective, ..Camera::with_view_height(self.default_view_mm) };
+        self.docs.push(doc);
         self.activate(self.docs.len() - 1);
     }
 
@@ -7335,26 +7326,25 @@ impl Viewer {
                 egui::Color32::from_rgb(60, 65, 75),
             );
         }
-        // What the view costs, to tell a slow frame from a slow rebuild.
-        let dt = f64::from(ui.input(|i| i.unstable_dt)) * 1e3;
-        self.frame_ms = smooth(self.frame_ms, dt);
-        let (tris, lines) = (m.geometry.triangles.indices.len() / 3, m.geometry.lines.indices.len() / 2);
-        let status = format!(
-            "{}frame {:.1} ms (ui {:.1}) · rebuild {:.0} ms · scene {:.0} ms · {tris} triangles · {lines} edges\n{}",
-            if self.docs[self.active].busy { "rebuilding…  " } else { "" },
-            self.frame_ms,
-            self.ui_ms,
-            m.rebuild_ms,
-            m.scene_ms,
-            self.adapter
-        );
-        ui.painter().text(
-            rect.left_top() + egui::vec2(10.0, 10.0),
-            egui::Align2::LEFT_TOP,
-            status,
-            egui::FontId::monospace(12.0),
-            egui::Color32::DARK_GRAY,
-        );
+        // Scale bar in the top-left corner (no background grid).
+        let height_px = f64::from(rect.height().max(1.0));
+        let mm_per_px = self.docs[self.active]
+            .sketch
+            .as_ref()
+            .map_or_else(|| 2.0 * self.docs[self.active].camera.half_height() / height_px, |sk| sk.camera.per_pixel(height_px));
+        let (step_mm, bar_px) = crate::camera::nice_scale_bar(mm_per_px, 90.0);
+        let label = crate::camera::format_scale_length(step_mm);
+        let text = if self.docs[self.active].busy { format!("{label} · {}", self.i18n.t("view-rebuilding", "rebuilding…")) } else { label };
+        let bar_y = rect.top() + 20.0;
+        let bar_x0 = rect.left() + 12.0;
+        let bar_x1 = bar_x0 + bar_px;
+        let bar_color = egui::Color32::from_rgb(90, 96, 108);
+        let stroke = egui::Stroke::new(1.5, bar_color);
+        let painter = ui.painter();
+        painter.line_segment([egui::pos2(bar_x0, bar_y), egui::pos2(bar_x1, bar_y)], stroke);
+        painter.line_segment([egui::pos2(bar_x0, bar_y - 4.0), egui::pos2(bar_x0, bar_y + 1.0)], stroke);
+        painter.line_segment([egui::pos2(bar_x1, bar_y - 4.0), egui::pos2(bar_x1, bar_y + 1.0)], stroke);
+        painter.text(egui::pos2(bar_x0, bar_y + 4.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(12.0), bar_color);
         self.view_cube(ui, rect);
     }
 
@@ -7864,6 +7854,7 @@ impl Viewer {
                     opts
                 }
                 (SettingsSection::Interface, 1, 7) => ["12", "13", "14", "15", "16", "18", "20"].into_iter().map(str::to_string).collect(),
+                (SettingsSection::Interface, 1, 8) => ["10", "100", "500", "1000", "5000", "10000"].into_iter().map(str::to_string).collect(),
                 _ => Vec::new(),
             }
         };
@@ -7995,6 +7986,7 @@ impl Viewer {
             table_zoom: self.table_zoom,
             ui_font: self.ui_font.as_deref(),
             ui_font_size: self.ui_font_size,
+            default_view_mm: self.default_view_mm,
             fillet_presets: &self.fillet_presets,
             chamfer_presets: &self.chamfer_presets,
             file,
@@ -8093,6 +8085,19 @@ impl Viewer {
                     crate::fonts::register_with_ui(ctx, self.ui_font.as_deref(), self.ui_font_size);
                     touched.insert("ui");
                 }
+                Change::DefaultViewMm(view_mm) => {
+                    self.default_view_mm = view_mm;
+                    if self.docs[self.active].path.is_none()
+                        && self.docs[self.active]
+                            .model
+                            .as_ref()
+                            .is_none_or(|m| m.geometry.triangles.indices.is_empty() && m.geometry.lines.indices.is_empty())
+                    {
+                        self.docs[self.active].camera =
+                            Camera { perspective: self.docs[self.active].camera.perspective, ..Camera::with_view_height(view_mm) };
+                    }
+                    touched.insert("ui");
+                }
             }
         }
         let sections: Vec<(String, Json)> = touched.into_iter().map(|name| (name.to_string(), self.settings_section(name))).collect();
@@ -8117,6 +8122,7 @@ impl Viewer {
             "ui" => json!({
                 "font": self.ui_font.as_deref().unwrap_or("auto"),
                 "font_size": self.ui_font_size,
+                "default_view_mm": self.default_view_mm,
             }),
             "fillet_presets" => crate::settings::fillet_json(&self.fillet_presets),
             "chamfer_presets" => crate::settings::chamfer_json(&self.chamfer_presets),
@@ -11455,11 +11461,6 @@ impl Menu {
     }
 }
 
-/// A running average of frame times, steady enough to read.
-fn smooth(average: f64, sample: f64) -> f64 {
-    if average == 0.0 { sample } else { average * 0.9 + sample * 0.1 }
-}
-
 /// An element's outline fitted into `rect`, the sketch's Y up.
 fn paint_outline(painter: &egui::Painter, rect: egui::Rect, outline: &[Vec<[f64; 2]>], color: egui::Color32) {
     let points = || outline.iter().flatten();
@@ -12635,7 +12636,6 @@ impl eframe::App for Viewer {
 impl Viewer {
     /// One frame of the whole window; no render state: all but the 3D picture.
     fn window(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>) {
-        let start = std::time::Instant::now();
         if self.shown < 2 {
             self.shown += 1;
             if self.shown == 2 && self.maximized {
@@ -12728,7 +12728,6 @@ impl Viewer {
         }
         self.lesson_card(ui.ctx());
         self.show_lesson_editor(ui.ctx());
-        self.ui_ms = smooth(self.ui_ms, start.elapsed().as_secs_f64() * 1e3);
     }
 }
 
@@ -12764,8 +12763,6 @@ mod tests {
                 wrote: None,
                 records: false,
                 stamp: None,
-                rebuild_ms: 0.0,
-                scene_ms: 0.0,
                 bodies: Vec::new(),
                 begun: Vec::new(),
                 solids: Vec::new(),
@@ -12871,9 +12868,6 @@ mod tests {
             texture: None,
             drawn: None,
             element_highlight: None,
-            frame_ms: 0.0,
-            ui_ms: 0.0,
-            adapter: String::new(),
             native_windows: NativeWindows::default(),
             materials: Vec::new(),
             rules: Vec::new(),
@@ -12923,6 +12917,7 @@ mod tests {
             settings_tab: Default::default(),
             ui_font: None,
             ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
+            default_view_mm: crate::settings::DEFAULT_VIEW_MM,
             drawing_settings: None,
             shown: 0,
             maximized: false,
@@ -13148,7 +13143,7 @@ mod tests {
     /// The window as the engineer has it, with the worker: the repo's lessons in `project`.
     fn lesson_window_harness(project: &std::path::Path) -> egui_kittest::Harness<'static, Viewer> {
         let project = project.to_path_buf();
-        let mut v = Viewer::new(None, None, egui::Context::default(), "test".into());
+        let mut v = Viewer::new(None, None, egui::Context::default());
         v.i18n = crate::i18n::I18n::of("ru");
         v.lessons = crate::lessons::read(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../lessons")));
         v.set_project(Some(project));
