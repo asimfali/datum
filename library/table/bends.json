@@ -1,0 +1,17 @@
+{
+  "name": "Таблица гибов",
+  "source": "bends",
+  "table": {
+    "columns_mm": [95, 45, 45],
+    "rows_mm": [12, 8],
+    "header_rows": 1,
+    "cells": [
+      {"row": 0, "col": 0, "text": "Операция", "align": "center"},
+      {"row": 0, "col": 1, "text": "Угол, °", "align": "center"},
+      {"row": 0, "col": 2, "text": "Радиус, мм", "align": "center"},
+      {"row": 1, "col": 1, "align": "right"},
+      {"row": 1, "col": 2, "align": "right"}
+    ],
+    "thin_h": [{"row": 2, "col_start": 0, "col_end": 3}]
+  }
+}

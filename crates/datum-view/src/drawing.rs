@@ -6,8 +6,8 @@ use std::sync::Arc;
 use datum_brep::TopoId;
 use datum_drawing::font::FontStore;
 use datum_drawing::pdf::Geometry;
-use datum_model::drawing::dimensions::{DrawingAnnotation, METADATA_KEY};
-use datum_model::drawing::{DimensionOverlay, DrawingPage};
+use datum_model::drawing::dimensions::{DrawingAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
+use datum_model::drawing::{DimensionOverlay, DrawingPage, TABLE_KEY};
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
 use crate::canvas::Canvas;
@@ -22,28 +22,41 @@ pub type PreviewResult = Arc<Result<Preview, String>>;
 
 #[derive(Default)]
 pub struct Cache {
-    values: Vec<(TopoId, Option<datum_graph::ValueRef>, Option<serde_json::Value>)>,
+    values: Vec<(TopoId, Option<datum_graph::ValueRef>, [Option<serde_json::Value>; 2])>,
     preview: Option<PreviewResult>,
 }
 
 impl Cache {
     pub fn update(&mut self, session: &datum_model::Session) -> PreviewResult {
         let nodes = session.graph().nodes();
+        // A linked source can depend on features and parameters outside the sheet's inputs.
+        // Rebuild on worker updates, keeping the resulting preview for all UI frames.
+        if nodes.iter().any(|n| matches!(n.op, datum_ops::Op::DrawingSheet { .. }) && n.metadata.contains_key(TABLE_KEY)) {
+            self.preview = None;
+            self.values.clear();
+            return Arc::new(Preview::new(session));
+        }
         let evaluated = &session.evaluation().results;
         let values: Vec<_> = nodes
             .iter()
             .enumerate()
             .filter(|(_, node)| matches!(node.op, datum_ops::Op::DrawingSheet { .. }))
             .flat_map(|(index, node)| std::iter::once(index).chain(node.inputs.iter().map(|&input| input as usize)))
-            .map(|index| (nodes[index].id, evaluated[index].as_ref().ok().cloned(), nodes[index].metadata.get(METADATA_KEY).cloned()))
+            .map(|index| {
+                (
+                    nodes[index].id,
+                    evaluated[index].as_ref().ok().cloned(),
+                    [METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY].map(|key| nodes[index].metadata.get(key).cloned()),
+                )
+            })
             .collect();
         if let Some(preview) = &self.preview
             && preview.is_ok()
             && values.iter().all(|(_, value, _)| value.is_some())
             && values.len() == self.values.len()
-            && values.iter().zip(&self.values).all(|((id, value, dimensions), (old_id, old_value, old_dimensions))| {
+            && values.iter().zip(&self.values).all(|((id, value, metadata), (old_id, old_value, old_metadata))| {
                 id == old_id
-                    && dimensions == old_dimensions
+                    && metadata == old_metadata
                     && match (value, old_value) {
                         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                         (None, None) => true,
@@ -337,6 +350,91 @@ pub(crate) fn path_distance_sq(at: Pos2, path: &[Pos2]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_tracks_sheet_metadata_and_independent_table_parameters() {
+        use serde_json::json;
+        let mut session = datum_model::Session::default();
+        session.execute("add", &json!({"name":"sheet", "op":"drawing_sheet", "standard":"ESKD","format":"A4"})).unwrap();
+        let mut cache = Cache::default();
+        let preview = |cache: &mut Cache, session: &datum_model::Session| {
+            let result = cache.update(session);
+            let page = &result.as_ref().as_ref().unwrap().pages[0];
+            (page.technical_requirements.clone(), page.table_rows.clone())
+        };
+        assert_eq!(preview(&mut cache, &session), (vec![], vec![]));
+        session.execute("set_technical_requirements", &json!({"sheet":"sheet","lines":["Ø12"]})).unwrap();
+        assert_eq!(preview(&mut cache, &session).0, ["Ø12"]);
+        session.execute("undo", &json!({})).unwrap();
+        assert_eq!(preview(&mut cache, &session), (vec![], vec![]));
+        session.execute("set_parameter", &json!({"name":"length","value":10})).unwrap();
+        let mut data = json!({"sheet":"sheet", "table":{"source":"parameters","template":{"columns_mm":[40,40],"rows_mm":[8]}}});
+        session.execute("set_sheet_table", &data).unwrap();
+        assert_eq!(preview(&mut cache, &session).1[0].values, ["length", "10"]);
+        session.execute("set_parameter", &json!({"name":"length","value":20})).unwrap();
+        assert_eq!(preview(&mut cache, &session).1[0].values, ["length", "20"]);
+        data["table"]["template"]["columns_mm"] = json!([1000]);
+        assert!(session.execute("set_sheet_table", &data).is_err());
+        assert_eq!(preview(&mut cache, &session).1[0].values, ["length", "20"]);
+        session.execute("set_sheet_table", &json!({"sheet":"sheet","table":null})).unwrap();
+        assert_eq!(preview(&mut cache, &session), (vec![], vec![]));
+    }
+
+    #[test]
+    fn designed_form_and_requirements_follow_title_into_preview_and_pdf() {
+        use crate::table_designer::{TableDesignerState, show_table_designer};
+        use datum_drawing::sheet::{BorderStyle, CellBorders};
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!("datum-form1-{}", std::process::id()));
+        let mut standard = datum_model::drawing::load_standard("ESKD", None).unwrap();
+        standard.name = "Linked".into();
+        let form = standard.title_blocks.get_mut("form1").unwrap();
+        let cell = form.cells.iter_mut().find(|c| c.text == "{material}").unwrap();
+        cell.text = "Лист [Б-ПН-2,0 | 08пс]".into();
+        cell.borders = Some(CellBorders { top: Some(BorderStyle::Thin), right: Some(BorderStyle::Thick), ..Default::default() });
+        let at = (cell.row, cell.col);
+        let mut state = TableDesignerState { selected: at, anchor: at, ..Default::default() };
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 900.))), ..Default::default() };
+        let mut designer = ctx.run_ui(input(), |ui| {
+            show_table_designer(ui, &mut state, form, standard.strokes_mm, &crate::i18n::I18n::of("ru"));
+        });
+        designer.textures_delta.clear();
+        assert!(form.cells.iter().any(|c| (c.row, c.col) == at && c.rich.is_some()));
+        datum_model::library::save_drawing_settings(&json!(standard), None, Some(&root)).unwrap();
+        let graph=datum_model::parse(&json!({"format":"datum/1","features":[
+            {"name":"drawing","op":"drawing_sheet","format":"A4","standard":"Linked","metadata":{(TECHNICAL_REQUIREMENTS_KEY):["{title} ±0,2","Ø10"]}}
+        ]}).to_string()).unwrap();
+        let evaluation = datum_graph::Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let render = |title: &str| {
+            datum_model::drawing::layout_graph_sheets(
+                &graph,
+                &evaluation,
+                Some(&root),
+                &std::collections::BTreeMap::from([("title".into(), title.into())]),
+                &fonts,
+            )
+            .unwrap()
+        };
+        let old = render("Крышка");
+        let pages = render("Плита");
+        assert_ne!(old[0].sheet.hash, pages[0].sheet.hash);
+        let sheet = &pages[0].sheet;
+        for text in ["Б-ПН-2,0", "08пс", "1 Плита ±0,2", "2 Ø10"] {
+            assert!(sheet.texts.iter().any(|t| t.text == text), "{text}");
+        }
+        let pdf = datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet, strokes: &pages[0].strokes }], &fonts).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        let preview = Preview { pages, fonts };
+        let mut view = DrawingView::default();
+        let mut output = ctx.run_ui(input(), |ui| {
+            preview.show(ui, &mut view, |_, _| false);
+        });
+        output.textures_delta.clear();
+        assert!(!output.shapes.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn paints_both_a4_sheets_side_by_side_in_one_frame() {

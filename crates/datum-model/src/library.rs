@@ -249,6 +249,17 @@ pub fn load(level: &str, project: Option<&Path>) -> Library {
                 put(&mut lib, Entry { source: Source::BuiltIn, element: e, group: None, file: None }, None);
             }
         }
+    } else if level == "table" {
+        for raw in [
+            include_str!("../../../library/table/parameters.json"),
+            include_str!("../../../library/table/bends.json"),
+            include_str!("../../../library/table/holes.json"),
+        ] {
+            match serde_json::from_str(raw) {
+                Ok(element) => put(&mut lib, Entry { source: Source::BuiltIn, element, group: None, file: None }, None),
+                Err(error) => lib.skipped.push(error.to_string()),
+            }
+        }
     } else if level == "tech_req_item" {
         for e in built_in_tech_req_items() {
             put(&mut lib, Entry { source: Source::BuiltIn, element: e, group: None, file: None }, None);

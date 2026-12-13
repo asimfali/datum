@@ -1,0 +1,20 @@
+{
+  "name": "Таблица отверстий",
+  "source": "holes",
+  "table": {
+    "columns_mm": [50, 45, 30, 30, 30],
+    "rows_mm": [12, 8],
+    "header_rows": 1,
+    "cells": [
+      {"row": 0, "col": 0, "text": "Вырез", "align": "center"},
+      {"row": 0, "col": 1, "text": "Окружность", "align": "center"},
+      {"row": 0, "col": 2, "text": "Ø, мм", "align": "center"},
+      {"row": 0, "col": 3, "text": "X, мм", "align": "center"},
+      {"row": 0, "col": 4, "text": "Y, мм", "align": "center"},
+      {"row": 1, "col": 2, "align": "right"},
+      {"row": 1, "col": 3, "align": "right"},
+      {"row": 1, "col": 4, "align": "right"}
+    ],
+    "thin_h": [{"row": 2, "col_start": 0, "col_end": 5}]
+  }
+}

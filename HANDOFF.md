@@ -8,7 +8,7 @@
 
 **[Несимметричные фаски](status/asymmetric-chamfer.md), D420–D425.** Эскиз и тело приняты в Windows, #344. Правка, отмена и повтор проверены в `fillet.rs`. Просвет стрелок D426 принят автором, порог 6 мм. Рис. 58 проверен в `drawing.rs` на `asymmetric-chamfer.json`, PDF до и после правок в `/tmp/datum-eskd-58-gap.pdf`. Достаточно обычных размеров. Острый угол проверен при обоих обходах эскиза. Осталась ручная сверка пресетов и предпросмотра в Windows. `scripts/check.sh` прошёл без OCP. Для тестов шрифтов `target/debug/deps/fonts → ../../../fonts`.
 
-**[ЕСКД, этап 3](status/ESKD/03-groups.md), D427–D429.** Принято по PDF v3. В работе [тексты и таблицы](status/ESKD/text-and-tables.md) (D431, 4/6): `rich_text`, границы, поворот/сжатие, `paginate_table`, конструктор таблиц и ТТ, библиотеки (`Проект`/`Глобально`), UI-шрифт/размер, линейка масштаба и `default_view_mm` (Windows `8ecb99375`). Далее: заполнение таблиц, листы/PDF и приёмка → [настройки и СТП](status/ESKD/settings.md) (D430) → осевая ряда, рис. 5б, 68. Этап 2 — `/tmp/datum-eskd-stage2.pdf`. Гиб 60°, угол 120°, таблицу сверить на этапе 5.
+**[ЕСКД, этап 3](status/ESKD/03-groups.md), D427–D429.** Принято по PDF v3. [Тексты и таблицы](status/ESKD/text-and-tables.md) закрыты (D431–D432, 6/6). «Заполнить таблицу», `set_sheet_table`, `drawing/linked.rs`, `app/table_fill.rs`. Проверены egui и PDF `/tmp/datum-linked.pdf`, без ручной проверки Windows. Далее [настройки и СТП](status/ESKD/settings.md) (D430) → осевая ряда, рис. 5б, 68. Гиб 60°, угол 120° сверить на этапе 5.
 
 **Чертежи (D379, D381, D383–D392).** PDF, развёртка, ЕСКД, проекции и холст влиты (PR #334, #335). [План](status/drawing.md).
 

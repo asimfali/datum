@@ -1,0 +1,15 @@
+{
+  "name": "Параметры модели",
+  "source": "parameters",
+  "table": {
+    "columns_mm": [95, 90],
+    "rows_mm": [12, 8],
+    "header_rows": 1,
+    "cells": [
+      {"row": 0, "col": 0, "text": "Параметр", "align": "center"},
+      {"row": 0, "col": 1, "text": "Значение", "align": "center"},
+      {"row": 1, "col": 1, "align": "right"}
+    ],
+    "thin_h": [{"row": 2, "col_start": 0, "col_end": 2}]
+  }
+}

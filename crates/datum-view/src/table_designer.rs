@@ -406,22 +406,7 @@ fn ensure_cell(table: &mut TableTemplate, at: (usize, usize)) -> usize {
     if let Some(idx) = table.cells.iter().position(|c| c.row == at.0 && c.col == at.1) {
         return idx;
     }
-    table.cells.push(CellTemplate {
-        row: at.0,
-        col: at.1,
-        row_span: 1,
-        col_span: 1,
-        text: String::new(),
-        rich: None,
-        borders: None,
-        height_mm: None,
-        slant: None,
-        bold: None,
-        width_factor: None,
-        min_width_factor: None,
-        align: Align::Left,
-        angle_deg: 0.0,
-    });
+    table.cells.push(CellTemplate::empty(at.0, at.1));
     table.cells.len() - 1
 }
 
@@ -446,14 +431,8 @@ fn merge_range(table: &mut TableTemplate, row: usize, col: usize, row_span: usiz
         col_span,
         text: first_text,
         rich: first_rich,
-        borders: None,
-        height_mm: None,
-        slant: None,
-        bold: None,
-        width_factor: None,
-        min_width_factor: None,
         align: Align::Center,
-        angle_deg: 0.0,
+        ..CellTemplate::empty(row, col)
     });
 }
 
