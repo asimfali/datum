@@ -7830,7 +7830,7 @@ impl Viewer {
         let title = self.i18n.t("settings-title", "Settings…");
         let table =
             (section != SettingsSection::Drawings).then(|| crate::table::settings(ctx, &self.keys, &self.settings_state(path), section, &self.i18n));
-        let width = table.as_ref().map_or(520.0, |table| datum_table::layout(table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0);
+        let width = table.as_ref().map_or(780.0, |table| datum_table::layout(table).size()[0] as f32 * crate::table::SCALE * self.table_zoom + 40.0);
         let project = (section == SettingsSection::Drawings).then(|| self.current_project()).flatten();
         let drawing_settings = &mut self.drawing_settings;
         let mut drawing_saved = false;
@@ -7869,12 +7869,13 @@ impl Viewer {
         let editable = |row: usize, column: usize| crate::table::editable_settings(section, row, column);
         let exists = path.is_some_and(|p| p.exists());
         let (mut open, mut create, mut tab, mut out) = (false, false, None, Default::default());
+        let default_size = if section == SettingsSection::Drawings { egui::vec2(width, 560.0) } else { egui::vec2(width, 500.0) };
         let closed = self.native_windows.show(
             ctx,
             frame,
             native_windows::Target { id: egui::ViewportId::from_hash_of("table.settings"), key: crate::table::Source::Settings.window_key() },
             title,
-            egui::vec2(width, 500.0),
+            default_size,
             |ui| {
                 let previous_style = crate::fonts::style_settings(ui.ctx());
                 if previous_style.is_some() {

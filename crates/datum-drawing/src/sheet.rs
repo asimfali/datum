@@ -101,6 +101,12 @@ pub struct Margins {
     pub bottom: f64,
 }
 
+impl Margins {
+    pub fn is_valid(&self) -> bool {
+        [self.left, self.top, self.right, self.bottom].into_iter().all(|v| v.is_finite() && v >= 0.0)
+    }
+}
+
 /// Line thicknesses in millimetres defined by the standard.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +138,19 @@ pub struct DefaultText {
     pub width_factor: f64,
     #[serde(default = "default_min_width_factor")]
     pub min_width_factor: f64,
+}
+
+impl DefaultText {
+    pub fn is_valid(&self) -> bool {
+        !self.font.trim().is_empty()
+            && self.height_mm.is_finite()
+            && self.height_mm > 0.0
+            && self.width_factor.is_finite()
+            && self.width_factor > 0.0
+            && self.min_width_factor.is_finite()
+            && self.min_width_factor > 0.0
+            && self.min_width_factor <= self.width_factor
+    }
 }
 
 fn default_one() -> f64 {
@@ -366,6 +385,195 @@ impl Default for DimensionStyle {
     }
 }
 
+/// Built-in line types (dash patterns in sheet millimetres; empty means continuous solid line).
+pub const BUILTIN_LINE_TYPES: &[(&str, &[f64])] =
+    &[("solid", &[]), ("dashed", &[3.0, 1.5]), ("dash_dot", &[5.0, 1.0, 1.0, 1.0]), ("dash_double_dot", &[6.0, 1.0, 0.8, 1.0, 0.8, 1.0])];
+
+/// Resolved visual properties of a drawing element's assigned layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedLayer {
+    pub color: [u8; 3],
+    pub dash_mm: &'static [f64],
+    pub width_mm: f64,
+}
+
+/// Returns the dash pattern in millimetres for a built-in line type name.
+pub fn line_type_dash_mm(name: &str) -> Option<&'static [f64]> {
+    BUILTIN_LINE_TYPES.iter().find(|(key, _)| *key == name).map(|(_, dash)| *dash)
+}
+
+/// Parses a `#RRGGBB` hex color string into `[r, g, b]`.
+pub fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
+    let hex = s.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Formats `[r, g, b]` as a lowercase `#rrggbb` hex color string.
+pub fn format_hex_color(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+/// Visual style of a named drawing layer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LayerStyle {
+    pub color: String,
+    pub line_type: String,
+    pub width_mm: f64,
+}
+
+impl LayerStyle {
+    pub fn is_valid(&self) -> bool {
+        parse_hex_color(&self.color).is_some() && line_type_dash_mm(&self.line_type).is_some() && self.width_mm.is_finite() && self.width_mm > 0.0
+    }
+}
+
+/// Logical drawing element whose visual style is resolved through a named layer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DrawingElement {
+    Contour,
+    Hidden,
+    Centerline,
+    BendUp,
+    BendDown,
+    DimensionLine,
+    ExtensionLine,
+    DimensionArrow,
+    DimensionText,
+    Frame,
+    Thin,
+    Text,
+}
+
+/// Mapping from logical drawing elements to named layers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct LayerAssignments {
+    pub contour: String,
+    pub hidden: String,
+    pub centerline: String,
+    pub bend_up: String,
+    pub bend_down: String,
+    pub dimension_line: String,
+    pub extension_line: String,
+    pub dimension_arrow: String,
+    pub dimension_text: String,
+    pub frame: String,
+    pub thin: String,
+    pub text: String,
+}
+
+impl Default for LayerAssignments {
+    fn default() -> Self {
+        Self {
+            contour: "Основной".into(),
+            hidden: "Невидимый".into(),
+            centerline: "Осевые".into(),
+            bend_up: "Гибы".into(),
+            bend_down: "Гибы".into(),
+            dimension_line: "Размеры".into(),
+            extension_line: "Размеры".into(),
+            dimension_arrow: "Размеры".into(),
+            dimension_text: "Размеры".into(),
+            frame: "Основной".into(),
+            thin: "Тонкие".into(),
+            text: "Текст".into(),
+        }
+    }
+}
+
+impl LayerAssignments {
+    pub const ALL_ELEMENTS: &[DrawingElement] = &[
+        DrawingElement::Contour,
+        DrawingElement::Hidden,
+        DrawingElement::Centerline,
+        DrawingElement::BendUp,
+        DrawingElement::BendDown,
+        DrawingElement::DimensionLine,
+        DrawingElement::ExtensionLine,
+        DrawingElement::DimensionArrow,
+        DrawingElement::DimensionText,
+        DrawingElement::Frame,
+        DrawingElement::Thin,
+        DrawingElement::Text,
+    ];
+
+    pub fn get(&self, el: DrawingElement) -> &str {
+        match el {
+            DrawingElement::Contour => &self.contour,
+            DrawingElement::Hidden => &self.hidden,
+            DrawingElement::Centerline => &self.centerline,
+            DrawingElement::BendUp => &self.bend_up,
+            DrawingElement::BendDown => &self.bend_down,
+            DrawingElement::DimensionLine => &self.dimension_line,
+            DrawingElement::ExtensionLine => &self.extension_line,
+            DrawingElement::DimensionArrow => &self.dimension_arrow,
+            DrawingElement::DimensionText => &self.dimension_text,
+            DrawingElement::Frame => &self.frame,
+            DrawingElement::Thin => &self.thin,
+            DrawingElement::Text => &self.text,
+        }
+    }
+
+    pub fn get_mut(&mut self, el: DrawingElement) -> &mut String {
+        match el {
+            DrawingElement::Contour => &mut self.contour,
+            DrawingElement::Hidden => &mut self.hidden,
+            DrawingElement::Centerline => &mut self.centerline,
+            DrawingElement::BendUp => &mut self.bend_up,
+            DrawingElement::BendDown => &mut self.bend_down,
+            DrawingElement::DimensionLine => &mut self.dimension_line,
+            DrawingElement::ExtensionLine => &mut self.extension_line,
+            DrawingElement::DimensionArrow => &mut self.dimension_arrow,
+            DrawingElement::DimensionText => &mut self.dimension_text,
+            DrawingElement::Frame => &mut self.frame,
+            DrawingElement::Thin => &mut self.thin,
+            DrawingElement::Text => &mut self.text,
+        }
+    }
+
+    pub fn field_key(el: DrawingElement) -> &'static str {
+        match el {
+            DrawingElement::Contour => "contour",
+            DrawingElement::Hidden => "hidden",
+            DrawingElement::Centerline => "centerline",
+            DrawingElement::BendUp => "bend_up",
+            DrawingElement::BendDown => "bend_down",
+            DrawingElement::DimensionLine => "dimension_line",
+            DrawingElement::ExtensionLine => "extension_line",
+            DrawingElement::DimensionArrow => "dimension_arrow",
+            DrawingElement::DimensionText => "dimension_text",
+            DrawingElement::Frame => "frame",
+            DrawingElement::Thin => "thin",
+            DrawingElement::Text => "text",
+        }
+    }
+
+    pub fn uses_layer(&self, layer_name: &str) -> bool {
+        Self::ALL_ELEMENTS.iter().any(|el| self.get(*el) == layer_name)
+    }
+}
+
+/// Default named layers matching ESKD line conventions.
+pub fn default_layers() -> BTreeMap<String, LayerStyle> {
+    let layer = |line_type: &str, width_mm: f64| LayerStyle { color: "#000000".into(), line_type: line_type.into(), width_mm };
+    BTreeMap::from([
+        ("Основной".into(), layer("solid", 0.7)),
+        ("Тонкие".into(), layer("solid", 0.35)),
+        ("Невидимый".into(), layer("dashed", 0.35)),
+        ("Осевые".into(), layer("dash_dot", 0.35)),
+        ("Гибы".into(), layer("dash_double_dot", 0.35)),
+        ("Размеры".into(), layer("solid", 0.35)),
+        ("Текст".into(), layer("solid", 0.35)),
+    ])
+}
+
 /// Complete JSON standard template for sheets, borders, title blocks and side stamps.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -381,6 +589,10 @@ pub struct StandardTemplate {
     pub text: DefaultText,
     #[serde(default)]
     pub dimensions: DimensionStyle,
+    #[serde(default = "default_layers")]
+    pub layers: BTreeMap<String, LayerStyle>,
+    #[serde(default)]
+    pub layer_assignments: LayerAssignments,
     pub formats: BTreeMap<String, FormatSpec>,
     #[serde(default)]
     pub multiples: Option<MultiplesSpec>,
@@ -410,6 +622,12 @@ impl StandardTemplate {
         if !self.strokes_mm.thick.is_finite() || self.strokes_mm.thick <= 0.0 || !self.strokes_mm.thin.is_finite() || self.strokes_mm.thin <= 0.0 {
             return Err(SheetError::InvalidTemplate("stroke widths must be positive finite numbers".into()));
         }
+        if !self.margins_mm.is_valid() {
+            return Err(SheetError::InvalidTemplate("sheet margins must be non-negative finite numbers".into()));
+        }
+        if !self.text.is_valid() {
+            return Err(SheetError::InvalidTemplate("default text style parameters must be valid and positive".into()));
+        }
         if !self.chain_gap_mm.is_finite() || self.chain_gap_mm < 0.0 {
             return Err(SheetError::InvalidTemplate("`chain_gap_mm` must be non-negative".into()));
         }
@@ -433,7 +651,46 @@ impl StandardTemplate {
                 return Err(SheetError::InvalidTemplate(format!("side stamp `{}` rotation must be 0, 90, 180 or 270 degrees", stamp.name)));
             }
         }
+        if self.layers.is_empty() {
+            return Err(SheetError::InvalidTemplate("`layers` must not be empty".into()));
+        }
+        for (name, style) in &self.layers {
+            if name.trim().is_empty() || name.trim() != name {
+                return Err(SheetError::InvalidTemplate(format!("invalid layer name `{name}`")));
+            }
+            if !style.is_valid() {
+                return Err(SheetError::InvalidTemplate(format!("layer `{name}` has invalid color, line type or width")));
+            }
+        }
+        for &el in LayerAssignments::ALL_ELEMENTS {
+            let target = self.layer_assignments.get(el);
+            if !self.layers.contains_key(target) {
+                return Err(SheetError::InvalidTemplate(format!(
+                    "layer assignment `{}` references unknown layer `{target}`",
+                    LayerAssignments::field_key(el)
+                )));
+            }
+        }
         Ok(())
+    }
+
+    pub fn layer_for(&self, el: DrawingElement) -> Option<&LayerStyle> {
+        self.layers.get(self.layer_assignments.get(el))
+    }
+
+    pub fn resolved_layer(&self, el: DrawingElement) -> ResolvedLayer {
+        if let Some(layer) = self.layer_for(el) {
+            return ResolvedLayer {
+                color: parse_hex_color(&layer.color).unwrap_or([0, 0, 0]),
+                dash_mm: line_type_dash_mm(&layer.line_type).unwrap_or(&[]),
+                width_mm: layer.width_mm,
+            };
+        }
+        let width_mm = match el {
+            DrawingElement::Contour | DrawingElement::Frame => self.strokes_mm.thick,
+            _ => self.strokes_mm.thin,
+        };
+        ResolvedLayer { color: [0, 0, 0], dash_mm: &[], width_mm }
     }
 
     /// Resolves a format name (`"A4"`, `"A3"`, `"A4x3"`, …) and optional orientation to outer sheet
@@ -1955,5 +2212,32 @@ mod tests {
         assert_eq!(name.style.width_factor, 0.8);
         let pdf = crate::pdf::export(&[crate::pdf::Page { sheet: &laid, strokes: &[] }], &fonts).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn layers_validate_styles_and_assignments() {
+        let base = eskd_template();
+        assert!(base.validate().is_ok());
+        assert_eq!(base.layer_for(DrawingElement::DimensionLine).map(|l| l.color.as_str()), Some("#000000"));
+
+        let mut bad_color = base.clone();
+        bad_color.layers.get_mut("Размеры").unwrap().color = "blue".into();
+        assert!(bad_color.validate().is_err());
+
+        let mut bad_line = base.clone();
+        bad_line.layers.get_mut("Размеры").unwrap().line_type = "zigzag".into();
+        assert!(bad_line.validate().is_err());
+
+        let mut bad_width = base.clone();
+        bad_width.layers.get_mut("Размеры").unwrap().width_mm = 0.0;
+        assert!(bad_width.validate().is_err());
+
+        let mut empty_name = base.clone();
+        empty_name.layers.insert(" ".into(), LayerStyle { color: "#000000".into(), line_type: "solid".into(), width_mm: 0.35 });
+        assert!(empty_name.validate().is_err());
+
+        let mut missing_target = base;
+        missing_target.layer_assignments.dimension_text = "Несуществующий".into();
+        assert!(missing_target.validate().is_err());
     }
 }
