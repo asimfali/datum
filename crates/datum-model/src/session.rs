@@ -707,6 +707,35 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "set_sheet_table",
+        description: "Fill a separate drawing sheet from parameters, bends or holes. Pass null to remove the table.",
+        params: || json!({"type":"object","required":["sheet","table"],"additionalProperties":false,"properties":{"sheet":{"type":"string"},"table":schemars::schema_for!(Option<crate::drawing::LinkedTable>)}}),
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let ix = s.find(sheet)?;
+            let node = &s.graph.nodes()[ix as usize];
+            if !matches!(node.op, Op::DrawingSheet { .. }) {
+                return Err(format!("`{sheet}` is not a drawing sheet"));
+            }
+            let mut metadata = node.metadata.clone();
+            let table = p.get("table").ok_or("Missing table")?;
+            if table.is_null() {
+                metadata.remove(crate::drawing::TABLE_KEY);
+            } else {
+                metadata.insert(crate::drawing::TABLE_KEY.into(), table.clone());
+            }
+            s.graph.set_metadata(ix, metadata);
+            // Session::run rolls back the edit if the proposed pages cannot be laid out.
+            if !table.is_null() {
+                let (pages, _) = s.drawing_pages()?;
+                if !pages.iter().any(|p| p.name == sheet && p.linked_table.is_some()) {
+                    return Err("Sheet is disabled".into());
+                }
+            }
+            Ok(s.rebuild())
+        },
+    },
+    Command {
         name: "set_technical_requirements",
         description: "Set technical requirement lines (GOST 2.316) on a drawing sheet above the title block.",
         params: || {
@@ -1912,6 +1941,9 @@ impl Session {
             return Err(format!("drawing dimension has invalid anchors on sheet `{sheet}`"));
         }
         let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        if metadata.contains_key(crate::drawing::TABLE_KEY) {
+            return Err("Cannot add dimensions to a linked table sheet".into());
+        }
         let dimensions = metadata.entry(METADATA_KEY.to_owned()).or_insert_with(|| json!([]));
         dimensions.as_array_mut().ok_or("drawing dimensions must be an array")?.push(serde_json::to_value(dimension).map_err(|e| e.to_string())?);
         self.graph.set_metadata(ix, metadata);
@@ -1926,6 +1958,9 @@ impl Session {
         }
         let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
         let cleaned: Vec<String> = lines.into_iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+        if !cleaned.is_empty() && metadata.contains_key(crate::drawing::TABLE_KEY) {
+            return Err("Cannot add technical requirements to a linked table sheet".into());
+        }
         if cleaned.is_empty() {
             metadata.remove(TECHNICAL_REQUIREMENTS_KEY);
         } else {

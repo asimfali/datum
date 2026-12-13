@@ -8,6 +8,7 @@ mod forms;
 mod native_windows;
 mod stamp_placement;
 mod stamp_preview;
+mod table_fill;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1582,6 +1583,7 @@ struct Document {
     flat: crate::flat::FlatView,
     drawing_open: bool,
     drawing_view: crate::drawing::DrawingView,
+    table_fill: Option<table_fill::Editor>,
     drawing_pick: Option<datum_brep::TopoId>,
     /// A variant being named: below which variant (none: the base), of which part, and the name
     /// typed.
@@ -2731,6 +2733,7 @@ impl Document {
             drawing_open: false,
             drawing_view: crate::drawing::DrawingView::default(),
             drawing_pick: None,
+            table_fill: None,
             new_level: None,
             new_set: None,
             hold: None,
@@ -12425,6 +12428,7 @@ impl Viewer {
             doc.drawing_open = open;
             if !open {
                 doc.drawing_pick = None;
+                doc.table_fill = None;
             }
             self.send(Request::Drawing(open));
         }
@@ -12444,6 +12448,22 @@ impl Viewer {
                 return;
             }
         };
+        let command = ui
+            .horizontal(|ui| {
+                if ui.button(self.i18n.t("table-fill-new-sheet", "Add A4 sheet for table (ESKD)")).clicked() {
+                    let name = free_feature_name(&model.inspect, "table_sheet");
+                    return Some(("add", json!({"name":name,"op":"drawing_sheet","standard":"ESKD","format":"A4","title_block":"form2"})));
+                }
+                table_fill::show(ui, &mut doc.table_fill, &preview.pages, &self.i18n, || {
+                    datum_model::workspace::project_of(doc.path.as_deref(), self.project.as_deref())
+                })
+                .map(|params| ("set_sheet_table", params))
+            })
+            .inner;
+        if let Some((name, params)) = command {
+            self.send(Request::Command(name, params));
+            return;
+        }
         if preview.pages.is_empty() {
             ui.weak(self.i18n.t("drawing-empty", "This document has no enabled drawing sheets."));
             return;
@@ -12810,6 +12830,7 @@ mod tests {
             drawing_open: false,
             drawing_view: crate::drawing::DrawingView::default(),
             drawing_pick: None,
+            table_fill: None,
             new_level: None,
             new_set: None,
             hold: None,

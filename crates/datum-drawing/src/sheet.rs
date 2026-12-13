@@ -270,6 +270,28 @@ pub struct CellTemplate {
     pub angle_deg: f64,
 }
 
+impl CellTemplate {
+    /// A single unmerged cell with the standard's default text style.
+    pub fn empty(row: usize, col: usize) -> Self {
+        Self {
+            row,
+            col,
+            row_span: 1,
+            col_span: 1,
+            text: String::new(),
+            rich: None,
+            borders: None,
+            height_mm: None,
+            slant: None,
+            bold: None,
+            width_factor: None,
+            min_width_factor: None,
+            align: Align::Left,
+            angle_deg: 0.0,
+        }
+    }
+}
+
 /// A grid-based table template for a title block or side stamp.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -443,7 +465,8 @@ fn orient_dims(short: f64, long: f64, orientation: Orientation) -> [f64; 2] {
     }
 }
 
-fn validate_table(name: &str, table: &TableTemplate) -> Result<(), SheetError> {
+/// Check grid dimensions, cell extents and supported rotations before layout.
+pub fn validate_table(name: &str, table: &TableTemplate) -> Result<(), SheetError> {
     if table.columns_mm.is_empty() || table.rows_mm.is_empty() {
         return Err(SheetError::InvalidTemplate(format!("table `{name}` must have at least one column and row")));
     }
@@ -589,6 +612,16 @@ pub fn substitute_placeholders(template: &str, props: &BTreeMap<String, String>)
     out
 }
 
+fn sheet_geometry(template: &StandardTemplate, spec: &SheetSpec) -> Result<([f64; 2], SheetRect), SheetError> {
+    let size_mm = template.resolve_format(&spec.format, spec.orientation)?;
+    let m = template.margins_mm;
+    let frame = SheetRect { x: m.left, y: m.bottom, w: size_mm[0] - m.left - m.right, h: size_mm[1] - m.bottom - m.top };
+    if frame.w <= 0.0 || frame.h <= 0.0 {
+        return Err(SheetError::InvalidTemplate(format!("margins exceed sheet `{}` dimensions", spec.format)));
+    }
+    Ok((size_mm, frame))
+}
+
 /// Lays out a single sheet from `template`, `spec`, resolved `props` and `fonts` at horizontal
 /// canvas position `origin_x_mm`.
 pub fn layout_sheet(
@@ -598,13 +631,7 @@ pub fn layout_sheet(
     fonts: &FontStore,
     origin_x_mm: f64,
 ) -> Result<SheetLayout, SheetError> {
-    let size_mm = template.resolve_format(&spec.format, spec.orientation)?;
-    let m = template.margins_mm;
-    let frame = SheetRect { x: m.left, y: m.bottom, w: size_mm[0] - m.left - m.right, h: size_mm[1] - m.bottom - m.top };
-    if frame.w <= 0.0 || frame.h <= 0.0 {
-        return Err(SheetError::InvalidTemplate(format!("margins exceed sheet `{}` dimensions", spec.format)));
-    }
-
+    let (size_mm, frame) = sheet_geometry(template, spec)?;
     let effective_props = merge_properties(&[props, &spec.properties]);
     let mut lines = Vec::new();
     let mut texts = Vec::new();
@@ -624,12 +651,14 @@ pub fn layout_sheet(
     let tb_name = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
     if !tb_name.is_empty() {
         let tb = template.title_blocks.get(tb_name).ok_or_else(|| SheetError::UnknownTitleBlock(tb_name.to_string()))?;
-        place_table_block(template, tb, StampAnchor::FrameBottomRightInside, 0.0, frame, &effective_props, fonts, &mut lines, &mut texts)?;
+        let xform = BlockTransform::new(StampAnchor::FrameBottomRightInside, 0.0, frame, tb);
+        place_table_block(template, tb, xform, frame, &effective_props, fonts, &mut lines, &mut texts)?;
     }
 
     // Side stamps (e.g. left filing margin, rotated top-left designation).
     for stamp in &template.side_stamps {
-        place_table_block(template, &stamp.table, stamp.anchor, stamp.rotation_deg, frame, &effective_props, fonts, &mut lines, &mut texts)?;
+        let xform = BlockTransform::new(stamp.anchor, stamp.rotation_deg, frame, &stamp.table);
+        place_table_block(template, &stamp.table, xform, frame, &effective_props, fonts, &mut lines, &mut texts)?;
     }
 
     let hash = compute_sheet_hash(&spec.format, size_mm, origin_x_mm, frame, &lines, &texts);
@@ -661,8 +690,7 @@ pub fn layout_sheet_chain(
 fn place_table_block(
     template: &StandardTemplate,
     table_tpl: &TableTemplate,
-    anchor: StampAnchor,
-    rotation_deg: f64,
+    xform: BlockTransform,
     frame: SheetRect,
     props: &BTreeMap<String, String>,
     fonts: &FontStore,
@@ -675,8 +703,6 @@ fn place_table_block(
     }
     let spans: Vec<Span> = table_tpl.cells.iter().map(|c| Span { row: c.row, col: c.col, row_span: c.row_span, col_span: c.col_span }).collect();
     let grid = layout_merged(&table, &spans);
-    let [tw, th] = grid.size();
-    let xform = BlockTransform::new(anchor, rotation_deg, frame, tw, th);
 
     let has_custom_borders = table_tpl.cells.iter().any(|c| c.borders.as_ref().is_some_and(|b| !b.is_empty()));
     if has_custom_borders {
@@ -732,7 +758,7 @@ fn place_table_block(
         let Some(rect) = grid.span(span) else { continue };
 
         let cell_rot = (cell.angle_deg as i32).rem_euclid(360);
-        let effective_angle = (rotation_deg + cell.angle_deg).rem_euclid(360.0);
+        let effective_angle = (f64::from(xform.rotation_deg) + cell.angle_deg).rem_euclid(360.0);
         let local_rect = match cell_rot {
             90 | 270 => datum_table::Rect { x: 0.0, y: 0.0, w: rect.h, h: rect.w },
             _ => datum_table::Rect { x: 0.0, y: 0.0, w: rect.w, h: rect.h },
@@ -1075,6 +1101,48 @@ impl Default for TablePaginationRule {
     }
 }
 
+/// Fit a linked table above the title block and below any top stamps.
+/// Continuations keep the sheet format and use the default continuation title block.
+pub fn layout_table_pages(template: &StandardTemplate, spec: &SheetSpec, table: &TableTemplate) -> Result<Vec<TableTemplate>, SheetError> {
+    let (_, frame) = sheet_geometry(template, spec)?;
+    let first = view_area(template, spec, frame);
+    if table.total_width_mm() > first.w {
+        return Err(SheetError::InvalidTemplate("table exceeds available sheet width".into()));
+    }
+    let rule = TablePaginationRule::default();
+    let continuation = SheetSpec { title_block: Some(rule.continuation_title_block.clone()), ..spec.clone() };
+    let next = view_area(template, &continuation, frame);
+    let pages = paginate_table(table, first.h, next.h, &rule)?;
+    if pages.len() > 1 && !template.title_blocks.contains_key(&rule.continuation_title_block) {
+        return Err(SheetError::UnknownTitleBlock(rule.continuation_title_block));
+    }
+    Ok(pages)
+}
+
+/// Place one table page at the upper left of the free drawing area.
+pub fn append_table(
+    sheet: &mut SheetLayout,
+    template: &StandardTemplate,
+    spec: &SheetSpec,
+    table: &TableTemplate,
+    props: &BTreeMap<String, String>,
+    fonts: &FontStore,
+) -> Result<(), SheetError> {
+    validate_table("table", table)?;
+    let area = view_area(template, spec, sheet.frame);
+    if table.total_width_mm() > area.w || table.total_height_mm() > area.h {
+        return Err(SheetError::InvalidTemplate("table exceeds available sheet area".into()));
+    }
+    let xform = BlockTransform::new(StampAnchor::FrameTopLeftInside, 0.0, area, table);
+    let effective_props = merge_properties(&[props, &spec.properties]);
+    let mut lines = Vec::new();
+    let mut texts = Vec::new();
+    place_table_block(template, table, xform, sheet.frame, &effective_props, fonts, &mut lines, &mut texts)?;
+    sheet.lines.extend(lines);
+    sheet.append_texts(texts);
+    Ok(())
+}
+
 /// Splits `table` top-to-bottom across multiple sheets without breaking `row_span` groups.
 /// Repeats the top `table.header_rows` on continuation sheets when `rule.repeat_header` is true.
 pub fn paginate_table(
@@ -1087,35 +1155,37 @@ pub fn paginate_table(
     let rows = table.rows_mm.len();
     let header_rows = table.header_rows;
     if rows <= header_rows {
+        if table.total_height_mm() > rule.max_height_mm.map_or(first_page_height_mm, |m| first_page_height_mm.min(m)) {
+            return Err(SheetError::InvalidTemplate("table header exceeds available page height".into()));
+        }
         return Ok(vec![table.clone()]);
     }
+    // Each merged span ties all rows up to its end into one indivisible group.
+    let mut ends: Vec<_> = (1..=rows).collect();
+    let mut header_cells = Vec::new();
     for cell in &table.cells {
         if cell.row < header_rows && cell.row + cell.row_span > header_rows {
             return Err(SheetError::InvalidTemplate("header cell span crosses into table body".into()));
         }
-    }
-
-    // Group body rows so merged cells (`row_span > 1`) are never split across pages.
-    let mut groups: Vec<(usize, usize)> = Vec::new();
-    let mut r = header_rows;
-    while r < rows {
-        let mut end = r + 1;
-        loop {
-            let mut next_end = end;
-            for cell in &table.cells {
-                if cell.row < end && cell.row + cell.row_span > r {
-                    next_end = next_end.max(cell.row + cell.row_span);
-                }
-            }
-            if next_end == end {
-                break;
-            }
-            end = next_end;
+        if cell.row < header_rows {
+            header_cells.push(cell.clone());
         }
-        groups.push((r, end));
-        r = end;
+        ends[cell.row] = ends[cell.row].max(cell.row + cell.row_span);
+    }
+    let mut groups = Vec::new();
+    let mut start = header_rows;
+    let mut end = start;
+    for (row, &span_end) in ends.iter().enumerate().skip(header_rows) {
+        end = end.max(span_end);
+        if row + 1 == end {
+            groups.push((start, end));
+            start = end;
+        }
     }
 
+    // Reuse the span buffer to route cells to their pages in input order.
+    let mut page_by_row = ends;
+    let mut body_starts = Vec::new();
     let header_h: f64 = table.rows_mm[..header_rows].iter().sum();
     let mut pages = Vec::new();
     let mut group_idx = 0;
@@ -1132,14 +1202,14 @@ pub fn paginate_table(
 
         while group_idx < groups.len() {
             let (g_start, g_end) = groups[group_idx];
-            let g_h: f64 = table.rows_mm[g_start..g_end].iter().sum();
+            let next_h = table.rows_mm[g_start..g_end].iter().fold(used_h, |h, row| h + row);
             let g_rows = g_end - g_start;
-            let fits_h = used_h + g_h <= page_cap + 1e-9;
+            let fits_h = next_h <= page_cap;
             let fits_rows = rule.max_body_rows.is_none_or(|limit| body_rows + g_rows <= limit);
             if !fits_h || !fits_rows {
                 break;
             }
-            used_h += g_h;
+            used_h = next_h;
             body_rows += g_rows;
             group_idx += 1;
         }
@@ -1150,9 +1220,23 @@ pub fn paginate_table(
 
         let body_start = groups[start_group].0;
         let body_end = groups[group_idx - 1].1;
-        pages.push(slice_table_page(table, include_header, body_start, body_end));
+        page_by_row[body_start..body_end].fill(page_idx);
+        body_starts.push(body_start);
+        let mut page = slice_table_page(table, include_header, body_start, body_end);
+        if include_header {
+            page.cells.clone_from(&header_cells);
+        }
+        pages.push(page);
     }
-
+    for cell in &table.cells {
+        if cell.row >= header_rows {
+            let idx = page_by_row[cell.row];
+            let page = &mut pages[idx];
+            let mut moved = cell.clone();
+            moved.row = page.header_rows + (cell.row - body_starts[idx]);
+            page.cells.push(moved);
+        }
+    }
     Ok(pages)
 }
 
@@ -1164,16 +1248,10 @@ fn slice_table_page(table: &TableTemplate, include_header: bool, body_start: usi
     }
     rows_mm.extend_from_slice(&table.rows_mm[body_start..body_end]);
 
-    let mut cells = Vec::new();
     let mut thin_h = Vec::new();
     let mut thin_v = Vec::new();
 
     if include_header {
-        for cell in &table.cells {
-            if cell.row < table.header_rows {
-                cells.push(cell.clone());
-            }
-        }
         for rule in &table.thin_h {
             if rule.row <= table.header_rows {
                 thin_h.push(*rule);
@@ -1188,13 +1266,6 @@ fn slice_table_page(table: &TableTemplate, include_header: bool, body_start: usi
         }
     }
 
-    for cell in &table.cells {
-        if cell.row >= body_start && cell.row < body_end {
-            let mut moved = cell.clone();
-            moved.row = header_rows + (cell.row - body_start);
-            cells.push(moved);
-        }
-    }
     for rule in &table.thin_h {
         if rule.row >= body_start && rule.row <= body_end {
             thin_h.push(ThinHorizontal { row: header_rows + (rule.row - body_start), col_start: rule.col_start, col_end: rule.col_end });
@@ -1208,7 +1279,7 @@ fn slice_table_page(table: &TableTemplate, include_header: bool, body_start: usi
         }
     }
 
-    TableTemplate { columns_mm: table.columns_mm.clone(), rows_mm, header_rows, thin_h, thin_v, cells }
+    TableTemplate { columns_mm: table.columns_mm.clone(), rows_mm, header_rows, thin_h, thin_v, cells: Vec::new() }
 }
 
 /// Exact mapping from table-local coordinates `(tx, ty_down)` to sheet coordinates `(sx, sy_up)`
@@ -1221,7 +1292,8 @@ struct BlockTransform {
 }
 
 impl BlockTransform {
-    fn new(anchor: StampAnchor, rotation_deg: f64, frame: SheetRect, tw: f64, th: f64) -> Self {
+    fn new(anchor: StampAnchor, rotation_deg: f64, frame: SheetRect, table: &TableTemplate) -> Self {
+        let (tw, th) = (table.total_width_mm(), table.total_height_mm());
         let rot = (rotation_deg as i32).rem_euclid(360);
         let (bw, bh) = match rot {
             90 | 270 => (th, tw),
@@ -1275,7 +1347,7 @@ pub fn reserved_rects(template: &StandardTemplate, spec: &SheetSpec, frame: Shee
             90 | 270 => (th, tw),
             _ => (tw, th),
         };
-        let xform = BlockTransform::new(anchor, rotation_deg, frame, tw, th);
+        let xform = BlockTransform::new(anchor, rotation_deg, frame, table);
         SheetRect { x: xform.origin[0], y: xform.origin[1], w: bw, h: bh }
     };
     let title = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
@@ -1782,26 +1854,31 @@ mod tests {
         // Merged 2-row body cell "11-12" must stay intact on a single page.
         assert!(pages.iter().any(|p| p.cells.iter().any(|c| c.text == "11-12" && c.row_span == 2)));
 
-        // Verify the first and a continuation page lay out cleanly and export to PDF.
-        let mut tpl_pages = tpl.clone();
-        tpl_pages.title_blocks.insert("bom_p1".into(), pages[0].clone());
-        tpl_pages.title_blocks.insert("bom_p2".into(), pages[1].clone());
-        let l1 = layout_sheet(
-            &tpl_pages,
-            &SheetSpec { format: "A4".into(), orientation: None, title_block: Some("bom_p1".into()), gap_mm: None, properties: BTreeMap::new() },
-            &BTreeMap::new(),
-            &fonts,
-            0.0,
-        )
-        .unwrap();
-        let l2 = layout_sheet(
-            &tpl_pages,
-            &SheetSpec { format: "A4".into(), orientation: None, title_block: Some("bom_p2".into()), gap_mm: None, properties: BTreeMap::new() },
-            &BTreeMap::new(),
-            &fonts,
-            210.0,
-        )
-        .unwrap();
+        let spec = SheetSpec { format: "A4".into(), orientation: None, title_block: Some("form1".into()), gap_mm: None, properties: BTreeMap::new() };
+        let pages = layout_table_pages(&tpl, &spec, &table).unwrap();
+        assert!(pages[0].rows_mm.len() < pages[1].rows_mm.len());
+        assert_eq!(pages.iter().map(|p| p.rows_mm.len() - p.header_rows).sum::<usize>(), 250);
+        let draw = |spec: &SheetSpec, index: usize| {
+            let mut sheet = layout_sheet(&tpl, spec, &BTreeMap::new(), &fonts, 210.0 * index as f64).unwrap();
+            let area = view_area(&tpl, spec, sheet.frame);
+            let hash = sheet.hash;
+            let start = sheet.texts.len();
+            append_table(&mut sheet, &tpl, spec, &pages[index], &BTreeMap::new(), &fonts).unwrap();
+            assert_ne!(sheet.hash, hash);
+            let texts = &sheet.texts[start..];
+            assert_eq!(texts[0].text, "Поз.");
+            assert!(texts.iter().all(|t| t.anchor[0] >= area.x && t.anchor[1] >= area.y && t.anchor[1] <= area.y + area.h));
+            sheet
+        };
+        let l1 = draw(&spec, 0);
+        let l2 = draw(&SheetSpec { title_block: Some(rule.continuation_title_block), ..spec.clone() }, 1);
+        let mut invalid = table;
+        invalid.columns_mm[0] = 200.0;
+        assert!(layout_table_pages(&tpl, &spec, &invalid).is_err());
+        invalid.columns_mm[0] = 20.0;
+        invalid.rows_mm[0] = 300.0;
+        invalid.header_rows = invalid.rows_mm.len();
+        assert!(layout_table_pages(&tpl, &spec, &invalid).is_err());
         let pdf =
             crate::pdf::export(&[crate::pdf::Page { sheet: &l1, strokes: &[] }, crate::pdf::Page { sheet: &l2, strokes: &[] }], &fonts).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));

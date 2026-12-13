@@ -27,9 +27,13 @@ use serde_json::Value;
 use crate::{library, workspace};
 
 pub mod dimensions;
+mod linked;
+use datum_drawing::sheet::{TablePaginationRule, append_table, layout_table_pages, substitute_placeholders};
 use dimensions::{
     DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY, chain_ends, stagger_sides,
 };
+pub use linked::TABLE_KEY;
+pub use linked::{LinkedTable, TableRow, TableSource};
 
 /// Loads a drawing standard template by `name` (e.g. `"ESKD"`) from the `library/drawing` cascade
 /// (project → program → built-in).
@@ -81,6 +85,9 @@ fn flatten_properties(prefix: &str, obj: &serde_json::Map<String, Value>, out: &
 
 /// A sheet and the vector primitives of its optional drawing views.
 pub struct DrawingPage {
+    pub can_fill_table: bool,
+    pub linked_table: Option<LinkedTable>,
+    pub table_rows: Vec<TableRow>,
     dimensions: DimensionLayers,
     pub name: String,
     pub sheet: SheetLayout,
@@ -588,12 +595,9 @@ pub fn layout_graph_sheets(
         }
     }
 
-    let total = sheet_nodes.len();
     let mut templates: BTreeMap<String, StandardTemplate> = BTreeMap::new();
-    let mut out = Vec::with_capacity(total);
-    let mut cursor_x = 0.0;
-
-    for (idx, node) in sheet_nodes.iter().enumerate() {
+    let mut plans = Vec::with_capacity(sheet_nodes.len());
+    for node in sheet_nodes {
         let Op::DrawingSheet { standard, format, orientation, title_block, gap_mm, properties } = &node.op else {
             continue;
         };
@@ -604,8 +608,6 @@ pub fn layout_graph_sheets(
         let Some(template) = templates.get(standard) else {
             return Err(format!("drawing standard `{standard}` not loaded"));
         };
-        let auto_props = BTreeMap::from([("sheet".to_string(), (idx + 1).to_string()), ("sheets".to_string(), total.to_string())]);
-        let merged = merge_properties(&[&proj_props, doc_props, &auto_props]);
         let spec = SheetSpec {
             format: format.clone(),
             orientation: orientation.map(|o| match o {
@@ -616,7 +618,40 @@ pub fn layout_graph_sheets(
             gap_mm: *gap_mm,
             properties: properties.clone(),
         };
-        let laid = layout_sheet(template, &spec, &merged, fonts, cursor_x).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+        let free = node.inputs.iter().all(|&ix| matches!(graph.nodes()[ix as usize].op, Op::DrawingSheet { .. }))
+            && !node.metadata.contains_key(TECHNICAL_REQUIREMENTS_KEY)
+            && !node.metadata.contains_key(METADATA_KEY);
+        if let Some(data) = node.metadata.get(TABLE_KEY) {
+            if !free {
+                return Err(format!("sheet `{}`: linked table requires a separate sheet", node.name));
+            }
+            let linked: LinkedTable = serde_json::from_value(data.clone()).map_err(|e| e.to_string())?;
+            let rows = linked.source.rows(graph, evaluation, &values)?;
+            let table = linked.fill(&rows)?;
+            let pages = layout_table_pages(template, &spec, &table).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+            let mut source = Some((linked, rows));
+            for (i, page) in pages.into_iter().enumerate() {
+                let mut spec = spec.clone();
+                if i > 0 {
+                    spec.title_block = Some(TablePaginationRule::default().continuation_title_block)
+                }
+                plans.push((node, standard, spec, i == 0, Some(page), source.take()));
+            }
+        } else {
+            plans.push((node, standard, spec, free, None, None));
+        }
+    }
+    let total = plans.len();
+    let mut out = Vec::with_capacity(total);
+    let mut cursor_x = 0.0;
+    for (idx, (node, standard, spec, can_fill_table, table, source)) in plans.into_iter().enumerate() {
+        let template = &templates[standard];
+        let auto_props = BTreeMap::from([("sheet".to_string(), (idx + 1).to_string()), ("sheets".to_string(), total.to_string())]);
+        let merged = merge_properties(&[&proj_props, doc_props, &auto_props]);
+        let mut laid = layout_sheet(template, &spec, &merged, fonts, cursor_x).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+        if let Some(table) = table.as_ref() {
+            append_table(&mut laid, template, &spec, table, &merged, fonts).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+        }
         let gap = spec.gap_mm.unwrap_or(template.chain_gap_mm);
         cursor_x += laid.size_mm[0];
         if idx + 1 < total {
@@ -634,7 +669,11 @@ pub fn layout_graph_sheets(
             .map(|value| serde_json::from_value(value.clone()).map_err(|e| format!("sheet `{}`: {e}", node.name)))
             .transpose()?
             .unwrap_or_default();
+        let (linked_table, table_rows) = source.map_or_else(|| (None, Vec::new()), |(linked, rows)| (Some(linked), rows));
         let mut page = DrawingPage {
+            can_fill_table,
+            linked_table,
+            table_rows,
             dimensions: DimensionLayers::default(),
             name: node.name.clone(),
             sheet: laid,
@@ -716,7 +755,9 @@ pub fn layout_graph_sheets(
         let title_width_mm = if title_name.is_empty() { 0.0 } else { template.title_blocks.get(title_name).map_or(0.0, |t| t.total_width_mm()) };
         let req_style = view_text_style(template);
         let req_face = fonts.resolve_style(&req_style).map_err(|e| e.to_string())?;
-        let req_texts = layout_technical_requirements(&page.technical_requirements, page.sheet.frame, title_width_mm, area.y, &req_style, req_face);
+        let props = merge_properties(&[&merged, &spec.properties]);
+        let requirements: Vec<_> = page.technical_requirements.iter().map(|s| substitute_placeholders(s, &props)).collect();
+        let req_texts = layout_technical_requirements(&requirements, page.sheet.frame, title_width_mm, area.y, &req_style, req_face);
         let req_start = page.sheet.texts.len();
         page.sheet.append_texts(req_texts);
         page.dimensions.tech_req_texts = req_start..page.sheet.texts.len();
