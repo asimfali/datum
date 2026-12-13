@@ -175,7 +175,7 @@ pub fn register_with_ui(ctx: &egui::Context, ui_font: Option<&str>, ui_font_size
     let size = if ui_font_size.is_finite() { ui_font_size.clamp(10.0, 28.0) } else { DEFAULT_UI_FONT_SIZE };
     let scale_factor = size / DEFAULT_UI_FONT_SIZE;
     let metrics = ui_face.map(FontFace::metrics);
-    ctx.global_style_mut(|style| {
+    ctx.all_styles_mut(|style| {
         for (text_style, font_id) in &mut style.text_styles {
             let base_pt = base_styles.get(text_style).map_or(DEFAULT_UI_FONT_SIZE, |f| f.size);
             let target_h = f64::from(base_pt * scale_factor);
@@ -454,5 +454,14 @@ mod tests {
         let mut galley = natural.clone();
         compress(&mut galley, 0.8);
         assert!((galley.size().x - natural.size().x * 0.8).abs() < 0.5);
+    }
+
+    #[test]
+    fn ui_font_size_matches_across_light_and_dark_themes() {
+        let ctx = egui::Context::default();
+        register_with_ui(&ctx, None, 15.0);
+        let dark = ctx.style_of(egui::Theme::Dark).text_styles.clone();
+        let light = ctx.style_of(egui::Theme::Light).text_styles.clone();
+        assert_eq!(dark, light);
     }
 }
