@@ -9,17 +9,26 @@ if [[ ! -f Cargo.toml ]]; then
     exit 0
 fi
 
+stage=${CHECK_STAGE:-all}
+case "$stage" in
+    all|lint|test) ;;
+    *) echo "check: unknown CHECK_STAGE '$stage' (expected all, lint or test)" >&2; exit 1 ;;
+esac
+
 # The always-loaded files pay on every model step (AGENTS.md, "Цена контекста"): the caps are
 # checked where agent-kit's ctx-cost is installed, skipped elsewhere (CI has no ctx-cost).
-if command -v ctx-cost >/dev/null; then
+if [[ $stage == all || $stage == lint ]] && command -v ctx-cost >/dev/null; then
     ctx-cost --cap 2000 AGENTS.md HANDOFF.md
 fi
 
 # Windows CI proves cross-platform determinism only: fmt and clippy are OS-independent, and
 # Linux runs them (compiling the workspace twice is most of a run). A local Windows keeps them.
-if [[ ${CI:-} != true || $(uname) == Linux ]]; then
+if [[ $stage == all || $stage == lint ]] && [[ ${CI:-} != true || $(uname) == Linux ]]; then
     cargo fmt --all ${CI:+-- --check}
     cargo clippy --workspace --all-targets -- -D warnings
+fi
+if [[ $stage == lint ]]; then
+    exit 0
 fi
 cargo test --workspace
 
