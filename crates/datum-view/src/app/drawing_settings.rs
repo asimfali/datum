@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use datum_drawing::font::{DEFAULT_FONT_FAMILY, GOST_HEIGHTS_MM, Slant};
+use datum_drawing::pdf::PdfSettings;
 use datum_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParagraph};
 use datum_drawing::sheet::{
     BUILTIN_LINE_TYPES, DefaultText, DimensionArrow, DimensionStyle, DrawingElement, FormatSpec, LayerAssignments, LayerStyle, Margins, Orientation,
-    StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color, line_type_dash_mm, parse_hex_color,
+    SheetSpec, StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
 };
 use datum_model::drawing::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 use datum_model::library::{self, Library, Source};
@@ -17,6 +18,7 @@ use crate::table_designer::{TableDesignerState, show_table_designer};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DrawingSettingsSection {
+    ScreenColors,
     Standard,
     SheetFrame,
     TitleBlock,
@@ -25,6 +27,7 @@ enum DrawingSettingsSection {
     Dimensions,
     TechReq,
     Tables,
+    Pdf,
 }
 
 const APPEARANCE_SECTIONS: &[DrawingSettingsSection] = &[
@@ -35,11 +38,13 @@ const APPEARANCE_SECTIONS: &[DrawingSettingsSection] = &[
     DrawingSettingsSection::Dimensions,
     DrawingSettingsSection::TechReq,
     DrawingSettingsSection::Tables,
+    DrawingSettingsSection::Pdf,
 ];
 
 impl DrawingSettingsSection {
     fn label(self, i18n: &I18n) -> String {
         match self {
+            Self::ScreenColors => i18n.t("drawing-settings-screen-colors", "Personal screen colors").to_owned(),
             Self::Standard => i18n.t("drawing-settings-sec-standard", "Standard & parent").to_owned(),
             Self::SheetFrame => i18n.t("drawing-settings-sec-sheet", "Sheet & frame").to_owned(),
             Self::TitleBlock => i18n.t("drawing-settings-sec-title-block", "Title block").to_owned(),
@@ -48,6 +53,7 @@ impl DrawingSettingsSection {
             Self::Dimensions => i18n.t("drawing-settings-sec-dimensions", "Dimensions").to_owned(),
             Self::TechReq => i18n.t("drawing-settings-sec-text", "Text & notes").to_owned(),
             Self::Tables => i18n.t("drawing-settings-sec-tables", "Tables").to_owned(),
+            Self::Pdf => i18n.t("drawing-settings-sec-pdf", "PDF output").to_owned(),
         }
     }
 }
@@ -92,6 +98,8 @@ pub(super) struct DrawingSettings {
     only_overridden: bool,
     selected_title_block: String,
     new_layer_name: String,
+    screen_colors_dirty: bool,
+    screen_colors_error: Option<String>,
     parent_update: Option<ParentUpdate>,
     table_library: Library,
     custom_table: Option<TableTemplate>,
@@ -127,6 +135,8 @@ impl DrawingSettings {
             only_overridden: false,
             selected_title_block: String::new(),
             new_layer_name: String::new(),
+            screen_colors_dirty: false,
+            screen_colors_error: None,
             parent_update: None,
             table_library: library::load("table", project),
             custom_table: None,
@@ -148,7 +158,14 @@ impl DrawingSettings {
         settings
     }
 
-    pub(super) fn show(state: &mut Option<Self>, ui: &mut egui::Ui, project: Option<&Path>, i18n: &I18n) -> bool {
+    pub(super) fn show(
+        state: &mut Option<Self>,
+        ui: &mut egui::Ui,
+        project: Option<&Path>,
+        i18n: &I18n,
+        screen_colors: &mut BTreeMap<String, [u8; 3]>,
+        settings_path: Option<&Path>,
+    ) -> bool {
         if state.as_ref().is_some_and(|state| state.project.as_deref() != project) {
             *state = None;
         }
@@ -172,6 +189,9 @@ impl DrawingSettings {
         let name_trimmed = state.name.trim().to_owned();
         let valid_strokes = valid_strokes(state.draft.strokes_mm);
         let valid_dimensions = state.draft.dimensions.valid_arrow_size();
+        let valid_rules = state.draft.dimensions.valid_rules();
+        let valid_pagination = state.draft.valid_pagination();
+        let valid_pdf = state.draft.pdf.valid();
         let valid_margins = state.draft.margins_mm.is_valid();
         let valid_text = state.draft.text.is_valid();
         let valid_chain_gap = state.draft.chain_gap_mm.is_finite() && state.draft.chain_gap_mm >= 0.0;
@@ -179,7 +199,15 @@ impl DrawingSettings {
         let can_save_name = !name_trimmed.is_empty()
             && ((name_trimmed == state.library.entries[state.selected].name() && state.library.entries[state.selected].source != Source::BuiltIn)
                 || state.library.get(&name_trimmed).is_none());
-        let all_valid = valid_strokes && valid_dimensions && valid_margins && valid_text && valid_chain_gap && valid_layers;
+        let all_valid = valid_strokes
+            && valid_dimensions
+            && valid_rules
+            && valid_pagination
+            && valid_pdf
+            && valid_margins
+            && valid_text
+            && valid_chain_gap
+            && valid_layers;
 
         ui.horizontal_wrapped(|ui| {
             ui.label(i18n.t("drawing-settings-standard", "Standard"));
@@ -192,7 +220,12 @@ impl DrawingSettings {
             ui.add_enabled_ui(has_parent, |ui| {
                 ui.checkbox(&mut state.only_overridden, i18n.t("drawing-settings-only-overridden", "Overridden only"));
             });
-            save_clicked = ui.add_enabled(all_valid && can_save_name, egui::Button::new(i18n.t("drawing-settings-save", "Save standard"))).clicked();
+            save_clicked = ui
+                .add_enabled(
+                    state.section != DrawingSettingsSection::ScreenColors && all_valid && can_save_name,
+                    egui::Button::new(i18n.t("drawing-settings-save", "Save standard")),
+                )
+                .clicked();
         });
         if selected != state.selected {
             state.select(selected, false);
@@ -206,6 +239,27 @@ impl DrawingSettings {
         }
         if !valid_dimensions {
             ui.colored_label(ui.visuals().error_fg_color, i18n.t("drawing-settings-arrow-error", "Arrow length and width must be positive."));
+        }
+        if !valid_rules {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                i18n.t(
+                    "drawing-settings-rules-error",
+                    "Use positive offsets, spacing, text gap and rounding step, non-negative clearances, shelf angle between 0° and 90°, leader angle strictly between 30° and 90°.",
+                ),
+            );
+        }
+        if !valid_pagination {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                i18n.t("drawing-settings-pagination-error", "Choose a continuation title block and positive limits for height and row count."),
+            );
+        }
+        if !valid_pdf {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                i18n.t("drawing-settings-pdf-error", "The PDF line width factor must be greater than 0 and less than 1."),
+            );
         }
         if !valid_margins {
             ui.colored_label(ui.visuals().error_fg_color, i18n.t("drawing-settings-margins-error", "Sheet margins must be non-negative."));
@@ -234,37 +288,29 @@ impl DrawingSettings {
         ui.separator();
 
         let mut accept_parent = false;
-        let counts: BTreeMap<&'static str, usize> = [
-            ("Standard", state.section_overrides_count(DrawingSettingsSection::Standard)),
-            ("SheetFrame", state.section_overrides_count(DrawingSettingsSection::SheetFrame)),
-            ("TitleBlock", state.section_overrides_count(DrawingSettingsSection::TitleBlock)),
-            ("Layers", state.section_overrides_count(DrawingSettingsSection::Layers)),
-            ("Fonts", state.section_overrides_count(DrawingSettingsSection::Fonts)),
-            ("Dimensions", state.section_overrides_count(DrawingSettingsSection::Dimensions)),
-            ("TechReq", state.section_overrides_count(DrawingSettingsSection::TechReq)),
-            ("Tables", state.section_overrides_count(DrawingSettingsSection::Tables)),
-        ]
-        .into_iter()
-        .collect();
-
         egui::Panel::left("drawing-settings-tree").resizable(true).default_size(195.0).min_size(150.0).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("drawing-settings-tree-scroll").show(ui, |ui| {
-                state.show_tree_item(ui, DrawingSettingsSection::Standard, counts["Standard"], i18n);
+                state.show_tree_item(ui, DrawingSettingsSection::Standard, state.section_overrides_count(DrawingSettingsSection::Standard), i18n);
                 let header = i18n.t("drawing-settings-tree-appearance", "Appearance");
                 egui::CollapsingHeader::new(header).default_open(true).show(ui, |ui| {
                     for &sec in APPEARANCE_SECTIONS {
-                        let count = counts[section_key(sec)];
+                        let count = state.section_overrides_count(sec);
                         if state.only_overridden && count == 0 && state.section != sec {
                             continue;
                         }
                         state.show_tree_item(ui, sec, count, i18n);
                     }
                 });
+                ui.separator();
+                state.show_tree_item(ui, DrawingSettingsSection::ScreenColors, screen_colors.len(), i18n);
             });
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("drawing-settings-content").auto_shrink([false, false]).show(ui, |ui| match state.section {
+                DrawingSettingsSection::ScreenColors => {
+                    state.show_screen_colors(ui, i18n, screen_colors, settings_path);
+                }
                 DrawingSettingsSection::Standard => {
                     accept_parent = state.show_standard_section(ui, i18n);
                 }
@@ -275,6 +321,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::Dimensions => state.show_dimensions_section(ui, i18n),
                 DrawingSettingsSection::TechReq => state.show_tech_req_section(ui, i18n),
                 DrawingSettingsSection::Tables => state.show_tables_section(ui, i18n),
+                DrawingSettingsSection::Pdf => state.show_pdf_section(ui, i18n),
             });
         });
 
@@ -305,6 +352,47 @@ impl DrawingSettings {
         saved
     }
 
+    fn show_screen_colors(&mut self, ui: &mut egui::Ui, i18n: &I18n, colors: &mut BTreeMap<String, [u8; 3]>, path: Option<&Path>) {
+        ui.label(
+            i18n.t(
+                "drawing-settings-screen-hint",
+                "These colors apply to all drawings on this screen. The standard, document and PDF stay unchanged.",
+            ),
+        );
+        let follow = i18n.t("drawing-settings-screen-follow", "Use standard");
+        egui::Grid::new("drawing-screen-colors").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
+            for &element in LayerAssignments::ALL_ELEMENTS {
+                let key = LayerAssignments::field_key(element);
+                ui.label(element_label(element, i18n));
+                let mut rgb = colors.get(key).copied().unwrap_or_else(|| self.draft.resolved_layer(element).color);
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    colors.insert(key.into(), rgb);
+                    self.screen_colors_dirty = true;
+                }
+                if ui.add_enabled(colors.contains_key(key), egui::Button::new(follow)).clicked() {
+                    colors.remove(key);
+                    self.screen_colors_dirty = true;
+                }
+                ui.end_row();
+            }
+        });
+        if ui.add_enabled(!colors.is_empty(), egui::Button::new(i18n.t("drawing-settings-screen-clear", "Reset all screen colors"))).clicked() {
+            colors.clear();
+            self.screen_colors_dirty = true;
+        }
+        // Apply each drag live, but write the settings file only once on release.
+        if self.screen_colors_dirty && !ui.input(|input| input.pointer.any_down()) {
+            self.screen_colors_dirty = false;
+            self.screen_colors_error = match path {
+                Some(path) => crate::settings::save_screen_colors(path, colors).err(),
+                None => Some(i18n.t("presets-no-file", "The settings file is not found").to_owned()),
+            };
+        }
+        if let Some(error) = &self.screen_colors_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
+
     fn show_tree_item(&mut self, ui: &mut egui::Ui, sec: DrawingSettingsSection, count: usize, i18n: &I18n) {
         let text = if count > 0 { format!("{} ({count})", sec.label(i18n)) } else { sec.label(i18n) };
         ui.selectable_value(&mut self.section, sec, text);
@@ -329,6 +417,9 @@ impl DrawingSettings {
             return 0;
         }
         let d = &self.draft;
+        let changed_fields = |section: &str, values: serde_json::Value| {
+            values.as_object().into_iter().flatten().filter(|(key, value)| prov.is_overridden(&[section, key], value)).count()
+        };
         match section {
             DrawingSettingsSection::Standard => usize::from(prov.is_overridden(&["description"], &json!(d.description))),
             DrawingSettingsSection::SheetFrame => [
@@ -393,21 +484,14 @@ impl DrawingSettings {
             .into_iter()
             .filter(|v| *v)
             .count(),
-            DrawingSettingsSection::Dimensions => [
-                prov.is_overridden(&["dimensions", "bold"], &json!(d.dimensions.bold)),
-                prov.is_overridden(&["dimensions", "arrow_length_mm"], &json!(d.dimensions.arrow_length_mm)),
-                prov.is_overridden(&["dimensions", "arrow_width_mm"], &json!(d.dimensions.arrow_width_mm)),
-                prov.is_overridden(&["dimensions", "arrow"], &json!(d.dimensions.arrow)),
-            ]
-            .into_iter()
-            .filter(|v| *v)
-            .count(),
+            DrawingSettingsSection::Dimensions => changed_fields("dimensions", json!(d.dimensions)),
+            DrawingSettingsSection::Pdf => changed_fields("pdf", json!(d.pdf)),
             DrawingSettingsSection::Tables => {
                 let changed = d.tables.iter().filter(|(k, v)| prov.table_origin("tables", k, v) == ValueOrigin::Overridden).count();
                 let removed = prov.base_template().map_or(0, |base| base.tables.keys().filter(|k| !d.tables.contains_key(*k)).count());
-                changed + removed
+                changed + removed + changed_fields("table_pagination", json!(d.table_pagination))
             }
-            DrawingSettingsSection::TechReq => 0,
+            DrawingSettingsSection::TechReq | DrawingSettingsSection::ScreenColors => 0,
         }
     }
 
@@ -864,7 +948,7 @@ impl DrawingSettings {
             ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
         }
         ui.separator();
-        draw_layers_preview(ui, &self.draft.layers, i18n);
+        draw_layers_preview(ui, &self.draft.layers, PdfSettings::default(), i18n);
     }
 
     fn show_fonts_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
@@ -996,85 +1080,114 @@ impl DrawingSettings {
     }
 
     fn show_dimensions_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
-        let base = self.provenance.as_ref().and_then(StandardProvenance::base_template).cloned();
-        let bold_origin = self.field_origin(&["dimensions", "bold"], &json!(self.draft.dimensions.bold));
-        let len_origin = self.field_origin(&["dimensions", "arrow_length_mm"], &json!(self.draft.dimensions.arrow_length_mm));
-        let width_origin = self.field_origin(&["dimensions", "arrow_width_mm"], &json!(self.draft.dimensions.arrow_width_mm));
-        let arrow_origin = self.field_origin(&["dimensions", "arrow"], &json!(self.draft.dimensions.arrow));
-
-        let mut shown = false;
+        let h = self.draft.text.height_mm;
+        let mut grid = RuleGrid {
+            i18n,
+            provenance: self.provenance.as_ref(),
+            only_overridden: self.only_overridden,
+            section: "dimensions",
+            draft: &mut self.draft.dimensions,
+            parent: self.provenance.as_ref().and_then(StandardProvenance::base_template).map(|t| t.dimensions),
+            shown: false,
+        };
         show_param_grid("drawing-dimensions-grid", ui, i18n, |ui| {
-            if show_param_row(
+            grid.row(
                 ui,
+                "bold",
                 i18n.t("drawing-settings-dimension-bold", "Bold dimension numbers"),
-                bold_origin.as_ref(),
-                self.only_overridden,
-                &mut shown,
-                i18n,
-                |ui| {
-                    ui.checkbox(&mut self.draft.dimensions.bold, "");
+                |d| &mut d.bold,
+                |ui, v| {
+                    ui.checkbox(v, "");
                 },
-            ) && let Some(b) = &base
-            {
-                self.draft.dimensions.bold = b.dimensions.bold;
-            }
-            if show_param_row(
+            );
+            grid.row(ui, "arrow_length_mm", i18n.t("drawing-settings-arrow-length", "Arrow length, mm"), |d| &mut d.arrow_length_mm, edit_distance);
+            grid.row(ui, "arrow_width_mm", i18n.t("drawing-settings-arrow-width", "Arrow width, mm"), |d| &mut d.arrow_width_mm, edit_distance);
+            grid.row(
                 ui,
-                i18n.t("drawing-settings-arrow-length", "Arrow length, mm"),
-                len_origin.as_ref(),
-                self.only_overridden,
-                &mut shown,
-                i18n,
-                |ui| {
-                    ui.add(crate::number::drag(&mut self.draft.dimensions.arrow_length_mm).speed(0.1).min_decimals(1));
-                },
-            ) && let Some(b) = &base
-            {
-                self.draft.dimensions.arrow_length_mm = b.dimensions.arrow_length_mm;
-            }
-            if show_param_row(
-                ui,
-                i18n.t("drawing-settings-arrow-width", "Arrow width, mm"),
-                width_origin.as_ref(),
-                self.only_overridden,
-                &mut shown,
-                i18n,
-                |ui| {
-                    ui.add(crate::number::drag(&mut self.draft.dimensions.arrow_width_mm).speed(0.1).min_decimals(1));
-                },
-            ) && let Some(b) = &base
-            {
-                self.draft.dimensions.arrow_width_mm = b.dimensions.arrow_width_mm;
-            }
-            if show_param_row(
-                ui,
+                "arrow",
                 i18n.t("drawing-settings-arrow", "Arrow shape"),
-                arrow_origin.as_ref(),
-                self.only_overridden,
-                &mut shown,
-                i18n,
-                |ui| {
+                |d| &mut d.arrow,
+                |ui, v| {
                     let filled = i18n.t("drawing-settings-arrow-filled", "Filled triangle");
                     let outline = i18n.t("drawing-settings-arrow-outline", "Outline triangle");
-                    let selected = match self.draft.dimensions.arrow {
+                    let selected = match v {
                         DimensionArrow::FilledTriangle => filled,
                         DimensionArrow::OutlineTriangle => outline,
                     };
                     egui::ComboBox::from_id_salt("dimension-arrow").selected_text(selected).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.draft.dimensions.arrow, DimensionArrow::FilledTriangle, filled);
-                        ui.selectable_value(&mut self.draft.dimensions.arrow, DimensionArrow::OutlineTriangle, outline);
+                        ui.selectable_value(v, DimensionArrow::FilledTriangle, filled);
+                        ui.selectable_value(v, DimensionArrow::OutlineTriangle, outline);
                     });
                 },
-            ) && let Some(b) = &base
-            {
-                self.draft.dimensions.arrow = b.dimensions.arrow;
-            }
+            );
+            grid.row(
+                ui,
+                "first_offset_mm",
+                i18n.t("drawing-settings-first-offset", "First line, minimum offset, mm"),
+                |d| &mut d.first_offset_mm,
+                edit_distance,
+            );
+            grid.row(ui, "spacing_mm", i18n.t("drawing-settings-spacing", "Line spacing, mm"), |d| &mut d.spacing_mm, edit_distance);
+            let current = *grid.draft;
+            grid.row(
+                ui,
+                "extension_mm",
+                i18n.t("drawing-settings-extension", "Extension beyond line, mm"),
+                |d| &mut d.extension_mm,
+                |ui, v| edit_limit(ui, v, current.extension(h), i18n, edit_distance),
+            );
+            grid.row(
+                ui,
+                "text_gap_mm",
+                i18n.t("drawing-settings-text-gap", "Number gap, mm"),
+                |d| &mut d.text_gap_mm,
+                |ui, v| edit_limit(ui, v, current.text_gap(h), i18n, edit_distance),
+            );
+            grid.row(
+                ui,
+                "arrow_gap_mm",
+                i18n.t("drawing-settings-arrow-gap", "Clearance between arrows, mm"),
+                |d| &mut d.arrow_gap_mm,
+                |ui, v| edit_limit(ui, v, current.arrow_gap(), i18n, edit_distance),
+            );
+            grid.row(
+                ui,
+                "stagger_gap_mm",
+                i18n.t("drawing-settings-stagger-gap", "Stagger up to spacing, mm"),
+                |d| &mut d.stagger_gap_mm,
+                |ui, v| edit_limit(ui, v, current.stagger_gap(h), i18n, edit_distance),
+            );
+            grid.row(ui, "shelf_angle_deg", i18n.t("drawing-settings-shelf-angle", "Shelf threshold, °"), |d| &mut d.shelf_angle_deg, edit_distance);
+            grid.row(ui, "leader_angle_deg", i18n.t("drawing-settings-leader-angle", "Leader angle, °"), |d| &mut d.leader_angle_deg, edit_distance);
+            grid.row(
+                ui,
+                "decimals",
+                i18n.t("drawing-settings-decimals", "Decimal places (0–6)"),
+                |d| &mut d.decimals,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).range(0..=6));
+                },
+            );
+            let precision = libm::pow(10., -f64::from(grid.draft.decimals));
+            grid.row(
+                ui,
+                "rounding_mm",
+                i18n.t("drawing-settings-rounding", "Rounding step, mm"),
+                |d| &mut d.rounding_mm,
+                |ui, v| {
+                    edit_limit(ui, v, precision, i18n, |ui, n| {
+                        ui.add(crate::number::drag(n).speed(precision).max_decimals(6));
+                    })
+                },
+            );
         });
-        if !shown {
+        if !grid.shown {
             ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
         }
         ui.separator();
-        draw_dimension_preview(ui, self.draft.dimensions, self.draft.strokes_mm, i18n);
+        if self.draft.dimensions.valid_arrow_size() && self.draft.dimensions.valid_rules() && self.draft.text.is_valid() {
+            draw_dimension_preview(ui, &self.draft, i18n);
+        }
     }
 
     fn show_tech_req_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
@@ -1173,7 +1286,119 @@ impl DrawingSettings {
         show_text_block_editor(ui, &mut self.text_block_editor, &mut self.sample_text_block, i18n);
     }
 
+    fn show_pdf_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        ui.label(
+            i18n.t(
+                "drawing-settings-pdf-hint",
+                "These defaults apply to each PDF export. A one-time choice at export leaves the standard unchanged.",
+            ),
+        );
+        let mut grid = RuleGrid {
+            i18n,
+            provenance: self.provenance.as_ref(),
+            only_overridden: self.only_overridden,
+            section: "pdf",
+            draft: &mut self.draft.pdf,
+            parent: self.provenance.as_ref().and_then(StandardProvenance::base_template).map(|t| t.pdf),
+            shown: false,
+        };
+        show_param_grid("drawing-pdf-grid", ui, i18n, |ui| {
+            grid.row(
+                ui,
+                "monochrome",
+                i18n.t("pdf-monochrome", "Monochrome"),
+                |p| &mut p.monochrome,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "thin_lines",
+                i18n.t("pdf-thin-lines", "Thin lines"),
+                |p| &mut p.thin_lines,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "thin_factor",
+                i18n.t("drawing-settings-pdf-factor", "Width factor for thin lines"),
+                |p| &mut p.thin_factor,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.01).min_decimals(2).max_decimals(6));
+                },
+            );
+        });
+        if !grid.shown {
+            ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
+        }
+        if self.draft.pdf.valid() {
+            ui.separator();
+            draw_layers_preview(ui, &self.draft.layers, self.draft.pdf, i18n);
+        }
+    }
+
     fn show_tables_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        ui.strong(i18n.t("drawing-settings-pagination", "Table continuation"));
+        let mut grid = RuleGrid {
+            i18n,
+            provenance: self.provenance.as_ref(),
+            only_overridden: self.only_overridden,
+            section: "table_pagination",
+            draft: &mut self.draft.table_pagination,
+            parent: self.provenance.as_ref().and_then(StandardProvenance::base_template).map(|t| t.table_pagination.clone()),
+            shown: false,
+        };
+        show_param_grid("drawing-pagination-grid", ui, i18n, |ui| {
+            grid.row(
+                ui,
+                "max_height_mm",
+                i18n.t("drawing-settings-page-height", "Maximum table height, mm"),
+                |p| &mut p.max_height_mm,
+                |ui, v| edit_limit(ui, v, 100., i18n, edit_distance),
+            );
+            grid.row(
+                ui,
+                "max_body_rows",
+                i18n.t("drawing-settings-page-rows", "Maximum rows excluding header"),
+                |p| &mut p.max_body_rows,
+                |ui, v| {
+                    edit_limit(ui, v, 20, i18n, |ui, n| {
+                        ui.add(crate::number::drag(n));
+                    })
+                },
+            );
+            grid.row(
+                ui,
+                "repeat_header",
+                i18n.t("drawing-settings-repeat-header", "Repeat header"),
+                |p| &mut p.repeat_header,
+                |ui, v| {
+                    ui.checkbox(v, "");
+                },
+            );
+            grid.row(
+                ui,
+                "continuation_title_block",
+                i18n.t("drawing-settings-continuation-form", "Continuation title block"),
+                |p| &mut p.continuation_title_block,
+                |ui, v| {
+                    egui::ComboBox::from_id_salt("drawing-continuation-form").selected_text(v.as_str()).show_ui(ui, |ui| {
+                        for name in self.draft.title_blocks.keys() {
+                            ui.selectable_value(v, name.clone(), name);
+                        }
+                    });
+                },
+            );
+        });
+        if grid.shown {
+            show_pagination_example(ui, &self.draft, i18n);
+        } else {
+            ui.weak(i18n.t("drawing-settings-no-pagination-overrides", "Table continuation follows the parent standard."));
+        }
+        ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.label(i18n.t("drawing-settings-table-select", "Table"));
             let selected_label =
@@ -1353,17 +1578,73 @@ impl DrawingSettings {
     }
 }
 
-fn section_key(sec: DrawingSettingsSection) -> &'static str {
-    match sec {
-        DrawingSettingsSection::Standard => "Standard",
-        DrawingSettingsSection::SheetFrame => "SheetFrame",
-        DrawingSettingsSection::TitleBlock => "TitleBlock",
-        DrawingSettingsSection::Layers => "Layers",
-        DrawingSettingsSection::Fonts => "Fonts",
-        DrawingSettingsSection::Dimensions => "Dimensions",
-        DrawingSettingsSection::TechReq => "TechReq",
-        DrawingSettingsSection::Tables => "Tables",
+/// Per-field provenance, filtering and reset for standard rules.
+struct RuleGrid<'a, T> {
+    i18n: &'a I18n,
+    provenance: Option<&'a StandardProvenance>,
+    only_overridden: bool,
+    section: &'static str,
+    draft: &'a mut T,
+    parent: Option<T>,
+    shown: bool,
+}
+
+impl<T> RuleGrid<'_, T> {
+    fn row<V: serde::Serialize + Clone>(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &str,
+        label: &str,
+        field: fn(&mut T) -> &mut V,
+        edit: impl FnOnce(&mut egui::Ui, &mut V),
+    ) {
+        let value = field(self.draft);
+        let origin = self.provenance.map(|p| p.origin(&[self.section, key], &json!(value)));
+        if show_param_row(ui, label, origin.as_ref(), self.only_overridden, &mut self.shown, self.i18n, |ui| edit(ui, value))
+            && let Some(parent) = &mut self.parent
+        {
+            value.clone_from(field(parent));
+        }
     }
+}
+
+fn edit_distance(ui: &mut egui::Ui, n: &mut f64) {
+    ui.add(crate::number::drag(n).speed(0.1).min_decimals(1).max_decimals(6));
+}
+
+fn edit_limit<T: Copy>(ui: &mut egui::Ui, value: &mut Option<T>, initial: T, i18n: &I18n, edit: impl FnOnce(&mut egui::Ui, &mut T)) {
+    ui.horizontal(|ui| {
+        let mut automatic = value.is_none();
+        if ui.checkbox(&mut automatic, i18n.t("drawing-settings-auto", "Auto")).changed() {
+            *value = (!automatic).then_some(initial);
+        }
+        if let Some(number) = value {
+            edit(ui, number);
+        }
+    });
+}
+
+fn show_pagination_example(ui: &mut egui::Ui, template: &StandardTemplate, i18n: &I18n) {
+    let spec = SheetSpec { format: template.default_format.clone(), orientation: None, title_block: None, gap_mm: None, properties: BTreeMap::new() };
+    let sample =
+        TableTemplate { columns_mm: vec![30.], rows_mm: vec![8.; 61], header_rows: 1, thin_h: Vec::new(), thin_v: Vec::new(), cells: Vec::new() };
+    ui.weak(i18n.t("drawing-settings-pagination-auto", "Auto uses the available height above the title block."));
+    ui.horizontal_wrapped(|ui| {
+        ui.label(&template.default_format);
+        ui.label(i18n.t("drawing-settings-pagination-example", "60 rows + header, 8 mm each. Body rows per sheet"));
+        match layout_table_pages(template, &spec, &sample) {
+            Ok(pages) => {
+                let counts = pages.iter().map(|p| (p.rows_mm.len() - p.header_rows).to_string()).collect::<Vec<_>>().join(" + ");
+                ui.strong(counts);
+            }
+            Err(_) => {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    i18n.t("drawing-settings-pagination-fit", "The sample does not fit. Check the limits and continuation form."),
+                );
+            }
+        }
+    });
 }
 
 fn show_param_grid(id: &str, ui: &mut egui::Ui, i18n: &I18n, body: impl FnOnce(&mut egui::Ui)) {
@@ -1460,7 +1741,7 @@ fn draw_sheet_preview(ui: &mut egui::Ui, draft: &StandardTemplate, i18n: &I18n) 
     ));
 }
 
-fn draw_layers_preview(ui: &mut egui::Ui, layers: &BTreeMap<String, LayerStyle>, i18n: &I18n) {
+fn draw_layers_preview(ui: &mut egui::Ui, layers: &BTreeMap<String, LayerStyle>, pdf: PdfSettings, i18n: &I18n) {
     ui.label(i18n.t("drawing-settings-preview", "Preview"));
     if layers.is_empty() {
         return;
@@ -1471,16 +1752,19 @@ fn draw_layers_preview(ui: &mut egui::Ui, layers: &BTreeMap<String, LayerStyle>,
     let painter = ui.painter_at(rect);
     let text_color = ui.visuals().text_color();
     let font = egui::FontId::proportional(12.0);
-    let px_per_mm = 4.0_f32;
+    let px_per_mm = 6.0_f32;
+    let x_start = rect.min.x + 115.0;
+    let x_end = rect.min.x + 295.0;
+    let paper = egui::Rect::from_x_y_ranges(x_start - 4.0..=x_end + 4.0, rect.y_range());
+    painter.rect_filled(paper, 0.0, egui::Color32::WHITE);
 
     for (idx, (name, layer)) in layers.iter().enumerate() {
         let y = rect.min.y + 14.0 + idx as f32 * row_h;
         painter.text(egui::pos2(rect.min.x + 4.0, y), egui::Align2::LEFT_CENTER, name, font.clone(), text_color);
 
-        let x_start = rect.min.x + 115.0;
-        let x_end = rect.min.x + 295.0;
-        let color = parse_hex_color(&layer.color).map_or(text_color, |[r, g, b]| egui::Color32::from_rgb(r, g, b));
-        let stroke = egui::Stroke::new((layer.width_mm as f32 * px_per_mm).max(0.8), color);
+        let [r, g, b] = pdf.color(parse_hex_color(&layer.color).unwrap_or_default());
+        let width_mm = layer.width_mm * pdf.width_scale();
+        let stroke = egui::Stroke::new(width_mm as f32 * px_per_mm, egui::Color32::from_rgb(r, g, b));
         let dash = line_type_dash_mm(&layer.line_type).unwrap_or(&[]);
         if dash.is_empty() {
             painter.line_segment([egui::pos2(x_start, y), egui::pos2(x_end, y)], stroke);
@@ -1497,7 +1781,13 @@ fn draw_layers_preview(ui: &mut egui::Ui, layers: &BTreeMap<String, LayerStyle>,
                 i += 1;
             }
         }
-        painter.text(egui::pos2(x_end + 10.0, y), egui::Align2::LEFT_CENTER, format!("{:.2} мм", layer.width_mm), font.clone(), text_color);
+        painter.text(
+            egui::pos2(x_end + 10.0, y),
+            egui::Align2::LEFT_CENTER,
+            format!("{} {}", egui::emath::format_with_decimals_in_range(width_mm, 2..=6), i18n.t("drawing-settings-unit-mm", "mm")),
+            font.clone(),
+            text_color,
+        );
     }
 }
 
@@ -1553,45 +1843,81 @@ fn draw_font_preview(ui: &mut egui::Ui, text: &DefaultText, i18n: &I18n) {
     ui.weak(format!("{} · h = {:.1} мм · k = {:.2} (min {:.2})", text.font, text.height_mm, text.width_factor, text.min_width_factor));
 }
 
-fn draw_dimension_preview(ui: &mut egui::Ui, dims: DimensionStyle, strokes: Strokes, i18n: &I18n) {
+fn draw_dimension_preview(ui: &mut egui::Ui, draft: &StandardTemplate, i18n: &I18n) {
+    use datum_drawing::dimension::{DimensionEnd, LinearDimension, LinearDirection, LinearMark};
+    use datum_drawing::pdf::Geometry;
+    use datum_drawing::sheet::SheetRect;
+    let dims = draft.dimensions;
+    let h = draft.text.height_mm;
+    let style = datum_drawing::font::TextStyle {
+        font: draft.text.font.clone(),
+        slant: draft.text.slant,
+        bold: dims.bold,
+        width_factor: draft.text.width_factor,
+        ..crate::fonts::drawing_style(h)
+    };
+    let Some(face) = crate::fonts::store().and_then(|fonts| fonts.resolve_style(&style).ok()) else {
+        ui.weak(i18n.t("drawing-settings-no-face", "Preview unavailable for this font."));
+        return;
+    };
+
+    // Exercise staggered numbers, a shelf on a steep line and the arrow clearance on a short one.
+    let first = dims.first_offset(h);
+    let next = first + dims.spacing_mm;
+    let height = (next + dims.extension(h).max(h + dims.text_gap(h)) + 7.).max(34.);
+    let frame = SheetRect { x: 0., y: 0., w: 110., h: height };
+    let width_mm = draft.resolved_layer(DrawingElement::DimensionLine).width_mm;
+    let mut strokes = Vec::new();
+    let mut masks = Vec::new();
+    let mut labels = Vec::new();
+    let stagger = dims.spacing_mm <= dims.stagger_gap(h);
+    let mut add = |anchors, placement, direction, nominal_mm, side| {
+        let sample = LinearDimension { anchors, placement, direction, nominal_mm, mark: LinearMark::Plain };
+        let Some(line) = sample.line() else { return };
+        let start = strokes.len();
+        let mut layout = line.layout([DimensionEnd::Arrow; 2], dims, width_mm, &style, face, &mut strokes);
+        if stagger {
+            layout.number.set_stagger(side);
+        }
+        if let Some(text) = layout.number.place(face, width_mm, frame, &[], &[], start..strokes.len(), &mut strokes, &mut masks) {
+            labels.push(text);
+        }
+    };
+    for (span, level, side) in [(26.847, first, -1.), (45.123456, next, 1.)] {
+        add([[30. - span / 2., 3.], [30. + span / 2., 3.]], [30., 3. + level], LinearDirection::Horizontal, span, side);
+    }
+    add([[63., 23.], [73., 3.]], [78., 18.], LinearDirection::Aligned, libm::hypot(10., 20.), 0.);
+    add([[93., 3.], [99., 3.]], [96., 3. + first], LinearDirection::Horizontal, 6., 0.);
     ui.label(i18n.t("drawing-settings-preview", "Preview"));
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(340.0, 86.0), egui::Sense::hover());
+    let scale = (ui.available_width() / frame.w as f32).min(5.).min(230. / frame.h as f32);
+    if !scale.is_finite() || scale <= 0. {
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(frame.w as f32, frame.h as f32) * scale, egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    let color = ui.visuals().text_color();
-    let px_per_mm = 4.0_f32;
-    let thin = egui::Stroke::new((strokes.thin as f32 * px_per_mm).max(0.8), color);
-
-    let x_left = rect.min.x + 56.0;
-    let x_right = rect.max.x - 56.0;
-    let y_dim = rect.min.y + 52.0;
-    painter.line_segment([egui::pos2(x_left, rect.max.y - 10.0), egui::pos2(x_left, y_dim - 14.0)], thin);
-    painter.line_segment([egui::pos2(x_right, rect.max.y - 10.0), egui::pos2(x_right, y_dim - 14.0)], thin);
-
-    let arrow_len = (dims.arrow_length_mm as f32 * px_per_mm).clamp(4.0, 40.0);
-    let half_w = (dims.arrow_width_mm as f32 * px_per_mm * 0.5).clamp(1.5, 18.0);
-    let line_start = if dims.arrow == DimensionArrow::OutlineTriangle { x_left + arrow_len } else { x_left };
-    let line_end = if dims.arrow == DimensionArrow::OutlineTriangle { x_right - arrow_len } else { x_right };
-    painter.line_segment([egui::pos2(line_start, y_dim), egui::pos2(line_end, y_dim)], thin);
-
-    for (tip_x, dir) in [(x_left, 1.0_f32), (x_right, -1.0_f32)] {
-        let base_x = tip_x + dir * arrow_len;
-        let pts = vec![egui::pos2(tip_x, y_dim), egui::pos2(base_x, y_dim - half_w), egui::pos2(base_x, y_dim + half_w)];
-        match dims.arrow {
-            DimensionArrow::FilledTriangle => {
-                painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+    painter.rect_filled(rect, 0., egui::Color32::WHITE);
+    let point = |[x, y]: [f64; 2]| rect.left_bottom() + egui::vec2(x as f32, -(y as f32)) * scale;
+    let pen = |el| {
+        let layer = draft.resolved_layer(el);
+        let [r, g, b] = layer.color;
+        egui::Stroke::new((layer.width_mm as f32 * scale).max(0.5), egui::Color32::from_rgb(r, g, b))
+    };
+    for stroke in strokes {
+        let line = pen(stroke.element);
+        match stroke.geometry {
+            Geometry::Line { from, to } => {
+                painter.line_segment([point(from), point(to)], line);
             }
-            DimensionArrow::OutlineTriangle => {
-                painter.add(egui::Shape::closed_line(pts, thin));
+            Geometry::Triangle { points } => {
+                painter.add(egui::Shape::convex_polygon(points.map(point).to_vec(), line.color, egui::Stroke::NONE));
             }
+            Geometry::Arc { .. } => {}
         }
     }
-
-    let family = if crate::fonts::ready(ui.ctx()) { crate::fonts::egui_family(Slant::Slanted) } else { egui::FontFamily::Proportional };
-    let num_pos = egui::pos2((x_left + x_right) * 0.5, y_dim - 10.0);
-    let font_id = egui::FontId::new(16.0, family);
-    painter.text(num_pos, egui::Align2::CENTER_BOTTOM, "45", font_id.clone(), color);
-    if dims.bold {
-        painter.text(num_pos + egui::vec2(0.5, 0.0), egui::Align2::CENTER_BOTTOM, "45", font_id, color);
+    if let Some(family) = crate::fonts::project_family(ui.ctx(), face) {
+        for text in labels {
+            crate::fonts::paint_placed(&painter, face, family.clone(), &text, point(text.anchor), scale, pen(text.element).color);
+        }
     }
 }
 
@@ -1649,6 +1975,8 @@ fn placeholder_template() -> StandardTemplate {
             min_width_factor: 0.65,
         },
         dimensions: DimensionStyle::default(),
+        table_pagination: Default::default(),
+        pdf: PdfSettings::default(),
         layers: default_layers(),
         layer_assignments: LayerAssignments::default(),
         formats,
@@ -1694,7 +2022,7 @@ mod tests {
         assert_eq!(template.strokes_mm, Strokes { thick: 0.5, thin: 0.2 });
         assert_eq!(
             template.dimensions,
-            DimensionStyle { bold: false, arrow_length_mm: 3.0, arrow_width_mm: 1.5, arrow: DimensionArrow::OutlineTriangle }
+            DimensionStyle { bold: false, arrow_length_mm: 3.0, arrow_width_mm: 1.5, arrow: DimensionArrow::OutlineTriangle, ..Default::default() }
         );
         assert!(template.title_blocks["form1"].cells.iter().any(|cell| cell.text == "Разработал"));
         assert_eq!(std::fs::read_to_string(form_path).unwrap(), form_text);
@@ -1713,6 +2041,32 @@ mod tests {
     }
 
     #[test]
+    fn pdf_sample_controls_colors_and_line_widths_independently() {
+        let ctx = egui::Context::default();
+        let i18n = I18n::default();
+        let layers = BTreeMap::from([("Contour".into(), LayerStyle { color: "#0000ff".into(), width_mm: 0.5, line_type: "solid".into() })]);
+        let preview = |monochrome, thin_lines| {
+            let pdf = PdfSettings { monochrome, thin_lines, thin_factor: 0.25 };
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| draw_layers_preview(ui, &layers, pdf, &i18n));
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .find_map(|s| match s.shape {
+                    egui::Shape::LineSegment { stroke, .. } => Some(stroke),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let original = preview(false, false);
+        assert_eq!(original.color, egui::Color32::BLUE);
+        assert!(original.width > 0.);
+        let thin = original.width * 0.25;
+        assert_eq!(preview(false, true), egui::Stroke::new(thin, egui::Color32::BLUE));
+        assert_eq!(preview(true, false), egui::Stroke::new(original.width, egui::Color32::BLACK));
+        assert_eq!(preview(true, true), egui::Stroke::new(thin, egui::Color32::BLACK));
+    }
+
+    #[test]
     fn counts_section_overrides_and_renders_all_sections_headless() {
         let root = std::env::temp_dir().join(format!("datum-drawing-editor-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1723,6 +2077,12 @@ mod tests {
         stp.margins_mm.left = 25.0;
         stp.layers.get_mut("Размеры").unwrap().color = "#0000ff".into();
         stp.layer_assignments.dimension_text = "Текст".into();
+        stp.dimensions.decimals = 3;
+        stp.dimensions.text_gap_mm = Some(1.25);
+        stp.table_pagination.max_body_rows = Some(16);
+        stp.table_pagination.repeat_header = false;
+        stp.pdf.thin_factor = 0.4;
+        stp.pdf.monochrome = true;
         let stp_val = edited_standard(&json!(eskd), stp).unwrap();
         library::save_drawing_settings(&stp_val, None, Some(&root)).unwrap();
 
@@ -1731,12 +2091,31 @@ mod tests {
         settings.select(stp_idx, false);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Layers), 3);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SheetFrame), 1);
-        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Dimensions), 0);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Dimensions), 2);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Tables), 2);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Pdf), 2);
+        assert!(settings.draft.pdf.monochrome);
+        assert_eq!(settings.draft.pdf.thin_factor, 0.4);
+        assert_eq!(settings.draft.pdf.thin_lines, eskd.pdf.thin_lines);
+        assert_eq!(settings.draft.dimensions.text_gap_mm, Some(1.25));
+        assert_eq!(settings.draft.table_pagination.max_body_rows, Some(16));
 
         let i18n = I18n::default();
         let ctx = egui::Context::default();
         let mut state = Some(settings);
+        let mut render = |sec, only_overridden| {
+            let settings = state.as_mut().unwrap();
+            settings.section = sec;
+            settings.only_overridden = only_overridden;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    DrawingSettings::show(&mut state, ui, Some(&root), &i18n, &mut BTreeMap::new(), None);
+                });
+            });
+            out.textures_delta.clear();
+        };
         for sec in [
+            DrawingSettingsSection::ScreenColors,
             DrawingSettingsSection::Standard,
             DrawingSettingsSection::SheetFrame,
             DrawingSettingsSection::TitleBlock,
@@ -1745,17 +2124,13 @@ mod tests {
             DrawingSettingsSection::Dimensions,
             DrawingSettingsSection::TechReq,
             DrawingSettingsSection::Tables,
+            DrawingSettingsSection::Pdf,
         ] {
-            if let Some(s) = state.as_mut() {
-                s.section = sec;
-            }
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    DrawingSettings::show(&mut state, ui, Some(&root), &i18n);
-                });
-            });
-            out.textures_delta.clear();
+            render(sec, false);
         }
+        render(DrawingSettingsSection::Dimensions, true);
+        render(DrawingSettingsSection::Tables, true);
+        render(DrawingSettingsSection::Pdf, true);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1065,7 +1065,7 @@ mod tests {
         let input = |events| egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() };
         let mut action = None;
         let mut first_frame = ctx.run_ui(input(Vec::new()), |ui| {
-            action = preview.show(ui, &mut view, |_, _| false);
+            action = preview.show(ui, &mut view, &Default::default(), |_, _| false);
         });
         let paper = first_frame
             .shapes
@@ -1087,7 +1087,7 @@ mod tests {
         };
         let mut frame = |events| {
             let mut output = ctx.run_ui(input(events), |ui| {
-                action = preview.show(ui, &mut view, |_, _| false);
+                action = preview.show(ui, &mut view, &Default::default(), |_, _| false);
             });
             output.textures_delta.clear();
             (output.shapes, action.take())

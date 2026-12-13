@@ -366,12 +366,66 @@ pub struct DimensionStyle {
     pub arrow_length_mm: f64,
     pub arrow_width_mm: f64,
     pub arrow: DimensionArrow,
+    pub first_offset_mm: f64,
+    pub spacing_mm: f64,
+    pub extension_mm: Option<f64>,
+    pub text_gap_mm: Option<f64>,
+    pub arrow_gap_mm: Option<f64>,
+    pub stagger_gap_mm: Option<f64>,
+    pub shelf_angle_deg: f64,
+    pub leader_angle_deg: f64,
+    pub decimals: u8,
+    pub rounding_mm: Option<f64>,
 }
 
 impl DimensionStyle {
-    /// Leave one arrow width of visible dimension line between the bases.
+    pub fn first_offset(self, height: f64) -> f64 {
+        self.first_offset_mm.max(2.0 * height)
+    }
+
+    pub fn extension(self, height: f64) -> f64 {
+        self.extension_mm.unwrap_or_else(|| crate::dimension::extension_overrun_mm(height))
+    }
+
+    pub fn text_gap(self, height: f64) -> f64 {
+        self.text_gap_mm.unwrap_or_else(|| crate::dimension::text_gap_mm(height))
+    }
+
+    pub fn stagger_gap(self, height: f64) -> f64 {
+        self.stagger_gap_mm.unwrap_or(3.0 * height)
+    }
+
+    pub fn arrow_gap(self) -> f64 {
+        self.arrow_gap_mm.unwrap_or(self.arrow_width_mm)
+    }
+
+    /// Round the displayed length only, never the underlying measurement.
+    pub fn format_length(self, value: f64) -> String {
+        let value = self.rounding_mm.map_or(value, |step| {
+            let rounded = (value / step).round() * step;
+            if rounded.is_finite() { rounded } else { value }
+        });
+        let digits = usize::from(self.decimals.min(6));
+        let text = format!("{value:.digits$}");
+        let trimmed = if digits == 0 { text.as_str() } else { text.trim_end_matches('0').trim_end_matches('.') };
+        if trimmed == "-0" { "0".into() } else { trimmed.replace('.', ",") }
+    }
+
+    pub fn valid_rules(self) -> bool {
+        let positive = |n: f64| n.is_finite() && n > 0.0;
+        [self.first_offset_mm, self.spacing_mm].into_iter().all(positive)
+            && [self.extension_mm, self.arrow_gap_mm, self.stagger_gap_mm].into_iter().flatten().all(|n| n.is_finite() && n >= 0.0)
+            && [self.text_gap_mm, self.rounding_mm].into_iter().flatten().all(positive)
+            && self.shelf_angle_deg > 0.0
+            && self.shelf_angle_deg < 90.0
+            && self.leader_angle_deg > 30.0
+            && self.leader_angle_deg < 90.0
+            && self.decimals <= 6
+    }
+
+    /// Leave the specified clear span between arrow bases.
     pub fn min_inside_span_mm(self) -> f64 {
-        2.0 * self.arrow_length_mm + self.arrow_width_mm
+        2.0 * self.arrow_length_mm + self.arrow_gap()
     }
 
     pub fn valid_arrow_size(self) -> bool {
@@ -381,7 +435,22 @@ impl DimensionStyle {
 
 impl Default for DimensionStyle {
     fn default() -> Self {
-        Self { bold: true, arrow_length_mm: 2.5, arrow_width_mm: 1.0, arrow: DimensionArrow::default() }
+        Self {
+            bold: true,
+            arrow_length_mm: 2.5,
+            arrow_width_mm: 1.0,
+            arrow: DimensionArrow::default(),
+            first_offset_mm: 10.0,
+            spacing_mm: 7.0,
+            extension_mm: None,
+            text_gap_mm: None,
+            arrow_gap_mm: None,
+            stagger_gap_mm: None,
+            shelf_angle_deg: 60.0,
+            leader_angle_deg: 45.0,
+            decimals: 2,
+            rounding_mm: None,
+        }
     }
 }
 
@@ -435,7 +504,8 @@ impl LayerStyle {
 }
 
 /// Logical drawing element whose visual style is resolved through a named layer.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum DrawingElement {
     Contour,
     Hidden,
@@ -589,6 +659,10 @@ pub struct StandardTemplate {
     pub text: DefaultText,
     #[serde(default)]
     pub dimensions: DimensionStyle,
+    #[serde(default)]
+    pub table_pagination: TablePaginationRule,
+    #[serde(default)]
+    pub pdf: crate::pdf::PdfSettings,
     #[serde(default = "default_layers")]
     pub layers: BTreeMap<String, LayerStyle>,
     #[serde(default)]
@@ -611,6 +685,13 @@ impl StandardTemplate {
         Ok(tpl)
     }
 
+    /// Legacy single-sheet standards need not provide the default continuation form.
+    pub fn valid_pagination(&self) -> bool {
+        let rule = &self.table_pagination;
+        rule.valid()
+            && (rule.continuation_title_block == TablePaginationRule::DEFAULT_BLOCK || self.title_blocks.contains_key(&rule.continuation_title_block))
+    }
+
     /// Validates template geometry, dimensions and cell bounds.
     pub fn validate(&self) -> Result<(), SheetError> {
         if self.name.trim().is_empty() {
@@ -618,6 +699,15 @@ impl StandardTemplate {
         }
         if !self.dimensions.valid_arrow_size() {
             return Err(SheetError::InvalidTemplate("dimension arrow sizes must be positive finite numbers".into()));
+        }
+        if !self.dimensions.valid_rules() {
+            return Err(SheetError::InvalidTemplate("invalid dimension spacing, precision, rounding or angle".into()));
+        }
+        if !self.pdf.valid() {
+            return Err(SheetError::InvalidTemplate("PDF thin_factor must be strictly between zero and one".into()));
+        }
+        if !self.valid_pagination() {
+            return Err(SheetError::InvalidTemplate("invalid table pagination limits or continuation title block".into()));
         }
         if !self.strokes_mm.thick.is_finite() || self.strokes_mm.thick <= 0.0 || !self.strokes_mm.thin.is_finite() || self.strokes_mm.thin <= 0.0 {
             return Err(SheetError::InvalidTemplate("stroke widths must be positive finite numbers".into()));
@@ -772,10 +862,20 @@ pub struct SheetSpec {
 /// A line segment in sheet coordinates (mm, `+Y` up).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SheetLine {
+    pub element: DrawingElement,
     pub from: [f64; 2],
     pub to: [f64; 2],
     pub stroke: StrokeKind,
     pub width_mm: f64,
+}
+
+impl StrokeKind {
+    fn element(self) -> DrawingElement {
+        match self {
+            Self::Thick => DrawingElement::Frame,
+            Self::Thin => DrawingElement::Thin,
+        }
+    }
 }
 
 impl SheetLine {
@@ -797,6 +897,7 @@ impl SheetLine {
 /// compression (`style.width_factor`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PlacedText {
+    pub element: DrawingElement,
     pub text: String,
     /// Bottom-left anchor of the text baseline in sheet coordinates (mm), rotated by
     /// `style.angle_deg`.
@@ -812,6 +913,10 @@ pub struct PlacedText {
 /// Deterministic geometric layout of a drawing sheet ready for PDF export or screen rendering.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SheetLayout {
+    #[serde(default)]
+    pub pdf: crate::pdf::PdfSettings,
+    #[serde(default)]
+    pub colors: BTreeMap<DrawingElement, [u8; 3]>,
     pub format: String,
     pub size_mm: [f64; 2],
     /// Left X coordinate of the sheet on the horizontal drawing canvas (D379).
@@ -827,10 +932,14 @@ pub struct SheetLayout {
 }
 
 impl SheetLayout {
+    pub fn color(&self, element: DrawingElement) -> [u8; 3] {
+        self.colors.get(&element).copied().unwrap_or_default()
+    }
+
     /// Appends view annotations and refreshes the layout hash.
     pub fn append_texts(&mut self, texts: Vec<PlacedText>) {
         self.texts.extend(texts);
-        self.hash = compute_sheet_hash(&self.format, self.size_mm, self.origin_x_mm, self.frame, &self.lines, &self.texts);
+        self.hash = compute_sheet_hash(&self.format, self.size_mm, self.origin_x_mm, self.frame, &self.lines, &self.texts, &self.colors);
     }
 }
 
@@ -901,10 +1010,10 @@ pub fn layout_sheet(
     let y0 = frame.y;
     let x1 = frame.x + frame.w;
     let y1 = frame.y + frame.h;
-    lines.push(SheetLine { from: [x0, y0], to: [x1, y0], stroke: StrokeKind::Thick, width_mm: thick });
-    lines.push(SheetLine { from: [x1, y0], to: [x1, y1], stroke: StrokeKind::Thick, width_mm: thick });
-    lines.push(SheetLine { from: [x1, y1], to: [x0, y1], stroke: StrokeKind::Thick, width_mm: thick });
-    lines.push(SheetLine { from: [x0, y1], to: [x0, y0], stroke: StrokeKind::Thick, width_mm: thick });
+    lines.push(SheetLine { element: DrawingElement::Frame, from: [x0, y0], to: [x1, y0], stroke: StrokeKind::Thick, width_mm: thick });
+    lines.push(SheetLine { element: DrawingElement::Frame, from: [x1, y0], to: [x1, y1], stroke: StrokeKind::Thick, width_mm: thick });
+    lines.push(SheetLine { element: DrawingElement::Frame, from: [x1, y1], to: [x0, y1], stroke: StrokeKind::Thick, width_mm: thick });
+    lines.push(SheetLine { element: DrawingElement::Frame, from: [x0, y1], to: [x0, y0], stroke: StrokeKind::Thick, width_mm: thick });
 
     // Title block (default from template unless explicitly set to empty string).
     let tb_name = spec.title_block.as_deref().unwrap_or(&template.default_title_block);
@@ -920,8 +1029,9 @@ pub fn layout_sheet(
         place_table_block(template, &stamp.table, xform, frame, &effective_props, fonts, &mut lines, &mut texts)?;
     }
 
-    let hash = compute_sheet_hash(&spec.format, size_mm, origin_x_mm, frame, &lines, &texts);
-    Ok(SheetLayout { format: spec.format.clone(), size_mm, origin_x_mm, frame, lines, texts, hash })
+    let colors = LayerAssignments::ALL_ELEMENTS.iter().map(|&el| (el, template.resolved_layer(el).color)).collect();
+    let hash = compute_sheet_hash(&spec.format, size_mm, origin_x_mm, frame, &lines, &texts, &colors);
+    Ok(SheetLayout { pdf: template.pdf, colors, format: spec.format.clone(), size_mm, origin_x_mm, frame, lines, texts, hash })
 }
 
 /// Lays out a horizontal chain of sheets along `+X` (D379). Changing a sheet's format in the
@@ -983,12 +1093,18 @@ fn place_table_block(
                 table_tpl.thin_v.iter().filter_map(|rule| thin_interval(edges, fixed_edges, fixed, rule.col, rule.row_start, rule.row_end)).collect()
             };
             thin.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            let mut emit = |lo, hi, stroke| {
+            let mut emit = |lo, hi, stroke: StrokeKind| {
                 let mut from = start;
                 let mut to = end;
                 from[along] = lo;
                 to[along] = hi;
-                lines_out.push(SheetLine { from: xform.point(from), to: xform.point(to), stroke, width_mm: template.strokes_mm.width_mm(stroke) });
+                lines_out.push(SheetLine {
+                    element: stroke.element(),
+                    from: xform.point(from),
+                    to: xform.point(to),
+                    stroke,
+                    width_mm: template.strokes_mm.width_mm(stroke),
+                });
             };
             let mut cursor = start[along];
             let limit = end[along];
@@ -1047,6 +1163,7 @@ fn place_table_block(
                 lines_out.push(SheetLine {
                     from: xform.point(map_cell_point(rect, cell_rot, line.from)),
                     to: xform.point(map_cell_point(rect, cell_rot, line.to)),
+                    element: line.element,
                     stroke: line.stroke,
                     width_mm: line.width_mm,
                 });
@@ -1090,7 +1207,13 @@ fn place_table_block(
         for bar in &mut laid.bars {
             let p0 = map_cell_point(rect, cell_rot, [bar[0][0] + dx, bar[0][1]]);
             let p1 = map_cell_point(rect, cell_rot, [bar[1][0] + dx, bar[1][1]]);
-            lines_out.push(SheetLine { from: xform.point(p0), to: xform.point(p1), stroke: StrokeKind::Thin, width_mm: thin_mm });
+            lines_out.push(SheetLine {
+                element: DrawingElement::Thin,
+                from: xform.point(p0),
+                to: xform.point(p1),
+                stroke: StrokeKind::Thin,
+                width_mm: thin_mm,
+            });
         }
 
         for boxed in &laid.boxes {
@@ -1112,6 +1235,7 @@ fn place_table_block(
             let bx = boxed.rect.x + dx + (boxed.rect.w - item_w) * 0.5;
             let by_bottom = boxed.rect.y + boxed.rect.h;
             texts_out.push(PlacedText {
+                element: DrawingElement::Text,
                 text: text_str.to_string(),
                 anchor: xform.point(map_cell_point(rect, cell_rot, [bx, by_bottom])),
                 width_mm: item_w,
@@ -1264,6 +1388,7 @@ fn emit_table_lines_with_borders(
                     lines_out.push(SheetLine {
                         from: xform.point([grid.xs[start_c], y]),
                         to: xform.point([grid.xs[c], y]),
+                        element: cur.element(),
                         stroke: cur,
                         width_mm: template.strokes_mm.width_mm(cur),
                     });
@@ -1277,6 +1402,7 @@ fn emit_table_lines_with_borders(
             lines_out.push(SheetLine {
                 from: xform.point([grid.xs[start_c], y]),
                 to: xform.point([grid.xs[cols], y]),
+                element: cur.element(),
                 stroke: cur,
                 width_mm: template.strokes_mm.width_mm(cur),
             });
@@ -1324,6 +1450,7 @@ fn emit_table_lines_with_borders(
                     lines_out.push(SheetLine {
                         from: xform.point([x, grid.ys[start_r]]),
                         to: xform.point([x, grid.ys[r]]),
+                        element: cur.element(),
                         stroke: cur,
                         width_mm: template.strokes_mm.width_mm(cur),
                     });
@@ -1337,6 +1464,7 @@ fn emit_table_lines_with_borders(
             lines_out.push(SheetLine {
                 from: xform.point([x, grid.ys[start_r]]),
                 to: xform.point([x, grid.ys[rows]]),
+                element: cur.element(),
                 stroke: cur,
                 width_mm: template.strokes_mm.width_mm(cur),
             });
@@ -1354,26 +1482,36 @@ pub struct TablePaginationRule {
     pub continuation_title_block: String,
 }
 
+impl TablePaginationRule {
+    const DEFAULT_BLOCK: &'static str = "form2a";
+
+    pub fn valid(&self) -> bool {
+        self.max_height_mm.is_none_or(|h| h.is_finite() && h > 0.0)
+            && self.max_body_rows != Some(0)
+            && !self.continuation_title_block.trim().is_empty()
+    }
+}
+
 impl Default for TablePaginationRule {
     fn default() -> Self {
-        Self { max_height_mm: None, max_body_rows: None, repeat_header: true, continuation_title_block: "form2a".into() }
+        Self { max_height_mm: None, max_body_rows: None, repeat_header: true, continuation_title_block: Self::DEFAULT_BLOCK.into() }
     }
 }
 
 /// Fit a linked table above the title block and below any top stamps.
-/// Continuations keep the sheet format and use the default continuation title block.
+/// Continuations keep the sheet format and use the configured continuation title block.
 pub fn layout_table_pages(template: &StandardTemplate, spec: &SheetSpec, table: &TableTemplate) -> Result<Vec<TableTemplate>, SheetError> {
     let (_, frame) = sheet_geometry(template, spec)?;
     let first = view_area(template, spec, frame);
     if table.total_width_mm() > first.w {
         return Err(SheetError::InvalidTemplate("table exceeds available sheet width".into()));
     }
-    let rule = TablePaginationRule::default();
+    let rule = &template.table_pagination;
     let continuation = SheetSpec { title_block: Some(rule.continuation_title_block.clone()), ..spec.clone() };
     let next = view_area(template, &continuation, frame);
-    let pages = paginate_table(table, first.h, next.h, &rule)?;
+    let pages = paginate_table(table, first.h, next.h, rule)?;
     if pages.len() > 1 && !template.title_blocks.contains_key(&rule.continuation_title_block) {
-        return Err(SheetError::UnknownTitleBlock(rule.continuation_title_block));
+        return Err(SheetError::UnknownTitleBlock(rule.continuation_title_block.clone()));
     }
     Ok(pages)
 }
@@ -1652,12 +1790,28 @@ pub fn layout_technical_requirements(
                 if single || item.starts_with(|c: char| c.is_ascii_digit() || c == '*') { item.to_string() } else { format!("{} {item}", index + 1) };
             let width_mm = face.measure_width_mm(&formatted, text_style.height_mm, text_style.width_factor);
             let y = y0 + (count - 1 - index) as f64 * step;
-            PlacedText { text: formatted, anchor: [x, y], width_mm, style: text_style.clone(), align: Align::Left, compressed: false }
+            PlacedText {
+                element: DrawingElement::Text,
+                text: formatted,
+                anchor: [x, y],
+                width_mm,
+                style: text_style.clone(),
+                align: Align::Left,
+                compressed: false,
+            }
         })
         .collect()
 }
 
-fn compute_sheet_hash(format: &str, size_mm: [f64; 2], origin_x_mm: f64, frame: SheetRect, lines: &[SheetLine], texts: &[PlacedText]) -> [u8; 32] {
+fn compute_sheet_hash(
+    format: &str,
+    size_mm: [f64; 2],
+    origin_x_mm: f64,
+    frame: SheetRect,
+    lines: &[SheetLine],
+    texts: &[PlacedText],
+    colors: &BTreeMap<DrawingElement, [u8; 3]>,
+) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"datum-drawing-sheet-v1");
     h.update(&(format.len() as u64).to_le_bytes());
@@ -1692,6 +1846,13 @@ fn compute_sheet_hash(format: &str, size_mm: [f64; 2], origin_x_mm: f64, frame: 
         hash_f64(&mut h, t.style.width_factor);
         hash_f64(&mut h, t.style.angle_deg);
         h.update(&[u8::from(t.style.bold)]);
+    }
+    // Preserve legacy hashes for drawings with the original all-black palette.
+    for (&element, color) in colors {
+        if *color != [0; 3] {
+            h.update(LayerAssignments::field_key(element).as_bytes());
+            h.update(color);
+        }
     }
     *h.finalize().as_bytes()
 }
@@ -2212,6 +2373,49 @@ mod tests {
         assert_eq!(name.style.width_factor, 0.8);
         let pdf = crate::pdf::export(&[crate::pdf::Page { sheet: &laid, strokes: &[] }], &fonts).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn legacy_spacing_and_precision_can_be_overridden_without_changing_measurements() {
+        let mut d: DimensionStyle = serde_json::from_str("{}").unwrap();
+        let eskd = eskd_template();
+        assert_eq!(d, eskd.dimensions);
+        assert_eq!(eskd.table_pagination, TablePaginationRule::default());
+        assert_eq!((d.first_offset(3.5), d.spacing_mm, d.extension(3.5), d.stagger_gap(3.5)), (10., 7., 1.75, 10.5));
+        assert_eq!(d.format_length(10.126), "10,13");
+        d.rounding_mm = Some(0.25);
+        assert_eq!(d.format_length(10.126), "10,25");
+        d.decimals = 0;
+        assert_eq!(d.format_length(100.0), "100");
+        d.rounding_mm = Some(0.);
+        assert!(!d.valid_rules());
+        for invalid in
+            [r#"{"decimals":7}"#, r#"{"spacing_mm":0}"#, r#"{"leader_angle_deg":30}"#, r#"{"leader_angle_deg":90}"#, r#"{"text_gap_mm":-1}"#]
+        {
+            assert!(!serde_json::from_str::<DimensionStyle>(invalid).unwrap().valid_rules());
+        }
+        let mut template = eskd_template();
+        template.table_pagination.max_body_rows = Some(0);
+        assert!(template.validate().is_err());
+        template.table_pagination.max_body_rows = None;
+        template.table_pagination.continuation_title_block = "missing".into();
+        assert!(template.validate().is_err());
+    }
+
+    #[test]
+    fn sheet_hash_tracks_the_resolved_palette() {
+        let mut template = eskd_template();
+        let fonts = bundled_fonts();
+        let spec = SheetSpec { format: "A4".into(), orientation: None, title_block: None, gap_mm: None, properties: BTreeMap::new() };
+        let layout = |tpl: &StandardTemplate| layout_sheet(tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+        let black = layout(&template);
+        template.layers.get_mut("Размеры").unwrap().color = "#0000ff".into();
+        let mut blue = layout(&template);
+        assert_eq!(blue.color(DrawingElement::DimensionLine), [0, 0, 255]);
+        assert_ne!(black.hash, blue.hash);
+        let hash = blue.hash;
+        blue.append_texts(Vec::new());
+        assert_eq!(blue.hash, hash);
     }
 
     #[test]

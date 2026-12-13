@@ -15,7 +15,7 @@ use crate::canvas::Canvas;
 mod dimensions;
 use dimensions::DimensionTool;
 
-const INK: Color32 = Color32::from_rgb(26, 30, 35);
+use datum_drawing::sheet::LayerAssignments;
 pub(crate) const SELECTED: Color32 = Color32::from_rgb(225, 106, 32);
 
 pub type PreviewResult = Arc<Result<Preview, String>>;
@@ -101,6 +101,7 @@ impl Preview {
         &self,
         ui: &mut egui::Ui,
         view: &mut DrawingView,
+        screen_colors: &BTreeMap<String, [u8; 3]>,
         selected: impl Fn(&DrawingPage, TopoId) -> bool,
     ) -> Option<DrawingAction<'_>> {
         let size = self
@@ -149,7 +150,9 @@ impl Preview {
                 }
             }
             if let Some(id) =
-                self.paint_page(page, overlay.as_ref(), &painter, &mut view.cap_texture, point, scale, select_pointer, |id| selected(page, id))
+                self.paint_page(page, screen_colors, overlay.as_ref(), &painter, &mut view.cap_texture, point, scale, select_pointer, |id| {
+                    selected(page, id)
+                })
             {
                 pick = Some(DrawingAction::Select(page, id));
             }
@@ -165,6 +168,7 @@ impl Preview {
     fn paint_page(
         &self,
         page: &DrawingPage,
+        screen_colors: &BTreeMap<String, [u8; 3]>,
         preview: Option<&DimensionOverlay>,
         painter: &egui::Painter,
         cap: &mut Option<egui::TextureHandle>,
@@ -178,11 +182,15 @@ impl Preview {
         let mut pick = None;
         let mut distance = 6.0_f32.powi(2);
         let clip = painter.clip_rect();
+        let color = |element| {
+            let [r, g, b] = screen_colors.get(LayerAssignments::field_key(element)).copied().unwrap_or_else(|| page.sheet.color(element));
+            Color32::from_rgb(r, g, b)
+        };
         for line in &page.sheet.lines {
             let [from, to] = line.stroke_endpoints().map(&point);
             let width = line.width_mm as f32 * scale;
             if clip.expand(width + pixel).intersects(Rect::from_two_pos(from, to)) {
-                painter.line_segment([from, to], Stroke::new(width, INK));
+                painter.line_segment([from, to], Stroke::new(width, color(line.element)));
             }
         }
         let caps_slot = painter.add(egui::Shape::Noop);
@@ -195,7 +203,7 @@ impl Preview {
         for (stroke, source, active) in strokes {
             let width = stroke.width_mm as f32 * scale;
             let stroke_clip = clip.expand((width + pixel).max(if pointer.is_some() { 6.0 } else { 0.0 }));
-            let ink = || if active || source.is_some_and(&selected) { SELECTED } else { INK };
+            let ink = || if active || source.is_some_and(&selected) { SELECTED } else { color(stroke.element) };
             let points = match stroke.geometry {
                 Geometry::Triangle { points } => {
                     let points = points.map(&point);
@@ -266,7 +274,15 @@ impl Preview {
             let Ok(face) = self.fonts.resolve_style(&text.style) else { continue };
             let family = families.entry(face.hash().0).or_insert_with(|| crate::fonts::project_family(painter.ctx(), face));
             if let Some(family) = family {
-                crate::fonts::paint_placed(painter, face, family.clone(), text, point(text.anchor), scale, if active { SELECTED } else { INK });
+                crate::fonts::paint_placed(
+                    painter,
+                    face,
+                    family.clone(),
+                    text,
+                    point(text.anchor),
+                    scale,
+                    if active { SELECTED } else { color(text.element) },
+                );
             }
         }
         pick
@@ -449,11 +465,68 @@ mod tests {
         let preview = Preview { pages, fonts };
         let mut view = DrawingView::default();
         let mut output = ctx.run_ui(input(), |ui| {
-            preview.show(ui, &mut view, |_, _| false);
+            preview.show(ui, &mut view, &Default::default(), |_, _| false);
         });
         output.textures_delta.clear();
         assert!(!output.shapes.is_empty());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn personal_dimension_colors_leave_inherited_sheet_and_pdf_unchanged() {
+        use datum_drawing::sheet::{DimensionArrow, DrawingElement as El, LayerStyle};
+        use datum_model::drawing::{edited_standard, load_standard, resolve_standard};
+        use serde_json::json;
+
+        let eskd = load_standard("ESKD", None).unwrap();
+        let mut company = eskd.clone();
+        company.name = "Company".into();
+        company.layers.get_mut("Размеры").unwrap().color = "#0000ff".into();
+        company.layers.insert("Размерный текст".into(), LayerStyle { color: "#ff0000".into(), line_type: "solid".into(), width_mm: 0.35 });
+        company.layer_assignments.dimension_text = "Размерный текст".into();
+        let parent = edited_standard(&json!(eskd), company).unwrap();
+        let mut department = resolve_standard(&parent).unwrap();
+        department.name = "Department".into();
+        department.layers.get_mut("Размеры").unwrap().width_mm = 0.51;
+        department.dimensions.arrow = DimensionArrow::OutlineTriangle;
+        department.layer_assignments.extension_line = "Тонкие".into();
+        let child = edited_standard(&parent, department).unwrap();
+        let mut model: serde_json::Value = serde_json::from_str(include_str!("../../../examples/sheet_drawing_a4.json")).unwrap();
+        model["features"][5]["standard"] = json!("Department");
+        model["features"][5]["metadata"][STANDARD_KEY] = json!(resolve_standard(&child).unwrap());
+        let graph = datum_model::parse(&model.to_string()).unwrap();
+        let evaluation = datum_graph::Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let pages = datum_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap();
+        let preview = Preview { pages, fonts };
+        let page = &preview.pages[1];
+        for element in [El::DimensionLine, El::DimensionArrow] {
+            assert_eq!(page.sheet.color(element), [0, 0, 255]);
+            assert!(page.strokes.iter().any(|s| s.element == element && s.width_mm == 0.51));
+        }
+        assert!(page.strokes.iter().any(|s| s.element == El::ExtensionLine && page.sheet.color(s.element) == [0; 3]));
+        assert!(page.sheet.texts.iter().any(|t| t.element == El::DimensionText && page.sheet.color(t.element) == [255, 0, 0]));
+        let export =
+            || datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &preview.fonts).unwrap();
+        let original = export();
+        let colors = BTreeMap::from([("dimension_line".into(), [0, 255, 0])]);
+        let ctx = egui::Context::default();
+        let mut view = DrawingView::default();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 900.))), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            preview.show(ui, &mut view, &colors, |_, _| false);
+        });
+        output.textures_delta.clear();
+        for expected in [Color32::GREEN, Color32::BLUE] {
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(expected))),
+                "{expected:?}"
+            );
+        }
+        assert_eq!(original, export());
     }
 
     #[test]
@@ -467,7 +540,7 @@ mod tests {
         let mut view = DrawingView::default();
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))), ..Default::default() };
         let mut output = context.run_ui(input, |ui| {
-            preview.show(ui, &mut view, |_, _| false);
+            preview.show(ui, &mut view, &Default::default(), |_, _| false);
         });
         output.textures_delta.clear();
         let papers: Vec<_> = output

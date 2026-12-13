@@ -9,7 +9,7 @@ use datum_drawing::dimension::{
 };
 use datum_drawing::font::{FontFace, TextStyle};
 use datum_drawing::pdf::{Geometry, Stroke};
-use datum_drawing::sheet::{DimensionArrow, DimensionStyle, DrawingElement, ResolvedLayer, StandardTemplate};
+use datum_drawing::sheet::{DimensionStyle, DrawingElement, ResolvedLayer, StandardTemplate};
 use datum_math::{Vec2, orient2d_det, parallel2d};
 use datum_ops::{Flat, FlatPiece};
 use schemars::JsonSchema;
@@ -234,8 +234,9 @@ pub struct DimensionGeometry {
     origin: [f64; 2],
     minimum: [f64; 2],
     scale: f64,
-    style: DimensionStyle,
+    pub(super) style: DimensionStyle,
     dim_line: ResolvedLayer,
+    arrow: ResolvedLayer,
     ext_line: ResolvedLayer,
     centerline: ResolvedLayer,
     text_style: TextStyle,
@@ -346,6 +347,7 @@ impl DimensionGeometry {
             scale,
             style: template.dimensions,
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
+            arrow: template.resolved_layer(DrawingElement::DimensionArrow),
             ext_line: template.resolved_layer(DrawingElement::ExtensionLine),
             centerline: template.resolved_layer(DrawingElement::Centerline),
             text_style: TextStyle { bold: template.dimensions.bold, ..text_style },
@@ -402,6 +404,7 @@ impl DimensionGeometry {
             scale,
             style: template.dimensions,
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
+            arrow: template.resolved_layer(DrawingElement::DimensionArrow),
             ext_line: template.resolved_layer(DrawingElement::ExtensionLine),
             centerline: template.resolved_layer(DrawingElement::Centerline),
             text_style: TextStyle { bold: template.dimensions.bold, ..text_style },
@@ -420,22 +423,17 @@ impl DimensionGeometry {
         self.centerline
     }
 
-    pub(super) fn min_inside_span_mm(&self) -> f64 {
-        self.style.min_inside_span_mm()
-    }
-
-    fn apply_dimension_layers(&self, strokes: &mut [Stroke<'static>], layout: &DimensionLayout) {
-        let arrow_lines = if self.style.arrow == DimensionArrow::OutlineTriangle { layout.arrows.len() * 3 } else { 0 };
-        let non_arrow_end = strokes.len().saturating_sub(arrow_lines);
-        let ext_end = layout.extension_lines.min(non_arrow_end);
-        for stroke in &mut strokes[..ext_end] {
-            stroke.width_mm = self.ext_line.width_mm;
-            stroke.dash_mm = self.ext_line.dash_mm;
-        }
-        for stroke in &mut strokes[ext_end..non_arrow_end] {
-            if !matches!(stroke.geometry, Geometry::Triangle { .. }) && !stroke.round_caps {
-                stroke.width_mm = self.dim_line.width_mm;
-                stroke.dash_mm = self.dim_line.dash_mm;
+    fn apply_dimension_layers(&self, strokes: &mut [Stroke<'static>]) {
+        for stroke in strokes {
+            let layer = match stroke.element {
+                DrawingElement::ExtensionLine => self.ext_line,
+                DrawingElement::DimensionArrow => self.arrow,
+                DrawingElement::DimensionLine => self.dim_line,
+                _ => continue,
+            };
+            if !stroke.round_caps && !matches!(stroke.geometry, Geometry::Triangle { .. }) {
+                stroke.width_mm = layer.width_mm;
+                stroke.dash_mm = layer.dash_mm;
             }
         }
     }
@@ -449,21 +447,21 @@ impl DimensionGeometry {
     ) -> DimensionLayout {
         let start = strokes.len();
         let layout = line.layout(ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
-        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
     pub(super) fn layout_angle(&self, line: &AngularLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
         let start = strokes.len();
         let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
-        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
     pub(super) fn layout_arc_length(&self, line: &ArcLengthLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
         let start = strokes.len();
         let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
-        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
@@ -514,14 +512,14 @@ impl DimensionGeometry {
     pub(super) fn layout_radius(&self, line: &RadiusLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
         let start = strokes.len();
         let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
-        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
     pub(super) fn layout_shared_radius(&self, line: &SharedRadiusLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
         let start = strokes.len();
         let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
-        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
@@ -534,7 +532,7 @@ impl DimensionGeometry {
     ) -> DimensionLayout {
         let start = strokes.len();
         let layout = line.layout(sphere, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
-        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
@@ -547,21 +545,21 @@ impl DimensionGeometry {
     ) -> Option<DimensionLayout> {
         let start = strokes.len();
         let layout = line.layout(format, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)?;
-        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        self.apply_dimension_layers(&mut strokes[start..]);
         Some(layout)
     }
 
     pub(super) fn layout_chamfer(&self, line: &ChamferCallout, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
         let start = strokes.len();
         let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
-        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
     pub(super) fn layout_rect_section(&self, line: &RectSectionLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
         let start = strokes.len();
         let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
-        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
 
@@ -1201,6 +1199,7 @@ impl DimensionGeometry {
         for (to, ends) in dimension.anchors.into_iter().zip(guides) {
             for from in ends.into_iter().flatten() {
                 strokes.push(Stroke {
+                    element: DrawingElement::ExtensionLine,
                     geometry: Geometry::Line { from, to },
                     width_mm: self.ext_line.width_mm,
                     dash_mm: self.ext_line.dash_mm,
@@ -1291,9 +1290,8 @@ impl AlignedLabel {
 }
 
 /// Stagger only numbers that share a normal or a radial ray through their midpoints.
-pub(super) fn stagger_sides(labels: &mut [AlignedLabel], text_height_mm: f64) -> impl Iterator<Item = (usize, f64)> {
+pub(super) fn stagger_sides(labels: &mut [AlignedLabel], max_gap: f64) -> impl Iterator<Item = (usize, f64)> {
     labels.sort_unstable_by(|a, b| a.view.cmp(&b.view).then(a.axis.cmp(&b.axis)).then(a.level.total_cmp(&b.level)).then(a.index.cmp(&b.index)));
-    let max_gap = 3.0 * text_height_mm;
     for group in labels.chunk_by_mut(|a, b| a.view == b.view && a.axis == b.axis) {
         for i in 1..group.len() {
             let gap = group[i].level - group[i - 1].level;

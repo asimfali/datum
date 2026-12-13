@@ -32,7 +32,7 @@ static STORE: OnceLock<Option<FontStore>> = OnceLock::new();
 
 /// The fonts from `fonts/` in the cascade of [`datum_model::workspace::font_dirs`], or `None`
 /// when they cannot be loaded.
-fn store() -> Option<&'static FontStore> {
+pub(crate) fn store() -> Option<&'static FontStore> {
     STORE
         .get_or_init(|| match datum_model::workspace::font_dirs(None) {
             Ok(dirs) if !dirs.is_empty() => match FontStore::load_dirs(&dirs) {

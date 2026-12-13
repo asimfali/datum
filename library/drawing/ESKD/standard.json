@@ -74,6 +74,17 @@
   },
   "frame": "frame.json",
   "dimensions": "dimensions.json",
+  "pdf": {
+    "monochrome": false,
+    "thin_lines": false,
+    "thin_factor": 0.5
+  },
+  "table_pagination": {
+    "max_height_mm": null,
+    "max_body_rows": null,
+    "repeat_header": true,
+    "continuation_title_block": "form2a"
+  },
   "title_blocks": {
     "form1": "form1.json",
     "form2": "form2.json",

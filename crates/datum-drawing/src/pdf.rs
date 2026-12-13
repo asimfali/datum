@@ -7,8 +7,11 @@ use flate2::{Compression, write::ZlibEncoder};
 use pdf_writer::types::{CidFontType, FontFlags, LineCapStyle, SystemInfo, UnicodeCmap};
 use pdf_writer::{Content, Filter, Name, Pdf, Rect, Ref, Str};
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
 use crate::font::{FontFace, FontStore, kerning_units};
-use crate::sheet::SheetLayout;
+use crate::sheet::{DrawingElement, SheetLayout};
 
 const PT_PER_MM: f32 = 72.0 / 25.4;
 const CID_SYSTEM: SystemInfo = SystemInfo { registry: Str(b"Adobe"), ordering: Str(b"Identity"), supplement: 0 };
@@ -18,6 +21,54 @@ struct EmbeddedFont<'a> {
     name: String,
     reference: Ref,
     codes: BTreeMap<char, u16>,
+}
+
+/// Defaults accepted with a sheet standard. The scale only affects PDF stroke weights.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PdfSettings {
+    pub monochrome: bool,
+    pub thin_lines: bool,
+    pub thin_factor: f64,
+}
+
+impl Default for PdfSettings {
+    fn default() -> Self {
+        Self { monochrome: false, thin_lines: false, thin_factor: 0.5 }
+    }
+}
+
+impl PdfSettings {
+    pub fn valid(self) -> bool {
+        self.thin_factor > 0.0 && self.thin_factor < 1.0
+    }
+
+    pub fn width_scale(self) -> f64 {
+        if self.thin_lines { self.thin_factor } else { 1.0 }
+    }
+
+    pub fn color(self, rgb: [u8; 3]) -> [u8; 3] {
+        if self.monochrome { [0; 3] } else { rgb }
+    }
+}
+
+/// One export can override either switch independently for all pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdfOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monochrome: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thin_lines: Option<bool>,
+}
+
+impl PdfOverrides {
+    fn apply(self, defaults: PdfSettings) -> PdfSettings {
+        PdfSettings {
+            monochrome: self.monochrome.unwrap_or(defaults.monochrome),
+            thin_lines: self.thin_lines.unwrap_or(defaults.thin_lines),
+            ..defaults
+        }
+    }
 }
 
 /// A page and its optional drawing geometry, in sheet-local millimetres.
@@ -30,6 +81,7 @@ pub struct Page<'a> {
 /// Use alternating painted and unpainted lengths for dashed or dash-dot strokes.
 #[derive(Clone, Copy)]
 pub struct Stroke<'a> {
+    pub element: DrawingElement,
     pub geometry: Geometry,
     pub width_mm: f64,
     pub dash_mm: &'a [f64],
@@ -60,6 +112,10 @@ pub enum Geometry {
 
 /// Writes one PDF page per sheet, in input order, with page-local coordinates in millimetres.
 pub fn export(sheets: &[Page<'_>], fonts: &FontStore) -> Result<Vec<u8>, String> {
+    export_with_options(sheets, fonts, PdfOverrides::default())
+}
+
+pub fn export_with_options(sheets: &[Page<'_>], fonts: &FontStore, options: PdfOverrides) -> Result<Vec<u8>, String> {
     if sheets.is_empty() {
         return Err("no enabled drawing sheets".into());
     }
@@ -92,6 +148,12 @@ pub fn export(sheets: &[Page<'_>], fonts: &FontStore) -> Result<Vec<u8>, String>
 
     for (page, id) in sheets.iter().zip(page_ids) {
         let sheet = page.sheet;
+        let settings = options.apply(sheet.pdf);
+        if !settings.valid() {
+            return Err("PDF thin_factor must be strictly between zero and one".into());
+        }
+        let scale = settings.width_scale();
+        let ink = |element| settings.color(sheet.color(element));
         let stream = next.bump();
         {
             let mut page = pdf.page(id);
@@ -106,14 +168,26 @@ pub fn export(sheets: &[Page<'_>], fonts: &FontStore) -> Result<Vec<u8>, String>
         }
         let mut content = Content::new();
         content.transform([PT_PER_MM, 0.0, 0.0, PT_PER_MM, 0.0, 0.0]);
+        let mut stroke_rgb = [0; 3];
+        let mut fill_rgb = [0; 3];
         for line in &sheet.lines {
+            set_color(&mut content, &mut stroke_rgb, ink(line.element), false);
+            // Recompute only the square cap overhang so joints stay flush.
+            let line = crate::sheet::SheetLine { width_mm: line.width_mm * scale, ..*line };
             let [from, to] = line.stroke_endpoints();
-            content.set_line_width(line.width_mm as f32).move_to(from[0] as f32, from[1] as f32).line_to(to[0] as f32, to[1] as f32).stroke();
+            content.set_line_width(pdf_width(line.width_mm)?).move_to(from[0] as f32, from[1] as f32).line_to(to[0] as f32, to[1] as f32).stroke();
         }
         if !page.strokes.is_empty() {
             content.save_state();
+            let mut arrow_rgb = fill_rgb;
             for stroke in page.strokes {
-                draw_stroke(&mut content, stroke)?;
+                let color = ink(stroke.element);
+                if matches!(stroke.geometry, Geometry::Triangle { .. }) {
+                    set_color(&mut content, &mut arrow_rgb, color, true);
+                } else {
+                    set_color(&mut content, &mut stroke_rgb, color, false);
+                }
+                draw_stroke(&mut content, stroke, scale)?;
             }
             content.restore_state();
         }
@@ -123,6 +197,7 @@ pub fn export(sheets: &[Page<'_>], fonts: &FontStore) -> Result<Vec<u8>, String>
             let parsed = face.face().ok_or_else(|| format!("invalid font {}", face.file_name()))?;
             let rad = text.style.angle_deg.to_radians();
             let (sin, cos) = (libm::sin(rad) as f32, libm::cos(rad) as f32);
+            set_color(&mut content, &mut fill_rgb, ink(text.element), true);
             content.begin_text();
             content
                 .set_font(Name(font.name.as_bytes()), face.metrics().em_size_mm(text.style.height_mm) as f32)
@@ -155,7 +230,26 @@ pub fn export(sheets: &[Page<'_>], fonts: &FontStore) -> Result<Vec<u8>, String>
     Ok(pdf.finish())
 }
 
-fn draw_stroke(content: &mut Content, stroke: &Stroke<'_>) -> Result<(), String> {
+fn set_color(content: &mut Content, current: &mut [u8; 3], color: [u8; 3], fill: bool) {
+    if *current == color {
+        return;
+    }
+    *current = color;
+    let [r, g, b] = color.map(|c| f32::from(c) / 255.0);
+    if fill {
+        content.set_fill_rgb(r, g, b);
+    } else {
+        content.set_stroke_rgb(r, g, b);
+    }
+}
+
+fn pdf_width(mm: f64) -> Result<f32, String> {
+    let width = mm as f32;
+    // PDF width zero means a device hairline, which would lose the requested ratio.
+    if width.is_finite() && width > 0.0 { Ok(width) } else { Err("invalid PDF line width".into()) }
+}
+
+fn draw_stroke(content: &mut Content, stroke: &Stroke<'_>, scale: f64) -> Result<(), String> {
     let finite = |n: f64| (n as f32).is_finite();
     if let Geometry::Triangle { points: [a, b, c] } = stroke.geometry {
         if !a.into_iter().chain(b).chain(c).all(finite) {
@@ -164,9 +258,7 @@ fn draw_stroke(content: &mut Content, stroke: &Stroke<'_>) -> Result<(), String>
         content.move_to(a[0] as f32, a[1] as f32).line_to(b[0] as f32, b[1] as f32).line_to(c[0] as f32, c[1] as f32).close_path().fill_nonzero();
         return Ok(());
     }
-    if !finite(stroke.width_mm)
-        || stroke.width_mm <= 0.0
-        || !finite(stroke.dash_phase_mm)
+    if !finite(stroke.dash_phase_mm)
         || stroke.dash_phase_mm < 0.0
         || stroke.dash_mm.iter().any(|&n| !finite(n) || n < 0.0)
         || (!stroke.dash_mm.is_empty() && stroke.dash_mm.iter().all(|&n| n as f32 == 0.0))
@@ -174,7 +266,7 @@ fn draw_stroke(content: &mut Content, stroke: &Stroke<'_>) -> Result<(), String>
         return Err("invalid drawing stroke".into());
     }
     content
-        .set_line_width(stroke.width_mm as f32)
+        .set_line_width(pdf_width(stroke.width_mm * scale)?)
         .set_line_cap(if stroke.round_caps { LineCapStyle::RoundCap } else { LineCapStyle::ButtCap })
         .set_dash_pattern(stroke.dash_mm.iter().map(|&n| n as f32), stroke.dash_phase_mm as f32);
     match stroke.geometry {
@@ -292,16 +384,33 @@ mod tests {
     use crate::sheet::{Align, PlacedText, SheetRect};
 
     #[test]
+    fn pdf_defaults_preserve_color_and_line_weights() {
+        let settings: PdfSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.width_scale(), 1.0);
+        assert_eq!(settings.color([1, 2, 3]), [1, 2, 3]);
+        for factor in [0.0, -0.2, 1.0, 1.5, f64::NAN] {
+            assert!(!PdfSettings { thin_factor: factor, ..settings }.valid());
+        }
+    }
+
+    #[test]
     fn embeds_searchable_text_and_writes_deterministic_vector_pages() {
         let fonts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts");
         let fonts = FontStore::load_dirs(&[fonts_dir]).unwrap();
         let sheet = SheetLayout {
+            pdf: PdfSettings::default(),
+            colors: BTreeMap::from([
+                (DrawingElement::DimensionLine, [0, 0, 255]),
+                (DrawingElement::DimensionArrow, [0, 255, 0]),
+                (DrawingElement::DimensionText, [255, 0, 0]),
+            ]),
             format: "A4".into(),
             size_mm: [210.0, 297.0],
             origin_x_mm: 250.0,
             frame: SheetRect { x: 20.0, y: 5.0, w: 185.0, h: 287.0 },
             lines: vec![],
             texts: vec![PlacedText {
+                element: DrawingElement::DimensionText,
                 text: "Лист A4".into(),
                 anchor: [25.0, 30.0],
                 width_mm: 15.0,
@@ -313,6 +422,7 @@ mod tests {
         };
         let strokes = [
             Stroke {
+                element: DrawingElement::DimensionLine,
                 geometry: Geometry::Line { from: [25.0, 40.0], to: [50.0, 40.0] },
                 width_mm: 0.7,
                 dash_mm: &[],
@@ -320,6 +430,7 @@ mod tests {
                 round_caps: true,
             },
             Stroke {
+                element: DrawingElement::DimensionLine,
                 geometry: Geometry::Arc { center: [50.0, 50.0], radius_mm: 10.0, start_rad: 0.0, sweep_rad: std::f64::consts::TAU },
                 width_mm: 0.25,
                 dash_mm: &[8.0, 2.0, 1.0, 2.0],
@@ -327,6 +438,7 @@ mod tests {
                 round_caps: false,
             },
             Stroke {
+                element: DrawingElement::DimensionArrow,
                 geometry: Geometry::Triangle { points: [[40.0, 50.0], [42.5, 49.5], [42.5, 50.5]] },
                 width_mm: 0.25,
                 dash_mm: &[],
@@ -339,6 +451,9 @@ mod tests {
         assert_eq!(pdf, export(&pages, &fonts).unwrap());
         let syntax = String::from_utf8_lossy(&pdf);
         for token in [
+            "0 0 1 RG",
+            "0 1 0 rg",
+            "1 0 0 rg",
             "/Count 2",
             "/ToUnicode",
             "/FontFile2",
@@ -352,6 +467,19 @@ mod tests {
         ] {
             assert!(syntax.contains(token), "missing PDF token {token}");
         }
+        let geometry = |text: &str| {
+            text.lines()
+                .filter(|line| [" m", " l", " c", " d", " Tm", " Tf", " TJ", " cm"].iter().any(|suffix| line.ends_with(suffix)))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let options = PdfOverrides { monochrome: Some(true), thin_lines: Some(true) };
+        let thin = export_with_options(&pages, &fonts, options).unwrap();
+        let thin = String::from_utf8_lossy(&thin);
+        assert_eq!(geometry(&syntax), geometry(&thin));
+        assert!(thin.contains("0.35 w") && thin.contains("0.125 w"));
+        assert!(!thin.lines().any(|line| line.ends_with(" RG") || line.ends_with(" rg")));
+        assert_eq!(syntax.matches("0 0 1 RG").count(), 1);
         assert!(!syntax.lines().any(|line| line.ends_with(" Tr")));
         assert!(syntax.contains("1 J\n[] 0 d\n25 40 m\n50 40 l"));
         assert!(syntax.contains("0 J\n[8 2 1 2] 0 d"));
