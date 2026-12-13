@@ -180,7 +180,7 @@ impl DrawingSettings {
                         (i18n.t("drawing-settings-thin", "Thin line, mm"), &mut state.strokes.thin, base.map(|s| s.thin)),
                     ] {
                         ui.label(label);
-                        ui.add(egui::DragValue::new(width).speed(0.01).min_decimals(2));
+                        ui.add(crate::number::drag(width).speed(0.01).min_decimals(2));
                         if let Some(value) = inherited
                             && *width != value
                             && ui.small_button(i18n.t("drawing-settings-inherit", "Inherit")).clicked()
@@ -193,10 +193,10 @@ impl DrawingSettings {
                     ui.checkbox(&mut state.dimensions.bold, "");
                     ui.end_row();
                     ui.label(i18n.t("drawing-settings-arrow-length", "Arrow length, mm"));
-                    ui.add(egui::DragValue::new(&mut state.dimensions.arrow_length_mm).speed(0.1).min_decimals(1));
+                    ui.add(crate::number::drag(&mut state.dimensions.arrow_length_mm).speed(0.1).min_decimals(1));
                     ui.end_row();
                     ui.label(i18n.t("drawing-settings-arrow-width", "Arrow width, mm"));
-                    ui.add(egui::DragValue::new(&mut state.dimensions.arrow_width_mm).speed(0.1).min_decimals(1));
+                    ui.add(crate::number::drag(&mut state.dimensions.arrow_width_mm).speed(0.1).min_decimals(1));
                     ui.end_row();
                     ui.label(i18n.t("drawing-settings-arrow", "Arrow shape"));
                     let filled = i18n.t("drawing-settings-arrow-filled", "Filled triangle");

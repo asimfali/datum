@@ -22,6 +22,7 @@ pub mod lessons;
 pub mod log;
 mod measure;
 mod mirror;
+mod number;
 mod offset;
 mod origin;
 mod pattern;
