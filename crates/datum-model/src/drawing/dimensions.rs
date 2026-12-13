@@ -70,6 +70,9 @@ pub struct DrawingDimension {
     pub square: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_zero: bool,
+    /// Reference size of a closed chain (GOST 2.307-2011, 4.13); marked automatically.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reference: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -77,8 +80,13 @@ pub struct DrawingDimension {
 pub struct AngularDimension {
     #[serde(default, skip_serializing_if = "DimensionView::is_flat")]
     pub view: DimensionView,
+    /// The first edge is the zero ray of an angular ordinate series (figure 68).
     pub edges: [String; 2],
     pub placement: [f64; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_zero: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reference: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -214,6 +222,15 @@ impl DrawingAnnotation {
             Self::RectSection(dimension) => dimension.placement = placement,
             Self::Chamfer(dimension) => dimension.placement = placement,
             Self::Slope(dimension) => dimension.placement = placement,
+        }
+    }
+
+    /// A reference size carries a `*` (GOST 2.307-2011, 4.13, 4.4а).
+    pub fn set_reference(&mut self, reference: bool) {
+        match self {
+            Self::Linear(dimension) => dimension.reference = reference,
+            Self::Angular(dimension) => dimension.reference = reference,
+            _ => {}
         }
     }
 }
@@ -791,6 +808,7 @@ impl DimensionGeometry {
                         placement: dimension.placement,
                         nominal_mm: r * 2.0,
                         mark: LinearMark::Plain,
+                        reference: false,
                     }));
                 }
                 let cyl = self.cylinders.get(&id)?;
@@ -812,6 +830,7 @@ impl DimensionGeometry {
                     placement: dimension.placement,
                     nominal_mm: cyl.radius * 2.0,
                     mark: LinearMark::Plain,
+                    reference: false,
                 }))
             }
             DiameterStyle::Broken => {
@@ -900,6 +919,12 @@ impl DimensionGeometry {
         [self.origin[0] + (x - self.minimum[0]) / self.scale, self.origin[1] + (y - self.minimum[1]) / self.scale]
     }
 
+    /// Model-space point of a linear anchor, for closed-chain detection.
+    pub(super) fn anchor_point(&self, anchor: &Anchor) -> Option<[f64; 2]> {
+        let points = self.targets.get(&(TopoId::parse(&anchor.id)?, anchor.kind))?;
+        Some(points[0])
+    }
+
     pub fn targets(&self, direction: LinearDirection) -> impl Iterator<Item = (TopoId, AnchorKind, [[f64; 2]; 2])> + '_ {
         self.targets
             .iter()
@@ -940,6 +965,30 @@ impl DimensionGeometry {
         if radius_mm == 0.0 || !(radius_mm * PI).is_finite() {
             return None;
         }
+        if dimension.from_zero {
+            // The first edge is the zero ray; the second is this member's ray. The value
+            // is the angle between them, positive in the series' direction (figure 68).
+            let zero = outward_ray(edges[0], center)?;
+            let measured = outward_ray(edges[1], center)?;
+            let mut sweep_rad = (measured - zero).rem_euclid(TAU);
+            if sweep_rad > PI {
+                sweep_rad -= TAU;
+            }
+            if sweep_rad == 0.0 || sweep_rad.abs() >= PI {
+                return None;
+            }
+            // Radial extension lines start at the centre so they pass through the holes
+            // on the rays, as the centre lines of figure 68 do.
+            return Some(AngularLine {
+                center: origin,
+                radius_mm,
+                start_rad: zero,
+                sweep_rad,
+                extensions_from: [0.0; 2],
+                from_zero: true,
+                reference: dimension.reference,
+            });
+        }
         let mut rays: [(f64, usize); 4] = std::array::from_fn(|index| {
             let edge = index / 2;
             // Compute both directions directly. Adding PI to a rounded angle can
@@ -957,20 +1006,21 @@ impl DimensionGeometry {
         if !(0.0..PI).contains(&sweep_rad) || sweep_rad == 0.0 {
             return None;
         }
-        let extensions_from = [start, end].map(|ray| {
-            let (angle, edge) = rays[ray];
-            let (sin, cos) = libm::sincos(angle);
-            edges[edge]
-                .visible
-                .iter()
-                .map(|segment| {
-                    let [a, b] = segment.map(|p| ((p.x - center.x) * cos + (p.y - center.y) * sin) / self.scale);
-                    radius_mm.clamp(a.min(b), a.max(b)).max(0.0)
-                })
-                .min_by(|a, b| (a - radius_mm).abs().total_cmp(&(b - radius_mm).abs()))
-                .unwrap_or_default()
-        });
-        Some(AngularLine { center: origin, radius_mm, start_rad, sweep_rad, extensions_from })
+        let extensions_from = [start, end].map(|ray| self.extension_source(edges[rays[ray].1], rays[ray].0, center, radius_mm));
+        Some(AngularLine { center: origin, radius_mm, start_rad, sweep_rad, extensions_from, from_zero: false, reference: dimension.reference })
+    }
+
+    /// Radial distance on paper at which an edge starts along its ray from the vertex.
+    fn extension_source(&self, edge: &ProjectedStraightEdge, angle: f64, center: Vec2, radius_mm: f64) -> f64 {
+        let (sin, cos) = libm::sincos(angle);
+        edge.visible
+            .iter()
+            .map(|segment| {
+                let [a, b] = segment.map(|p| ((p.x - center.x) * cos + (p.y - center.y) * sin) / self.scale);
+                radius_mm.clamp(a.min(b), a.max(b)).max(0.0)
+            })
+            .min_by(|a, b| (a - radius_mm).abs().total_cmp(&(b - radius_mm).abs()))
+            .unwrap_or_default()
     }
 
     pub fn resolve(&self, dimension: &DrawingDimension) -> Option<LinearDimension> {
@@ -1019,6 +1069,7 @@ impl DimensionGeometry {
             } else {
                 LinearMark::Plain
             },
+            reference: dimension.reference,
         })
     }
 
@@ -1065,7 +1116,7 @@ impl DimensionGeometry {
         }
         let distance = |i: usize| (placement[i] - (anchors[0][i] + anchors[1][i]) * 0.5).abs();
         let direction = if distance(1) >= distance(0) { LinearDirection::Horizontal } else { LinearDirection::Vertical };
-        Some(LinearDimension { anchors, placement, direction, nominal_mm, mark: LinearMark::Chamfer45 })
+        Some(LinearDimension { anchors, placement, direction, nominal_mm, mark: LinearMark::Chamfer45, reference: false })
     }
 
     fn incline(&self, id: TopoId) -> Option<([Vec2; 2], f64)> {
@@ -1287,6 +1338,13 @@ impl AlignedLabel {
         let axis = LabelAxis::Ray { vertex: line.center.map(coordinate_key), angle: coordinate_key(line.bisector_rad()) };
         Self { view, axis, level: line.radius_mm, index, side: 0.0 }
     }
+
+    /// An ordinate number sits at the measured ray; stagger numbers sharing that extension.
+    pub(super) fn angular_ordinate(view: DimensionView, center: [f64; 2], measured_rad: f64, radius_mm: f64, index: usize) -> Self {
+        let angle = measured_rad.rem_euclid(std::f64::consts::TAU);
+        let axis = LabelAxis::Ray { vertex: center.map(coordinate_key), angle: coordinate_key(angle) };
+        Self { view, axis, level: radius_mm, index, side: 0.0 }
+    }
 }
 
 /// Stagger only numbers that share a normal or a radial ray through their midpoints.
@@ -1336,6 +1394,15 @@ fn arc_fraction(arc: &ProjectedArc, point: Vec2) -> Option<f64> {
     } else {
         Some(1.0)
     }
+}
+
+/// Direction of an edge's ray away from the angular vertex: towards its farther endpoint.
+fn outward_ray(edge: &ProjectedStraightEdge, center: Vec2) -> Option<f64> {
+    let [a, b] = edge.endpoints;
+    let (da, db) = (libm::hypot(a.x - center.x, a.y - center.y), libm::hypot(b.x - center.x, b.y - center.y));
+    let far = if da >= db { a } else { b };
+    let (dx, dy) = (far.x - center.x, far.y - center.y);
+    (libm::hypot(dx, dy) > 0.0).then(|| libm::atan2(dy, dx))
 }
 
 fn supports(kind: AnchorKind, [from, to]: [[f64; 2]; 2], direction: LinearDirection) -> bool {

@@ -1872,7 +1872,7 @@ fn draw_dimension_preview(ui: &mut egui::Ui, draft: &StandardTemplate, i18n: &I1
     let mut labels = Vec::new();
     let stagger = dims.spacing_mm <= dims.stagger_gap(h);
     let mut add = |anchors, placement, direction, nominal_mm, side| {
-        let sample = LinearDimension { anchors, placement, direction, nominal_mm, mark: LinearMark::Plain };
+        let sample = LinearDimension { anchors, placement, direction, nominal_mm, mark: LinearMark::Plain, reference: false };
         let Some(line) = sample.line() else { return };
         let start = strokes.len();
         let mut layout = line.layout([DimensionEnd::Arrow; 2], dims, width_mm, &style, face, &mut strokes);
