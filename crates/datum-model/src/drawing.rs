@@ -113,6 +113,7 @@ pub struct DrawingPage {
 
 #[derive(Default)]
 struct DimensionLayers {
+    top_row_axis: Option<f64>,
     dimensions: Vec<PlacedDimension>,
     /// Source annotations, kept for closed-chain detection.
     annotations: Vec<DrawingAnnotation>,
@@ -254,25 +255,36 @@ impl DrawingPage {
                 let (Some(start), Some(end)) = (geometry.anchor_point(&dimension.anchors[0]), geometry.anchor_point(&dimension.anchors[1])) else {
                     return false;
                 };
-                let (start, end) = (start.map(coordinate_key), end.map(coordinate_key));
+                // A projected dimension constrains only the measured coordinate.
+                let key = |[x, y]: [f64; 2]| match dimension.direction {
+                    LinearDirection::Horizontal => [coordinate_key(x), 0],
+                    LinearDirection::Vertical => [0, coordinate_key(y)],
+                    LinearDirection::Aligned => [x, y].map(coordinate_key),
+                };
                 let mut neighbors: BTreeMap<[u64; 2], Vec<[u64; 2]>> = BTreeMap::new();
                 for existing in &self.dimensions.annotations {
                     let DrawingAnnotation::Linear(other) = existing else { continue };
-                    if other.view != dimension.view || other.direction != dimension.direction || other.from_zero {
+                    if other.view != dimension.view || other.direction != dimension.direction || other.reference {
                         continue;
                     }
                     let (Some(a), Some(b)) = (geometry.anchor_point(&other.anchors[0]), geometry.anchor_point(&other.anchors[1])) else { continue };
-                    let (a, b) = (a.map(coordinate_key), b.map(coordinate_key));
+                    if dimension.direction == LinearDirection::Aligned {
+                        let [p, q, r, s] = [start, end, a, b].map(|[x, y]| Vec2::new(x, y));
+                        if !datum_math::parallel2d(p, q, r, s) {
+                            continue;
+                        }
+                    }
+                    let (a, b) = (key(a), key(b));
                     neighbors.entry(a).or_default().push(b);
                     neighbors.entry(b).or_default().push(a);
                 }
-                closes_chain(&neighbors, start, end)
+                closes_chain(&neighbors, key(start), key(end))
             }
             DrawingAnnotation::Angular(dimension) => {
                 let mut neighbors: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
                 for existing in &self.dimensions.annotations {
                     let DrawingAnnotation::Angular(other) = existing else { continue };
-                    if other.view != dimension.view || other.from_zero {
+                    if other.view != dimension.view || other.reference {
                         continue;
                     }
                     let [a, b] = other.edges.each_ref().map(String::as_str);
@@ -291,9 +303,48 @@ impl DrawingPage {
         let Some(geometry) = self.dimension_views.values().next() else { return Ok(overlay) };
         let face = fonts.resolve_style(geometry.text_style()).map_err(|e| e.to_string())?;
         let dimensions = layers.dimensions.iter().chain(extra.iter());
+        // A mirrored pair in the same ordinate series needs one label (GOST 2.307, 4.13).
+        // Keep a lone left-hand ordinate and never merge unrelated equal lengths.
+        let mut right = BTreeSet::new();
+        let ordinate_key = |placed: &PlacedDimension| {
+            let PlacedGeometry::Linear(d, _) = &placed.geometry else { return None };
+            let [[x, y], [target, ty]] = d.anchors;
+            (placed.view == DimensionView::Top
+                && d.mark == LinearMark::Ordinate
+                && d.direction == LinearDirection::Horizontal
+                && Some(x) == layers.top_row_axis
+                && y == ty)
+                .then(|| ((coordinate_key(y), coordinate_key(d.placement[1]), coordinate_key(d.nominal_mm), d.reference), target > x))
+        };
+        if layers.top_row_axis.is_some() {
+            for placed in dimensions.clone() {
+                if let Some((key, true)) = ordinate_key(placed) {
+                    right.insert(key);
+                }
+            }
+        }
+        // Figure 65: keep one pitch and express the overall as count × pitch = length.
+        let mut pitches = BTreeMap::new();
+        let mut repeated = BTreeSet::new();
+        for (index, placed) in dimensions.clone().enumerate() {
+            let PlacedGeometry::Linear(overall, _) = &placed.geometry else { continue };
+            if !overall.reference || overall.mark != LinearMark::Plain {
+                continue;
+            }
+            let Some(view) = self.dimension_views.get(&placed.view) else { continue };
+            let members = dimensions.clone().enumerate().filter_map(|(i, p)| match &p.geometry {
+                PlacedGeometry::Linear(d, _) if p.view == placed.view => Some((i, d)),
+                _ => None,
+            });
+            if let Some((step, indices)) = uniform_pitch(view, overall, members) {
+                pitches.insert(index, (indices.len(), step));
+                repeated.extend(indices.into_iter().skip(1));
+            }
+        }
         let lines: Vec<_> = dimensions
             .clone()
             .enumerate()
+            .filter(|(i, placed)| !repeated.contains(i) && !matches!(ordinate_key(placed), Some((key, false)) if right.contains(&key)))
             .filter_map(|(index, placed)| match &placed.geometry {
                 PlacedGeometry::Linear(dimension, _) => Some((index, (placed.view, dimension.line()?))),
                 PlacedGeometry::Angular(..)
@@ -373,7 +424,7 @@ impl DrawingPage {
                     {
                         zero = Some(line.ordinate_number(origin, 0.0, geometry.style, geometry.text_style(), face));
                     }
-                    let layout = geometry.layout_lines(&line, ends, face, &mut strokes);
+                    let layout = geometry.layout_lines(pitches.get(&index).copied(), &line, ends, face, &mut strokes);
                     if line.ordinate_origin().is_none() {
                         aligned = Some(dimensions::AlignedLabel::linear(placed.view, &line, numbers.len()));
                     }
@@ -615,7 +666,8 @@ impl DrawingPage {
             consider(a.max(b) + first);
             consider(a.min(b) - first);
         }
-        let measured = snapped.unwrap_or(resolved);
+        let mut measured = snapped.unwrap_or(resolved);
+        measured.reference |= self.annotation_closes_chain(&DrawingAnnotation::Linear(dimension.clone()));
         let placement = measured.placement;
         let extra =
             PlacedDimension { view: dimension.view, placement, geometry: PlacedGeometry::Linear(measured, geometry.corner_guides(dimension)) };
@@ -628,7 +680,10 @@ impl DrawingPage {
         if let DrawingAnnotation::Linear(dimension) = dimension {
             return self.preview_dimension(dimension, fonts);
         }
-        let extra = self.resolve_annotation(dimension)?;
+        let mut extra = self.resolve_annotation(dimension)?;
+        if let PlacedGeometry::Angular(angle, _) = &mut extra.geometry {
+            angle.reference |= self.annotation_closes_chain(dimension);
+        }
         let mut overlay = self.layout_dimension_layers(Some(extra), fonts).ok()?;
         overlay.placement = Some(dimension.placement());
         Some(overlay)
@@ -883,7 +938,16 @@ pub fn layout_graph_sheets(
         let req_style = view_text_style(template);
         let req_face = fonts.resolve_style(&req_style).map_err(|e| e.to_string())?;
         let props = merge_properties(&[&merged, &spec.properties]);
-        let requirements: Vec<_> = page.technical_requirements.iter().map(|s| substitute_placeholders(s, &props)).collect();
+        let mut requirements: Vec<_> = page.technical_requirements.iter().map(|s| substitute_placeholders(s, &props)).collect();
+        const REFERENCE_NOTE: &str = "* Размеры для справок.";
+        if page.dimensions.dimensions.iter().any(|placed| match &placed.geometry {
+            PlacedGeometry::Linear(line, _) => line.reference,
+            PlacedGeometry::Angular(angle, _) => angle.reference,
+            _ => false,
+        }) && !requirements.iter().any(|line| line.trim() == REFERENCE_NOTE)
+        {
+            requirements.push(REFERENCE_NOTE.to_owned());
+        }
         let req_texts = layout_technical_requirements(&requirements, page.sheet.frame, title_width_mm, area.y, &req_style, req_face);
         let req_start = page.sheet.texts.len();
         page.sheet.append_texts(req_texts);
@@ -928,6 +992,33 @@ fn scale_label(scale: f64) -> String {
     format!("1:{}", scale.to_string().replace('.', ","))
 }
 
+// Require mirror symmetry of the visible contour as well as the hole pattern.
+fn vertical_row_axis(view: &datum_brep::OrthographicProjection, mid: f64) -> bool {
+    if !view.arcs.is_empty()
+        || !view.cylinders.is_empty()
+        || !view.spheres.is_empty()
+        || view.circles.len() < 3
+        || !view.circles.iter().any(|(p, _)| p.x == mid)
+        || !view.circles.iter().any(|(p, _)| p.x != mid)
+    {
+        return false;
+    }
+    let key = |p: Vec2, sign: f64| [coordinate_key(sign * (p.x - mid)), coordinate_key(p.y)];
+    let circles = |sign| view.circles.iter().map(|&(p, r)| (key(p, sign), coordinate_key(r))).collect::<BTreeSet<_>>();
+    let lines = |sign| {
+        view.straight_edges
+            .values()
+            .flat_map(|edge| &edge.visible)
+            .map(|line| {
+                let mut ends = line.map(|p| key(p, sign));
+                ends.sort_unstable();
+                ends
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    circles(1.) == circles(-1.) && lines(1.) == lines(-1.)
+}
+
 fn layout_body(body: &Body, area: SheetRect, template: &StandardTemplate, fonts: &FontStore, page: &mut DrawingPage) -> Result<(), String> {
     let (lo, hi) = body.bounds();
     let size = hi - lo;
@@ -958,6 +1049,13 @@ fn layout_body(body: &Body, area: SheetRect, template: &StandardTemplate, fonts:
         [DimensionView::Front, DimensionView::Top, DimensionView::Left].into_iter().zip(views).zip(origins).zip(minima)
     {
         let point = |p: Vec2| [x + (p.x - min.x) / scale, y + (p.y - min.y) / scale];
+        let mid = f64::midpoint(lo.x, hi.x);
+        if view == DimensionView::Top && vertical_row_axis(&projection, mid) {
+            let center = point(Vec2::new(mid, f64::midpoint(lo.y, hi.y)));
+            page.dimensions.top_row_axis = Some(center[0]);
+            let axis = centerline(center, size.y / (2. * scale), true, centerline_layer.width_mm, centerline_layer.dash_mm);
+            page.dimensions.masked_lines.push((axis, None));
+        }
         page.dimension_views.insert(view, DimensionGeometry::orthographic(&mut projection, [x, y], min, scale, template, style.clone()));
         page.dimensions.masked_lines.extend(
             circle_centerlines(
@@ -989,7 +1087,7 @@ fn layout_body(body: &Body, area: SheetRect, template: &StandardTemplate, fonts:
     page.sheet.texts.push(PlacedText {
         element: DrawingElement::Text,
         text,
-        anchor: [x + (w - width_mm) / 2.0, y],
+        anchor: [origins[2][0] + (size.y / scale - width_mm) / 2.0, y],
         width_mm,
         style,
         align: Align::Center,
@@ -1156,6 +1254,57 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
     }
     sheet.append_texts(labels);
     Ok(())
+}
+
+// Only collapse a complete, contiguous run on one dimension line. Equal numbers
+// on different features, or a partial run after an edit, remain independent.
+fn uniform_pitch<'a>(
+    view: &DimensionGeometry,
+    overall: &LinearDimension,
+    members: impl Iterator<Item = (usize, &'a LinearDimension)>,
+) -> Option<(f64, Vec<usize>)> {
+    let axis = match overall.direction {
+        LinearDirection::Horizontal => 0,
+        LinearDirection::Vertical => 1,
+        LinearDirection::Aligned => return None,
+    };
+    let ordered = |[a, b]: [[f64; 2]; 2]| if a[axis] < b[axis] { [a, b] } else { [b, a] };
+    let [first, last] = ordered(overall.anchors);
+    let across = 1 - axis;
+    if first[across] != last[across] {
+        return None;
+    }
+    // Projected radii come from reconstructed arcs. Compare the diameter callouts
+    // at drawing precision, keeping the pitch and all centre coordinates exact.
+    let diameter = |p| view.circle_radius_at(p).map(|r| view.style.format_length(2.0 * r));
+    let first_diameter = diameter(first)?;
+    let mut run: Vec<_> = members
+        .filter_map(|(index, d)| {
+            let [a, b] = ordered(d.anchors);
+            (!d.reference
+                && d.mark == LinearMark::Plain
+                && d.direction == overall.direction
+                && a[across] == first[across]
+                && b[across] == first[across]
+                && a[axis] >= first[axis]
+                && b[axis] <= last[axis])
+                .then_some((a, b, d, index))
+        })
+        .collect();
+    if run.len() < 2 {
+        return None;
+    }
+    run.sort_by(|a, b| a.0[axis].total_cmp(&b.0[axis]));
+    let step = run[0].2.nominal_mm;
+    let level = run[0].2.placement[across];
+    let mut next = first;
+    for &(a, b, d, _) in &run {
+        if a != next || d.nominal_mm != step || d.placement[across] != level || diameter(b)? != first_diameter {
+            return None;
+        }
+        next = b;
+    }
+    (next == last).then(|| (step, run.into_iter().map(|(_, _, _, i)| i).collect()))
 }
 
 /// Exact coordinate key, normalising negative zero so shared points compare equal.
@@ -3713,6 +3862,9 @@ mod tests {
             let text = texts.iter().find(|t| t.text == value).unwrap();
             assert!((text.style.angle_deg - angle).abs() < 1e-6, "{value} angle {}", text.style.angle_deg);
         }
+        assert!(annotated[0].strokes.windows(2).any(|pair| matches!((pair[0].geometry,pair[1].geometry),
+            (Geometry::Line{from:a,to:b},Geometry::Line{from:c,to:d}) if pair[0].element==DrawingElement::DimensionLine &&
+            pair[1].element==DrawingElement::DimensionLine && a[0]==b[0] && b==c && c[1]==d[1] && d[0]>c[0])));
         let top = texts.iter().find(|t| t.text == "90°").unwrap();
         assert!(top.style.angle_deg.abs() < 1e-6, "90° number sits on a horizontal shelf: {}", top.style.angle_deg);
     }
@@ -3774,7 +3926,7 @@ mod tests {
     }
 
     #[test]
-    fn linear_ordinate_from_symmetry_axis_reads_positive_on_both_sides() {
+    fn mirrored_ordinates_are_dimensioned_on_one_side_of_the_axis() {
         use dimensions::Anchor;
         use serde_json::json;
 
@@ -3805,12 +3957,14 @@ mod tests {
         let annotated = pages(&graph);
         let texts: Vec<_> = annotated[0].sheet.texts.iter().filter(|t| t.element == DrawingElement::DimensionText).collect();
         assert_eq!(texts.iter().filter(|t| t.text == "0").count(), 1, "one zero on the axis");
-        assert_eq!(texts.iter().filter(|t| t.text == "30").count(), 2, "{:?}", texts.iter().map(|t| t.text.clone()).collect::<Vec<_>>());
-        assert_eq!(texts.iter().filter(|t| t.text == "60").count(), 2);
         let zero = texts.iter().find(|t| t.text == "0").unwrap();
-        let numbers: Vec<_> = texts.iter().filter(|t| t.text == "30" || t.text == "60").collect();
-        assert!(numbers.iter().any(|t| t.anchor[0] < zero.anchor[0]));
-        assert!(numbers.iter().any(|t| t.anchor[0] > zero.anchor[0]));
+        for value in ["30", "60"] {
+            let mut numbers = texts.iter().filter(|t| t.text == value);
+            assert!(numbers.next().unwrap().anchor[0] > zero.anchor[0]);
+            assert!(numbers.next().is_none());
+        }
+        set(&mut graph, json!([ordinate(centers[0].clone())]));
+        assert!(pages(&graph)[0].sheet.texts.iter().any(|t| t.text == "60" && t.anchor[0] < zero.anchor[0]));
     }
 
     #[test]
@@ -3840,12 +3994,20 @@ mod tests {
         session
             .execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": dimension(centers[2].clone(), centers[1].clone(), chain)}))
             .unwrap();
+        let (pages, _) = session.drawing_pages().unwrap();
+        let closing = dimension(centers[0].clone(), centers[2].clone(), overall);
+        let preview = pages[0].preview_dimension(&closing, &repo_fonts()).unwrap();
+        assert!(preview.texts.iter().any(|t| t.text == "2×30=60*"));
+        let mut open = pages.into_iter().next().unwrap();
+        open.dimensions.annotations[0].set_reference(true);
+        assert!(!open.annotation_closes_chain(&DrawingAnnotation::Linear(closing)));
         session
             .execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": dimension(centers[0].clone(), centers[2].clone(), overall)}))
             .unwrap();
         let (annotated, _) = session.drawing_pages().unwrap();
         let texts: Vec<_> = annotated[0].sheet.texts.iter().filter(|t| t.element == DrawingElement::DimensionText).map(|t| t.text.clone()).collect();
-        assert!(texts.iter().any(|t| t == "60*"), "closing overall as reference: {texts:?}");
+        assert!(texts.iter().any(|t| t == "2×30=60*"), "closing overall as reference: {texts:?}");
+        assert_eq!(texts.iter().filter(|t| t.as_str() == "30").count(), 1);
         let ix = session.graph().find("drawing").unwrap();
         let stored: Vec<dimensions::DrawingAnnotation> =
             serde_json::from_value(session.graph().nodes()[ix as usize].metadata[METADATA_KEY].clone()).unwrap();
@@ -3903,22 +4065,21 @@ mod tests {
             session.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": dimension})).unwrap();
         };
 
-        // Sheet 1: linear ordinates from the central hole on the axis (figure 67).
-        let mut s1 = open(&plate_row_source(&[-60.0, -30.0, 0.0, 30.0, 60.0]), "axis-zero-row.json");
+        // Sheet 1: locate the symmetric pairs once, from the centre line.
+        let mut s1 = open(&plate_row_source(&[-60.0, -25.0, 0.0, 25.0, 60.0]), "axis-zero-row.json");
         let (pages, _) = s1.drawing_pages().unwrap();
         let (centers, [_, low_y, _, high_y]) = plate_centers(&pages[0]);
-        let level = [0.0, low_y - 12.0];
-        let ordinate = |target: Anchor| DrawingDimension {
+        let offset = |target: Anchor, distance: f64| DrawingDimension {
             view: DimensionView::Top,
             anchors: [centers[2].clone(), target],
             direction: LinearDirection::Horizontal,
-            placement: level,
-            from_zero: true,
+            placement: [0.0, low_y - distance],
+            from_zero: false,
             square: false,
             reference: false,
         };
-        for index in [0, 1, 3, 4] {
-            add(&mut s1, json!(ordinate(centers[index].clone())));
+        for (index, distance) in [(3, 12.), (4, 22.)] {
+            add(&mut s1, json!(offset(centers[index].clone(), distance)));
         }
         let geometry = &pages[0].dimension_views[&DimensionView::Top];
         let vertices: Vec<_> = geometry.targets(LinearDirection::Horizontal).filter(|(_, kind, _)| *kind == AnchorKind::Vertex).collect();
@@ -3947,10 +4108,12 @@ mod tests {
         );
         let (done1, _) = s1.drawing_pages().unwrap();
         let texts1: Vec<_> = done1[0].sheet.texts.iter().filter(|t| t.element == DrawingElement::DimensionText).map(|t| t.text.clone()).collect();
-        assert_eq!(texts1.iter().filter(|t| *t == "30").count(), 2, "{texts1:?}");
-        assert_eq!(texts1.iter().filter(|t| *t == "60").count(), 2, "{texts1:?}");
-        assert_eq!(texts1.iter().filter(|t| *t == "0").count(), 1, "{texts1:?}");
-        assert!(texts1.iter().any(|t| t == "150"), "{texts1:?}");
+        for value in ["25", "60", "150"] {
+            assert_eq!(texts1.iter().filter(|t| *t == value).count(), 1, "{texts1:?}");
+        }
+        assert_eq!(texts1.len(), 3);
+        assert!(done1[0].strokes.iter().any(|s| s.element == DrawingElement::Centerline
+            && matches!(s.geometry, Geometry::Line {from,to} if from[0] == to[0] && (from[1]-to[1]).abs() > high_y-low_y)));
 
         // Sheet 2: angular ordinates from the horizontal axis (figure 68), with the 60°
         // member reading from that axis to the inclined flank (figure 8).
@@ -3979,33 +4142,43 @@ mod tests {
         }
         assert_eq!(texts2.iter().filter(|t| *t == "0°").count(), 1, "one zero mark: {texts2:?}");
 
-        // Sheet 3: the closing member of a chain becomes a reference size with an asterisk.
-        let mut s3 = open(&plate_row_source(&[-30.0, 0.0, 30.0]), "axis-zero-chain.json");
-        let (pages, _) = s3.drawing_pages().unwrap();
-        let (centers, [_, low_y, _, _]) = plate_centers(&pages[0]);
-        let chain = [0.0, low_y - 12.0];
-        let overall = [0.0, low_y - 22.0];
-        let plain = |a: Anchor, b: Anchor, placement: [f64; 2]| DrawingDimension {
-            view: DimensionView::Top,
-            anchors: [a, b],
-            direction: LinearDirection::Horizontal,
-            placement,
-            from_zero: false,
-            square: false,
-            reference: false,
+        // Exercise both unequal links and a uniform row with the same closing length.
+        let row = |middle: f64, name: &str| {
+            let mut s3 = open(&plate_row_source(&[-30.0, middle, 30.0]), name);
+            let (pages, _) = s3.drawing_pages().unwrap();
+            let (centers, [_, low_y, _, _]) = plate_centers(&pages[0]);
+            let chain = [0.0, low_y - 12.0];
+            let overall = [0.0, low_y - 22.0];
+            let plain = |a: Anchor, b: Anchor, placement: [f64; 2]| DrawingDimension {
+                view: DimensionView::Top,
+                anchors: [a, b],
+                direction: LinearDirection::Horizontal,
+                placement,
+                from_zero: false,
+                square: false,
+                reference: false,
+            };
+            add(&mut s3, json!(plain(centers[1].clone(), centers[0].clone(), chain)));
+            add(&mut s3, json!(plain(centers[2].clone(), centers[1].clone(), chain)));
+            add(&mut s3, json!(plain(centers[0].clone(), centers[2].clone(), overall)));
+            let (done3, _) = s3.drawing_pages().unwrap();
+            done3
         };
-        add(&mut s3, json!(plain(centers[1].clone(), centers[0].clone(), chain)));
-        add(&mut s3, json!(plain(centers[2].clone(), centers[1].clone(), chain)));
-        add(&mut s3, json!(plain(centers[0].clone(), centers[2].clone(), overall)));
-        let (done3, _) = s3.drawing_pages().unwrap();
+        let done3 = row(-5., "axis-zero-chain.json");
+        let done4 = row(0., "axis-zero-pitch.json");
+        assert!(done4[0].sheet.texts.iter().any(|t| t.text == "2×30=60*"));
+        assert!(done3[0].dimensions.top_row_axis.is_none());
         let texts3: Vec<_> = done3[0].sheet.texts.iter().filter(|t| t.element == DrawingElement::DimensionText).map(|t| t.text.clone()).collect();
         assert!(texts3.iter().any(|t| t == "60*"), "closing overall as reference: {texts3:?}");
 
+        assert!(texts3.iter().any(|t| t == "25") && texts3.iter().any(|t| t == "35"));
+        assert!(done3[0].sheet.texts.iter().any(|t| t.text == "* Размеры для справок."));
         let pdf_bytes = datum_drawing::pdf::export(
             &[
                 datum_drawing::pdf::Page { sheet: &done1[0].sheet, strokes: &done1[0].strokes },
                 datum_drawing::pdf::Page { sheet: &done2[0].sheet, strokes: &done2[0].strokes },
                 datum_drawing::pdf::Page { sheet: &done3[0].sheet, strokes: &done3[0].strokes },
+                datum_drawing::pdf::Page { sheet: &done4[0].sheet, strokes: &done4[0].strokes },
             ],
             &fonts,
         )

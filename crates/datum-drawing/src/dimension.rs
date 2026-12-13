@@ -549,8 +549,8 @@ impl AngularLine {
         let rise = 2.0 * text_style.height_mm;
         let shelf_y = tip[1] + up * rise;
         let shelf_len = width + 2.0 * gap;
-        let left = tip[0] - shelf_len / 2.0;
-        let right = tip[0] + shelf_len / 2.0;
+        let left = tip[0];
+        let right = left + shelf_len;
         strokes.push(Stroke { element: DrawingElement::DimensionLine, ..line_stroke(tip, [tip[0], shelf_y], width_mm) });
         strokes.push(Stroke { element: DrawingElement::DimensionLine, ..line_stroke([left, shelf_y], [right, shelf_y], width_mm) });
         let anchor_y = if up > 0.0 { shelf_y + gap - min[1] } else { shelf_y - gap - max[1] };

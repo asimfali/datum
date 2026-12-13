@@ -455,15 +455,25 @@ impl DimensionGeometry {
         }
     }
 
+    pub(super) fn circle_radius_at(&self, point: [f64; 2]) -> Option<f64> {
+        self.circles.iter().find_map(|&(center, radius)| (self.sheet_point(center.into()) == point).then_some(radius))
+    }
+
     pub(super) fn layout_lines(
         &self,
+        pitch: Option<(usize, f64)>,
         line: &DimensionLine,
         ends: [DimensionEnd; 2],
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout(ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout = if let Some((count, step)) = pitch {
+            let prefix = format!("{count}×{}=", self.style.format_length(step));
+            line.layout_with_prefix(&prefix, ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+        } else {
+            line.layout(ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)
+        };
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }
