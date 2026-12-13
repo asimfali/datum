@@ -15,6 +15,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::font::{FontError, FontFace, FontStore, Slant, TextStyle};
+use crate::rich_text::{RichText, layout_rich_text};
 
 /// A rectangle in sheet coordinates (mm, origin at bottom-left, `+Y` up).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -145,6 +146,49 @@ fn default_span() -> usize {
     1
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Style-driven cell border weight resolved through the drawing standard (no local mm overrides).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BorderStyle {
+    None,
+    Thin,
+    Thick,
+}
+
+impl BorderStyle {
+    fn to_stroke_kind(self) -> Option<StrokeKind> {
+        match self {
+            Self::None => None,
+            Self::Thin => Some(StrokeKind::Thin),
+            Self::Thick => Some(StrokeKind::Thick),
+        }
+    }
+}
+
+/// Per-edge border overrides for a table cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CellBorders {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<BorderStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<BorderStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<BorderStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<BorderStyle>,
+}
+
+impl CellBorders {
+    pub fn is_empty(&self) -> bool {
+        self.top.is_none() && self.bottom.is_none() && self.left.is_none() && self.right.is_none()
+    }
+}
+
 /// A base sheet format (e.g. A4 = 210 × 297 mm).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -200,7 +244,12 @@ pub struct CellTemplate {
     pub row_span: usize,
     #[serde(default = "default_span")]
     pub col_span: usize,
+    #[serde(default)]
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich: Option<RichText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borders: Option<CellBorders>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -221,6 +270,8 @@ pub struct CellTemplate {
 pub struct TableTemplate {
     pub columns_mm: Vec<f64>,
     pub rows_mm: Vec<f64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub header_rows: usize,
     #[serde(default)]
     pub thin_h: Vec<ThinHorizontal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -395,6 +446,9 @@ fn validate_table(name: &str, table: &TableTemplate) -> Result<(), SheetError> {
     }
     let rows = table.rows_mm.len();
     let cols = table.columns_mm.len();
+    if table.header_rows > rows {
+        return Err(SheetError::InvalidTemplate(format!("table `{name}` header_rows {} exceeds {} rows", table.header_rows, rows)));
+    }
     for cell in &table.cells {
         if cell.row_span == 0 || cell.col_span == 0 || cell.row.saturating_add(cell.row_span) > rows || cell.col.saturating_add(cell.col_span) > cols
         {
@@ -612,56 +666,56 @@ fn place_table_block(
     let [tw, th] = grid.size();
     let xform = BlockTransform::new(anchor, rotation_deg, frame, tw, th);
 
-    // Split continuous grid lines where their stroke weight changes.
-    for &[start, end] in &grid.lines {
-        let [from, to] = [xform.point(start), xform.point(end)];
-        if on_frame_edge(from, to, frame) {
-            continue;
-        }
-        let horizontal = start[1] == end[1];
-        let (along, across) = if horizontal { (0, 1) } else { (1, 0) };
-        let (edges, fixed_edges) = if horizontal { (&grid.xs, &grid.ys) } else { (&grid.ys, &grid.xs) };
-        let fixed = start[across];
-        let mut thin: Vec<_> = if horizontal {
-            table_tpl.thin_h.iter().filter_map(|rule| thin_interval(edges, fixed_edges, fixed, rule.row, rule.col_start, rule.col_end)).collect()
-        } else {
-            table_tpl.thin_v.iter().filter_map(|rule| thin_interval(edges, fixed_edges, fixed, rule.col, rule.row_start, rule.row_end)).collect()
-        };
-        thin.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let mut emit = |lo, hi, stroke| {
-            let mut from = start;
-            let mut to = end;
-            from[along] = lo;
-            to[along] = hi;
-            lines_out.push(SheetLine { from: xform.point(from), to: xform.point(to), stroke, width_mm: template.strokes_mm.width_mm(stroke) });
-        };
-        let mut cursor = start[along];
-        let limit = end[along];
-        for (lo, hi) in thin {
-            let lo = lo.clamp(cursor, limit);
-            let hi = hi.min(limit);
-            if lo >= hi {
+    let has_custom_borders = table_tpl.cells.iter().any(|c| c.borders.as_ref().is_some_and(|b| !b.is_empty()));
+    if has_custom_borders {
+        emit_table_lines_with_borders(template, table_tpl, &grid, &xform, frame, lines_out);
+    } else {
+        // Split continuous grid lines where their stroke weight changes.
+        for &[start, end] in &grid.lines {
+            let [from, to] = [xform.point(start), xform.point(end)];
+            if on_frame_edge(from, to, frame) {
                 continue;
             }
-            if cursor < lo {
-                emit(cursor, lo, StrokeKind::Thick);
+            let horizontal = start[1] == end[1];
+            let (along, across) = if horizontal { (0, 1) } else { (1, 0) };
+            let (edges, fixed_edges) = if horizontal { (&grid.xs, &grid.ys) } else { (&grid.ys, &grid.xs) };
+            let fixed = start[across];
+            let mut thin: Vec<_> = if horizontal {
+                table_tpl.thin_h.iter().filter_map(|rule| thin_interval(edges, fixed_edges, fixed, rule.row, rule.col_start, rule.col_end)).collect()
+            } else {
+                table_tpl.thin_v.iter().filter_map(|rule| thin_interval(edges, fixed_edges, fixed, rule.col, rule.row_start, rule.row_end)).collect()
+            };
+            thin.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut emit = |lo, hi, stroke| {
+                let mut from = start;
+                let mut to = end;
+                from[along] = lo;
+                to[along] = hi;
+                lines_out.push(SheetLine { from: xform.point(from), to: xform.point(to), stroke, width_mm: template.strokes_mm.width_mm(stroke) });
+            };
+            let mut cursor = start[along];
+            let limit = end[along];
+            for (lo, hi) in thin {
+                let lo = lo.clamp(cursor, limit);
+                let hi = hi.min(limit);
+                if lo >= hi {
+                    continue;
+                }
+                if cursor < lo {
+                    emit(cursor, lo, StrokeKind::Thick);
+                }
+                emit(lo, hi, StrokeKind::Thin);
+                cursor = hi;
             }
-            emit(lo, hi, StrokeKind::Thin);
-            cursor = hi;
-        }
-        if cursor < limit {
-            emit(cursor, limit, StrokeKind::Thick);
+            if cursor < limit {
+                emit(cursor, limit, StrokeKind::Thick);
+            }
         }
     }
 
     // Emit cell text and fraction bars.
     let thin_mm = template.strokes_mm.width_mm(StrokeKind::Thin);
     for cell in &table_tpl.cells {
-        let resolved = substitute_placeholders(&cell.text, props);
-        let trimmed = resolved.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
         let span = Span { row: cell.row, col: cell.col, row_span: cell.row_span, col_span: cell.col_span };
         let Some(rect) = grid.span(span) else { continue };
 
@@ -678,6 +732,28 @@ fn place_table_block(
             min_width_factor: Some(min_wf),
             angle_deg: rotation_deg,
         };
+
+        if let Some(rich) = &cell.rich {
+            let resolved = rich.resolve_fields(props);
+            if resolved.is_empty() {
+                continue;
+            }
+            let laid = layout_rich_text(&resolved, rect, &base_style, cell.align, thin_mm, fonts)?;
+            for line in laid.lines {
+                lines_out.push(SheetLine { from: xform.point(line.from), to: xform.point(line.to), stroke: line.stroke, width_mm: line.width_mm });
+            }
+            for mut text in laid.texts {
+                text.anchor = xform.point(text.anchor);
+                texts_out.push(text);
+            }
+            continue;
+        }
+
+        let resolved = substitute_placeholders(&cell.text, props);
+        let trimmed = resolved.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
         let face = fonts.resolve_style(&base_style)?;
 
         let cell_pieces = pieces(trimmed);
@@ -798,6 +874,307 @@ fn thin_interval(edges: &[f64], fixed_edges: &[f64], fixed: f64, boundary: usize
         return None;
     }
     Some((*edges.get(start)?, *edges.get(end)?))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_table_lines_with_borders(
+    template: &StandardTemplate,
+    table_tpl: &TableTemplate,
+    grid: &datum_table::Layout,
+    xform: &BlockTransform,
+    frame: SheetRect,
+    lines_out: &mut Vec<SheetLine>,
+) {
+    let rows = table_tpl.rows_mm.len();
+    let cols = table_tpl.columns_mm.len();
+    let mut owner: Vec<Option<usize>> = vec![None; rows * cols];
+    for (idx, cell) in table_tpl.cells.iter().enumerate() {
+        let r_end = cell.row.saturating_add(cell.row_span).min(rows);
+        let c_end = cell.col.saturating_add(cell.col_span).min(cols);
+        for r in cell.row..r_end {
+            for c in cell.col..c_end {
+                owner[r * cols + c] = Some(idx);
+            }
+        }
+    }
+
+    let resolve_edge = |a: Option<BorderStyle>, b: Option<BorderStyle>, default_style: BorderStyle| match (a, b) {
+        (Some(x), Some(y)) => x.max(y),
+        (Some(x), None) | (None, Some(x)) => x,
+        (None, None) => default_style,
+    };
+
+    // Horizontal boundaries `r in 0..=rows` across columns `c in 0..cols`.
+    for (r, &y) in grid.ys.iter().enumerate() {
+        let mut active: Option<(usize, StrokeKind)> = None;
+        for c in 0..cols {
+            let p0 = xform.point([grid.xs[c], y]);
+            let p1 = xform.point([grid.xs[c + 1], y]);
+            let stroke = if on_frame_edge(p0, p1, frame)
+                || (r > 0 && r < rows && owner[(r - 1) * cols + c].is_some() && owner[(r - 1) * cols + c] == owner[r * cols + c])
+            {
+                None
+            } else {
+                let default_style = if table_tpl.thin_h.iter().any(|rule| rule.row == r && c >= rule.col_start && c < rule.col_end) {
+                    BorderStyle::Thin
+                } else {
+                    BorderStyle::Thick
+                };
+                let above = if r > 0 {
+                    owner[(r - 1) * cols + c].and_then(|idx| {
+                        let cell = &table_tpl.cells[idx];
+                        (cell.row + cell.row_span == r).then(|| cell.borders.as_ref().and_then(|b| b.bottom)).flatten()
+                    })
+                } else {
+                    None
+                };
+                let below = if r < rows {
+                    owner[r * cols + c].and_then(|idx| {
+                        let cell = &table_tpl.cells[idx];
+                        (cell.row == r).then(|| cell.borders.as_ref().and_then(|b| b.top)).flatten()
+                    })
+                } else {
+                    None
+                };
+                resolve_edge(above, below, default_style).to_stroke_kind()
+            };
+
+            match (active, stroke) {
+                (Some((_, cur)), Some(next)) if cur == next => {}
+                (Some((start_c, cur)), next) => {
+                    lines_out.push(SheetLine {
+                        from: xform.point([grid.xs[start_c], y]),
+                        to: xform.point([grid.xs[c], y]),
+                        stroke: cur,
+                        width_mm: template.strokes_mm.width_mm(cur),
+                    });
+                    active = next.map(|s| (c, s));
+                }
+                (None, Some(next)) => active = Some((c, next)),
+                (None, None) => {}
+            }
+        }
+        if let Some((start_c, cur)) = active {
+            lines_out.push(SheetLine {
+                from: xform.point([grid.xs[start_c], y]),
+                to: xform.point([grid.xs[cols], y]),
+                stroke: cur,
+                width_mm: template.strokes_mm.width_mm(cur),
+            });
+        }
+    }
+
+    // Vertical boundaries `c in 0..=cols` across rows `r in 0..rows`.
+    for (c, &x) in grid.xs.iter().enumerate() {
+        let mut active: Option<(usize, StrokeKind)> = None;
+        for r in 0..rows {
+            let p0 = xform.point([x, grid.ys[r]]);
+            let p1 = xform.point([x, grid.ys[r + 1]]);
+            let stroke = if on_frame_edge(p0, p1, frame)
+                || (c > 0 && c < cols && owner[r * cols + c - 1].is_some() && owner[r * cols + c - 1] == owner[r * cols + c])
+            {
+                None
+            } else {
+                let default_style = if table_tpl.thin_v.iter().any(|rule| rule.col == c && r >= rule.row_start && r < rule.row_end) {
+                    BorderStyle::Thin
+                } else {
+                    BorderStyle::Thick
+                };
+                let left = if c > 0 {
+                    owner[r * cols + c - 1].and_then(|idx| {
+                        let cell = &table_tpl.cells[idx];
+                        (cell.col + cell.col_span == c).then(|| cell.borders.as_ref().and_then(|b| b.right)).flatten()
+                    })
+                } else {
+                    None
+                };
+                let right = if c < cols {
+                    owner[r * cols + c].and_then(|idx| {
+                        let cell = &table_tpl.cells[idx];
+                        (cell.col == c).then(|| cell.borders.as_ref().and_then(|b| b.left)).flatten()
+                    })
+                } else {
+                    None
+                };
+                resolve_edge(left, right, default_style).to_stroke_kind()
+            };
+
+            match (active, stroke) {
+                (Some((_, cur)), Some(next)) if cur == next => {}
+                (Some((start_r, cur)), next) => {
+                    lines_out.push(SheetLine {
+                        from: xform.point([x, grid.ys[start_r]]),
+                        to: xform.point([x, grid.ys[r]]),
+                        stroke: cur,
+                        width_mm: template.strokes_mm.width_mm(cur),
+                    });
+                    active = next.map(|s| (r, s));
+                }
+                (None, Some(next)) => active = Some((r, next)),
+                (None, None) => {}
+            }
+        }
+        if let Some((start_r, cur)) = active {
+            lines_out.push(SheetLine {
+                from: xform.point([x, grid.ys[start_r]]),
+                to: xform.point([x, grid.ys[rows]]),
+                stroke: cur,
+                width_mm: template.strokes_mm.width_mm(cur),
+            });
+        }
+    }
+}
+
+/// Settings-driven pagination rule for splitting long tables (e.g. BOMs) across drawing sheets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct TablePaginationRule {
+    pub max_height_mm: Option<f64>,
+    pub max_body_rows: Option<usize>,
+    pub repeat_header: bool,
+    pub continuation_title_block: String,
+}
+
+impl Default for TablePaginationRule {
+    fn default() -> Self {
+        Self { max_height_mm: None, max_body_rows: None, repeat_header: true, continuation_title_block: "form2a".into() }
+    }
+}
+
+/// Splits `table` top-to-bottom across multiple sheets without breaking `row_span` groups.
+/// Repeats the top `table.header_rows` on continuation sheets when `rule.repeat_header` is true.
+pub fn paginate_table(
+    table: &TableTemplate,
+    first_page_height_mm: f64,
+    next_page_height_mm: f64,
+    rule: &TablePaginationRule,
+) -> Result<Vec<TableTemplate>, SheetError> {
+    validate_table("table", table)?;
+    let rows = table.rows_mm.len();
+    let header_rows = table.header_rows;
+    if rows <= header_rows {
+        return Ok(vec![table.clone()]);
+    }
+    for cell in &table.cells {
+        if cell.row < header_rows && cell.row + cell.row_span > header_rows {
+            return Err(SheetError::InvalidTemplate("header cell span crosses into table body".into()));
+        }
+    }
+
+    // Group body rows so merged cells (`row_span > 1`) are never split across pages.
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut r = header_rows;
+    while r < rows {
+        let mut end = r + 1;
+        loop {
+            let mut next_end = end;
+            for cell in &table.cells {
+                if cell.row < end && cell.row + cell.row_span > r {
+                    next_end = next_end.max(cell.row + cell.row_span);
+                }
+            }
+            if next_end == end {
+                break;
+            }
+            end = next_end;
+        }
+        groups.push((r, end));
+        r = end;
+    }
+
+    let header_h: f64 = table.rows_mm[..header_rows].iter().sum();
+    let mut pages = Vec::new();
+    let mut group_idx = 0;
+
+    while group_idx < groups.len() {
+        let page_idx = pages.len();
+        let raw_cap = if page_idx == 0 { first_page_height_mm } else { next_page_height_mm };
+        let page_cap = rule.max_height_mm.map_or(raw_cap, |m| raw_cap.min(m));
+        let include_header = page_idx == 0 || rule.repeat_header;
+
+        let mut used_h = if include_header { header_h } else { 0.0 };
+        let mut body_rows = 0usize;
+        let start_group = group_idx;
+
+        while group_idx < groups.len() {
+            let (g_start, g_end) = groups[group_idx];
+            let g_h: f64 = table.rows_mm[g_start..g_end].iter().sum();
+            let g_rows = g_end - g_start;
+            let fits_h = used_h + g_h <= page_cap + 1e-9;
+            let fits_rows = rule.max_body_rows.is_none_or(|limit| body_rows + g_rows <= limit);
+            if !fits_h || !fits_rows {
+                break;
+            }
+            used_h += g_h;
+            body_rows += g_rows;
+            group_idx += 1;
+        }
+
+        if group_idx == start_group {
+            return Err(SheetError::InvalidTemplate("table row group exceeds available page height".into()));
+        }
+
+        let body_start = groups[start_group].0;
+        let body_end = groups[group_idx - 1].1;
+        pages.push(slice_table_page(table, include_header, body_start, body_end));
+    }
+
+    Ok(pages)
+}
+
+fn slice_table_page(table: &TableTemplate, include_header: bool, body_start: usize, body_end: usize) -> TableTemplate {
+    let header_rows = if include_header { table.header_rows } else { 0 };
+    let mut rows_mm = Vec::with_capacity(header_rows + (body_end - body_start));
+    if include_header {
+        rows_mm.extend_from_slice(&table.rows_mm[..table.header_rows]);
+    }
+    rows_mm.extend_from_slice(&table.rows_mm[body_start..body_end]);
+
+    let mut cells = Vec::new();
+    let mut thin_h = Vec::new();
+    let mut thin_v = Vec::new();
+
+    if include_header {
+        for cell in &table.cells {
+            if cell.row < table.header_rows {
+                cells.push(cell.clone());
+            }
+        }
+        for rule in &table.thin_h {
+            if rule.row <= table.header_rows {
+                thin_h.push(*rule);
+            }
+        }
+        for rule in &table.thin_v {
+            let rs = rule.row_start;
+            let re = rule.row_end.min(table.header_rows);
+            if rs < re {
+                thin_v.push(ThinVertical { col: rule.col, row_start: rs, row_end: re });
+            }
+        }
+    }
+
+    for cell in &table.cells {
+        if cell.row >= body_start && cell.row < body_end {
+            let mut moved = cell.clone();
+            moved.row = header_rows + (cell.row - body_start);
+            cells.push(moved);
+        }
+    }
+    for rule in &table.thin_h {
+        if rule.row >= body_start && rule.row <= body_end {
+            thin_h.push(ThinHorizontal { row: header_rows + (rule.row - body_start), col_start: rule.col_start, col_end: rule.col_end });
+        }
+    }
+    for rule in &table.thin_v {
+        let rs = rule.row_start.max(body_start);
+        let re = rule.row_end.min(body_end);
+        if rs < re {
+            thin_v.push(ThinVertical { col: rule.col, row_start: header_rows + (rs - body_start), row_end: header_rows + (re - body_start) });
+        }
+    }
+
+    TableTemplate { columns_mm: table.columns_mm.clone(), rows_mm, header_rows, thin_h, thin_v, cells }
 }
 
 /// Exact mapping from table-local coordinates `(tx, ty_down)` to sheet coordinates `(sx, sy_up)`
@@ -1162,5 +1539,230 @@ mod tests {
         assert_eq!(multi[1].text, "* Размеры для справок.");
         assert!(multi[0].anchor[1] > multi[1].anchor[1]);
         assert_eq!(multi[1].anchor[1], 70.0);
+    }
+
+    #[test]
+    fn cell_borders_apply_style_weights_none_and_adjacent_priority() {
+        let mut tpl = eskd_template();
+        let fonts = bundled_fonts();
+        let table = TableTemplate {
+            columns_mm: vec![20.0, 20.0],
+            rows_mm: vec![10.0, 10.0],
+            header_rows: 0,
+            thin_h: Vec::new(),
+            thin_v: Vec::new(),
+            cells: vec![
+                CellTemplate {
+                    row: 0,
+                    col: 0,
+                    row_span: 1,
+                    col_span: 1,
+                    text: "A".into(),
+                    rich: None,
+                    borders: Some(CellBorders { top: None, bottom: Some(BorderStyle::None), left: None, right: Some(BorderStyle::Thin) }),
+                    height_mm: None,
+                    slant: None,
+                    bold: None,
+                    width_factor: None,
+                    min_width_factor: None,
+                    align: Align::Center,
+                },
+                CellTemplate {
+                    row: 0,
+                    col: 1,
+                    row_span: 1,
+                    col_span: 1,
+                    text: "B".into(),
+                    rich: None,
+                    borders: Some(CellBorders { top: None, bottom: None, left: Some(BorderStyle::Thick), right: None }),
+                    height_mm: None,
+                    slant: None,
+                    bold: None,
+                    width_factor: None,
+                    min_width_factor: None,
+                    align: Align::Center,
+                },
+            ],
+        };
+        tpl.title_blocks.insert("custom_borders".into(), table);
+        let spec = SheetSpec {
+            format: "A4".into(),
+            orientation: None,
+            title_block: Some("custom_borders".into()),
+            gap_mm: None,
+            properties: BTreeMap::new(),
+        };
+        let sheet = layout_sheet(&tpl, &spec, &BTreeMap::new(), &fonts, 0.0).unwrap();
+
+        let bottom_y = sheet.frame.y + 10.0;
+        let left_x = sheet.frame.x + sheet.frame.w - 40.0;
+        let mid_x = left_x + 20.0;
+        // (0,0) bottom border is None -> omitted between left_x and mid_x.
+        assert!(!sheet.lines.iter().any(|l| l.from == [left_x, bottom_y] && l.to == [mid_x, bottom_y]));
+        // Adjacent edge between (0,0) right=Thin and (0,1) left=Thick resolves to Thick
+        // and merges with row 1's Thick divider along `mid_x`.
+        assert!(
+            sheet.lines.iter().any(|l| l.from == [mid_x, sheet.frame.y + 20.0] && l.to == [mid_x, sheet.frame.y] && l.stroke == StrokeKind::Thick)
+        );
+    }
+
+    #[test]
+    fn rich_text_cell_lays_out_and_exports_to_pdf() {
+        use crate::rich_text::{InlineStyle, RichText, TextSpan};
+        let mut tpl = eskd_template();
+        let fonts = bundled_fonts();
+        let rich = RichText {
+            lines: vec![vec![
+                TextSpan::Text { text: "Лист ".into(), style: InlineStyle::default() },
+                TextSpan::Fraction { over: "Б-ПН-{t}".into(), under: "08пс".into(), bar: true, style: InlineStyle::default() },
+                TextSpan::Text { text: " ⌀20".into(), style: InlineStyle::default() },
+                TextSpan::Fraction { over: "+0,1".into(), under: "-0,05".into(), bar: false, style: InlineStyle::default() },
+            ]],
+        };
+        let mut tb = tpl.title_blocks["form1"].clone();
+        tb.cells.push(CellTemplate {
+            row: 0,
+            col: 5,
+            row_span: 1,
+            col_span: 1,
+            text: String::new(),
+            rich: Some(rich),
+            borders: None,
+            height_mm: Some(3.5),
+            slant: None,
+            bold: None,
+            width_factor: None,
+            min_width_factor: None,
+            align: Align::Left,
+        });
+        tpl.title_blocks.insert("rich_form".into(), tb);
+        let props = BTreeMap::from([("t".into(), "2,0".into())]);
+        let spec =
+            SheetSpec { format: "A4".into(), orientation: None, title_block: Some("rich_form".into()), gap_mm: None, properties: BTreeMap::new() };
+        let laid = layout_sheet(&tpl, &spec, &props, &fonts, 0.0).unwrap();
+        assert!(laid.texts.iter().any(|t| t.text == "Б-ПН-2,0"));
+        assert!(laid.texts.iter().any(|t| t.text == "+0,1"));
+        assert!(laid.texts.iter().any(|t| t.text == "-0,05"));
+        let pdf = crate::pdf::export(&[crate::pdf::Page { sheet: &laid, strokes: &[] }], &fonts).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn paginate_table_splits_250_rows_across_20_plus_sheets_keeping_header_and_spans() {
+        let tpl = eskd_template();
+        let fonts = bundled_fonts();
+        let mut rows_mm = vec![7.0, 8.0];
+        let mut cells = vec![
+            CellTemplate {
+                row: 0,
+                col: 0,
+                row_span: 2,
+                col_span: 1,
+                text: "Поз.".into(),
+                rich: None,
+                borders: None,
+                height_mm: None,
+                slant: None,
+                bold: None,
+                width_factor: None,
+                min_width_factor: None,
+                align: Align::Center,
+            },
+            CellTemplate {
+                row: 0,
+                col: 1,
+                row_span: 1,
+                col_span: 1,
+                text: "Наименование".into(),
+                rich: None,
+                borders: None,
+                height_mm: None,
+                slant: None,
+                bold: None,
+                width_factor: None,
+                min_width_factor: None,
+                align: Align::Center,
+            },
+        ];
+        // Add 250 body rows, including a 2-row merged group at rows 12..14.
+        for i in 0..250 {
+            rows_mm.push(8.0);
+            let row = 2 + i;
+            if i == 10 {
+                cells.push(CellTemplate {
+                    row,
+                    col: 0,
+                    row_span: 2,
+                    col_span: 1,
+                    text: "11-12".into(),
+                    rich: None,
+                    borders: None,
+                    height_mm: None,
+                    slant: None,
+                    bold: None,
+                    width_factor: None,
+                    min_width_factor: None,
+                    align: Align::Center,
+                });
+            }
+            cells.push(CellTemplate {
+                row,
+                col: 1,
+                row_span: 1,
+                col_span: 1,
+                text: format!("Деталь {}", i + 1),
+                rich: None,
+                borders: None,
+                height_mm: None,
+                slant: None,
+                bold: None,
+                width_factor: None,
+                min_width_factor: None,
+                align: Align::Left,
+            });
+        }
+        let table = TableTemplate {
+            columns_mm: vec![20.0, 80.0],
+            rows_mm,
+            header_rows: 2,
+            thin_h: vec![ThinHorizontal { row: 1, col_start: 1, col_end: 2 }],
+            thin_v: Vec::new(),
+            cells,
+        };
+        let rule = TablePaginationRule::default();
+        // First page smaller (e.g. above form1: 15mm header + 80mm = 10 body rows),
+        // continuation pages larger (e.g. above form2a: 15mm header + 96mm = 12 body rows).
+        let pages = paginate_table(&table, 95.0, 111.0, &rule).unwrap();
+        assert!(pages.len() >= 20, "expected 20+ pages, got {}", pages.len());
+        assert_eq!(pages[0].header_rows, 2);
+        assert_eq!(pages[1].header_rows, 2);
+        // Header is repeated on continuation pages.
+        assert!(pages[1].cells.iter().any(|c| c.row == 0 && c.text == "Поз."));
+        // Merged 2-row body cell "11-12" must stay intact on a single page.
+        assert!(pages.iter().any(|p| p.cells.iter().any(|c| c.text == "11-12" && c.row_span == 2)));
+
+        // Verify the first and a continuation page lay out cleanly and export to PDF.
+        let mut tpl_pages = tpl.clone();
+        tpl_pages.title_blocks.insert("bom_p1".into(), pages[0].clone());
+        tpl_pages.title_blocks.insert("bom_p2".into(), pages[1].clone());
+        let l1 = layout_sheet(
+            &tpl_pages,
+            &SheetSpec { format: "A4".into(), orientation: None, title_block: Some("bom_p1".into()), gap_mm: None, properties: BTreeMap::new() },
+            &BTreeMap::new(),
+            &fonts,
+            0.0,
+        )
+        .unwrap();
+        let l2 = layout_sheet(
+            &tpl_pages,
+            &SheetSpec { format: "A4".into(), orientation: None, title_block: Some("bom_p2".into()), gap_mm: None, properties: BTreeMap::new() },
+            &BTreeMap::new(),
+            &fonts,
+            210.0,
+        )
+        .unwrap();
+        let pdf =
+            crate::pdf::export(&[crate::pdf::Page { sheet: &l1, strokes: &[] }, crate::pdf::Page { sheet: &l2, strokes: &[] }], &fonts).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
     }
 }

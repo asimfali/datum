@@ -1415,6 +1415,32 @@ pub fn save_drawing_settings(element: &Value, existing: Option<&Entry>, project:
                 saved["dimensions"] = dimensions.clone();
             }
         }
+        if existing.and_then(|entry| entry.element.get("title_blocks")) != element.get("title_blocks")
+            && let Some(title_blocks) = element.get("title_blocks").and_then(Value::as_object)
+        {
+            if path.file_name().is_some_and(|name| name == MANIFEST) && saved["frame"].is_string() {
+                let current = read_drawing_bundle(path)?;
+                if current.get("title_blocks") != element.get("title_blocks") {
+                    let folder = path.parent().ok_or("drawing standard has no folder")?;
+                    let saved_forms = saved.get_mut("title_blocks").and_then(Value::as_object_mut);
+                    if let Some(saved_forms) = saved_forms {
+                        for (index, (name, form)) in title_blocks.iter().enumerate() {
+                            if current.get("title_blocks").and_then(|tb| tb.get(name)) == Some(form) {
+                                continue;
+                            }
+                            let file = saved_forms
+                                .get(name)
+                                .and_then(Value::as_str)
+                                .map_or_else(|| file_name(&format!("title-{index}-{name}")), str::to_string);
+                            write(&folder.join(&file), form)?;
+                            saved_forms.insert(name.clone(), json!(file));
+                        }
+                    }
+                }
+            } else {
+                saved["title_blocks"] = json!(title_blocks);
+            }
+        }
         write(path, &saved)?;
         return Ok(path.clone());
     }
