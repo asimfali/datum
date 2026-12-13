@@ -1717,8 +1717,8 @@ mod tests {
         assert_eq!(row(&interface, 1), ["Language", "ru", "", "language"]);
         assert_eq!(row(&interface, 2), ["Theme", "dark", "", "theme"]);
         assert_eq!(row(&interface, 3), ["Table zoom", "1.5", "", "table.zoom"]);
-        assert_eq!(row(&interface, 4), ["Fillet presets", "2, 5", "", "fillet_presets"]);
-        assert_eq!(row(&interface, 5), ["Chamfer presets", "2, 2x4", "", "chamfer_presets"]);
+        assert_eq!(row(&interface, 4), ["Fillet presets", "2; 5", "", "fillet_presets"]);
+        assert_eq!(row(&interface, 5), ["Chamfer presets", "2; 2x4", "", "chamfer_presets"]);
         assert_eq!(row(&interface, 6), ["Interface font", "auto", "", "ui.font"]);
         assert_eq!(row(&interface, 7), ["Interface font size", "14", "", "ui.font_size"]);
         assert_eq!(row(&interface, 8), ["Default view span, mm", "100", "", "ui.default_view_mm"]);
