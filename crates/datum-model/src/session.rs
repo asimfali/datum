@@ -219,10 +219,19 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "export_pdf",
         description: "Write enabled drawing sheets of the current document level as a vector PDF to `path`.",
-        params: || json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+        params: || {
+            json!({"type": "object", "properties": {
+            "path": {"type": "string"},
+            "monochrome": {"type":"boolean","description":"Print in black. Omit to follow each sheet standard."},
+            "thin_lines": {"type":"boolean","description":"Scale line weights by the standard's thin factor. Omit to follow each sheet standard."}
+        }, "required": ["path"]})
+        },
         run: |s, p| {
             let path = PathBuf::from(text(p, "path")?);
-            let pages = crate::drawing::write_pdf(&s.graph, &s.last, s.project().as_deref(), &path)?;
+            let flag = |name: &str| p.get(name).map(|value| value.as_bool().ok_or_else(|| format!("expected boolean `{name}`"))).transpose();
+            let options = crate::drawing::PdfOverrides { monochrome: flag("monochrome")?, thin_lines: flag("thin_lines")? };
+            let pages =
+                crate::drawing::write_pdf_rows_with_options(std::iter::once(Ok((&s.graph, &s.last))), s.project().as_deref(), &path, options)?;
             Ok(json!({"written": path.display().to_string(), "pages": pages}))
         },
     },
@@ -2031,7 +2040,8 @@ impl Session {
                 });
                 let node = &self.graph.nodes()[self.find(&page.name)? as usize];
                 if let Some(accepted) = node.metadata.get(crate::drawing::STANDARD_KEY) {
-                    page.standard_changes = latest.as_ref().map(|current| crate::drawing::standard_changes(accepted, current)).map_err(Clone::clone);
+                    page.standard_changes =
+                        latest.as_ref().map_err(Clone::clone).and_then(|current| crate::drawing::standard_changes(accepted, current));
                 }
             }
         }

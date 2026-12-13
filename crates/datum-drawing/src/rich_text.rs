@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::font::{FontStore, Slant, TextStyle};
-use crate::sheet::{Align, PlacedText, SheetError, SheetLine, StrokeKind, substitute_placeholders};
+use crate::sheet::{Align, DrawingElement, PlacedText, SheetError, SheetLine, StrokeKind, substitute_placeholders};
 
 /// Optional inline overrides over a cell or paragraph [`TextStyle`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -329,6 +329,7 @@ pub fn layout_rich_text(
                     if !text.is_empty() {
                         let by_bottom = mid_y + span.style.height_mm * 0.5;
                         texts.push(PlacedText {
+                            element: DrawingElement::Text,
                             text: text.clone(),
                             anchor: [x, by_bottom],
                             width_mm: span.width_mm,
@@ -346,6 +347,7 @@ pub fn layout_rich_text(
                         let ow = face.measure_width_mm(over, *small_h, span.style.width_factor);
                         let ox = x + (span.width_mm - ow) * 0.5;
                         texts.push(PlacedText {
+                            element: DrawingElement::Text,
                             text: over.clone(),
                             anchor: [ox, mid_y - gap],
                             width_mm: ow,
@@ -358,6 +360,7 @@ pub fn layout_rich_text(
                         let uw = face.measure_width_mm(under, *small_h, span.style.width_factor);
                         let ux = x + (span.width_mm - uw) * 0.5;
                         texts.push(PlacedText {
+                            element: DrawingElement::Text,
                             text: under.clone(),
                             anchor: [ux, mid_y + gap + small_h],
                             width_mm: uw,
@@ -367,7 +370,13 @@ pub fn layout_rich_text(
                         });
                     }
                     if *bar && span.width_mm > 0.0 {
-                        lines.push(SheetLine { from: [x, mid_y], to: [x + span.width_mm, mid_y], stroke: StrokeKind::Thin, width_mm: thin_width_mm });
+                        lines.push(SheetLine {
+                            element: DrawingElement::Thin,
+                            from: [x, mid_y],
+                            to: [x + span.width_mm, mid_y],
+                            stroke: StrokeKind::Thin,
+                            width_mm: thin_width_mm,
+                        });
                     }
                     x += span.width_mm;
                 }
@@ -376,6 +385,7 @@ pub fn layout_rich_text(
                         let small_style = TextStyle { height_mm: *small_h, ..span.style.clone() };
                         let by_bottom = mid_y + span.style.height_mm * 0.5 + small_h * 0.35;
                         texts.push(PlacedText {
+                            element: DrawingElement::Text,
                             text: text.clone(),
                             anchor: [x, by_bottom],
                             width_mm: span.width_mm,
@@ -391,6 +401,7 @@ pub fn layout_rich_text(
                         let small_style = TextStyle { height_mm: *small_h, ..span.style.clone() };
                         let by_bottom = mid_y + span.style.height_mm * 0.5 - span.style.height_mm * 0.45;
                         texts.push(PlacedText {
+                            element: DrawingElement::Text,
                             text: text.clone(),
                             anchor: [x, by_bottom],
                             width_mm: span.width_mm,

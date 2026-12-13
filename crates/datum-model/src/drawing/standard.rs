@@ -86,7 +86,16 @@ fn accepted_parent(element: &Value, current: StandardTemplate) -> Result<Value, 
     Ok(json!({"revision":revision(&template,&ancestors)?, "template":template, "ancestors":ancestors}))
 }
 
-pub(crate) fn changes(before: &Value, after: &Value) -> Vec<String> {
+/// Compare a stored snapshot with a fully resolved standard. Older snapshots
+/// may omit fields which now have defaults. Keep the original bytes for revision checks.
+pub(crate) fn changes(before: &Value, after: &Value) -> Result<Vec<String>, String> {
+    if before == after {
+        return Ok(Vec::new());
+    }
+    Ok(field_changes(&json!(resolve_standard(before)?), after))
+}
+
+fn field_changes(before: &Value, after: &Value) -> Vec<String> {
     fn visit(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
         if a == b {
             return;
@@ -128,9 +137,12 @@ pub fn updated_parent(element: &Value, library: &crate::library::Library) -> Res
     if next == *previous {
         return Ok(None);
     }
-    let mut fields = changes(&previous["template"], &next["template"]);
+    let mut fields = changes(&previous["template"], &next["template"])?;
     if fields.is_empty() {
-        fields = changes(&previous["ancestors"], &next["ancestors"]);
+        fields = field_changes(&previous["ancestors"], &next["ancestors"]);
+        if fields.is_empty() {
+            return Ok(None);
+        }
     }
     let mut updated = element.clone();
     updated["parent"] = next;
@@ -149,7 +161,9 @@ pub fn edited_standard(element: &Value, edited: StandardTemplate) -> Result<Valu
         accepted_parent(element, current)?
     };
     value["name"] = parent["template"]["name"].clone();
-    let changes = difference(&parent["template"], &value).unwrap_or_else(|| json!({}));
+    // An older accepted template may omit settings that now have defaults.
+    let base = json!(validated(parent["template"].clone())?);
+    let changes = difference(&base, &value).unwrap_or_else(|| json!({}));
     let result = json!({"name":edited.name,"parent":parent,"overrides":changes});
     if resolve_standard(&result)? != edited {
         return Err("cannot remove inherited standard fields".into());
@@ -274,6 +288,34 @@ fn lookup_value<'a>(mut value: &'a Value, path: &[&str]) -> Option<&'a Value> {
 mod tests {
     use super::*;
     use crate::{drawing::load_standard, library};
+
+    #[test]
+    fn old_parent_defaults_stay_inherited_when_editing_pagination() {
+        let mut template = json!(load_standard("ESKD", None).unwrap());
+        template.as_object_mut().unwrap().remove("table_pagination");
+        template["dimensions"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| matches!(key.as_str(), "bold" | "arrow_length_mm" | "arrow_width_mm" | "arrow"));
+        let parent = json!({"template":template, "ancestors":[], "revision":revision(&template, &[]).unwrap()});
+        let old = json!({"name":"Company","parent":parent,"overrides":{}});
+        let mut draft = resolve_standard(&old).unwrap();
+        assert_eq!(draft.table_pagination, Default::default());
+        assert!(updated_parent(&old, &library::load("drawing", None)).unwrap().is_none());
+        draft.table_pagination.max_body_rows = Some(12);
+        let mut next = json!(draft);
+        next["name"] = json!("ESKD");
+        assert_eq!(changes(&template, &next).unwrap(), ["table_pagination.max_body_rows  — → 12"]);
+        let company = edited_standard(&old, draft).unwrap();
+        assert_eq!(company["parent"], parent);
+        assert_eq!(company["overrides"], json!({"table_pagination":{"max_body_rows":12}}));
+        let mut department = resolve_standard(&company).unwrap();
+        department.name = "Department".into();
+        department.table_pagination.max_body_rows = None;
+        let child = edited_standard(&company, department).unwrap();
+        assert_eq!(child["overrides"], json!({"table_pagination":{"max_body_rows":null}}));
+        assert_eq!(resolve_standard(&child).unwrap().table_pagination, Default::default());
+    }
 
     #[test]
     fn accepted_parent_is_portable_and_overrides_are_sparse() {

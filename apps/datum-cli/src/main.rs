@@ -12,6 +12,7 @@ use std::{
 use datum_brep::{Body, Mesh, tessellate};
 use datum_graph::{Evaluator, Graph, Value};
 use datum_math::expr::Num;
+use datum_model::drawing::PdfOverrides;
 
 mod export;
 
@@ -24,8 +25,10 @@ const USAGE: &str = "usage:
                                                         flat blank of an unfold feature as DXF (R2000);
                                                         --approximate: curves with no exact entity
                                                         (a trim's cut) as polylines (D147, D211)
-  datum pdf <model.json>... --out <file.pdf>             vector PDF, one drawing row per model
-                                                        in the supplied top-to-bottom order
+  datum pdf <model.json>... --out <file.pdf> [--monochrome|--color] [--thin-lines|--standard-lines]
+                                                        vector PDF, one drawing row per model
+                                                        in the supplied top-to-bottom order;
+                                                        omitted options follow each sheet's standard
   datum determinism-check <model.json|dir>...           same result on 1, 4 and 16 threads (C4)
   datum view <model.json>                               window: the model in 3D, parameters to edit
   datum <model.json>                                    the same (a model dropped on datum.exe)
@@ -93,21 +96,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let level = level.as_deref();
     match args.split_first() {
         Some((cmd, rest)) if cmd == "build" => cmd_build(rest, level),
-        Some((cmd, [models @ .., flag, output])) if cmd == "pdf" && flag == "--out" && !models.is_empty() => {
-            let project = datum_model::workspace::project_root(Path::new(&models[0]));
-            let evaluator = Evaluator::default();
-            let rows = models.iter().map(|model| {
-                let path = Path::new(model);
-                if datum_model::workspace::project_root(path) != project {
-                    return Err(format!("{model}: all PDF rows must belong to the same project"));
-                }
-                let graph = load(path, level)?;
-                let evaluation = evaluator.evaluate(&graph);
-                Ok((graph, evaluation))
-            });
-            datum_model::drawing::write_pdf_rows(rows, project.as_deref(), Path::new(output))?;
-            Ok(())
-        }
+        Some((cmd, rest)) if cmd == "pdf" => cmd_pdf(rest, level),
         Some((cmd, rest)) if cmd == "dxf" => cmd_dxf(rest, level),
         Some((cmd, rest)) if cmd == "determinism-check" => cmd_determinism(rest),
         Some((cmd, rest)) if cmd == "snapshot" => cmd_snapshot(rest, level),
@@ -183,6 +172,53 @@ fn cmd_build(args: &[String], level: Option<&str>) -> Result<(), String> {
         0 => Ok(()),
         n => Err(format!("{n} feature(s) failed")),
     }
+}
+
+fn pdf_args(args: &[String]) -> Result<(Vec<&str>, &Path, PdfOverrides), String> {
+    let mut models = Vec::new();
+    let mut output = None;
+    let mut options = PdfOverrides::default();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--out" if output.is_none() => {
+                output = Some(Path::new(args.next().filter(|s| !s.starts_with("--")).ok_or(USAGE)?));
+            }
+            "--monochrome" | "--color" => {
+                if options.monochrome.replace(arg == "--monochrome").is_some() {
+                    return Err("specify --monochrome or --color only once".into());
+                }
+            }
+            "--thin-lines" | "--standard-lines" => {
+                if options.thin_lines.replace(arg == "--thin-lines").is_some() {
+                    return Err("specify --thin-lines or --standard-lines only once".into());
+                }
+            }
+            flag if flag.starts_with("--") => return Err(USAGE.into()),
+            model => models.push(model),
+        }
+    }
+    if models.is_empty() {
+        return Err(USAGE.into());
+    }
+    Ok((models, output.ok_or(USAGE)?, options))
+}
+
+fn cmd_pdf(args: &[String], level: Option<&str>) -> Result<(), String> {
+    let (models, output, options) = pdf_args(args)?;
+    let project = datum_model::workspace::project_root(Path::new(models[0]));
+    let evaluator = Evaluator::default();
+    let rows = models.into_iter().map(|model| {
+        let path = Path::new(model);
+        if datum_model::workspace::project_root(path) != project {
+            return Err(format!("{model}: all PDF rows must belong to the same project"));
+        }
+        let graph = load(path, level)?;
+        let evaluation = evaluator.evaluate(&graph);
+        Ok((graph, evaluation))
+    });
+    datum_model::drawing::write_pdf_rows_with_options(rows, project.as_deref(), output, options)?;
+    Ok(())
 }
 
 /// The flat blank of an unfold feature as DXF: the one named, or the model's only one.
@@ -387,4 +423,43 @@ fn cmd_determinism(args: &[String]) -> Result<(), String> {
         }
     }
     if failed == 0 { Ok(()) } else { Err(format!("{failed} model(s) depend on thread count")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_overrides_are_independent_and_preserve_row_order() -> Result<(), String> {
+        let args = ["b.json", "a.json", "--out", "pages.pdf"].map(String::from);
+        let (models, path, defaults) = pdf_args(&args)?;
+        assert_eq!(models, ["b.json", "a.json"]);
+        assert_eq!(path, Path::new("pages.pdf"));
+        assert_eq!((defaults.monochrome, defaults.thin_lines), (None, None));
+
+        for (flag, mono, thin) in [
+            ("--monochrome", Some(true), None),
+            ("--color", Some(false), None),
+            ("--thin-lines", None, Some(true)),
+            ("--standard-lines", None, Some(false)),
+        ] {
+            let (_, _, options) = pdf_args(&["a.json", "--out", "a.pdf", flag].map(String::from))?;
+            assert_eq!((options.monochrome, options.thin_lines), (mono, thin));
+        }
+        let args = ["--thin-lines", "b.json", "--color", "a.json", "--out", "pages.pdf"].map(String::from);
+        let (models, _, options) = pdf_args(&args)?;
+        assert_eq!(models, ["b.json", "a.json"]);
+        assert_eq!((options.monochrome, options.thin_lines), (Some(false), Some(true)));
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_rejects_conflicting_or_incomplete_options() {
+        for pair in [["--color", "--monochrome"], ["--thin-lines", "--standard-lines"], ["--out", "b.pdf"]] {
+            assert!(pdf_args(&["a.json", "--out", "a.pdf", pair[0], pair[1]].map(String::from)).is_err());
+        }
+        assert!(pdf_args(&["--monochrome", "--out", "a.pdf"].map(String::from)).is_err());
+        assert!(pdf_args(&["a.json", "--out", "--thin-lines"].map(String::from)).is_err());
+        assert!(pdf_args(&["a.json", "--unknown", "--out", "a.pdf"].map(String::from)).is_err());
+    }
 }

@@ -158,6 +158,42 @@ mod tests {
     }
 
     #[test]
+    fn linked_pages_follow_the_accepted_pagination_and_continuation_form() {
+        let mut standard = load_standard("ESKD", None).unwrap();
+        let parent = json!(standard);
+        standard.name = "Company".into();
+        standard.table_pagination.max_height_mm = Some(24.0);
+        standard.table_pagination.max_body_rows = Some(2);
+        standard.table_pagination.repeat_header = false;
+        standard.table_pagination.continuation_title_block = "form2".into();
+        let company = edited_standard(&parent, standard).unwrap();
+        let dir = std::env::temp_dir().join(format!("datum-pagination-{}", std::process::id()));
+        library::save_drawing_settings(&company, None, Some(&dir)).unwrap();
+        let snapshot = load_standard("Company", Some(&dir)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let parameters: BTreeMap<_, _> = (0..5).map(|i| (format!("p{i}"), i)).collect();
+        let table: Value = serde_json::from_str(include_str!("../../../../library/table/parameters.json")).unwrap();
+        let model = json!({"format":"datum/1","parameters":parameters,"features":[{
+            "name":"data","op":"drawing_sheet","standard":"Company","format":"A4","title_block":"form2a",
+            "metadata":{(STANDARD_KEY):snapshot,(TABLE_KEY):{"source":"parameters","template":table["table"]}}
+        }]});
+        let graph = crate::parse(&model.to_string()).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let pages = layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap();
+        // A 12 mm header leaves room for one 8 mm row, then the row limit wins.
+        assert_eq!(pages.len(), 3);
+        for (i, expected) in [vec!["p0"], vec!["p1", "p2"], vec!["p3", "p4"]].into_iter().enumerate() {
+            let texts = &pages[i].sheet.texts;
+            assert_eq!(texts.iter().any(|t| t.text == "Параметр"), i == 0);
+            assert_eq!(texts.iter().any(|t| t.text == "Разраб."), i != 0);
+            let rows: Vec<_> = texts.iter().map(|t| t.text.as_str()).filter(|s| s.starts_with('p')).collect();
+            assert_eq!(rows, expected);
+        }
+    }
+
+    #[test]
     fn linked_pages_rebuild_save_reopen_and_export() {
         let dir = std::env::temp_dir().join(format!("datum-linked-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

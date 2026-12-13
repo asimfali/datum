@@ -2,5 +2,15 @@
   "bold": true,
   "arrow_length_mm": 2.5,
   "arrow_width_mm": 1.0,
-  "arrow": "filled_triangle"
+  "arrow": "filled_triangle",
+  "first_offset_mm": 10.0,
+  "spacing_mm": 7.0,
+  "extension_mm": null,
+  "text_gap_mm": null,
+  "arrow_gap_mm": null,
+  "stagger_gap_mm": null,
+  "shelf_angle_deg": 60.0,
+  "leader_angle_deg": 45.0,
+  "decimals": 2,
+  "rounding_mm": null
 }

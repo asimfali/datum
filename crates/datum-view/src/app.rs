@@ -1583,6 +1583,7 @@ struct Document {
     flat: crate::flat::FlatView,
     drawing_open: bool,
     drawing_view: crate::drawing::DrawingView,
+    pdf_export: Option<datum_model::drawing::PdfOverrides>,
     table_fill: Option<table_fill::Editor>,
     drawing_pick: Option<datum_brep::TopoId>,
     /// A variant being named: below which variant (none: the base), of which part, and the name
@@ -1746,6 +1747,7 @@ struct Viewer {
     ui_font: Option<String>,
     ui_font_size: f32,
     default_view_mm: f64,
+    screen_colors: BTreeMap<String, [u8; 3]>,
     drawing_settings: Option<drawing_settings::DrawingSettings>,
     /// Frames drawn so far, up to two: the window is maximized once it is shown (after the
     /// first), if it was left so. Asked of the window as it is made, Windows drops it when eframe
@@ -2732,6 +2734,7 @@ impl Document {
             flat: crate::flat::FlatView::default(),
             drawing_open: false,
             drawing_view: crate::drawing::DrawingView::default(),
+            pdf_export: None,
             drawing_pick: None,
             table_fill: None,
             new_level: None,
@@ -2835,6 +2838,7 @@ impl Viewer {
             ui_font,
             ui_font_size,
             default_view_mm,
+            screen_colors,
             fillet_presets,
             chamfer_presets,
             problems: settings_problems,
@@ -2913,6 +2917,7 @@ impl Viewer {
             ui_font,
             ui_font_size,
             default_view_mm,
+            screen_colors,
             drawing_settings: None,
             shown: 0,
             maximized: false,
@@ -3050,6 +3055,42 @@ impl Viewer {
         match kept_in(self.current_project().as_deref(), kind) {
             Some(d) => dialog.set_directory(d),
             None => dialog,
+        }
+    }
+
+    fn pdf_dialog(&mut self, ctx: &egui::Context) {
+        let Some(options) = &mut self.docs[self.active].pdf_export else { return };
+        let i18n = &self.i18n;
+        let mut export = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("datum_pdf_export")).show(ctx, |ui| {
+            ui.heading(i18n.t("pdf-dialog-title", "Export PDF"));
+            ui.label(i18n.t("pdf-dialog-hint", "These choices apply to this export only."));
+            egui::Grid::new("pdf_modes").num_columns(4).show(ui, |ui| {
+                for (label, value) in [
+                    (i18n.t("pdf-monochrome", "Monochrome"), &mut options.monochrome),
+                    (i18n.t("pdf-thin-lines", "Thin lines"), &mut options.thin_lines),
+                ] {
+                    ui.label(label);
+                    ui.selectable_value(value, None, i18n.t("pdf-sheet-standard", "Sheet standard"));
+                    ui.selectable_value(value, Some(true), i18n.t("pdf-on", "On"));
+                    ui.selectable_value(value, Some(false), i18n.t("pdf-off", "Off"));
+                    ui.end_row();
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                export = ui.button(i18n.t("pdf-save-as", "Save as…")).clicked();
+                cancel = ui.button(i18n.t("cancel", "Cancel")).clicked();
+            });
+        });
+        if export || cancel || modal.should_close() {
+            let mut params = json!(*options);
+            self.docs[self.active].pdf_export = None;
+            if export && let Some(path) = self.exported("pdf", "drawing").save_file() {
+                params["path"] = json!(path);
+                self.send(Request::Command("export_pdf", params));
+            }
         }
     }
 
@@ -7904,7 +7945,8 @@ impl Viewer {
                     if let Some(table) = &table {
                         out = ed.show(ui, table, &editable, self.table_zoom, i18n, &extra);
                     } else {
-                        drawing_saved = drawing_settings::DrawingSettings::show(drawing_settings, ui, project.as_deref(), i18n);
+                        drawing_saved =
+                            drawing_settings::DrawingSettings::show(drawing_settings, ui, project.as_deref(), i18n, &mut self.screen_colors, path);
                     }
                 });
                 if let Some(style) = previous_style {
@@ -11857,11 +11899,7 @@ impl Viewer {
                 self.restore_drawing_dock();
                 self.remember_drawing();
             }
-            Act::ExportPdf => {
-                if let Some(path) = self.exported("pdf", "drawing").save_file() {
-                    self.send(Request::Command("export_pdf", json!({"path": path.display().to_string()})));
-                }
-            }
+            Act::ExportPdf => self.docs[self.active].pdf_export = Some(Default::default()),
             Act::ExportStep => self.export_step(),
             Act::Exit => ui.send_viewport_cmd(egui::ViewportCommand::Close),
             Act::NewProject => self.project_by_dialog(true),
@@ -12542,7 +12580,7 @@ impl Viewer {
                     _ => false,
                 })
         };
-        match preview.show(ui, &mut doc.drawing_view, active) {
+        match preview.show(ui, &mut doc.drawing_view, &self.screen_colors, active) {
             Some(crate::drawing::DrawingAction::Select(page, id)) => {
                 if let Some((unfold, _)) = &page.unfold {
                     doc.flat.chosen = Some(unfold.clone());
@@ -12751,6 +12789,7 @@ impl Viewer {
             self.titled = t;
         }
         self.unsaved_tabs(ui.ctx());
+        self.pdf_dialog(ui.ctx());
         // The activity bar at the edge, the side bar beside it (D162).
         let (activity, side) = if self.side_bar.right {
             (egui::Panel::right("datum_activity"), egui::Panel::right("datum_side"))
@@ -12888,6 +12927,7 @@ mod tests {
             flat: crate::flat::FlatView::default(),
             drawing_open: false,
             drawing_view: crate::drawing::DrawingView::default(),
+            pdf_export: None,
             drawing_pick: None,
             table_fill: None,
             new_level: None,
@@ -12998,6 +13038,7 @@ mod tests {
             ui_font: None,
             ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
             default_view_mm: crate::settings::DEFAULT_VIEW_MM,
+            screen_colors: BTreeMap::new(),
             drawing_settings: None,
             shown: 0,
             maximized: false,

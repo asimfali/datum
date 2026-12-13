@@ -21,7 +21,10 @@
 //! `fillet_presets` and `chamfer_presets` (D283) are the sizes the fillet tool offers: radiuses,
 //! and chamfers (one length, two lengths, or a length and an angle).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+use datum_drawing::sheet::{LayerAssignments, format_hex_color, parse_hex_color};
 
 use egui::{Key, KeyboardShortcut, Modifiers};
 use serde_json::{Value as Json, json};
@@ -77,6 +80,13 @@ pub(crate) fn chamfer_problem(i: usize) -> String {
 
 pub(crate) const CHAMFER_LIST_PROBLEM: &str = "`chamfer_presets`: a list of numbers or pairs (the defaults stand)";
 
+const SCREEN_COLORS: &str = "drawing_screen_colors";
+
+pub(crate) fn save_screen_colors(path: &std::path::Path, colors: &BTreeMap<String, [u8; 3]>) -> Result<(), String> {
+    let entries = colors.iter().map(|(name, &rgb)| (name.clone(), Json::String(format_hex_color(rgb)))).collect();
+    save(path, &[(SCREEN_COLORS.into(), Json::Object(entries))])
+}
+
 /// What the file says, and what could not be applied.
 pub struct Settings {
     pub keys: Keys,
@@ -92,6 +102,8 @@ pub struct Settings {
     pub ui_font_size: f32,
     /// Default empty-document / sketch view span in millimetres.
     pub default_view_mm: f64,
+    /// Personal drawing colors by element. Missing entries follow each sheet's standard.
+    pub screen_colors: BTreeMap<String, [u8; 3]>,
     /// The fillet tool's presets (D283): the radiuses, sorted, without repeats; empty: none.
     pub fillet_presets: Vec<f64>,
     /// The chamfers' presets of the same tool (D283): the sizes, sorted, without repeats. A pair
@@ -110,6 +122,7 @@ impl Default for Settings {
             ui_font: None,
             ui_font_size: crate::fonts::DEFAULT_UI_FONT_SIZE,
             default_view_mm: DEFAULT_VIEW_MM,
+            screen_colors: BTreeMap::new(),
             fillet_presets: vec![2.0, 5.0],
             chamfer_presets: vec![(2.0, None), (4.0, None)],
             problems: Vec::new(),
@@ -134,9 +147,27 @@ pub(crate) fn parse(text: &str) -> Settings {
     };
     settings.problems = sections
         .keys()
-        .filter(|k| !["keys", "language", "theme", "table", "ui", "metadata_presets", "fillet_presets", "chamfer_presets"].contains(&k.as_str()))
+        .filter(|k| {
+            !["keys", "language", "theme", "table", "ui", SCREEN_COLORS, "metadata_presets", "fillet_presets", "chamfer_presets"]
+                .contains(&k.as_str())
+        })
         .map(|k| format!("`{k}`: no such section"))
         .collect();
+    if let Some(colors) = sections.get(SCREEN_COLORS) {
+        if let Some(entries) = colors.as_object() {
+            for (name, value) in entries {
+                if LayerAssignments::ALL_ELEMENTS.iter().any(|&el| LayerAssignments::field_key(el) == name)
+                    && let Some(rgb) = value.as_str().and_then(parse_hex_color)
+                {
+                    settings.screen_colors.insert(name.clone(), rgb);
+                } else {
+                    settings.problems.push(format!("`{SCREEN_COLORS}`: expected a drawing element and #RRGGBB for `{name}`"));
+                }
+            }
+        } else {
+            settings.problems.push(format!("`{SCREEN_COLORS}`: expected an object"));
+        }
+    }
     match sections.get("language").map(|l| l.as_str().filter(|c| crate::i18n::known(c))) {
         None => {}
         Some(Some(code)) => settings.language = Some(code.to_string()),
@@ -489,6 +520,23 @@ mod tests {
         let Settings { table_zoom, problems, .. } = parse(&json!({"table": {"zoom": 10}}).to_string());
         assert_eq!(table_zoom, 1.0);
         assert!(problems.join("\n").contains("`table`: `zoom` from 0.5 to 4"), "{problems:?}");
+    }
+
+    #[test]
+    fn personal_drawing_colors_round_trip_without_changing_other_settings() {
+        let path = std::env::temp_dir().join(format!("datum-screen-colors-{}.json", std::process::id()));
+        std::fs::write(&path, r##"{"theme":"dark","drawing_screen_colors":{"dimension_line":"#01abFF","unknown":"#ffaabb","text":"red"}}"##).unwrap();
+        let settings = load(Some(&path));
+        assert_eq!(settings.problems.len(), 2);
+        assert_eq!(settings.screen_colors, BTreeMap::from([("dimension_line".into(), [1, 171, 255])]));
+        save_screen_colors(&path, &settings.screen_colors).unwrap();
+        let saved = load(Some(&path));
+        assert!(saved.problems.is_empty());
+        assert_eq!(saved.screen_colors, settings.screen_colors);
+        assert_eq!(saved.theme, Some(egui::ThemePreference::Dark));
+        save_screen_colors(&path, &BTreeMap::new()).unwrap();
+        assert!(load(Some(&path)).screen_colors.is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
