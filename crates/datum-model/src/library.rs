@@ -31,7 +31,128 @@ use crate::workspace;
 /// The levels with elements so far: a library folder's subfolders by the same names.
 /// A material (D178) and a rule (D179) are the enterprise's own: none is built in. A part (D256)
 /// is a body built by features, for the punch press's stamps so far.
-pub const LEVELS: [&str; 6] = ["sketch", "material", "rule", "part", "tool", "drawing"];
+pub const LEVELS: [&str; 9] = ["sketch", "material", "rule", "part", "tool", "drawing", "table", "tech_req_item", "tech_req_template"];
+
+fn built_in_tech_req_items() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "Неуказанные отклонения H14",
+            "paragraph": {
+                "rich": { "lines": [[{ "kind": "text", "text": "Неуказанные предельные отклонения размеров: отверстий H14, валов h14, остальных ±IT14/2." }]] },
+                "list": "numbered",
+                "indent_mm": 0.0
+            }
+        }),
+        json!({
+            "name": "Острые кромки",
+            "paragraph": {
+                "rich": { "lines": [[{ "kind": "text", "text": "Острые кромки притупить." }]] },
+                "list": "numbered",
+                "indent_mm": 0.0
+            }
+        }),
+        json!({
+            "name": "Размеры для справок",
+            "paragraph": {
+                "rich": { "lines": [[{ "kind": "text", "text": "* Размеры для справок." }]] },
+                "list": "plain",
+                "indent_mm": 0.0
+            }
+        }),
+        json!({
+            "name": "Неуказанные радиусы гиба",
+            "paragraph": {
+                "rich": { "lines": [[{ "kind": "text", "text": "Неуказанные внутренние радиусы гиба — по толщине листа." }]] },
+                "list": "numbered",
+                "indent_mm": 0.0
+            }
+        }),
+        json!({
+            "name": "Сварные швы",
+            "paragraph": {
+                "rich": { "lines": [[{ "kind": "text", "text": "Сварные швы выполнить по ГОСТ 5264-80." }]] },
+                "list": "numbered",
+                "indent_mm": 0.0
+            }
+        }),
+    ]
+}
+
+fn built_in_tech_req_templates() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "Деталь (листовая)",
+            "block": {
+                "paragraphs": [
+                    {
+                        "rich": { "lines": [[{ "kind": "text", "text": "Неуказанные предельные отклонения размеров: отверстий H14, валов h14, остальных ±IT14/2." }]] },
+                        "list": "numbered",
+                        "indent_mm": 0.0
+                    },
+                    {
+                        "rich": { "lines": [[{ "kind": "text", "text": "Неуказанные внутренние радиусы гиба — по толщине листа." }]] },
+                        "list": "numbered",
+                        "indent_mm": 0.0
+                    },
+                    {
+                        "rich": { "lines": [[{ "kind": "text", "text": "Острые кромки притупить." }]] },
+                        "list": "numbered",
+                        "indent_mm": 0.0
+                    }
+                ],
+                "column_width_mm": 185.0,
+                "align": "left"
+            }
+        }),
+        json!({
+            "name": "Деталь (мехобработка)",
+            "block": {
+                "paragraphs": [
+                    {
+                        "rich": { "lines": [[{ "kind": "text", "text": "Неуказанные предельные отклонения размеров: отверстий H14, валов h14, остальных ±IT14/2." }]] },
+                        "list": "numbered",
+                        "indent_mm": 0.0
+                    },
+                    {
+                        "rich": { "lines": [[{ "kind": "text", "text": "Острые кромки притупить." }]] },
+                        "list": "numbered",
+                        "indent_mm": 0.0
+                    }
+                ],
+                "column_width_mm": 185.0,
+                "align": "left"
+            }
+        }),
+        json!({
+            "name": "Сборка",
+            "block": {
+                "paragraphs": [
+                    {
+                        "rich": { "lines": [[
+                            { "kind": "text", "text": "Сборочную единицу " },
+                            { "kind": "field", "key": "title" },
+                            { "kind": "text", "text": " изготовить по чертежу." }
+                        ]] },
+                        "list": "numbered",
+                        "indent_mm": 0.0
+                    },
+                    {
+                        "rich": { "lines": [[{ "kind": "text", "text": "Сварные швы выполнить по ГОСТ 5264-80." }]] },
+                        "list": "numbered",
+                        "indent_mm": 0.0
+                    },
+                    {
+                        "rich": { "lines": [[{ "kind": "text", "text": "* Размеры для справок." }]] },
+                        "list": "plain",
+                        "indent_mm": 0.0
+                    }
+                ],
+                "column_width_mm": 185.0,
+                "align": "left"
+            }
+        }),
+    ]
+}
 
 const BUILT_IN_SKETCH: [&str; 2] =
     [include_str!("../../../library/sketch/rectangle.json"), include_str!("../../../library/sketch/center_rectangle.json")];
@@ -127,6 +248,14 @@ pub fn load(level: &str, project: Option<&Path>) -> Library {
             if let Ok(e) = serde_json::from_str(t) {
                 put(&mut lib, Entry { source: Source::BuiltIn, element: e, group: None, file: None }, None);
             }
+        }
+    } else if level == "tech_req_item" {
+        for e in built_in_tech_req_items() {
+            put(&mut lib, Entry { source: Source::BuiltIn, element: e, group: None, file: None }, None);
+        }
+    } else if level == "tech_req_template" {
+        for e in built_in_tech_req_templates() {
+            put(&mut lib, Entry { source: Source::BuiltIn, element: e, group: None, file: None }, None);
         }
     }
     let drawing = level == "drawing";
@@ -250,6 +379,21 @@ pub fn check(level: &str, e: &Value) -> Result<(), String> {
             return serde_json::from_value::<datum_drawing::sheet::StandardTemplate>(e.clone())
                 .map_err(|err| err.to_string())
                 .and_then(|t| t.validate().map_err(|err| err.to_string()));
+        }
+        "table" => {
+            let table: datum_drawing::sheet::TableTemplate = serde_json::from_value(e["table"].clone()).map_err(|err| format!("`table`: {err}"))?;
+            if table.columns_mm.is_empty() || table.rows_mm.is_empty() {
+                return Err("`table` must have at least one column and row".into());
+            }
+            return Ok(());
+        }
+        "tech_req_item" => {
+            serde_json::from_value::<datum_drawing::rich_text::TextParagraph>(e["paragraph"].clone()).map_err(|err| format!("`paragraph`: {err}"))?;
+            return Ok(());
+        }
+        "tech_req_template" => {
+            serde_json::from_value::<datum_drawing::rich_text::TextBlock>(e["block"].clone()).map_err(|err| format!("`block`: {err}"))?;
+            return Ok(());
         }
         _ => {}
     }
@@ -1489,6 +1633,23 @@ fn write_drawing_bundle(folder: &Path, element: &Value) -> Result<PathBuf, Strin
     Ok(path)
 }
 
+/// Saves a single JSON library element (`table`, `tech_req_item`, `tech_req_template`, …) to either
+/// the project library (`target_project = Some(root)`) or the program/global library (`None`),
+/// or overwrites an existing non-built-in entry.
+pub fn save_element(level: &str, element: &Value, overwrite: Option<&Entry>, target_project: Option<&Path>) -> Result<PathBuf, String> {
+    check(level, element)?;
+    if let Some(path) = overwrite.filter(|entry| entry.source != Source::BuiltIn).and_then(|entry| entry.file.as_ref()) {
+        write(path, element)?;
+        return Ok(path.clone());
+    }
+    let name = element["name"].as_str().unwrap_or_default();
+    let dir = level_folder(level, target_project)?;
+    std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let path = dir.join(file_name(name));
+    write(&path, element)?;
+    Ok(path)
+}
+
 /// The folder of `level` in the workspace of `project`, or beside the program without one.
 fn level_folder(level: &str, project: Option<&Path>) -> Result<PathBuf, String> {
     match project {
@@ -2153,5 +2314,46 @@ mod tests {
                 (None, dir.join("z_top.json")),
             ]
         );
+    }
+
+    #[test]
+    fn loads_builtin_tech_req_and_saves_custom_table_and_template_to_project() {
+        let root = temp("tech_req_and_table");
+        let items = load("tech_req_item", Some(&root));
+        assert!(items.one("Неуказанные отклонения H14").is_ok());
+        let templates = load("tech_req_template", Some(&root));
+        assert!(templates.one("Деталь (листовая)").is_ok());
+        assert!(templates.one("Сборка").is_ok());
+
+        let custom_table = json!({
+            "name": "Таблица отверстий",
+            "table": {
+                "columns_mm": [20.0, 40.0],
+                "rows_mm": [8.0, 8.0],
+                "header_rows": 1,
+                "cells": []
+            }
+        });
+        let table_path = save_element("table", &custom_table, None, Some(&root)).unwrap();
+        assert_eq!(table_path, root.join("library/table/Таблица отверстий.json"));
+        let tables = load("table", Some(&root));
+        assert_eq!(tables.one("Таблица отверстий").unwrap().source, Source::Project);
+
+        let custom_tpl = json!({
+            "name": "Мой шаблон ТТ",
+            "block": {
+                "paragraphs": [{
+                    "rich": { "lines": [[{ "kind": "text", "text": "Покрытие Ц9.хр." }]] },
+                    "list": "numbered",
+                    "indent_mm": 0.0
+                }],
+                "column_width_mm": 185.0,
+                "align": "left"
+            }
+        });
+        let tpl_path = save_element("tech_req_template", &custom_tpl, None, Some(&root)).unwrap();
+        assert_eq!(tpl_path, root.join("library/tech_req_template/Мой шаблон ТТ.json"));
+        let templates = load("tech_req_template", Some(&root));
+        assert_eq!(templates.one("Мой шаблон ТТ").unwrap().source, Source::Project);
     }
 }

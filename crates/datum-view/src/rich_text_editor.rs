@@ -252,6 +252,16 @@ pub fn show_text_block_editor(ui: &mut egui::Ui, state: &mut TextBlockEditorStat
             state.selected = state.selected.min(block.paragraphs.len() - 1);
             changed = true;
         }
+        if ui.add_enabled(state.selected > 0, egui::Button::new("↑")).clicked() {
+            block.paragraphs.swap(state.selected, state.selected - 1);
+            state.selected -= 1;
+            changed = true;
+        }
+        if ui.add_enabled(state.selected + 1 < block.paragraphs.len(), egui::Button::new("↓")).clicked() {
+            block.paragraphs.swap(state.selected, state.selected + 1);
+            state.selected += 1;
+            changed = true;
+        }
     });
 
     let mut number = 0usize;

@@ -17,18 +17,40 @@ enum DrawingSettingsSection {
     Text,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveScope {
+    Project,
+    Program,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum TableTarget {
+    Standard(String),
+    Library(String),
+}
+
 pub(super) struct DrawingSettings {
     project: Option<PathBuf>,
     library: Library,
     selected: usize,
     section: DrawingSettingsSection,
+    save_scope: SaveScope,
     name: String,
     strokes: Strokes,
     dimensions: DimensionStyle,
     title_blocks: BTreeMap<String, TableTemplate>,
-    selected_table: String,
+    table_library: Library,
+    custom_table: Option<(String, TableTemplate)>,
+    table_target: TableTarget,
     new_table_name: String,
+    save_table_name: String,
     table_designer: TableDesignerState,
+    tech_req_items: Library,
+    selected_tr_item: usize,
+    save_tr_item_name: String,
+    tech_req_templates: Library,
+    selected_tr_template: usize,
+    save_tr_template_name: String,
     sample_text_block: TextBlock,
     text_block_editor: TextBlockEditorState,
     result: Option<Result<PathBuf, String>>,
@@ -47,13 +69,23 @@ impl DrawingSettings {
                 library,
                 selected,
                 section: DrawingSettingsSection::Parameters,
+                save_scope: if project.is_some() { SaveScope::Project } else { SaveScope::Program },
                 name: String::new(),
                 strokes: Strokes { thick: 0.0, thin: 0.0 },
                 dimensions: DimensionStyle::default(),
                 title_blocks: BTreeMap::new(),
-                selected_table: String::new(),
+                table_library: library::load("table", project),
+                custom_table: None,
+                table_target: TableTarget::Standard(String::new()),
                 new_table_name: String::new(),
+                save_table_name: String::new(),
                 table_designer: TableDesignerState::default(),
+                tech_req_items: library::load("tech_req_item", project),
+                selected_tr_item: 0,
+                save_tr_item_name: String::new(),
+                tech_req_templates: library::load("tech_req_template", project),
+                selected_tr_template: 0,
+                save_tr_template_name: String::new(),
                 sample_text_block: default_sample_text_block(),
                 text_block_editor: TextBlockEditorState::default(),
                 result: None,
@@ -124,9 +156,28 @@ impl DrawingSettings {
             DrawingSettingsSection::Tables => {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(i18n.t("drawing-settings-table-select", "Table"));
-                    egui::ComboBox::from_id_salt("drawing-table-select").selected_text(&state.selected_table).show_ui(ui, |ui| {
+                    let current_label = match &state.table_target {
+                        TableTarget::Standard(name) => name.clone(),
+                        TableTarget::Library(name) => format!("[{}] {name}", i18n.t("drawing-settings-lib-tag", "Lib")),
+                    };
+                    egui::ComboBox::from_id_salt("drawing-table-select").selected_text(current_label).show_ui(ui, |ui| {
                         for name in state.title_blocks.keys() {
-                            if ui.selectable_value(&mut state.selected_table, name.clone(), name).clicked() {
+                            if ui.selectable_label(state.table_target == TableTarget::Standard(name.clone()), name).clicked() {
+                                state.table_target = TableTarget::Standard(name.clone());
+                                state.custom_table = None;
+                                state.save_table_name = name.clone();
+                                state.table_designer = TableDesignerState::default();
+                            }
+                        }
+                        for entry in &state.table_library.entries {
+                            let name = entry.name().to_string();
+                            let label = format!("[{}] {name}", i18n.t("drawing-settings-lib-tag", "Lib"));
+                            if ui.selectable_label(state.table_target == TableTarget::Library(name.clone()), label).clicked()
+                                && let Ok(tpl) = serde_json::from_value::<TableTemplate>(entry.element["table"].clone())
+                            {
+                                state.table_target = TableTarget::Library(name.clone());
+                                state.custom_table = Some((name.clone(), tpl));
+                                state.save_table_name = name;
                                 state.table_designer = TableDesignerState::default();
                             }
                         }
@@ -137,30 +188,166 @@ impl DrawingSettings {
                             .hint_text(i18n.t("drawing-settings-table-new-hint", "New table")),
                     );
                     let new_name = state.new_table_name.trim().to_string();
-                    let can_add = !new_name.is_empty() && !state.title_blocks.contains_key(&new_name);
+                    let can_add = !new_name.is_empty();
                     if ui.add_enabled(can_add, egui::Button::new(i18n.t("drawing-settings-table-add", "+ Create table"))).clicked() {
-                        state.title_blocks.insert(
-                            new_name.clone(),
-                            TableTemplate {
-                                columns_mm: vec![30.0, 50.0, 30.0],
-                                rows_mm: vec![8.0, 8.0, 8.0],
-                                header_rows: 1,
-                                thin_h: Vec::new(),
-                                thin_v: Vec::new(),
-                                cells: Vec::new(),
-                            },
-                        );
-                        state.selected_table = new_name;
+                        let tpl = TableTemplate {
+                            columns_mm: vec![30.0, 50.0, 30.0],
+                            rows_mm: vec![8.0, 8.0, 8.0],
+                            header_rows: 1,
+                            thin_h: Vec::new(),
+                            thin_v: Vec::new(),
+                            cells: Vec::new(),
+                        };
+                        state.table_target = TableTarget::Library(new_name.clone());
+                        state.custom_table = Some((new_name.clone(), tpl));
+                        state.save_table_name = new_name;
                         state.new_table_name.clear();
                         state.table_designer = TableDesignerState::default();
                     }
                 });
+
+                ui.horizontal_wrapped(|ui| {
+                    show_save_scope(ui, &mut state.save_scope, state.project.is_some(), i18n);
+                    ui.label(i18n.t("drawing-settings-table-save-name", "Table name"));
+                    ui.add(egui::TextEdit::singleline(&mut state.save_table_name).desired_width(140.0));
+                    let save_name = state.save_table_name.trim().to_string();
+                    let active_tpl = match &state.table_target {
+                        TableTarget::Standard(name) => state.title_blocks.get(name).cloned(),
+                        TableTarget::Library(_) => state.custom_table.as_ref().map(|(_, t)| t.clone()),
+                    };
+                    if ui
+                        .add_enabled(
+                            !save_name.is_empty() && active_tpl.is_some(),
+                            egui::Button::new(i18n.t("drawing-settings-table-save", "Save table")),
+                        )
+                        .clicked()
+                        && let Some(tpl) = active_tpl
+                    {
+                        let target_project = (state.save_scope == SaveScope::Project).then_some(state.project.as_deref()).flatten();
+                        let overwrite = state.table_library.get(&save_name);
+                        let element = json!({ "name": save_name, "table": tpl });
+                        let res = library::save_element("table", &element, overwrite, target_project);
+                        if res.is_ok() {
+                            state.table_library = library::load("table", state.project.as_deref());
+                            state.table_target = TableTarget::Library(save_name.clone());
+                            state.custom_table = Some((save_name, tpl));
+                        }
+                        state.result = Some(res);
+                    }
+                });
+
                 ui.separator();
-                if let Some(table) = state.title_blocks.get_mut(&state.selected_table) {
-                    show_table_designer(ui, &mut state.table_designer, table, state.strokes, i18n);
+                match &state.table_target {
+                    TableTarget::Standard(name) => {
+                        if let Some(table) = state.title_blocks.get_mut(name) {
+                            show_table_designer(ui, &mut state.table_designer, table, state.strokes, i18n);
+                        }
+                    }
+                    TableTarget::Library(_) => {
+                        if let Some((_, table)) = &mut state.custom_table {
+                            show_table_designer(ui, &mut state.table_designer, table, state.strokes, i18n);
+                        }
+                    }
                 }
             }
             DrawingSettingsSection::Text => {
+                ui.horizontal_wrapped(|ui| {
+                    show_save_scope(ui, &mut state.save_scope, state.project.is_some(), i18n);
+                });
+                // Standard technical-requirement templates.
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(i18n.t("drawing-settings-tr-templates", "TR templates"));
+                    let tpl_entries = &state.tech_req_templates.entries;
+                    state.selected_tr_template = state.selected_tr_template.min(tpl_entries.len().saturating_sub(1));
+                    let tpl_name = tpl_entries.get(state.selected_tr_template).map_or("", library::Entry::name);
+                    egui::ComboBox::from_id_salt("tr-template-select").selected_text(tpl_name).show_ui(ui, |ui| {
+                        for (idx, item) in tpl_entries.iter().enumerate() {
+                            ui.selectable_value(&mut state.selected_tr_template, idx, item.name());
+                        }
+                    });
+                    if let Some(tpl_entry) = tpl_entries.get(state.selected_tr_template)
+                        && let Ok(tpl_block) = serde_json::from_value::<TextBlock>(tpl_entry.element["block"].clone())
+                    {
+                        if ui.button(i18n.t("drawing-settings-tr-load", "Load")).clicked() {
+                            state.sample_text_block = tpl_block.clone();
+                            state.text_block_editor = TextBlockEditorState::default();
+                        }
+                        if ui.button(i18n.t("drawing-settings-tr-append", "Append")).clicked() {
+                            state.sample_text_block.paragraphs.extend(tpl_block.paragraphs);
+                        }
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.save_tr_template_name)
+                            .desired_width(130.0)
+                            .hint_text(i18n.t("drawing-settings-tr-template-hint", "Template name")),
+                    );
+                    let tpl_save_name = state.save_tr_template_name.trim().to_string();
+                    if ui
+                        .add_enabled(!tpl_save_name.is_empty(), egui::Button::new(i18n.t("drawing-settings-tr-save-template", "Save template")))
+                        .clicked()
+                    {
+                        let target_project = (state.save_scope == SaveScope::Project).then_some(state.project.as_deref()).flatten();
+                        let overwrite = state.tech_req_templates.get(&tpl_save_name);
+                        let element = json!({ "name": tpl_save_name, "block": state.sample_text_block });
+                        let res = library::save_element("tech_req_template", &element, overwrite, target_project);
+                        if res.is_ok() {
+                            state.tech_req_templates = library::load("tech_req_template", state.project.as_deref());
+                        }
+                        state.result = Some(res);
+                    }
+                });
+
+                // Standard technical-requirement items (quick insert into any position).
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(i18n.t("drawing-settings-tr-items", "Standard items"));
+                    let item_entries = &state.tech_req_items.entries;
+                    state.selected_tr_item = state.selected_tr_item.min(item_entries.len().saturating_sub(1));
+                    let item_name = item_entries.get(state.selected_tr_item).map_or("", library::Entry::name);
+                    egui::ComboBox::from_id_salt("tr-item-select").selected_text(item_name).show_ui(ui, |ui| {
+                        for (idx, item) in item_entries.iter().enumerate() {
+                            ui.selectable_value(&mut state.selected_tr_item, idx, item.name());
+                        }
+                    });
+                    if let Some(item_entry) = item_entries.get(state.selected_tr_item)
+                        && let Ok(para) = serde_json::from_value::<TextParagraph>(item_entry.element["paragraph"].clone())
+                    {
+                        if ui.button(i18n.t("drawing-settings-tr-insert-first", "As item 1")).clicked() {
+                            state.sample_text_block.paragraphs.insert(0, para.clone());
+                            state.text_block_editor.selected = 0;
+                        }
+                        if ui.button(i18n.t("drawing-settings-tr-insert-before", "Before current")).clicked() {
+                            let idx = state.text_block_editor.selected.min(state.sample_text_block.paragraphs.len());
+                            state.sample_text_block.paragraphs.insert(idx, para.clone());
+                            state.text_block_editor.selected = idx;
+                        }
+                        if ui.button(i18n.t("drawing-settings-tr-insert-after", "After current")).clicked() {
+                            let idx = (state.text_block_editor.selected + 1).min(state.sample_text_block.paragraphs.len());
+                            state.sample_text_block.paragraphs.insert(idx, para);
+                            state.text_block_editor.selected = idx;
+                        }
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.save_tr_item_name)
+                            .desired_width(130.0)
+                            .hint_text(i18n.t("drawing-settings-tr-item-hint", "Item name")),
+                    );
+                    let item_save_name = state.save_tr_item_name.trim().to_string();
+                    if ui.add_enabled(!item_save_name.is_empty(), egui::Button::new(i18n.t("drawing-settings-tr-save-item", "Save item"))).clicked() {
+                        let idx = state.text_block_editor.selected.min(state.sample_text_block.paragraphs.len().saturating_sub(1));
+                        if let Some(para) = state.sample_text_block.paragraphs.get(idx) {
+                            let target_project = (state.save_scope == SaveScope::Project).then_some(state.project.as_deref()).flatten();
+                            let overwrite = state.tech_req_items.get(&item_save_name);
+                            let element = json!({ "name": item_save_name, "paragraph": para });
+                            let res = library::save_element("tech_req_item", &element, overwrite, target_project);
+                            if res.is_ok() {
+                                state.tech_req_items = library::load("tech_req_item", state.project.as_deref());
+                            }
+                            state.result = Some(res);
+                        }
+                    }
+                });
+
+                ui.separator();
                 show_text_block_editor(ui, &mut state.text_block_editor, &mut state.sample_text_block, i18n);
             }
         }
@@ -224,12 +411,25 @@ impl DrawingSettings {
             self.dimensions = serde_json::from_value(entry.element["dimensions"].clone()).unwrap_or_default();
             self.strokes = serde_json::from_value(entry.element["strokes_mm"].clone()).unwrap_or(Strokes { thick: 0.0, thin: 0.0 });
             self.title_blocks = serde_json::from_value(entry.element["title_blocks"].clone()).unwrap_or_default();
-            if !self.title_blocks.contains_key(&self.selected_table) {
-                self.selected_table = self.title_blocks.keys().next().cloned().unwrap_or_default();
-            }
+            let first = self.title_blocks.keys().next().cloned().unwrap_or_default();
+            self.table_target = TableTarget::Standard(first.clone());
+            self.custom_table = None;
+            self.save_table_name = first;
             self.table_designer = TableDesignerState::default();
         }
     }
+}
+
+fn show_save_scope(ui: &mut egui::Ui, scope: &mut SaveScope, project_open: bool, i18n: &I18n) {
+    if !project_open {
+        *scope = SaveScope::Program;
+    }
+    ui.label(i18n.t("drawing-settings-scope", "Save to"));
+    ui.add_enabled_ui(project_open, |ui| {
+        ui.selectable_value(scope, SaveScope::Project, i18n.t("drawing-settings-scope-project", "Project"))
+            .on_hover_text(i18n.t("drawing-settings-scope-project-hint", "Project library folder (library/)"));
+    });
+    ui.selectable_value(scope, SaveScope::Program, i18n.t("drawing-settings-scope-global", "Global"));
 }
 
 fn default_sample_text_block() -> TextBlock {
