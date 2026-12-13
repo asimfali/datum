@@ -104,6 +104,14 @@ fn apply(q: [f64; 4], v: Vec3) -> Vec3 {
 }
 
 impl Camera {
+    /// Camera with default orientation and visible height `height_mm` at the target.
+    pub fn with_view_height(height_mm: f64) -> Self {
+        let mut cam = Self::default();
+        let half = height_mm.max(1e-3) * 0.5;
+        cam.distance = half / libm::tan(cam.fov * 0.5);
+        cam
+    }
+
     /// The camera of standard view `name` (one of [`VIEWS`]), to be fitted to a scene: from the
     /// top and the bottom with the front down, as in other CADs.
     pub fn view(name: &str) -> Result<Self, String> {
@@ -390,6 +398,41 @@ impl SketchCamera {
     }
 }
 
+/// Picks a clean `1 / 2 / 5 × 10^n` mm scale bar step near `target_px` pixels.
+pub fn nice_scale_bar(mm_per_px: f64, target_px: f64) -> (f64, f32) {
+    if !mm_per_px.is_finite() || mm_per_px <= 0.0 {
+        return (1.0, target_px.max(10.0) as f32);
+    }
+    let raw = mm_per_px * target_px.max(10.0);
+    let pow10 = libm::pow(10.0, libm::floor(libm::log10(raw)));
+    let frac = raw / pow10;
+    let factor = if frac < 1.5 {
+        1.0
+    } else if frac < 3.5 {
+        2.0
+    } else if frac < 7.5 {
+        5.0
+    } else {
+        10.0
+    };
+    let step_mm = factor * pow10;
+    (step_mm, (step_mm / mm_per_px) as f32)
+}
+
+/// Formats a physical scale-bar length in `мм`, `м` or `км` without trailing zeros.
+pub fn format_scale_length(mm: f64) -> String {
+    let (val, unit) = if mm >= 1_000_000.0 {
+        (mm / 1_000_000.0, "км")
+    } else if mm >= 1_000.0 {
+        (mm / 1_000.0, "м")
+    } else {
+        (mm, "мм")
+    };
+    let text = format!("{val:.3}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed} {unit}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +538,22 @@ mod tests {
         assert_eq!((top.back(), top.up), (Z, Vec3::new(0.0, 1.0, 0.0)));
         let front = Camera::view("front").unwrap();
         assert_eq!((front.back(), front.up), (Vec3::new(0.0, -1.0, 0.0), Z));
+    }
+
+    #[test]
+    fn view_height_and_scale_bar_pick_engineering_steps() {
+        let cam = Camera::with_view_height(1000.0);
+        assert!((cam.half_height() * 2.0 - 1000.0).abs() < 1e-6);
+
+        let (step, px) = nice_scale_bar(0.24, 90.0);
+        assert_eq!(step, 20.0);
+        assert!((px - (20.0 / 0.24) as f32).abs() < 1e-3);
+        assert_eq!(format_scale_length(step), "20 мм");
+
+        let (step_m, _) = nice_scale_bar(24.0, 90.0);
+        assert_eq!(step_m, 2000.0);
+        assert_eq!(format_scale_length(step_m), "2 м");
+        assert_eq!(format_scale_length(500_000.0), "500 м");
+        assert_eq!(format_scale_length(2_500_000.0), "2.5 км");
     }
 }

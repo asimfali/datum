@@ -197,6 +197,8 @@ mod tests {
             include_str!("sidebar.rs"),
             include_str!("dock.rs"),
             include_str!("table.rs"),
+            include_str!("rich_text_editor.rs"),
+            include_str!("table_designer.rs"),
             include_str!("cube.rs"),
             include_str!("draw.rs"),
             include_str!("pattern.rs"),

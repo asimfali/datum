@@ -5,5 +5,6 @@
 pub mod dimension;
 pub mod font;
 pub mod pdf;
+pub mod rich_text;
 pub mod sheet;
 pub mod standard_files;
