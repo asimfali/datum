@@ -1,8 +1,8 @@
 //! A derived standard carries its accepted parent, independent of library changes.
-use datum_drawing::sheet::StandardTemplate;
+use datum_drawing::sheet::{StandardTemplate, TableTemplate};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -157,6 +157,119 @@ pub fn edited_standard(element: &Value, edited: StandardTemplate) -> Result<Valu
     Ok(result)
 }
 
+/// Origin of a single parameter or table in a standard template.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValueOrigin {
+    Root(String),
+    Overridden,
+    Inherited(String),
+}
+
+/// Tracks where each parameter of an edited standard comes from along its inheritance chain.
+#[derive(Clone, Debug)]
+pub struct StandardProvenance {
+    root_name: String,
+    base_template: Option<StandardTemplate>,
+    base_json: Option<Value>,
+    ancestors: Vec<String>,
+    ancestor_jsons: BTreeMap<String, Value>,
+}
+
+impl StandardProvenance {
+    pub fn new(element: &Value, derive_new: bool, library: &crate::library::Library) -> Result<Self, String> {
+        let (root_name, base_template, base_json, ancestors) = if derive_new {
+            let resolved = resolve_standard(element)?;
+            let mut ancestors = Vec::new();
+            if let Some(parent) = element.get("parent") {
+                let accepted: Parent = serde_json::from_value(parent.clone()).map_err(|e| e.to_string())?;
+                ancestors = accepted.ancestors;
+                ancestors.push(accepted.template["name"].as_str().ok_or("missing parent name")?.to_owned());
+            }
+            ancestors.push(resolved.name.clone());
+            let root = ancestors.first().cloned().unwrap_or_default();
+            let base_json = json!(&resolved);
+            (root, Some(resolved), Some(base_json), ancestors)
+        } else if let Some(parent) = element.get("parent") {
+            let accepted: Parent = serde_json::from_value(parent.clone()).map_err(|e| e.to_string())?;
+            let base = validated(accepted.template)?;
+            let mut ancestors = accepted.ancestors;
+            ancestors.push(base.name.clone());
+            let root = ancestors.first().cloned().unwrap_or_default();
+            let base_json = json!(&base);
+            (root, Some(base), Some(base_json), ancestors)
+        } else {
+            let resolved = resolve_standard(element)?;
+            (resolved.name, None, None, Vec::new())
+        };
+
+        let mut ancestor_jsons = BTreeMap::new();
+        for name in &ancestors {
+            if let Ok(entry) = library.one(name)
+                && let Ok(resolved) = resolve_standard(&entry.element)
+            {
+                ancestor_jsons.insert(name.clone(), json!(resolved));
+            }
+        }
+
+        Ok(Self { root_name, base_template, base_json, ancestors, ancestor_jsons })
+    }
+
+    pub fn base_template(&self) -> Option<&StandardTemplate> {
+        self.base_template.as_ref()
+    }
+
+    pub fn ancestors(&self) -> &[String] {
+        &self.ancestors
+    }
+
+    pub fn origin(&self, path: &[&str], current: &Value) -> ValueOrigin {
+        let Some(base_json) = &self.base_json else {
+            return ValueOrigin::Root(self.root_name.clone());
+        };
+        if lookup_value(base_json, path) != Some(current) {
+            return ValueOrigin::Overridden;
+        }
+        let mut source = self.ancestors.last().cloned().unwrap_or_else(|| self.root_name.clone());
+        for ancestor in self.ancestors.iter().rev().skip(1) {
+            let Some(ancestor_json) = self.ancestor_jsons.get(ancestor) else {
+                break;
+            };
+            if lookup_value(ancestor_json, path) == Some(current) {
+                source = ancestor.clone();
+            } else {
+                break;
+            }
+        }
+        ValueOrigin::Inherited(source)
+    }
+
+    pub fn is_overridden(&self, path: &[&str], current: &Value) -> bool {
+        self.origin(path, current) == ValueOrigin::Overridden
+    }
+
+    pub fn table_origin(&self, section: &str, name: &str, current: &TableTemplate) -> ValueOrigin {
+        let Some(base) = &self.base_template else {
+            return ValueOrigin::Root(self.root_name.clone());
+        };
+        let base_table = match section {
+            "title_blocks" => base.title_blocks.get(name),
+            "tables" => base.tables.get(name),
+            _ => None,
+        };
+        if base_table != Some(current) {
+            return ValueOrigin::Overridden;
+        }
+        self.origin(&[section, name], &json!(current))
+    }
+}
+
+fn lookup_value<'a>(mut value: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    for segment in path {
+        value = value.get(*segment)?;
+    }
+    Some(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +411,108 @@ mod tests {
         assert!(s.drawing_pages().unwrap().0[0].standard_changes.is_err());
         assert!(s.execute("update_sheet_standard", &json!({"sheet":"first"})).is_err());
         assert_eq!(old, export(&mut s));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn provenance_tracks_origin_across_multi_level_inheritance() {
+        let root = std::env::temp_dir().join(format!("datum-provenance-{}", std::process::id()));
+        let project = Some(root.as_path());
+        let eskd = load_standard("ESKD", None).unwrap();
+
+        let mut company = eskd.clone();
+        company.name = "Company".into();
+        company.strokes_mm.thick = 0.85;
+        let company_val = edited_standard(&json!(eskd), company.clone()).unwrap();
+        library::save_drawing_settings(&company_val, None, project).unwrap();
+
+        let mut dept = company.clone();
+        dept.name = "Department".into();
+        dept.dimensions.bold = !eskd.dimensions.bold;
+        let dept_val = edited_standard(&company_val, dept.clone()).unwrap();
+        let dept_path = library::save_drawing_settings(&dept_val, None, project).unwrap();
+
+        let lib = library::load("drawing", project);
+
+        let eskd_entry = lib.one("ESKD").unwrap();
+        let eskd_root_prov = StandardProvenance::new(&eskd_entry.element, false, &lib).unwrap();
+        assert_eq!(eskd_root_prov.origin(&["strokes_mm", "thick"], &json!(eskd.strokes_mm.thick)), ValueOrigin::Root("ESKD".into()));
+
+        let eskd_derive_prov = StandardProvenance::new(&eskd_entry.element, true, &lib).unwrap();
+        assert_eq!(eskd_derive_prov.origin(&["strokes_mm", "thick"], &json!(eskd.strokes_mm.thick)), ValueOrigin::Inherited("ESKD".into()));
+        assert_eq!(eskd_derive_prov.origin(&["strokes_mm", "thick"], &json!(0.99)), ValueOrigin::Overridden);
+
+        let dept_entry = lib.one("Department").unwrap();
+        let dept_prov = StandardProvenance::new(&dept_entry.element, false, &lib).unwrap();
+        assert_eq!(dept_prov.ancestors(), &["ESKD".to_string(), "Company".to_string()]);
+        assert_eq!(dept_prov.origin(&["strokes_mm", "thin"], &json!(dept.strokes_mm.thin)), ValueOrigin::Inherited("ESKD".into()));
+        assert_eq!(dept_prov.origin(&["strokes_mm", "thick"], &json!(dept.strokes_mm.thick)), ValueOrigin::Inherited("Company".into()));
+        assert_eq!(dept_prov.origin(&["dimensions", "bold"], &json!(dept.dimensions.bold)), ValueOrigin::Overridden);
+
+        let company_dir = dept_path.parent().unwrap().parent().unwrap().join("Company");
+        std::fs::remove_dir_all(company_dir).unwrap();
+        let offline_lib = library::load("drawing", project);
+        let offline_dept = offline_lib.one("Department").unwrap();
+        let offline_prov = StandardProvenance::new(&offline_dept.element, false, &offline_lib).unwrap();
+        assert_eq!(offline_prov.origin(&["strokes_mm", "thick"], &json!(dept.strokes_mm.thick)), ValueOrigin::Inherited("Company".into()));
+        assert_eq!(offline_prov.origin(&["strokes_mm", "thin"], &json!(dept.strokes_mm.thin)), ValueOrigin::Inherited("ESKD".into()));
+        assert_eq!(offline_prov.origin(&["dimensions", "bold"], &json!(dept.dimensions.bold)), ValueOrigin::Overridden);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn layer_properties_and_assignments_inherit_partially_across_levels() {
+        let root = std::env::temp_dir().join(format!("datum-layer-inheritance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = Some(root.as_path());
+        let eskd = load_standard("ESKD", None).unwrap();
+
+        let mut company = eskd.clone();
+        company.name = "Company".into();
+        company.layers.get_mut("Размеры").unwrap().color = "#0000ff".into();
+        company.layers.insert(
+            "Размерный текст".into(),
+            datum_drawing::sheet::LayerStyle { color: "#ff0000".into(), line_type: "solid".into(), width_mm: 0.35 },
+        );
+        company.layer_assignments.dimension_text = "Размерный текст".into();
+        let company_val = edited_standard(&json!(eskd), company.clone()).unwrap();
+        assert_eq!(
+            company_val["overrides"],
+            json!({
+                "layers": {
+                    "Размеры": { "color": "#0000ff" },
+                    "Размерный текст": { "color": "#ff0000", "line_type": "solid", "width_mm": 0.35 }
+                },
+                "layer_assignments": {
+                    "dimension_text": "Размерный текст"
+                }
+            })
+        );
+        library::save_drawing_settings(&company_val, None, project).unwrap();
+
+        let mut dept = company.clone();
+        dept.name = "Department".into();
+        dept.layers.get_mut("Размеры").unwrap().width_mm = 0.25;
+        let dept_val = edited_standard(&company_val, dept.clone()).unwrap();
+        library::save_drawing_settings(&dept_val, None, project).unwrap();
+
+        let lib = library::load("drawing", project);
+        let dept_entry = lib.one("Department").unwrap();
+        let prov = StandardProvenance::new(&dept_entry.element, false, &lib).unwrap();
+        let dim_layer = &dept.layers["Размеры"];
+        assert_eq!(prov.origin(&["layers", "Размеры", "color"], &json!(dim_layer.color)), ValueOrigin::Inherited("Company".into()));
+        assert_eq!(prov.origin(&["layers", "Размеры", "line_type"], &json!(dim_layer.line_type)), ValueOrigin::Inherited("ESKD".into()));
+        assert_eq!(prov.origin(&["layers", "Размеры", "width_mm"], &json!(dim_layer.width_mm)), ValueOrigin::Overridden);
+        assert_eq!(
+            prov.origin(&["layer_assignments", "dimension_text"], &json!(dept.layer_assignments.dimension_text)),
+            ValueOrigin::Inherited("Company".into())
+        );
+
+        let mut broken = dept;
+        broken.layer_assignments.contour = "MissingLayer".into();
+        assert!(edited_standard(&dept_val, broken).is_err());
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

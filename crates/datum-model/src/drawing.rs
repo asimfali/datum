@@ -16,8 +16,8 @@ use datum_drawing::dimension::{
 use datum_drawing::font::{FontStore, TextStyle};
 use datum_drawing::pdf::{Geometry, Stroke};
 use datum_drawing::sheet::{
-    Align, Orientation, PlacedText, SheetLayout, SheetRect, SheetSpec, StandardTemplate, layout_sheet, layout_technical_requirements,
-    merge_properties, reserved_rects, view_area,
+    Align, DrawingElement, Orientation, PlacedText, ResolvedLayer, SheetLayout, SheetRect, SheetSpec, StandardTemplate, layout_sheet,
+    layout_technical_requirements, merge_properties, reserved_rects, view_area,
 };
 use datum_graph::{Evaluation, Graph};
 use datum_math::Vec2;
@@ -37,7 +37,7 @@ use dimensions::{
 pub use linked::TABLE_KEY;
 pub use linked::{LinkedTable, TableRow, TableSource};
 pub(crate) use standard::changes as standard_changes;
-pub use standard::{edited_standard, resolve_standard, updated_parent};
+pub use standard::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 pub const STANDARD_KEY: &str = "drawing_standard";
 
 /// Loads a drawing standard template by `name` (e.g. `"ESKD"`) from the `library/drawing` cascade
@@ -374,7 +374,8 @@ impl DrawingPage {
                         && let Some([[left, y], [right, _]]) = line.baseline
                     {
                         let radius = (right - left) / 2.0;
-                        strokes.push(centerline([left + radius, y], radius, false, geometry.width_mm()));
+                        let cl = geometry.centerline();
+                        strokes.push(centerline([left + radius, y], radius, false, cl.width_mm, cl.dash_mm));
                     }
                     (layout, 0)
                 }
@@ -801,8 +802,6 @@ pub fn layout_graph_sheets(
 
 // Reduction scales from GOST 2.302-68, in order of preference for a plotted blank.
 const SCALE_DENOMINATORS: [f64; 14] = [1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 15.0, 20.0, 25.0, 40.0, 50.0, 75.0, 100.0, 200.0];
-const BEND_STYLES: [(BendDirection, &[f64], &str); 2] =
-    [(BendDirection::Up, &[3.0, 0.8, 0.55, 0.8], "Гиб вверх"), (BendDirection::Down, &[1.1, 0.7], "Гиб вниз")];
 
 fn view_text_style(template: &StandardTemplate) -> TextStyle {
     TextStyle {
@@ -843,6 +842,8 @@ fn layout_body(body: &Body, area: SheetRect, template: &StandardTemplate, fonts:
     // First-angle projection: top below the front, left to its right.
     let origins = [[x, upper], [x, y + text], [x + size.x / scale + gap, upper]];
     let minima = [Vec2::new(lo.x, lo.z), Vec2::new(lo.x, lo.y), Vec2::new(-hi.y, lo.z)];
+    let contour = template.resolved_layer(DrawingElement::Contour);
+    let centerline_layer = template.resolved_layer(DrawingElement::Centerline);
     let views = orthographic_projections(body).map_err(|e| e.to_string())?;
     for (((view, mut projection), [x, y]), min) in
         [DimensionView::Front, DimensionView::Top, DimensionView::Left].into_iter().zip(views).zip(origins).zip(minima)
@@ -850,18 +851,22 @@ fn layout_body(body: &Body, area: SheetRect, template: &StandardTemplate, fonts:
         let point = |p: Vec2| [x + (p.x - min.x) / scale, y + (p.y - min.y) / scale];
         page.dimension_views.insert(view, DimensionGeometry::orthographic(&mut projection, [x, y], min, scale, template, style.clone()));
         page.dimensions.masked_lines.extend(
-            circle_centerlines(projection.circles.into_iter().map(|(center, radius)| (point(center), radius / scale)), template.strokes_mm.thin)
-                .map(|stroke| (stroke, None)),
+            circle_centerlines(
+                projection.circles.into_iter().map(|(center, radius)| (point(center), radius / scale)),
+                centerline_layer.width_mm,
+                centerline_layer.dash_mm,
+            )
+            .map(|stroke| (stroke, None)),
         );
         let start = page.dimensions.contours.len();
         page.dimensions.contours.extend(projection.lines.into_iter().map(|[a, b]| {
             (
                 Stroke {
                     geometry: Geometry::Line { from: point(a), to: point(b) },
-                    width_mm: template.strokes_mm.thick,
-                    dash_mm: &[],
+                    width_mm: contour.width_mm,
+                    dash_mm: contour.dash_mm,
                     dash_phase_mm: 0.0,
-                    round_caps: true,
+                    round_caps: contour.dash_mm.is_empty(),
                 },
                 None,
             )
@@ -894,6 +899,10 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
     let y = area.y + (area.h - h) / 2.0;
     let point = |p: Vec2| [x + p.x / scale, y + p.y / scale];
     let style = view_text_style(template);
+    let contour = template.resolved_layer(DrawingElement::Contour);
+    let centerline_layer = template.resolved_layer(DrawingElement::Centerline);
+    let bend_up = template.resolved_layer(DrawingElement::BendUp);
+    let bend_down = template.resolved_layer(DrawingElement::BendDown);
     let flat_geometry = DimensionGeometry::flat(flat, [x, y], scale, template, style.clone());
     let mut piece_strokes = Vec::new();
     for (index, piece) in flat.pieces.iter().enumerate() {
@@ -909,37 +918,38 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
                 dimensions.contours.push((
                     Stroke {
                         geometry: Geometry::Line { from: point(pt), to: point(corner) },
-                        width_mm: template.strokes_mm.thick,
-                        dash_mm: &[],
+                        width_mm: contour.width_mm,
+                        dash_mm: contour.dash_mm,
                         dash_phase_mm: 0.0,
-                        round_caps: true,
+                        round_caps: contour.dash_mm.is_empty(),
                     },
                     source_id,
                 ));
             }
             continue;
         }
-        flat_strokes(piece, point, scale, template.strokes_mm.thick, &[], &mut piece_strokes);
+        flat_strokes(piece, point, scale, contour.width_mm, contour.dash_mm, &mut piece_strokes);
         dimensions.contours.extend(piece_strokes.drain(..).map(|stroke| (stroke, source_id)));
     }
     let circles = flat.pieces.iter().filter_map(|piece| match piece {
         FlatPiece::Circle { center, radius } => Some((point(*center), radius / scale)),
         _ => None,
     });
-    dimensions.masked_lines.extend(circle_centerlines(circles, template.strokes_mm.thin).map(|stroke| (stroke, None)));
+    dimensions.masked_lines.extend(circle_centerlines(circles, centerline_layer.width_mm, centerline_layer.dash_mm).map(|stroke| (stroke, None)));
     dimensions.contour_views.push((DimensionView::Flat, 0..dimensions.contours.len()));
     let mut used = [false; 2];
-    let mut bend_dash = |direction| {
+    let mut bend_layer = |direction| {
         let index = usize::from(direction == BendDirection::Down);
         used[index] = true;
-        BEND_STYLES[index].1
+        if direction == BendDirection::Down { bend_down } else { bend_up }
     };
     for center in &flat.bend_centers {
+        let layer = bend_layer(center.direction);
         dimensions.masked_lines.push((
             Stroke {
                 geometry: Geometry::Line { from: point(center.ends[0]), to: point(center.ends[1]) },
-                width_mm: template.strokes_mm.thin,
-                dash_mm: bend_dash(center.direction),
+                width_mm: layer.width_mm,
+                dash_mm: layer.dash_mm,
                 dash_phase_mm: 0.0,
                 round_caps: false,
             },
@@ -947,7 +957,8 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
         ));
     }
     for (index, (piece, &direction)) in flat.bend_curves.iter().zip(&flat.bend_curve_directions).enumerate() {
-        flat_strokes(piece, point, scale, template.strokes_mm.thin, bend_dash(direction), &mut piece_strokes);
+        let layer = bend_layer(direction);
+        flat_strokes(piece, point, scale, layer.width_mm, layer.dash_mm, &mut piece_strokes);
         dimensions.masked_lines.extend(piece_strokes.drain(..).map(|stroke| (stroke, flat.bend_curve_id(index))));
     }
     let face = fonts.resolve_style(&style).map_err(|e| e.to_string())?;
@@ -986,48 +997,58 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
     let legend_y = y - 4.0 * style.height_mm;
     let sample_length = 18.0;
     let gap = style.height_mm;
-    let legend = BEND_STYLES
-        .iter()
-        .zip(used)
-        .filter(|(_, used)| *used)
-        .map(|(&(_, dash, text), _)| (dash, text, face.measure_width_mm(text, style.height_mm, style.width_factor)));
-    let legend_width = legend.clone().map(|(_, _, width)| sample_length + 2.0 * gap + width).sum::<f64>() - gap;
-    let mut left = x + (w - legend_width) / 2.0;
-    for (dash, text, width) in legend {
-        let line_y = legend_y + style.height_mm / 2.0;
-        strokes.push(Stroke {
-            geometry: Geometry::Line { from: [left, line_y], to: [left + sample_length, line_y] },
-            width_mm: template.strokes_mm.thin,
-            dash_mm: dash,
-            dash_phase_mm: 0.0,
-            round_caps: false,
-        });
-        label(text.to_owned(), left + sample_length + gap + width / 2.0, legend_y);
-        left += sample_length + 2.0 * gap + width;
+    let same_bend_style = bend_up.dash_mm == bend_down.dash_mm && bend_up.width_mm == bend_down.width_mm;
+    let legend_entries: Vec<(ResolvedLayer, &str)> = if !used[0] && !used[1] {
+        Vec::new()
+    } else if same_bend_style {
+        vec![(bend_up, "Линия гиба")]
+    } else {
+        [used[0].then_some((bend_up, "Гиб вверх")), used[1].then_some((bend_down, "Гиб вниз"))].into_iter().flatten().collect()
+    };
+    if !legend_entries.is_empty() {
+        let legend: Vec<_> =
+            legend_entries.into_iter().map(|(layer, text)| (layer, text, face.measure_width_mm(text, style.height_mm, style.width_factor))).collect();
+        let legend_width = legend.iter().map(|(_, _, width)| sample_length + 2.0 * gap + width).sum::<f64>() - gap;
+        let mut left = x + (w - legend_width) / 2.0;
+        for (layer, text, width) in legend {
+            let line_y = legend_y + style.height_mm / 2.0;
+            strokes.push(Stroke {
+                geometry: Geometry::Line { from: [left, line_y], to: [left + sample_length, line_y] },
+                width_mm: layer.width_mm,
+                dash_mm: layer.dash_mm,
+                dash_phase_mm: 0.0,
+                round_caps: false,
+            });
+            label(text.to_owned(), left + sample_length + gap + width / 2.0, legend_y);
+            left += sample_length + 2.0 * gap + width;
+        }
     }
     sheet.append_texts(labels);
     Ok(())
 }
 
-fn centerline(center: [f64; 2], radius: f64, vertical: bool, width_mm: f64) -> Stroke<'static> {
-    const DASH: [f64; 4] = [5.0, 1.0, 1.0, 1.0];
-    const PERIOD: f64 = DASH[0] + DASH[1] + DASH[2] + DASH[3];
-    const MID_DASH: f64 = DASH[0] / 2.0;
-
+fn centerline(center: [f64; 2], radius: f64, vertical: bool, width_mm: f64, dash: &'static [f64]) -> Stroke<'static> {
     let mut end = radius + 2.0;
     // GOST 2.303-68: small circles use solid centre lines. For larger circles the
     // two long dashes cross at the centre and both ends terminate in ink.
-    let (dash_mm, dash_phase_mm): (&[f64], f64) = if radius < 6.0 {
+    let (dash_mm, dash_phase_mm): (&[f64], f64) = if radius < 6.0 || dash.is_empty() {
         (&[], 0.0)
     } else {
-        let at_end = (MID_DASH + end).rem_euclid(PERIOD);
-        let short_end = DASH[0] + DASH[1] + DASH[2];
-        if at_end >= short_end {
-            end -= at_end - short_end;
-        } else if (DASH[0]..=DASH[0] + DASH[1]).contains(&at_end) {
-            end -= at_end - DASH[0];
+        let period: f64 = dash.iter().sum();
+        let mid_dash = dash[0] / 2.0;
+        let at_end = (mid_dash + end).rem_euclid(period);
+        let mut acc = 0.0;
+        for (idx, &seg) in dash.iter().enumerate() {
+            let next = acc + seg;
+            if at_end <= next {
+                if idx % 2 == 1 {
+                    end -= at_end - acc;
+                }
+                break;
+            }
+            acc = next;
         }
-        (&DASH, (MID_DASH - end).rem_euclid(PERIOD))
+        (dash, (mid_dash - end).rem_euclid(period))
     };
     let [x, y] = center;
     let geometry =
@@ -1035,7 +1056,7 @@ fn centerline(center: [f64; 2], radius: f64, vertical: bool, width_mm: f64) -> S
     Stroke { geometry, width_mm, dash_mm, dash_phase_mm, round_caps: false }
 }
 
-fn circle_centerlines(circles: impl Iterator<Item = ([f64; 2], f64)>, width_mm: f64) -> impl Iterator<Item = Stroke<'static>> {
+fn circle_centerlines(circles: impl Iterator<Item = ([f64; 2], f64)>, width_mm: f64, dash: &'static [f64]) -> impl Iterator<Item = Stroke<'static>> {
     let mut outer_radii = BTreeMap::<_, f64>::new();
     for (center, radius) in circles {
         let key = center.map(|coordinate| (coordinate + 0.0).to_bits());
@@ -1045,7 +1066,7 @@ fn circle_centerlines(circles: impl Iterator<Item = ([f64; 2], f64)>, width_mm: 
 
     outer_radii.into_iter().flat_map(move |(center, radius)| {
         let [x, y] = center.map(f64::from_bits);
-        [false, true].map(|vertical| centerline([x, y], radius, vertical, width_mm))
+        [false, true].map(|vertical| centerline([x, y], radius, vertical, width_mm, dash))
     })
 }
 
@@ -2193,8 +2214,9 @@ mod tests {
         let plotted_bends: Vec<_> =
             page.strokes.iter().zip(&page.sources).filter(|(stroke, id)| !stroke.dash_mm.is_empty() && id.is_some()).collect();
         assert_eq!(plotted_bends.len(), 5, "one center per physical bend");
-        assert!(labels.contains(&"Гиб вверх"), "{labels:?}");
-        assert!(plotted_bends.iter().all(|(stroke, _)| stroke.dash_mm == BEND_STYLES[0].1));
+        assert!(labels.contains(&"Линия гиба"), "{labels:?}");
+        let eskd_bend_dash = datum_drawing::sheet::line_type_dash_mm("dash_double_dot").unwrap();
+        assert!(plotted_bends.iter().all(|(stroke, _)| stroke.dash_mm == eskd_bend_dash));
 
         let evaluated = evaluator.evaluate(&graph);
         let body = evaluated.results[2].as_ref().unwrap().body().unwrap();
@@ -2352,6 +2374,8 @@ mod tests {
 
     #[test]
     fn a_drawing_distinguishes_opposite_bends_on_the_same_blank() {
+        use datum_drawing::sheet::{LayerStyle, line_type_dash_mm};
+
         let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/sheet_bmt.json")).unwrap();
         let features = model["features"].as_array_mut().unwrap();
         let face = features[4]["face"].clone();
@@ -2364,11 +2388,134 @@ mod tests {
         let evaluation = Evaluator::default().evaluate(&graph);
         let pages = layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &repo_fonts()).unwrap();
         let page = &pages[0];
-        for (_, dash, legend) in BEND_STYLES {
-            assert!(page.sheet.texts.iter().any(|text| text.text == legend));
-            let plotted = page.strokes.iter().zip(&page.sources).filter(|(stroke, source)| stroke.dash_mm == dash && source.is_some()).count();
-            assert_eq!(plotted, 4, "one axis per bend in direction {legend}");
+        let dash_double_dot = line_type_dash_mm("dash_double_dot").unwrap();
+        let dashed = line_type_dash_mm("dashed").unwrap();
+        assert!(page.sheet.texts.iter().any(|text| text.text == "Линия гиба"));
+        assert!(!page.sheet.texts.iter().any(|text| text.text == "Гиб вверх" || text.text == "Гиб вниз"));
+        let plotted = page.strokes.iter().zip(&page.sources).filter(|(stroke, source)| stroke.dash_mm == dash_double_dot && source.is_some()).count();
+        assert_eq!(plotted, 8, "ESKD uses dash_double_dot for both bend directions");
+
+        let root = std::env::temp_dir().join(format!("datum-line-styles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = Some(root.as_path());
+        let eskd = load_standard("ESKD", None).unwrap();
+        let mut stp = eskd.clone();
+        stp.name = "СТП-Линии".into();
+        stp.layers.insert("Гиб вниз".into(), LayerStyle { color: "#000000".into(), line_type: "dashed".into(), width_mm: 0.35 });
+        stp.layer_assignments.bend_down = "Гиб вниз".into();
+        let stp_val = edited_standard(&serde_json::json!(eskd), stp).unwrap();
+        crate::library::save_drawing_settings(&stp_val, None, project).unwrap();
+
+        model["features"][5]["standard"] = serde_json::json!("СТП-Линии");
+        let stp_graph = crate::parse(&model.to_string()).unwrap();
+        let stp_eval = Evaluator::default().evaluate(&stp_graph);
+        let stp_pages = layout_graph_sheets(&stp_graph, &stp_eval, project, &BTreeMap::new(), &repo_fonts()).unwrap();
+        let stp_page = &stp_pages[0];
+        for (dash, legend) in [(dash_double_dot, "Гиб вверх"), (dashed, "Гиб вниз")] {
+            assert!(stp_page.sheet.texts.iter().any(|text| text.text == legend), "missing legend `{legend}`");
+            let count = stp_page.strokes.iter().zip(&stp_page.sources).filter(|(stroke, source)| stroke.dash_mm == dash && source.is_some()).count();
+            assert_eq!(count, 4, "one axis per bend in direction {legend}");
         }
+
+        // Flipping the unfolded side turns BendUp into BendDown on a single-direction blank.
+        let mut single_bend: Value = serde_json::from_str(include_str!("../../../examples/sheet_drawing_a4.json")).unwrap();
+        single_bend["features"][5]["standard"] = serde_json::json!("СТП-Линии");
+        let up_graph = crate::parse(&single_bend.to_string()).unwrap();
+        let up_eval = Evaluator::default().evaluate(&up_graph);
+        let up_pages = layout_graph_sheets(&up_graph, &up_eval, project, &BTreeMap::new(), &repo_fonts()).unwrap();
+        let up_flat = &up_pages[1];
+        assert!(up_flat.sheet.texts.iter().any(|t| t.text == "Гиб вверх"));
+        assert!(!up_flat.sheet.texts.iter().any(|t| t.text == "Гиб вниз"));
+        let up_bend_strokes: Vec<_> = up_flat.strokes.iter().zip(&up_flat.sources).filter(|(s, id)| !s.dash_mm.is_empty() && id.is_some()).collect();
+        assert_eq!(up_bend_strokes.len(), 5);
+        assert!(up_bend_strokes.iter().all(|(s, _)| s.dash_mm == dash_double_dot));
+
+        let sheet_ix = up_graph.find("tabs").unwrap();
+        let body = up_eval.results[sheet_ix as usize].as_ref().unwrap().blank().unwrap();
+        let faces = body.faces();
+        let (front_ix, front_area) = (0..faces.len()).map(|ix| (ix as u32, body.face_area(ix as u32))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        let front_vec = body.face_area_vector(front_ix);
+        let front_face = faces[front_ix as usize].id;
+        let back_face = faces
+            .iter()
+            .enumerate()
+            .find_map(|(ix, f)| {
+                if ix as u32 == front_ix {
+                    return None;
+                }
+                let area = body.face_area(ix as u32);
+                let vec = body.face_area_vector(ix as u32);
+                (area > 0.5 * front_area && vec.dot(front_vec) < -0.99 * area * front_area).then_some(f.id)
+            })
+            .unwrap();
+        let other_face = if format!("{front_face:?}") == single_bend["features"][3]["face"].as_str().unwrap() { back_face } else { front_face };
+        single_bend["features"][3]["face"] = serde_json::json!(format!("{other_face:?}"));
+        let down_graph = crate::parse(&single_bend.to_string()).unwrap();
+        let down_eval = Evaluator::default().evaluate(&down_graph);
+        let down_pages = layout_graph_sheets(&down_graph, &down_eval, project, &BTreeMap::new(), &repo_fonts()).unwrap();
+        let down_flat = &down_pages[1];
+        assert!(down_flat.sheet.texts.iter().any(|t| t.text == "Гиб вниз"));
+        assert!(!down_flat.sheet.texts.iter().any(|t| t.text == "Гиб вверх"));
+        let down_bend_strokes: Vec<_> =
+            down_flat.strokes.iter().zip(&down_flat.sources).filter(|(s, id)| !s.dash_mm.is_empty() && id.is_some()).collect();
+        assert_eq!(down_bend_strokes.len(), 5);
+        assert!(down_bend_strokes.iter().all(|(s, _)| s.dash_mm == dashed));
+
+        // Dimension and extension lines also follow the layer's line type, and broken dashed bends preserve phase.
+        let mut custom_dims = eskd.clone();
+        custom_dims.name = "СТП-Размеры".into();
+        custom_dims.layers.insert("Гиб вниз".into(), LayerStyle { color: "#000000".into(), line_type: "dashed".into(), width_mm: 0.35 });
+        custom_dims.layer_assignments.bend_down = "Гиб вниз".into();
+        custom_dims.layers.get_mut("Размеры").unwrap().line_type = "dashed".into();
+        let custom_dims_val = edited_standard(&serde_json::json!(eskd), custom_dims).unwrap();
+        crate::library::save_drawing_settings(&custom_dims_val, None, project).unwrap();
+        let mut dim_model: Value = serde_json::from_str(include_str!("../../../examples/sheet_drawing_a4.json")).unwrap();
+        dim_model["features"][3]["face"] = serde_json::json!(format!("{other_face:?}"));
+        dim_model["features"][5]["standard"] = serde_json::json!("СТП-Размеры");
+        let mut dim_graph = crate::parse(&dim_model.to_string()).unwrap();
+        let eval_tmp = Evaluator::default().evaluate(&dim_graph);
+        let base_pages = layout_graph_sheets(&dim_graph, &eval_tmp, project, &BTreeMap::new(), &repo_fonts()).unwrap();
+        let base_flat = &base_pages[1];
+        let geom = &base_flat.dimension_views[&DimensionView::Flat];
+        let (bend_id, _, [bend_a, _]) = geom
+            .targets(LinearDirection::Horizontal)
+            .filter(|(_, kind, _)| *kind == dimensions::AnchorKind::Bend)
+            .max_by(|(_, _, [a, b]), (_, _, [c, d])| (b[1] - a[1]).abs().total_cmp(&(d[1] - c[1]).abs()))
+            .unwrap();
+        let pts: Vec<_> = geom.targets(LinearDirection::Vertical).filter(|(_, kind, _)| *kind != dimensions::AnchorKind::Bend).collect();
+        let y_ord = |a: &&(TopoId, dimensions::AnchorKind, [[f64; 2]; 2]), b: &&(TopoId, dimensions::AnchorKind, [[f64; 2]; 2])| {
+            a.2[0][1].total_cmp(&b.2[0][1])
+        };
+        let mk_anchor = |&(id, kind, _): &(TopoId, dimensions::AnchorKind, [[f64; 2]; 2])| dimensions::Anchor { id: format!("{id:?}"), kind };
+        let h_mm = geom.text_style().height_mm;
+        let dim = DrawingDimension {
+            view: DimensionView::Flat,
+            anchors: [mk_anchor(pts.iter().min_by(y_ord).unwrap()), mk_anchor(pts.iter().max_by(y_ord).unwrap())],
+            direction: LinearDirection::Vertical,
+            placement: [bend_a[0] + text_gap_mm(h_mm) + h_mm / 2.0, bend_a[1]],
+            from_zero: false,
+            square: false,
+        };
+        dim_graph.set_metadata(dim_graph.find("unfold").unwrap(), BTreeMap::from([(METADATA_KEY.to_owned(), serde_json::json!([dim]))]));
+        let broken_eval = Evaluator::default().evaluate(&dim_graph);
+        let broken_pages = layout_graph_sheets(&dim_graph, &broken_eval, project, &BTreeMap::new(), &repo_fonts()).unwrap();
+        let broken_flat = &broken_pages[1];
+        let frags: Vec<_> = broken_flat
+            .strokes
+            .iter()
+            .zip(&broken_flat.sources)
+            .filter_map(|(s, &id)| (id == Some(bend_id) && !s.dash_mm.is_empty()).then_some(*s))
+            .collect();
+        assert_eq!(frags.len(), 2);
+        assert_eq!(frags[0].dash_mm, dashed);
+        assert_eq!(frags[1].dash_mm, dashed);
+        let Geometry::Line { from: s0, .. } = frags[0].geometry else { panic!("expected line") };
+        let Geometry::Line { from: s1, .. } = frags[1].geometry else { panic!("expected line") };
+        let expected_phase = (s1[1] - s0[1]).abs().rem_euclid(dashed.iter().sum::<f64>());
+        assert!((frags[1].dash_phase_mm - expected_phase).abs() < 1e-10);
+        assert!(broken_flat.strokes.iter().zip(&broken_flat.sources).filter(|(_, id)| id.is_none()).any(|(s, _)| s.dash_mm == dashed));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

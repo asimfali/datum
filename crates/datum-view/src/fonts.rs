@@ -105,7 +105,7 @@ fn measured_width(face: &FontFace, text: &str, height_mm: f64) -> f64 {
 }
 
 /// The egui family of a GOST slant.
-fn egui_family(slant: Slant) -> FontFamily {
+pub(crate) fn egui_family(slant: Slant) -> FontFamily {
     FontFamily::Name(
         match slant {
             Slant::Regular => REGULAR_FAMILY,

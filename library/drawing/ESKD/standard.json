@@ -82,5 +82,56 @@
   "side_stamps": [
     "filing_margin.json",
     "top_designation.json"
-  ]
+  ],
+  "layers": {
+    "Гибы": {
+      "color": "#000000",
+      "line_type": "dash_double_dot",
+      "width_mm": 0.35
+    },
+    "Невидимый": {
+      "color": "#000000",
+      "line_type": "dashed",
+      "width_mm": 0.35
+    },
+    "Осевые": {
+      "color": "#000000",
+      "line_type": "dash_dot",
+      "width_mm": 0.35
+    },
+    "Основной": {
+      "color": "#000000",
+      "line_type": "solid",
+      "width_mm": 0.7
+    },
+    "Размеры": {
+      "color": "#000000",
+      "line_type": "solid",
+      "width_mm": 0.35
+    },
+    "Текст": {
+      "color": "#000000",
+      "line_type": "solid",
+      "width_mm": 0.35
+    },
+    "Тонкие": {
+      "color": "#000000",
+      "line_type": "solid",
+      "width_mm": 0.35
+    }
+  },
+  "layer_assignments": {
+    "contour": "Основной",
+    "hidden": "Невидимый",
+    "centerline": "Осевые",
+    "bend_up": "Гибы",
+    "bend_down": "Гибы",
+    "dimension_line": "Размеры",
+    "extension_line": "Размеры",
+    "dimension_arrow": "Размеры",
+    "dimension_text": "Размеры",
+    "frame": "Основной",
+    "thin": "Тонкие",
+    "text": "Текст"
+  }
 }

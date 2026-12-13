@@ -9,7 +9,7 @@ use datum_drawing::dimension::{
 };
 use datum_drawing::font::{FontFace, TextStyle};
 use datum_drawing::pdf::{Geometry, Stroke};
-use datum_drawing::sheet::{DimensionStyle, StandardTemplate};
+use datum_drawing::sheet::{DimensionArrow, DimensionStyle, DrawingElement, ResolvedLayer, StandardTemplate};
 use datum_math::{Vec2, orient2d_det, parallel2d};
 use datum_ops::{Flat, FlatPiece};
 use schemars::JsonSchema;
@@ -235,7 +235,9 @@ pub struct DimensionGeometry {
     minimum: [f64; 2],
     scale: f64,
     style: DimensionStyle,
-    width_mm: f64,
+    dim_line: ResolvedLayer,
+    ext_line: ResolvedLayer,
+    centerline: ResolvedLayer,
     text_style: TextStyle,
 }
 
@@ -343,7 +345,9 @@ impl DimensionGeometry {
             minimum: [0.0; 2],
             scale,
             style: template.dimensions,
-            width_mm: template.strokes_mm.thin,
+            dim_line: template.resolved_layer(DrawingElement::DimensionLine),
+            ext_line: template.resolved_layer(DrawingElement::ExtensionLine),
+            centerline: template.resolved_layer(DrawingElement::Centerline),
             text_style: TextStyle { bold: template.dimensions.bold, ..text_style },
         }
     }
@@ -397,7 +401,9 @@ impl DimensionGeometry {
             minimum: minimum.into(),
             scale,
             style: template.dimensions,
-            width_mm: template.strokes_mm.thin,
+            dim_line: template.resolved_layer(DrawingElement::DimensionLine),
+            ext_line: template.resolved_layer(DrawingElement::ExtensionLine),
+            centerline: template.resolved_layer(DrawingElement::Centerline),
             text_style: TextStyle { bold: template.dimensions.bold, ..text_style },
         }
     }
@@ -407,11 +413,31 @@ impl DimensionGeometry {
     }
 
     pub(super) fn width_mm(&self) -> f64 {
-        self.width_mm
+        self.dim_line.width_mm
+    }
+
+    pub(super) fn centerline(&self) -> ResolvedLayer {
+        self.centerline
     }
 
     pub(super) fn min_inside_span_mm(&self) -> f64 {
         self.style.min_inside_span_mm()
+    }
+
+    fn apply_dimension_layers(&self, strokes: &mut [Stroke<'static>], layout: &DimensionLayout) {
+        let arrow_lines = if self.style.arrow == DimensionArrow::OutlineTriangle { layout.arrows.len() * 3 } else { 0 };
+        let non_arrow_end = strokes.len().saturating_sub(arrow_lines);
+        let ext_end = layout.extension_lines.min(non_arrow_end);
+        for stroke in &mut strokes[..ext_end] {
+            stroke.width_mm = self.ext_line.width_mm;
+            stroke.dash_mm = self.ext_line.dash_mm;
+        }
+        for stroke in &mut strokes[ext_end..non_arrow_end] {
+            if !matches!(stroke.geometry, Geometry::Triangle { .. }) && !stroke.round_caps {
+                stroke.width_mm = self.dim_line.width_mm;
+                stroke.dash_mm = self.dim_line.dash_mm;
+            }
+        }
     }
 
     pub(super) fn layout_lines(
@@ -421,15 +447,24 @@ impl DimensionGeometry {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
-        line.layout(ends, self.style, self.width_mm, &self.text_style, face, strokes)
+        let start = strokes.len();
+        let layout = line.layout(ends, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        layout
     }
 
     pub(super) fn layout_angle(&self, line: &AngularLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
-        line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
+        let start = strokes.len();
+        let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        layout
     }
 
     pub(super) fn layout_arc_length(&self, line: &ArcLengthLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
-        line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
+        let start = strokes.len();
+        let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        layout
     }
 
     pub fn arc_targets(&self) -> impl Iterator<Item = (TopoId, Geometry)> + '_ {
@@ -477,11 +512,17 @@ impl DimensionGeometry {
     }
 
     pub(super) fn layout_radius(&self, line: &RadiusLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
-        line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
+        let start = strokes.len();
+        let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        layout
     }
 
     pub(super) fn layout_shared_radius(&self, line: &SharedRadiusLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
-        line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
+        let start = strokes.len();
+        let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        layout
     }
 
     pub(super) fn layout_diameter(
@@ -491,7 +532,10 @@ impl DimensionGeometry {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
-        line.layout(sphere, self.style, self.width_mm, &self.text_style, face, strokes)
+        let start = strokes.len();
+        let layout = line.layout(sphere, self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        layout
     }
 
     pub(super) fn layout_slope(
@@ -501,15 +545,24 @@ impl DimensionGeometry {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> Option<DimensionLayout> {
-        line.layout(format, self.style, self.width_mm, &self.text_style, face, strokes)
+        let start = strokes.len();
+        let layout = line.layout(format, self.style, self.dim_line.width_mm, &self.text_style, face, strokes)?;
+        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        Some(layout)
     }
 
     pub(super) fn layout_chamfer(&self, line: &ChamferCallout, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
-        line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
+        let start = strokes.len();
+        let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        layout
     }
 
     pub(super) fn layout_rect_section(&self, line: &RectSectionLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
-        line.layout(self.style, self.width_mm, &self.text_style, face, strokes)
+        let start = strokes.len();
+        let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        self.apply_dimension_layers(&mut strokes[start..], &layout);
+        layout
     }
 
     /// Selects a ray through the visible portion nearest the pointer.
@@ -1149,8 +1202,8 @@ impl DimensionGeometry {
             for from in ends.into_iter().flatten() {
                 strokes.push(Stroke {
                     geometry: Geometry::Line { from, to },
-                    width_mm: self.width_mm,
-                    dash_mm: &[],
+                    width_mm: self.ext_line.width_mm,
+                    dash_mm: self.ext_line.dash_mm,
                     dash_phase_mm: 0.0,
                     round_caps: false,
                 });
