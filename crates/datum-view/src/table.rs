@@ -1052,12 +1052,12 @@ fn field_value(rec: &Records, key: &str, text: &str, i18n: &I18n) -> Result<Opti
         "name" if text.is_empty() => {
             Err(i18n.t("table-material-nameless", "A material needs a name. To remove a row: select it whole and press Delete").to_string())
         }
-        "diameter" | "depth" | "shoulder" | "min_length" if !text.is_empty() => match text.replace(',', ".").parse::<f64>() {
-            Ok(d) if d.is_finite() && (d > 0.0 || (d == 0.0 && key == "min_length")) => Ok(Some(json!(d))),
+        "diameter" | "depth" | "shoulder" | "min_length" if !text.is_empty() => match crate::number::parse(text) {
+            Some(d) if (d > 0.0 || (d == 0.0 && key == "min_length")) => Ok(Some(json!(d))),
             _ => Err(i18n.t("table-tool-number", "A tool's sizes are numbers above zero, in mm").to_string()),
         },
-        "density" | "thickness" if !text.is_empty() => match text.replace(',', ".").parse::<f64>() {
-            Ok(d) if d.is_finite() && d > 0.0 => Ok(Some(json!(d))),
+        "density" | "thickness" if !text.is_empty() => match crate::number::parse(text) {
+            Some(d) if d > 0.0 => Ok(Some(json!(d))),
             _ if key == "density" => Err(i18n.t("table-material-density", "The density is a number above zero, in kg/m³").to_string()),
             _ => Err(i18n.t("table-rule-thickness", "The thickness is a number above zero, in mm").to_string()),
         },
@@ -1080,8 +1080,8 @@ fn field_value(rec: &Records, key: &str, text: &str, i18n: &I18n) -> Result<Opti
                 _ => Err(radius_wanted(i18n)),
             }
         }
-        "k_factor" if !text.is_empty() => match text.replace(',', ".").parse::<f64>() {
-            Ok(k) if (0.0..=1.0).contains(&k) => Ok(Some(json!(k))),
+        "k_factor" if !text.is_empty() => match crate::number::parse(text) {
+            Some(k) if (0.0..=1.0).contains(&k) => Ok(Some(json!(k))),
             _ => Err(i18n.t("table-rule-k-factor", "The K-factor is a number from 0 to 1").to_string()),
         },
         "kind" if !text.is_empty() => {
@@ -1418,8 +1418,8 @@ fn settings_interface(cur: &SettingsState, i18n: &I18n) -> Table {
         (i18n.t("settings-language", "Language"), cur.language.to_string(), "language"),
         (i18n.t("settings-theme", "Theme"), cur.theme.to_string(), "theme"),
         (i18n.t("settings-zoom", "Table zoom"), crate::settings::point(f64::from(cur.table_zoom)), "table.zoom"),
-        (i18n.t("settings-fillet-presets", "Fillet presets"), fillet.join(", "), "fillet_presets"),
-        (i18n.t("settings-chamfer-presets", "Chamfer presets"), chamfer.join(", "), "chamfer_presets"),
+        (i18n.t("settings-fillet-presets", "Fillet presets"), fillet.join("; "), "fillet_presets"),
+        (i18n.t("settings-chamfer-presets", "Chamfer presets"), chamfer.join("; "), "chamfer_presets"),
         (i18n.t("settings-ui-font", "Interface font"), cur.ui_font.unwrap_or("auto").to_string(), "ui.font"),
         (i18n.t("settings-ui-font-size", "Interface font size"), crate::settings::point(f64::from(cur.ui_font_size)), "ui.font_size"),
         (i18n.t("settings-default-view-mm", "Default view span, mm"), crate::settings::point(cur.default_view_mm), "ui.default_view_mm"),
@@ -1465,13 +1465,16 @@ pub enum Change {
     DefaultViewMm(f64),
 }
 
-/// The numbers of a settings cell's list, a comma apart: each with a point, as the file writes
-/// them (D376). None in a list is an empty list; a bad entry says which.
-fn numbers(text: &str) -> Result<Vec<f64>, usize> {
+/// Prefer a single decimal value. Keep reading comma-separated lists from older settings.
+fn preset_list<T>(text: &str, parse: impl Fn(&str) -> Option<T>) -> Result<Vec<T>, usize> {
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    text.split(',').map(str::trim).enumerate().map(|(i, part)| part.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).ok_or(i)).collect()
+    if let Some(single) = parse(text) {
+        return Ok(vec![single]);
+    }
+    let separator = if text.contains(';') { ';' } else { ',' };
+    text.split(separator).enumerate().map(|(i, part)| parse(part).ok_or(i)).collect()
 }
 
 /// A chamfer size of a settings cell: a number, or a pair `2x4` (D376).
@@ -1481,14 +1484,6 @@ fn chamfer_pair(part: &str) -> Option<crate::presets::ChamferPreset> {
         Some((a, b)) => Some((positive(a)?, Some(Dimension::parse(b)?))),
         None => Some((positive(part)?, None)),
     }
-}
-
-/// The chamfer sizes of a settings cell's list: a number, or a pair `2x4` (D376).
-fn chamfer_sizes(text: &str) -> Result<Vec<crate::presets::ChamferPreset>, usize> {
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    text.split(',').enumerate().map(|(i, part)| chamfer_pair(part).ok_or(i)).collect()
 }
 
 /// What the edits do (D376, D377): a change for each cell that stands, and the last error: a key,
@@ -1537,7 +1532,7 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                     }
                 },
                 3 => {
-                    let zoom = text.replace(',', ".").parse::<f64>().ok().filter(|z| z.is_finite() && (0.5..=4.0).contains(z));
+                    let zoom = crate::number::parse(text).filter(|z| (0.5..=4.0).contains(z));
                     match zoom {
                         Some(z) => ((z as f32) != cur.table_zoom).then_some(Change::Zoom(z as f32)),
                         None => {
@@ -1546,7 +1541,7 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                         }
                     }
                 }
-                4 => match numbers(text) {
+                4 => match preset_list(text, |s| crate::number::parse(s).filter(|n| *n > 0.0)) {
                     Ok(v) => {
                         let v = crate::settings::sorted_fillet(v);
                         (v != cur.fillet_presets).then_some(Change::Fillet(v))
@@ -1556,7 +1551,7 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                         None
                     }
                 },
-                5 => match chamfer_sizes(text) {
+                5 => match preset_list(text, chamfer_pair) {
                     Ok(v) => {
                         let v = crate::settings::sorted_chamfer(v);
                         (v != cur.chamfer_presets).then_some(Change::Chamfer(v))
@@ -1580,7 +1575,7 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                     }
                 }
                 7 => {
-                    let size = text.replace(',', ".").parse::<f64>().ok().filter(|s| s.is_finite() && (10.0..=28.0).contains(s));
+                    let size = crate::number::parse(text).filter(|s| (10.0..=28.0).contains(s));
                     match size {
                         Some(s) => ((s as f32) != cur.ui_font_size).then_some(Change::UiFontSize(s as f32)),
                         None => {
@@ -1590,7 +1585,7 @@ pub fn settings_edits(section: SettingsSection, keys: &Keys, cur: &SettingsState
                     }
                 }
                 8 => {
-                    let view_mm = text.replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite() && (1.0..=1_000_000.0).contains(v));
+                    let view_mm = crate::number::parse(text).filter(|v| (1.0..=1_000_000.0).contains(v));
                     match view_mm {
                         Some(v) => (v != cur.default_view_mm).then_some(Change::DefaultViewMm(v)),
                         None => {
@@ -1722,8 +1717,8 @@ mod tests {
         assert_eq!(row(&interface, 1), ["Language", "ru", "", "language"]);
         assert_eq!(row(&interface, 2), ["Theme", "dark", "", "theme"]);
         assert_eq!(row(&interface, 3), ["Table zoom", "1.5", "", "table.zoom"]);
-        assert_eq!(row(&interface, 4), ["Fillet presets", "2, 5", "", "fillet_presets"]);
-        assert_eq!(row(&interface, 5), ["Chamfer presets", "2, 2x4", "", "chamfer_presets"]);
+        assert_eq!(row(&interface, 4), ["Fillet presets", "2; 5", "", "fillet_presets"]);
+        assert_eq!(row(&interface, 5), ["Chamfer presets", "2; 2x4", "", "chamfer_presets"]);
         assert_eq!(row(&interface, 6), ["Interface font", "auto", "", "ui.font"]);
         assert_eq!(row(&interface, 7), ["Interface font size", "14", "", "ui.font_size"]);
         assert_eq!(row(&interface, 8), ["Default view span, mm", "100", "", "ui.default_view_mm"]);
@@ -1783,6 +1778,12 @@ mod tests {
         assert_eq!(run(interface, &[(3, 1, "0.5")]).0, [Change::Zoom(0.5)]);
         assert_eq!(run(interface, &[(3, 1, "4")]).0, [Change::Zoom(4.0)]);
         assert!(run(interface, &[(3, 1, "4.5")]).1.unwrap().contains("0.5 to 4"));
+        assert_eq!(run(interface, &[(4, 1, "0,8")]).0, [Change::Fillet(vec![0.8])]);
+        assert_eq!(run(interface, &[(4, 1, "1,5; 0.8")]).0, [Change::Fillet(vec![0.8, 1.5])]);
+        assert_eq!(
+            run(interface, &[(5, 1, "1,5x2,5; 3")]).0,
+            [Change::Chamfer(vec![(1.5, Some(crate::presets::Dimension::Length(2.5))), (3.0, None)])]
+        );
         assert_eq!(run(interface, &[(4, 1, "3, 2.5")]).0, [Change::Fillet(vec![2.5, 3.0])], "a list, sorted");
         assert_eq!(run(interface, &[(4, 1, "")]).0, [Change::Fillet(Vec::new())], "none");
         assert!(run(interface, &[(4, 1, "2, big")]).1.unwrap().contains("positive numbers"));

@@ -268,6 +268,9 @@ const COMMANDS: &[Command] = &[
                 component_of(p)?;
             }
             let ix = add_feature(&mut s.graph, p.clone())?;
+            if matches!(s.graph.nodes()[ix as usize].op, Op::DrawingSheet { .. }) {
+                s.accept_standard(ix)?;
+            }
             Ok(s.rebuild_recording(ix))
         },
     },
@@ -597,10 +600,21 @@ const COMMANDS: &[Command] = &[
                 }
                 _ => None,
             };
+            let before = &s.graph.nodes()[ix as usize].op;
+            let changed_standard =
+                matches!(&op,Op::DrawingSheet {standard,..} if !matches!(before,Op::DrawingSheet {standard:old,..} if old==standard));
+            let removed_sheet = matches!(before, Op::DrawingSheet { .. }) && !matches!(op, Op::DrawingSheet { .. });
             if let Some(inputs) = inputs {
                 s.graph.set_operation(ix, op, &inputs).map_err(|e| e.to_string())?;
             } else {
                 s.graph.set_op(ix, op).map_err(|e| e.to_string())?;
+            }
+            if changed_standard {
+                s.accept_standard(ix)?;
+            } else if removed_sheet {
+                let mut metadata = s.graph.nodes()[ix as usize].metadata.clone();
+                metadata.remove(crate::drawing::STANDARD_KEY);
+                s.graph.set_metadata(ix, metadata);
             }
             if let Some(enabled) = enabled {
                 s.graph.set_enabled(ix, enabled);
@@ -704,6 +718,28 @@ const COMMANDS: &[Command] = &[
             let dimension =
                 serde_json::from_value(p.get("dimension").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid drawing dimension: {e}"))?;
             s.add_drawing_dimension(sheet, dimension)
+        },
+    },
+    Command {
+        name: "update_sheet_standard",
+        description: "Accept the latest revision or switch to a named standard for one drawing sheet. Other sheets keep their accepted revisions.",
+        params: || json!({"type":"object","required":["sheet"],"additionalProperties":false,"properties":{"sheet":{"type":"string"},"standard":{"type":"string"}}}),
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let ix = s.find(sheet)?;
+            if p.contains_key("standard") {
+                let mut op = s.graph.nodes()[ix as usize].op.clone();
+                let Op::DrawingSheet { standard, .. } = &mut op else { return Err(format!("`{sheet}` is not a drawing sheet")) };
+                *standard = text(p, "standard")?.to_owned();
+                s.graph.set_op(ix, op).map_err(|e| e.to_string())?;
+            }
+            s.accept_standard(ix)?;
+            let summary = s.rebuild();
+            let (pages, _) = s.drawing_pages()?;
+            if !pages.iter().any(|page| page.name == sheet) {
+                return Err("Sheet is disabled".into());
+            }
+            Ok(summary)
         },
     },
     Command {
@@ -1970,10 +2006,35 @@ impl Session {
         Ok(self.rebuild())
     }
 
+    fn accept_standard(&mut self, ix: NodeIx) -> Result<(), String> {
+        let node = &self.graph.nodes()[ix as usize];
+        let Op::DrawingSheet { standard, .. } = &node.op else { return Err(format!("`{}` is not a drawing sheet", node.name)) };
+        let template = crate::drawing::load_standard(standard, self.project().as_deref())?;
+        let mut metadata = node.metadata.clone();
+        metadata.insert(crate::drawing::STANDARD_KEY.into(), json!(template));
+        self.graph.set_metadata(ix, metadata);
+        Ok(())
+    }
+
     /// Drawing sheets and their fonts for a preview of the current document level.
     pub fn drawing_pages(&self) -> Result<(Vec<crate::drawing::DrawingPage>, datum_drawing::font::FontStore), String> {
         let project = self.project();
-        let (pages, fonts) = crate::drawing::document_pages(&self.graph, &self.last, project.as_deref())?;
+        let (mut pages, fonts) = crate::drawing::document_pages(&self.graph, &self.last, project.as_deref())?;
+        if !pages.is_empty() {
+            let lib = library::load("drawing", project.as_deref());
+            let names: Arc<[String]> = lib.entries.iter().map(|entry| entry.name().to_owned()).collect();
+            let mut available = BTreeMap::new();
+            for page in &mut pages {
+                page.available_standards = Arc::clone(&names);
+                let latest = available.entry(page.standard_name.clone()).or_insert_with(|| {
+                    lib.one(&page.standard_name).and_then(|entry| crate::drawing::resolve_standard(&entry.element)).map(|template| json!(template))
+                });
+                let node = &self.graph.nodes()[self.find(&page.name)? as usize];
+                if let Some(accepted) = node.metadata.get(crate::drawing::STANDARD_KEY) {
+                    page.standard_changes = latest.as_ref().map(|current| crate::drawing::standard_changes(accepted, current)).map_err(Clone::clone);
+                }
+            }
+        }
         Ok((pages, fonts))
     }
 
@@ -2378,7 +2439,37 @@ impl Session {
         self.activate(active)
     }
 
-    fn replace(&mut self, d: Doc, path: Option<PathBuf>) -> Value {
+    fn replace(&mut self, mut d: Doc, path: Option<PathBuf>) -> Value {
+        // Legacy documents acquire their first snapshot in memory. Opening never rewrites the file.
+        let project = workspace::project_of(path.as_deref(), self.project.as_deref());
+        let mut snapshots = BTreeMap::new();
+        let mut snapshot = |name: &str| {
+            snapshots
+                .entry(name.to_owned())
+                .or_insert_with(|| crate::drawing::load_standard(name, project.as_deref()).ok().map(|template| json!(template)))
+                .clone()
+        };
+        let key = crate::drawing::STANDARD_KEY;
+        for ix in 0..d.root.nodes().len() {
+            let node = &d.root.nodes()[ix];
+            if let Op::DrawingSheet { standard, .. } = &node.op
+                && !node.metadata.contains_key(key)
+                && let Some(value) = snapshot(standard)
+            {
+                let mut metadata = node.metadata.clone();
+                metadata.insert(key.into(), value);
+                d.root.set_metadata(ix as NodeIx, metadata);
+            }
+        }
+        for feature in d.levels.values_mut().flat_map(|level| &mut level.features) {
+            if let Some(name) = feature.get("standard").and_then(Value::as_str)
+                && feature.get("metadata").and_then(|m| m.get(key)).is_none()
+                && let Some(value) = snapshot(name)
+                && let Some(metadata) = feature.entry("metadata").or_insert_with(|| json!({})).as_object_mut()
+            {
+                metadata.insert(key.into(), value);
+            }
+        }
         self.saved = d.clone();
         self.graph = d.root.clone();
         self.doc = d;

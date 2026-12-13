@@ -176,7 +176,7 @@ pub fn show_rich_text_editor(ui: &mut egui::Ui, state: &mut RichTextEditorState,
             changed = true;
         }
         if let Some(wf) = &mut style.width_factor
-            && ui.add(egui::DragValue::new(wf).range(0.4..=1.5).speed(0.05).fixed_decimals(2)).changed()
+            && ui.add(crate::number::drag(wf).range(0.4..=1.5).speed(0.05).fixed_decimals(2)).changed()
         {
             changed = true;
         }
@@ -236,7 +236,7 @@ pub fn show_text_block_editor(ui: &mut egui::Ui, state: &mut TextBlockEditorStat
 
     ui.horizontal(|ui| {
         ui.label(i18n.t("text-block-width", "Column width, mm"));
-        if ui.add(egui::DragValue::new(&mut block.column_width_mm).range(20.0..=400.0).speed(1.0)).changed() {
+        if ui.add(crate::number::drag(&mut block.column_width_mm).range(20.0..=400.0).speed(1.0)).changed() {
             changed = true;
         }
         if ui.button(i18n.t("text-block-add-paragraph", "+ Paragraph")).clicked() {
@@ -302,7 +302,7 @@ pub fn show_text_block_editor(ui: &mut egui::Ui, state: &mut TextBlockEditorStat
             changed = true;
         }
         ui.label(i18n.t("text-block-indent", "Indent, mm"));
-        if ui.add(egui::DragValue::new(&mut para.indent_mm).range(0.0..=50.0).speed(0.5)).changed() {
+        if ui.add(crate::number::drag(&mut para.indent_mm).range(0.0..=50.0).speed(0.5)).changed() {
             changed = true;
         }
     });

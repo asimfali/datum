@@ -21,7 +21,7 @@ pub enum Dimension {
 }
 
 pub fn positive(text: &str) -> Option<f64> {
-    let n = crate::draw::short(text.trim().replace(',', ".").parse().ok()?);
+    let n = crate::draw::short(crate::number::parse(text)?);
     (n.is_finite() && n > 0.).then_some(n)
 }
 

@@ -48,8 +48,7 @@ pub struct Conflict {
 
 /// A value as typed: a number, or an expression of parameters.
 pub fn value_of(text: &str) -> Json {
-    let t = text.trim().replace(',', ".");
-    t.parse::<f64>().map_or_else(|_| json!(text.trim()), |v| json!(v))
+    crate::number::parse(text).map_or_else(|| json!(text.trim()), |v| json!(v))
 }
 
 /// A value as a field shows it: a number in its shortest form, an expression as it is.

@@ -77,7 +77,7 @@ pub(crate) fn sides_of(edit: &SketchEdit, group: &str) -> Option<usize> {
 
 /// The sides count as typed into the group's form: a whole number of `least` or more.
 pub(crate) fn typed(text: &str, least: usize) -> Option<usize> {
-    text.trim().parse::<f64>().ok().and_then(|v| whole(v, least))
+    crate::number::parse(text).and_then(|v| whole(v, least))
 }
 
 /// The fewest sides a polygon has on its curve: three on a circle, whose chain is closed; one on

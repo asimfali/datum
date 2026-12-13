@@ -78,16 +78,16 @@ pub fn show_table_designer(ui: &mut egui::Ui, state: &mut TableDesignerState, ta
 
         ui.separator();
         ui.label(i18n.t("table-designer-col-width", "Col width, mm"));
-        if ui.add(egui::DragValue::new(&mut table.columns_mm[active_origin.1]).range(3.0..=300.0).speed(0.5)).changed() {
+        if ui.add(crate::number::drag(&mut table.columns_mm[active_origin.1]).range(3.0..=300.0).speed(0.5)).changed() {
             changed = true;
         }
         ui.label(i18n.t("table-designer-row-height", "Row height, mm"));
-        if ui.add(egui::DragValue::new(&mut table.rows_mm[active_origin.0]).range(3.0..=100.0).speed(0.5)).changed() {
+        if ui.add(crate::number::drag(&mut table.rows_mm[active_origin.0]).range(3.0..=100.0).speed(0.5)).changed() {
             changed = true;
         }
         ui.label(i18n.t("table-designer-header-rows", "Header rows"));
         let max_h = table.rows_mm.len();
-        if ui.add(egui::DragValue::new(&mut table.header_rows).range(0..=max_h)).changed() {
+        if ui.add(crate::number::drag(&mut table.header_rows).range(0..=max_h)).changed() {
             changed = true;
         }
 
@@ -107,7 +107,7 @@ pub fn show_table_designer(ui: &mut egui::Ui, state: &mut TableDesignerState, ta
             changed = true;
         }
         ui.label(i18n.t("table-designer-zoom", "Zoom"));
-        ui.add(egui::DragValue::new(&mut state.zoom).range(1.5..=8.0).speed(0.1));
+        ui.add(crate::number::drag(&mut state.zoom).range(1.5..=8.0).speed(0.1));
     });
 
     // 2. Interactive table grid canvas.
@@ -311,7 +311,7 @@ pub fn show_table_designer(ui: &mut egui::Ui, state: &mut TableDesignerState, ta
             changed = true;
         }
         if let Some(wf) = &mut cell.width_factor
-            && ui.add(egui::DragValue::new(wf).range(0.4..=1.5).speed(0.05).fixed_decimals(2)).changed()
+            && ui.add(crate::number::drag(wf).range(0.4..=1.5).speed(0.05).fixed_decimals(2)).changed()
         {
             changed = true;
         }
@@ -322,7 +322,7 @@ pub fn show_table_designer(ui: &mut egui::Ui, state: &mut TableDesignerState, ta
             changed = true;
         }
         if let Some(min_wf) = &mut cell.min_width_factor
-            && ui.add(egui::DragValue::new(min_wf).range(0.4..=1.0).speed(0.05).fixed_decimals(2)).changed()
+            && ui.add(crate::number::drag(min_wf).range(0.4..=1.0).speed(0.05).fixed_decimals(2)).changed()
         {
             changed = true;
         }

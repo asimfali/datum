@@ -121,7 +121,43 @@ pub fn valid_name(s: &str) -> bool {
         && !FUNCS.iter().any(|(n, _)| s.eq_ignore_ascii_case(n))
 }
 
+/// A numeric literal as entered by the engineer. JSON numbers still use a dot.
+pub fn parse_number(text: &str) -> Result<f64, std::num::ParseFloatError> {
+    let text = text.trim();
+    if !text.contains([',', '−']) {
+        return text.parse();
+    }
+    text.chars()
+        .map(|c| match c {
+            ',' => '.',
+            '−' => '-',
+            _ => c,
+        })
+        .collect::<String>()
+        .parse()
+}
+
+/// A semicolon at this call's depth frees commas for decimal fractions.
+/// Nested calls choose their own separator.
+fn argument_separator(args: &[u8], function: Func) -> u8 {
+    if !matches!(function, Func::Min | Func::Max) {
+        return b';';
+    }
+    let mut depth = 0;
+    for byte in args {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => break,
+            b')' => depth -= 1,
+            b';' if depth == 0 => return b';',
+            _ => {}
+        }
+    }
+    b','
+}
+
 struct Parser<'a> {
+    comma_separator: bool,
     s: &'a [u8],
     i: usize,
     depth: usize,
@@ -190,16 +226,20 @@ impl Parser<'_> {
     }
 
     fn atom(&mut self) -> Result<Expr, ExprError> {
+        let decimal_comma = !self.comma_separator;
+        let numeric = |c: u8| c.is_ascii_digit() || c == b'.' || (decimal_comma && c == b',');
         match self.peek() {
             Some(b'(') => {
                 self.i += 1;
+                let separator = std::mem::take(&mut self.comma_separator);
                 let e = self.sum()?;
+                self.comma_separator = separator;
                 self.expect(b')')?;
                 Ok(e)
             }
-            Some(c) if c.is_ascii_digit() || c == b'.' => {
+            Some(c) if numeric(c) => {
                 let start = self.i;
-                self.word(|c| c.is_ascii_digit() || c == b'.');
+                self.word(numeric);
                 // Exponent: 1e3, 2.5E-2.
                 if self.s.get(self.i).is_some_and(|c| *c == b'e' || *c == b'E') {
                     let save = self.i;
@@ -212,7 +252,7 @@ impl Parser<'_> {
                     }
                 }
                 let t = std::str::from_utf8(&self.s[start..self.i]).unwrap_or_default();
-                t.parse().map(Expr::Num).map_err(|_| ExprError::Syntax(format!("bad number `{t}`")))
+                parse_number(t).map(Expr::Num).map_err(|_| ExprError::Syntax(format!("bad number `{t}`")))
             }
             // A name's letters may be of any alphabet: the bytes of a character beyond ASCII are
             // taken whole, then the name is checked by its characters.
@@ -236,15 +276,18 @@ impl Parser<'_> {
                     .map(|f| f.1)
                     .ok_or_else(|| ExprError::Syntax(format!("unknown function `{name}`")))?;
                 self.i += 1;
+                let separator = argument_separator(&self.s[self.i..], f);
+                let outer = std::mem::replace(&mut self.comma_separator, separator == b',');
                 let args = self.nested(|p| {
                     let mut args = vec![p.sum()?];
-                    while p.peek() == Some(b',') {
+                    while p.peek() == Some(separator) {
                         p.i += 1;
                         args.push(p.sum()?);
                     }
                     p.expect(b')')?;
                     Ok(args)
                 })?;
+                self.comma_separator = outer;
                 let ok = match f {
                     Func::Min | Func::Max => !args.is_empty(),
                     _ => args.len() == 1,
@@ -283,7 +326,7 @@ fn parse_noting(text: &str) -> Result<(Expr, Vec<std::ops::Range<usize>>), ExprE
     if text.trim().is_empty() {
         return Err(ExprError::Syntax("empty expression".into()));
     }
-    let mut p = Parser { s: text.as_bytes(), i: 0, depth: 0, vars: Vec::new() };
+    let mut p = Parser { comma_separator: false, s: text.as_bytes(), i: 0, depth: 0, vars: Vec::new() };
     let e = p.sum()?;
     if p.peek().is_some() {
         return Err(ExprError::Syntax(format!("unexpected `{}`", text[p.i..].trim())));
@@ -400,6 +443,18 @@ mod tests {
         assert_eq!(substitute("max(w, 1e3) + pi", &with).unwrap(), "max((a + 1), 1e3) + pi");
         assert_eq!(constant(&substitute("2*w", &|_| Some("3+1".into())).unwrap()), Ok(8.0));
         assert!(substitute("2*", &with).is_err());
+    }
+
+    #[test]
+    fn decimal_commas_keep_function_arguments_distinct() {
+        assert_eq!(constant("2*,5 + 1,25e1"), Ok(13.5));
+        assert_eq!(constant("max(1,2) + 0,5"), Ok(2.5));
+        assert_eq!(constant("min(1,5; 2.5)"), Ok(1.5));
+        assert_eq!(constant("max(min(2,5; 3,1),sqrt(2,25))"), Ok(2.5));
+        assert_eq!(constant("min(max(1,2); 3,4)"), Ok(2.0));
+        assert_eq!(constant("max((1,5),1)"), Ok(1.5));
+        assert!(constant("1,2.3").is_err());
+        assert!(constant("1,2,3").is_err());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 #[cfg(test)]
 use datum_brep::orthographic_views;
@@ -28,21 +29,23 @@ use crate::{library, workspace};
 
 pub mod dimensions;
 mod linked;
-use datum_drawing::sheet::{TablePaginationRule, append_table, layout_table_pages, substitute_placeholders};
+mod standard;
+use datum_drawing::sheet::{TablePaginationRule, TableTemplate, append_table, layout_table_pages, substitute_placeholders};
 use dimensions::{
     DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY, chain_ends, stagger_sides,
 };
 pub use linked::TABLE_KEY;
 pub use linked::{LinkedTable, TableRow, TableSource};
+pub(crate) use standard::changes as standard_changes;
+pub use standard::{edited_standard, resolve_standard, updated_parent};
+pub const STANDARD_KEY: &str = "drawing_standard";
 
 /// Loads a drawing standard template by `name` (e.g. `"ESKD"`) from the `library/drawing` cascade
 /// (project → program → built-in).
 pub fn load_standard(name: &str, project: Option<&Path>) -> Result<StandardTemplate, String> {
     let lib = library::load("drawing", project);
     let entry = lib.one(name)?;
-    let tpl: StandardTemplate = serde_json::from_value(entry.element.clone()).map_err(|e| format!("drawing standard `{name}`: {e}"))?;
-    tpl.validate().map_err(|e| format!("drawing standard `{name}`: {e}"))?;
-    Ok(tpl)
+    resolve_standard(&entry.element).map_err(|e| format!("drawing standard `{name}`: {e}"))
 }
 
 /// Reads project-level drawing/document properties from `<project>/datum-project.json` under the
@@ -86,6 +89,10 @@ fn flatten_properties(prefix: &str, obj: &serde_json::Map<String, Value>, out: &
 /// A sheet and the vector primitives of its optional drawing views.
 pub struct DrawingPage {
     pub can_fill_table: bool,
+    pub standard_name: String,
+    pub available_standards: Arc<[String]>,
+    pub standard_changes: Result<Vec<String>, String>,
+    pub standard_tables: Arc<BTreeMap<String, TableTemplate>>,
     pub linked_table: Option<LinkedTable>,
     pub table_rows: Vec<TableRow>,
     dimensions: DimensionLayers,
@@ -595,19 +602,25 @@ pub fn layout_graph_sheets(
         }
     }
 
-    let mut templates: BTreeMap<String, StandardTemplate> = BTreeMap::new();
+    let mut templates = Vec::with_capacity(sheet_nodes.len());
     let mut plans = Vec::with_capacity(sheet_nodes.len());
     for node in sheet_nodes {
         let Op::DrawingSheet { standard, format, orientation, title_block, gap_mm, properties } = &node.op else {
             continue;
         };
-        if !templates.contains_key(standard) {
-            let loaded = load_standard(standard, project)?;
-            templates.insert(standard.clone(), loaded);
-        }
-        let Some(template) = templates.get(standard) else {
-            return Err(format!("drawing standard `{standard}` not loaded"));
+        let mut template = if let Some(snapshot) = node.metadata.get(STANDARD_KEY) {
+            let accepted = resolve_standard(snapshot)?;
+            if accepted.name != *standard {
+                return Err(format!("sheet `{}`: expected standard `{standard}`, found `{}`", node.name, accepted.name));
+            }
+            accepted
+        } else {
+            load_standard(standard, project)?
         };
+        let tables = Arc::new(std::mem::take(&mut template.tables));
+        let index = templates.len();
+        templates.push((template, tables));
+        let template = &templates[index].0;
         let spec = SheetSpec {
             format: format.clone(),
             orientation: orientation.map(|o| match o {
@@ -635,17 +648,17 @@ pub fn layout_graph_sheets(
                 if i > 0 {
                     spec.title_block = Some(TablePaginationRule::default().continuation_title_block)
                 }
-                plans.push((node, standard, spec, i == 0, Some(page), source.take()));
+                plans.push((node, index, spec, i == 0, Some(page), source.take()));
             }
         } else {
-            plans.push((node, standard, spec, free, None, None));
+            plans.push((node, index, spec, free, None, None));
         }
     }
     let total = plans.len();
     let mut out = Vec::with_capacity(total);
     let mut cursor_x = 0.0;
-    for (idx, (node, standard, spec, can_fill_table, table, source)) in plans.into_iter().enumerate() {
-        let template = &templates[standard];
+    for (idx, (node, index, spec, can_fill_table, table, source)) in plans.into_iter().enumerate() {
+        let (template, standard_tables) = &templates[index];
         let auto_props = BTreeMap::from([("sheet".to_string(), (idx + 1).to_string()), ("sheets".to_string(), total.to_string())]);
         let merged = merge_properties(&[&proj_props, doc_props, &auto_props]);
         let mut laid = layout_sheet(template, &spec, &merged, fonts, cursor_x).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
@@ -672,6 +685,10 @@ pub fn layout_graph_sheets(
         let (linked_table, table_rows) = source.map_or_else(|| (None, Vec::new()), |(linked, rows)| (Some(linked), rows));
         let mut page = DrawingPage {
             can_fill_table,
+            standard_name: template.name.clone(),
+            available_standards: Arc::default(),
+            standard_changes: Ok(Vec::new()),
+            standard_tables: Arc::clone(standard_tables),
             linked_table,
             table_rows,
             dimensions: DimensionLayers::default(),

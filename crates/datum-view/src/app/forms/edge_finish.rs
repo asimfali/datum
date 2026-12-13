@@ -560,7 +560,7 @@ impl Viewer {
                 return;
             }
             let first = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Text(t) = e { Some(t.clone()) } else { None }));
-            if let Some(t) = first.filter(|t| t.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '-'))
+            if let Some(t) = first.filter(|t| t.starts_with(crate::number::starts))
                 && let Some(form) = self.docs[self.active].edge_finish.as_mut()
             {
                 form.field = Some(t);

@@ -2262,7 +2262,7 @@ impl PatternInstances {
     }
 
     fn parsed_offset(&self) -> Option<[f64; 2]> {
-        let [x, y] = self.offset.each_ref().map(|s| s.trim().parse::<f64>().ok().filter(|d| d.is_finite()));
+        let [x, y] = self.offset.each_ref().map(|s| crate::number::parse(s));
         Some([x?, y?])
     }
 }
@@ -5962,13 +5962,13 @@ impl Viewer {
                     ui.horizontal(|ui| {
                         ui.label(self.i18n.t("sketch-text-height", "H (mm)"));
                         let mut h = t.height.value().unwrap_or(5.0);
-                        if ui.add(egui::DragValue::new(&mut h).speed(0.1).range(0.5..=500.0)).changed() {
+                        if ui.add(crate::number::drag(&mut h).speed(0.1).range(0.5..=500.0)).changed() {
                             t.height = h.into();
                             changed = true;
                         }
                         ui.label(self.i18n.t("sketch-text-angle", "°"));
                         let mut a = t.angle.value().unwrap_or(0.0);
-                        if ui.add(egui::DragValue::new(&mut a).speed(1.0).range(-360.0..=360.0)).changed() {
+                        if ui.add(crate::number::drag(&mut a).speed(1.0).range(-360.0..=360.0)).changed() {
                             t.angle = a.into();
                             changed = true;
                         }
@@ -5981,14 +5981,14 @@ impl Viewer {
                         }
                         if let Some(bw) = &mut t.bridge_width {
                             let mut w = bw.value().unwrap_or(1.0);
-                            if ui.add(egui::DragValue::new(&mut w).speed(0.05).range(0.1..=50.0)).changed() {
+                            if ui.add(crate::number::drag(&mut w).speed(0.05).range(0.1..=50.0)).changed() {
                                 *bw = w.into();
                                 changed = true;
                             }
                             ui.label("×");
                             let mut cnt = t.bridge_count.clamp(1, 4);
                             if ui
-                                .add(egui::DragValue::new(&mut cnt).speed(0.1).range(1..=4))
+                                .add(crate::number::drag(&mut cnt).speed(0.1).range(1..=4))
                                 .on_hover_text(self.i18n.t("sketch-text-bridge-count-hint", "Number of bridges per island (1–4)"))
                                 .changed()
                             {
@@ -6013,9 +6013,9 @@ impl Viewer {
                 if sk.dxf_opts.engrave_hatch {
                     ui.horizontal(|ui| {
                         ui.label(self.i18n.t("sketch-dxf-hatch-step", "Step (mm)"));
-                        ui.add(egui::DragValue::new(&mut sk.dxf_opts.hatch_step).speed(0.05).range(0.05..=10.0));
+                        ui.add(crate::number::drag(&mut sk.dxf_opts.hatch_step).speed(0.05).range(0.05..=10.0));
                         ui.label(self.i18n.t("sketch-text-angle", "°"));
-                        ui.add(egui::DragValue::new(&mut sk.dxf_opts.hatch_angle).speed(1.0).range(-180.0..=180.0));
+                        ui.add(crate::number::drag(&mut sk.dxf_opts.hatch_angle).speed(1.0).range(-180.0..=180.0));
                     });
                 }
                 let curve_label = |mode: datum_ops::DxfCurveMode| match mode {
@@ -6034,7 +6034,7 @@ impl Viewer {
                 if sk.dxf_opts.curves != datum_ops::DxfCurveMode::Spline {
                     ui.horizontal(|ui| {
                         ui.label(self.i18n.t("sketch-dxf-tol", "Tolerance (mm)"));
-                        ui.add(egui::DragValue::new(&mut sk.dxf_opts.tolerance).speed(0.002).range(0.001..=0.5));
+                        ui.add(crate::number::drag(&mut sk.dxf_opts.tolerance).speed(0.002).range(0.001..=0.5));
                     });
                 }
             });
@@ -9909,7 +9909,7 @@ impl Viewer {
             .show(ctx, |ui| {
                 uses_note(ui, note.as_ref());
                 ui.horizontal(|ui| {
-                    let half_turn = !f.reaches && f.angle.trim().parse::<f64>() == Ok(180.0);
+                    let half_turn = !f.reaches && crate::number::parse(&f.angle) == Some(180.0);
                     ui.label(if half_turn { self.i18n.t("flange-return-length", "Return length") } else { self.i18n.t("flange-height", "Height") })
                         .on_hover_text(self.i18n.t("flange-return-hint", "At 180°, measured along the straight return from the end of the bend"));
                     // The free edge at a plane, that is the height.
@@ -11040,7 +11040,7 @@ impl Viewer {
         // A digit typed while drawing opens the field with it.
         if !typing_field && !typing && sk.draft.takes_value() {
             let first = ui.input(|i| i.events.iter().find_map(|e| if let egui::Event::Text(t) = e { Some(t.clone()) } else { None }));
-            if let (Some(t), Some(spot)) = (first.filter(|t| t.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '-')), &sk.draft.cursor) {
+            if let (Some(t), Some(spot)) = (first.filter(|t| t.starts_with(crate::number::starts)), &sk.draft.cursor) {
                 sk.field = Some(Field { entry: Entry::Draw, text: t, at: spot.at });
             }
         }
@@ -12449,10 +12449,68 @@ impl Viewer {
             }
         };
         let command = ui
-            .horizontal(|ui| {
+            .horizontal_wrapped(|ui| {
                 if ui.button(self.i18n.t("table-fill-new-sheet", "Add A4 sheet for table (ESKD)")).clicked() {
                     let name = free_feature_name(&model.inspect, "table_sheet");
                     return Some(("add", json!({"name":name,"op":"drawing_sheet","standard":"ESKD","format":"A4","title_block":"form2"})));
+                }
+                if !preview.pages.is_empty() {
+                    let i18n = &self.i18n;
+                    let title = if preview.pages.iter().any(|page| page.standard_changes.as_ref().is_ok_and(|changes| !changes.is_empty())) {
+                        i18n.t("sheet-standard-available", "Sheet standard · Update available")
+                    } else {
+                        i18n.t("sheet-standard", "Sheet standard")
+                    };
+                    let mut update = None;
+                    ui.menu_button(title, |ui| {
+                        ui.set_max_width(440.0);
+                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            let mut shown = BTreeSet::new();
+                            for page in &preview.pages {
+                                if !shown.insert(&page.name) {
+                                    continue;
+                                }
+                                if shown.len() > 1 {
+                                    ui.separator();
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(&page.name);
+                                    egui::ComboBox::from_id_salt(("sheet-standard", &page.name)).selected_text(&page.standard_name).show_ui(
+                                        ui,
+                                        |ui| {
+                                            for name in page.available_standards.iter() {
+                                                let selected = name == &page.standard_name;
+                                                if ui.selectable_label(selected, name).clicked() && !selected {
+                                                    update = Some(("update_sheet_standard", json!({"sheet":page.name,"standard":name})));
+                                                    ui.close();
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                                match &page.standard_changes {
+                                    Err(error) => {
+                                        ui.colored_label(ui.visuals().error_fg_color, error);
+                                    }
+                                    Ok(changes) if changes.is_empty() => {
+                                        ui.weak(i18n.t("sheet-standard-current", "Up to date"));
+                                    }
+                                    Ok(changes) => {
+                                        if ui.button(i18n.t("sheet-standard-update", "Update")).clicked() {
+                                            update = Some(("update_sheet_standard", json!({"sheet":page.name})));
+                                            ui.close();
+                                        }
+                                        for change in changes {
+                                            ui.add(egui::Label::new(change).wrap());
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    if update.is_some() {
+                        return update;
+                    }
                 }
                 table_fill::show(ui, &mut doc.table_fill, &preview.pages, &self.i18n, || {
                     datum_model::workspace::project_of(doc.path.as_deref(), self.project.as_deref())
