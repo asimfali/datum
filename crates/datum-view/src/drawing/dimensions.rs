@@ -932,6 +932,38 @@ mod tests {
     }
 
     #[test]
+    fn diameter_clicks_select_the_instance_at_each_scale() {
+        use serde_json::json;
+        let mut graph = datum_model::parse(include_str!("../../../../tests/models/drawing-flange.json")).unwrap();
+        let views = json!([
+            {"direction":"front","origin":[89.,238.],"scale":2.},
+            {"id":17,"direction":"front","origin":[36.,77.],"scale":0.5}
+        ]);
+        graph.set_metadata(graph.find("drawing").unwrap(), [(datum_model::drawing::VIEWS_KEY.to_owned(), views)].into());
+        let evaluation = datum_graph::Evaluator::default().evaluate(&graph);
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let pages = datum_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+        let page = &pages[0];
+        let screen = |[x, y]: [f64; 2]| egui::pos2((x * 5.) as f32, ((297. - y) * 5.) as f32);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut target = None;
+            for (view, point) in [(DimensionView::Front, [106.5, 273.]), (DimensionView::Instance(17), [106., 217.])] {
+                let mut tool = DimensionTool::new(Mode::Diameter(DiameterStyle::Inside));
+                let mut pick = |point| tool.on_page(page, ui.painter(), screen, Some((screen(point), point)), true);
+                pick(point);
+                let Some(Placement { dimension: DrawingAnnotation::Diameter(d), confirmed: true }) = pick([point[0] + 10., point[1] + 5.]) else {
+                    panic!("expected a diameter on {view:?}");
+                };
+                assert_eq!(d.view, view);
+                assert_eq!(d.fraction, 0.25);
+                assert_eq!(target.get_or_insert(d.diameter_target.clone()), &d.diameter_target);
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn angular_tool_requires_two_directions_on_the_same_view() {
         let mut model: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/models/edge-finish.json")).unwrap();
         model["features"].as_array_mut().unwrap().push(serde_json::json!({

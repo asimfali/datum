@@ -27,6 +27,7 @@ pub enum DimensionView {
     Front,
     Top,
     Left,
+    Instance(u32),
 }
 
 impl DimensionView {
@@ -425,12 +426,10 @@ mod hole_pattern_tests {
     }
 }
 
-/// Selectable points and straight bend axes. Positions are in model or blank millimetres.
-pub struct DimensionGeometry {
+// Instances of one projection share model-space references and visible fragments.
+struct ProjectionTargets {
     targets: BTreeMap<(TopoId, AnchorKind), [[f64; 2]; 2]>,
     straight_edges: BTreeMap<TopoId, ProjectedStraightEdge>,
-    // A known asymmetric cut must not regain a 45° label from its projection.
-    chamfer_legs: BTreeMap<TopoId, Option<f64>>,
     arcs: BTreeMap<TopoId, ProjectedArc>,
     circles: Vec<(Vec2, f64)>,
     hole_patterns: HolePatterns,
@@ -439,9 +438,15 @@ pub struct DimensionGeometry {
     spheres: BTreeSet<TopoId>,
     corners: BTreeMap<TopoId, [Vec2; 2]>,
     small_fillet_corners: BTreeMap<TopoId, Vec2>,
-    origin: [f64; 2],
-    minimum: [f64; 2],
-    scale: f64,
+}
+
+/// Selectable points and straight bend axes. Positions are in model or blank millimetres.
+#[derive(Clone)]
+pub struct DimensionGeometry {
+    data: std::sync::Arc<ProjectionTargets>,
+    // A known asymmetric cut must not regain a 45° label from its projection.
+    chamfer_legs: BTreeMap<TopoId, Option<f64>>,
+    transform: super::ViewTransform,
     pub(super) style: DimensionStyle,
     dim_line: ResolvedLayer,
     arrow: ResolvedLayer,
@@ -451,7 +456,7 @@ pub struct DimensionGeometry {
 }
 
 impl DimensionGeometry {
-    pub(super) fn flat(flat: &Flat, origin: [f64; 2], scale: f64, template: &StandardTemplate, text_style: TextStyle) -> Self {
+    pub(super) fn flat(flat: &Flat, transform: super::ViewTransform, template: &StandardTemplate, text_style: TextStyle) -> Self {
         let mut targets = BTreeMap::new();
         let mut corners = BTreeMap::new();
         let mut small_fillet_corners = BTreeMap::new();
@@ -540,26 +545,26 @@ impl DimensionGeometry {
             })
             .collect();
         Self {
-            targets,
-            straight_edges,
             chamfer_legs: BTreeMap::new(),
-            arcs: arcs.into_iter().filter_map(|(id, arc)| Some((id, arc?))).collect(),
-            hole_patterns: HolePatterns::detect(
-                flat.pieces.iter().enumerate().filter_map(|(i, piece)| {
-                    let FlatPiece::Circle { center, radius } = *piece else { return None };
-                    (!flat.outer.contains(&i)).then(|| (None, flat.ids[i], center, radius))
-                }),
-                &circles,
-            ),
-            circles,
-            projected_circles,
-            cylinders: BTreeMap::new(),
-            spheres: BTreeSet::new(),
-            corners,
-            small_fillet_corners,
-            origin,
-            minimum: [0.0; 2],
-            scale,
+            data: std::sync::Arc::new(ProjectionTargets {
+                targets,
+                straight_edges,
+                arcs: arcs.into_iter().filter_map(|(id, arc)| Some((id, arc?))).collect(),
+                hole_patterns: HolePatterns::detect(
+                    flat.pieces.iter().enumerate().filter_map(|(i, piece)| {
+                        let FlatPiece::Circle { center, radius } = *piece else { return None };
+                        (!flat.outer.contains(&i)).then(|| (None, flat.ids[i], center, radius))
+                    }),
+                    &circles,
+                ),
+                circles,
+                projected_circles,
+                cylinders: BTreeMap::new(),
+                spheres: BTreeSet::new(),
+                corners,
+                small_fillet_corners,
+            }),
+            transform,
             style: template.dimensions,
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
             arrow: template.resolved_layer(DrawingElement::DimensionArrow),
@@ -569,11 +574,13 @@ impl DimensionGeometry {
         }
     }
 
+    pub(super) fn placed(&self, transform: super::ViewTransform) -> Self {
+        Self { transform, ..self.clone() }
+    }
+
     pub(super) fn orthographic(
         projection: &mut OrthographicProjection,
-        origin: [f64; 2],
-        minimum: datum_math::Vec2,
-        scale: f64,
+        transform: super::ViewTransform,
         template: &StandardTemplate,
         text_style: TextStyle,
     ) -> Self {
@@ -604,26 +611,26 @@ impl DimensionGeometry {
             }
         }
         Self {
-            targets,
             chamfer_legs: BTreeMap::new(),
-            straight_edges: std::mem::take(&mut projection.straight_edges),
-            arcs: std::mem::take(&mut projection.arcs),
-            circles: projection.circles.clone(),
-            hole_patterns: HolePatterns::detect(
-                projection.hole_faces.iter().map(|(&id, &face)| {
-                    let circle = &projection.projected_circles[&id];
-                    (Some(face), id, circle.center, circle.radius)
-                }),
-                &projection.circles,
-            ),
-            projected_circles: std::mem::take(&mut projection.projected_circles),
-            cylinders: std::mem::take(&mut projection.cylinders),
-            spheres: std::mem::take(&mut projection.spheres),
-            corners,
-            small_fillet_corners,
-            origin,
-            minimum: minimum.into(),
-            scale,
+            data: std::sync::Arc::new(ProjectionTargets {
+                targets,
+                straight_edges: std::mem::take(&mut projection.straight_edges),
+                arcs: std::mem::take(&mut projection.arcs),
+                circles: projection.circles.clone(),
+                hole_patterns: HolePatterns::detect(
+                    projection.hole_faces.iter().map(|(&id, &face)| {
+                        let circle = &projection.projected_circles[&id];
+                        (Some(face), id, circle.center, circle.radius)
+                    }),
+                    &projection.circles,
+                ),
+                projected_circles: std::mem::take(&mut projection.projected_circles),
+                cylinders: std::mem::take(&mut projection.cylinders),
+                spheres: std::mem::take(&mut projection.spheres),
+                corners,
+                small_fillet_corners,
+            }),
+            transform,
             style: template.dimensions,
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
             arrow: template.resolved_layer(DrawingElement::DimensionArrow),
@@ -661,30 +668,30 @@ impl DimensionGeometry {
     }
 
     pub(super) fn hole_centers<'a>(&'a self, faces: &'a BTreeMap<TopoId, TopoId>) -> impl Iterator<Item = (Option<TopoId>, Vec2)> + 'a {
-        faces.iter().map(|(id, &face)| (Some(face), self.projected_circles[id].center))
+        faces.iter().map(|(id, &face)| (Some(face), self.data.projected_circles[id].center))
     }
 
     pub(super) fn rings(&self) -> impl Iterator<Item = &PitchCircle> {
-        self.hole_patterns.rings.values()
+        self.data.hole_patterns.rings.values()
     }
 
     pub(super) fn radial_angle(&self, key: &[u64; 2]) -> Option<f64> {
-        self.hole_patterns.radial.get(key).copied()
+        self.data.hole_patterns.radial.get(key).copied()
     }
 
     pub(super) fn circles(&self) -> &[(Vec2, f64)] {
-        &self.circles
+        &self.data.circles
     }
 
     pub(super) fn circle_radius_at(&self, point: [f64; 2]) -> Option<f64> {
-        self.circles.iter().find_map(|&(center, radius)| (self.sheet_point(center.into()) == point).then_some(radius))
+        self.data.circles.iter().find_map(|&(center, radius)| (self.transform.paper(center.into()) == point).then_some(radius))
     }
 
     pub(super) fn grid_pitch(&self, d: &DrawingDimension) -> Option<(usize, f64)> {
         if d.square || d.from_zero || d.anchors.iter().any(|a| a.kind != AnchorKind::Center) {
             return None;
         }
-        self.hole_patterns.pitch([self.anchor_point(&d.anchors[0])?, self.anchor_point(&d.anchors[1])?], d.direction)
+        self.data.hole_patterns.pitch([self.anchor_point(&d.anchors[0])?, self.anchor_point(&d.anchors[1])?], d.direction)
     }
 
     pub(super) fn layout_lines(
@@ -721,26 +728,26 @@ impl DimensionGeometry {
     }
 
     pub fn arc_targets(&self) -> impl Iterator<Item = (TopoId, Geometry)> + '_ {
-        let arcs = self.arcs.iter().flat_map(|(&id, arc)| {
+        let arcs = self.data.arcs.iter().flat_map(|(&id, arc)| {
             let exact = arc.visible.is_empty().then(|| Geometry::Arc {
-                center: self.sheet_point(arc.center.into()),
-                radius_mm: arc.radius / self.scale,
+                center: self.transform.paper(arc.center.into()),
+                radius_mm: arc.radius / self.transform.scale,
                 start_rad: arc.start,
                 sweep_rad: arc.sweep,
             });
             let visible = arc.visible.iter().map(|segment| {
-                let [from, to] = segment.map(|point| self.sheet_point(point.into()));
+                let [from, to] = segment.map(|point| self.transform.paper(point.into()));
                 Geometry::Line { from, to }
             });
             exact.into_iter().chain(visible).map(move |geometry| (id, geometry))
         });
-        let spheres = self.spheres.iter().filter_map(|&id| {
-            let circle = self.projected_circles.get(&id)?;
+        let spheres = self.data.spheres.iter().filter_map(|&id| {
+            let circle = self.data.projected_circles.get(&id)?;
             Some((
                 id,
                 Geometry::Arc {
-                    center: self.sheet_point(circle.center.into()),
-                    radius_mm: circle.radius / self.scale,
+                    center: self.transform.paper(circle.center.into()),
+                    radius_mm: circle.radius / self.transform.scale,
                     start_rad: 0.0,
                     sweep_rad: std::f64::consts::TAU,
                 },
@@ -750,17 +757,17 @@ impl DimensionGeometry {
     }
 
     pub(super) fn resolve_arc_length(&self, dimension: &ArcLengthDimension) -> Option<ArcLengthLine> {
-        let arc = self.arcs.get(&TopoId::parse(&dimension.arc)?)?;
-        let center = self.sheet_point(arc.center.into());
+        let arc = self.data.arcs.get(&TopoId::parse(&dimension.arc)?)?;
+        let center = self.transform.paper(arc.center.into());
         let [dx, dy] = std::array::from_fn(|i| dimension.placement[i] - center[i]);
         let radius_mm = libm::hypot(dx, dy);
-        let source_radius_mm = arc.radius / self.scale;
+        let source_radius_mm = arc.radius / self.transform.scale;
         let nominal_mm = arc.radius * arc.sweep;
         if radius_mm == 0.0 || radius_mm == source_radius_mm || !(radius_mm * arc.sweep).is_finite() || !nominal_mm.is_finite() || nominal_mm <= 0.0 {
             return None;
         }
-        let concentric = self.arcs.values().any(|other| other.center == arc.center && other.radius != arc.radius)
-            || self.circles.iter().any(|&(center, radius)| center == arc.center && radius != arc.radius);
+        let concentric = self.data.arcs.values().any(|other| other.center == arc.center && other.radius != arc.radius)
+            || self.data.circles.iter().any(|&(center, radius)| center == arc.center && radius != arc.radius);
         Some(ArcLengthLine { center, radius_mm, source_radius_mm, start_rad: arc.start, sweep_rad: arc.sweep, nominal_mm, concentric })
     }
 
@@ -825,12 +832,12 @@ impl DimensionGeometry {
 
     /// Selects a ray through the visible portion nearest the pointer.
     pub fn radius_fraction(&self, id: TopoId, point: [f64; 2]) -> Option<f64> {
-        let local = std::array::from_fn(|i| (point[i] - self.origin[i]) * self.scale + self.minimum[i]);
-        if let Some(arc) = self.arcs.get(&id) {
+        let local = self.transform.local(point);
+        if let Some(arc) = self.data.arcs.get(&id) {
             return arc_fraction(arc, local.into());
         }
-        if self.spheres.contains(&id)
-            && let Some(circle) = self.projected_circles.get(&id)
+        if self.data.spheres.contains(&id)
+            && let Some(circle) = self.data.projected_circles.get(&id)
         {
             let (dx, dy) = (local[0] - circle.center.x, local[1] - circle.center.y);
             if dx == 0.0 && dy == 0.0 {
@@ -842,11 +849,11 @@ impl DimensionGeometry {
     }
 
     pub fn arc_radius(&self, id: TopoId) -> Option<f64> {
-        self.arcs.get(&id).map(|arc| arc.radius)
+        self.data.arcs.get(&id).map(|arc| arc.radius)
     }
 
     pub fn small_fillet_corner(&self, id: TopoId) -> Option<Vec2> {
-        self.small_fillet_corners.get(&id).copied()
+        self.data.small_fillet_corners.get(&id).copied()
     }
 
     pub fn resolve_shared_radius(&self, dimension: &RadiusDimension) -> Option<SharedRadiusLine> {
@@ -858,8 +865,8 @@ impl DimensionGeometry {
         let mut expected_radius = None;
         for anchor in std::iter::once(&primary).chain(&dimension.shared_arcs) {
             let id = TopoId::parse(&anchor.arc)?;
-            let arc = self.arcs.get(&id)?;
-            let radius_mm = arc.radius / self.scale;
+            let arc = self.data.arcs.get(&id)?;
+            let radius_mm = arc.radius / self.transform.scale;
             if !(0.0..=1.0).contains(&anchor.fraction) || !(radius_mm.is_finite() && radius_mm > 0.0) {
                 return None;
             }
@@ -868,8 +875,8 @@ impl DimensionGeometry {
                 Some(r0) if (arc.radius - r0).abs() > 1e-6 * r0.max(1.0) => return None,
                 Some(_) => {}
             }
-            let tip = if let Some(&corner) = self.small_fillet_corners.get(&id) {
-                self.sheet_point(corner.into())
+            let tip = if let Some(&corner) = self.data.small_fillet_corners.get(&id) {
+                self.transform.paper(corner.into())
             } else {
                 let angle = arc.start + anchor.fraction * arc.sweep;
                 let (sin, cos) = libm::sincos(angle);
@@ -880,7 +887,7 @@ impl DimensionGeometry {
                     arc_fraction(arc, source)?
                 };
                 let (sin, cos) = libm::sincos(arc.start + fraction * arc.sweep);
-                let center = self.sheet_point(arc.center.into());
+                let center = self.transform.paper(arc.center.into());
                 [center[0] + cos * radius_mm, center[1] + sin * radius_mm]
             };
             tips.push(tip);
@@ -896,10 +903,10 @@ impl DimensionGeometry {
             return None;
         }
         let id = TopoId::parse(&dimension.arc)?;
-        if self.spheres.contains(&id)
-            && let Some(circle) = self.projected_circles.get(&id)
+        if self.data.spheres.contains(&id)
+            && let Some(circle) = self.data.projected_circles.get(&id)
         {
-            let radius_mm = circle.radius / self.scale;
+            let radius_mm = circle.radius / self.transform.scale;
             if !(radius_mm.is_finite() && radius_mm > 0.0)
                 || (dimension.line_style == RadiusStyle::Jogged && radius_mm <= self.style.arrow_length_mm + self.text_style.height_mm)
             {
@@ -907,7 +914,7 @@ impl DimensionGeometry {
             }
             let (sin, cos) = libm::sincos(dimension.fraction * std::f64::consts::TAU);
             return Some(RadiusLine {
-                center: self.sheet_point(circle.center.into()),
+                center: self.transform.paper(circle.center.into()),
                 radius_mm,
                 direction: [cos, sin],
                 placement: dimension.placement,
@@ -917,8 +924,8 @@ impl DimensionGeometry {
                 sphere: dimension.sphere,
             });
         }
-        let arc = self.arcs.get(&id)?;
-        let radius_mm = arc.radius / self.scale;
+        let arc = self.data.arcs.get(&id)?;
+        let radius_mm = arc.radius / self.transform.scale;
         if !(radius_mm.is_finite() && radius_mm > 0.0)
             || (dimension.line_style == RadiusStyle::Jogged && radius_mm <= self.style.arrow_length_mm + self.text_style.height_mm)
         {
@@ -934,39 +941,39 @@ impl DimensionGeometry {
         };
         let (sin, cos) = libm::sincos(arc.start + fraction * arc.sweep);
         Some(RadiusLine {
-            center: self.sheet_point(arc.center.into()),
+            center: self.transform.paper(arc.center.into()),
             radius_mm,
             direction: [cos, sin],
             placement: dimension.placement,
             nominal_mm: arc.radius,
             line_style: dimension.line_style,
-            corner: self.small_fillet_corners.get(&id).map(|&p| self.sheet_point(p.into())),
+            corner: self.data.small_fillet_corners.get(&id).map(|&p| self.transform.paper(p.into())),
             sphere: dimension.sphere,
         })
     }
 
     fn diameter_circle(&self, id: TopoId, style: DiameterStyle) -> Option<&ProjectedCircle> {
-        self.projected_circles.get(&id).or_else(|| {
+        self.data.projected_circles.get(&id).or_else(|| {
             if style != DiameterStyle::Inside {
                 return None;
             }
-            Some(&self.hole_patterns.rings.get(&id)?.circle)
+            Some(&self.data.hole_patterns.rings.get(&id)?.circle)
         })
     }
 
     pub fn diameter_targets(&self, style: DiameterStyle) -> Vec<(TopoId, Geometry)> {
         let mut out = Vec::new();
         if matches!(style, DiameterStyle::Inside | DiameterStyle::Outside | DiameterStyle::Broken | DiameterStyle::Holes) {
-            let rings = self.hole_patterns.rings.iter().filter(|_| style == DiameterStyle::Inside).map(|(id, r)| (id, &r.circle));
-            for (&id, circle) in self.projected_circles.iter().chain(rings) {
-                if style == DiameterStyle::Holes && !self.hole_patterns.counts.contains_key(&id) {
+            let rings = self.data.hole_patterns.rings.iter().filter(|_| style == DiameterStyle::Inside).map(|(id, r)| (id, &r.circle));
+            for (&id, circle) in self.data.projected_circles.iter().chain(rings) {
+                if style == DiameterStyle::Holes && !self.data.hole_patterns.counts.contains_key(&id) {
                     continue;
                 }
                 out.push((
                     id,
                     Geometry::Arc {
-                        center: self.sheet_point(circle.center.into()),
-                        radius_mm: circle.radius / self.scale,
+                        center: self.transform.paper(circle.center.into()),
+                        radius_mm: circle.radius / self.transform.scale,
                         start_rad: 0.0,
                         sweep_rad: std::f64::consts::TAU,
                     },
@@ -974,9 +981,9 @@ impl DimensionGeometry {
             }
         }
         if matches!(style, DiameterStyle::Outside | DiameterStyle::Stepped) {
-            for (&id, cyl) in &self.cylinders {
+            for (&id, cyl) in &self.data.cylinders {
                 for segment in cyl.visible_sides.iter().flatten() {
-                    let [from, to] = segment.map(|point| self.sheet_point(point.into()));
+                    let [from, to] = segment.map(|point| self.transform.paper(point.into()));
                     out.push((id, Geometry::Line { from, to }));
                 }
             }
@@ -990,7 +997,7 @@ impl DimensionGeometry {
     pub fn diameter_fraction(&self, id: TopoId, style: DiameterStyle, point: [f64; 2]) -> Option<f64> {
         use std::f64::consts::TAU;
 
-        let local = Vec2::new((point[0] - self.origin[0]) * self.scale + self.minimum[0], (point[1] - self.origin[1]) * self.scale + self.minimum[1]);
+        let local = Vec2::from(self.transform.local(point));
         if let Some(circle) = self.diameter_circle(id, style)
             && matches!(style, DiameterStyle::Inside | DiameterStyle::Outside | DiameterStyle::Broken | DiameterStyle::Holes)
         {
@@ -1001,12 +1008,12 @@ impl DimensionGeometry {
             return Some(libm::atan2(dy, dx).rem_euclid(TAU) / TAU);
         }
         if style == DiameterStyle::Broken
-            && let Some(arc) = self.arcs.get(&id)
+            && let Some(arc) = self.data.arcs.get(&id)
         {
             return arc_fraction(arc, local);
         }
         if matches!(style, DiameterStyle::Outside | DiameterStyle::Stepped)
-            && let Some(cyl) = self.cylinders.get(&id)
+            && let Some(cyl) = self.data.cylinders.get(&id)
         {
             let (min_t, max_t) = cylinder_axial_bounds(cyl)?;
             if max_t <= min_t {
@@ -1019,7 +1026,7 @@ impl DimensionGeometry {
     }
 
     pub(super) fn hole_count(&self, d: &DiameterDimension) -> Option<u32> {
-        self.hole_patterns.counts.get(&TopoId::parse(&d.diameter_target)?).copied()
+        self.data.hole_patterns.counts.get(&TopoId::parse(&d.diameter_target)?).copied()
     }
 
     pub(super) fn resolve_diameter(&self, dimension: &DiameterDimension) -> Option<DiameterLine> {
@@ -1032,13 +1039,13 @@ impl DimensionGeometry {
         match dimension.diameter_style {
             DiameterStyle::Inside | DiameterStyle::Holes => {
                 let circle = self.diameter_circle(id, dimension.diameter_style)?;
-                let radius_mm = circle.radius / self.scale;
+                let radius_mm = circle.radius / self.transform.scale;
                 if !(radius_mm.is_finite() && radius_mm > 0.0) {
                     return None;
                 }
                 let (sin, cos) = libm::sincos(dimension.fraction * TAU);
                 Some(DiameterLine::Inside {
-                    center: self.sheet_point(circle.center.into()),
+                    center: self.transform.paper(circle.center.into()),
                     radius_mm,
                     direction: [cos, sin],
                     placement: dimension.placement,
@@ -1046,19 +1053,25 @@ impl DimensionGeometry {
                 })
             }
             DiameterStyle::Outside => {
-                if let Some(circle) = self.projected_circles.get(&id) {
-                    let center = self.sheet_point(circle.center.into());
+                if let Some(circle) = self.data.projected_circles.get(&id) {
+                    let center = self.transform.paper(circle.center.into());
                     let r = circle.radius;
                     let dx = (dimension.placement[0] - center[0]).abs();
                     let dy = (dimension.placement[1] - center[1]).abs();
                     let (anchors, direction) = if dx >= dy {
                         (
-                            [self.sheet_point([circle.center.x, circle.center.y - r]), self.sheet_point([circle.center.x, circle.center.y + r])],
+                            [
+                                self.transform.paper([circle.center.x, circle.center.y - r]),
+                                self.transform.paper([circle.center.x, circle.center.y + r]),
+                            ],
                             LinearDirection::Vertical,
                         )
                     } else {
                         (
-                            [self.sheet_point([circle.center.x - r, circle.center.y]), self.sheet_point([circle.center.x + r, circle.center.y])],
+                            [
+                                self.transform.paper([circle.center.x - r, circle.center.y]),
+                                self.transform.paper([circle.center.x + r, circle.center.y]),
+                            ],
                             LinearDirection::Horizontal,
                         )
                     };
@@ -1071,12 +1084,13 @@ impl DimensionGeometry {
                         reference: false,
                     }));
                 }
-                let cyl = self.cylinders.get(&id)?;
+                let cyl = self.data.cylinders.get(&id)?;
                 let (min_t, max_t) = cylinder_axial_bounds(cyl)?;
                 let t = min_t + dimension.fraction * (max_t - min_t);
                 let normal = Vec2::new(-cyl.axis_dir.y, cyl.axis_dir.x);
                 let mid = Vec2::new(cyl.axis_origin.x + cyl.axis_dir.x * t, cyl.axis_origin.y + cyl.axis_dir.y * t);
-                let anchors = [-1.0, 1.0].map(|sign| self.sheet_point([mid.x + normal.x * sign * cyl.radius, mid.y + normal.y * sign * cyl.radius]));
+                let anchors =
+                    [-1.0, 1.0].map(|sign| self.transform.paper([mid.x + normal.x * sign * cyl.radius, mid.y + normal.y * sign * cyl.radius]));
                 let direction = if normal.x.abs() > 1.0 - 1e-6 {
                     LinearDirection::Horizontal
                 } else if normal.y.abs() > 1.0 - 1e-6 {
@@ -1094,22 +1108,22 @@ impl DimensionGeometry {
                 }))
             }
             DiameterStyle::Broken => {
-                if let Some(circle) = self.projected_circles.get(&id) {
-                    let radius_mm = circle.radius / self.scale;
+                if let Some(circle) = self.data.projected_circles.get(&id) {
+                    let radius_mm = circle.radius / self.transform.scale;
                     if !(radius_mm.is_finite() && radius_mm > 0.0) {
                         return None;
                     }
                     let (sin, cos) = libm::sincos(dimension.fraction * TAU);
                     return Some(DiameterLine::Broken {
-                        center: self.sheet_point(circle.center.into()),
+                        center: self.transform.paper(circle.center.into()),
                         radius_mm,
                         direction: [cos, sin],
                         placement: dimension.placement,
                         nominal_mm: circle.radius * 2.0,
                     });
                 }
-                let arc = self.arcs.get(&id)?;
-                let radius_mm = arc.radius / self.scale;
+                let arc = self.data.arcs.get(&id)?;
+                let radius_mm = arc.radius / self.transform.scale;
                 if !(radius_mm.is_finite() && radius_mm > 0.0) {
                     return None;
                 }
@@ -1123,7 +1137,7 @@ impl DimensionGeometry {
                 };
                 let (sin, cos) = libm::sincos(arc.start + fraction * arc.sweep);
                 Some(DiameterLine::Broken {
-                    center: self.sheet_point(arc.center.into()),
+                    center: self.transform.paper(arc.center.into()),
                     radius_mm,
                     direction: [cos, sin],
                     placement: dimension.placement,
@@ -1131,12 +1145,9 @@ impl DimensionGeometry {
                 })
             }
             DiameterStyle::Stepped => {
-                let cyl = self.cylinders.get(&id)?;
+                let cyl = self.data.cylinders.get(&id)?;
                 let normal = Vec2::new(-cyl.axis_dir.y, cyl.axis_dir.x);
-                let local_place = Vec2::new(
-                    (dimension.placement[0] - self.origin[0]) * self.scale + self.minimum[0],
-                    (dimension.placement[1] - self.origin[1]) * self.scale + self.minimum[1],
-                );
+                let local_place = Vec2::from(self.transform.local(dimension.placement));
                 let signed = (local_place.x - cyl.axis_origin.x) * normal.x + (local_place.y - cyl.axis_origin.y) * normal.y;
                 let mut side_idx = usize::from(signed < 0.0);
                 if cyl.visible_sides[side_idx].is_empty() {
@@ -1154,7 +1165,7 @@ impl DimensionGeometry {
                     cyl.axis_origin.y + cyl.axis_dir.y * t + normal.y * sign * cyl.radius,
                 ];
                 Some(DiameterLine::Stepped {
-                    tip: self.sheet_point(tip_model),
+                    tip: self.transform.paper(tip_model),
                     normal: [normal.x * sign, normal.y * sign],
                     placement: dimension.placement,
                     nominal_mm: cyl.radius * 2.0,
@@ -1165,7 +1176,7 @@ impl DimensionGeometry {
 
     pub fn predominant_radius(&self, dimensioned_arcs: &BTreeSet<TopoId>) -> Option<(f64, usize)> {
         let mut counts: BTreeMap<u64, (f64, usize)> = BTreeMap::new();
-        for (&id, arc) in &self.arcs {
+        for (&id, arc) in &self.data.arcs {
             if dimensioned_arcs.contains(&id) || !arc.radius.is_finite() || arc.radius <= 0.0 {
                 continue;
             }
@@ -1175,39 +1186,36 @@ impl DimensionGeometry {
         counts.into_values().max_by(|(r_a, c_a), (r_b, c_b)| c_a.cmp(c_b).then_with(|| r_b.total_cmp(r_a)))
     }
 
-    fn sheet_point(&self, [x, y]: [f64; 2]) -> [f64; 2] {
-        [self.origin[0] + (x - self.minimum[0]) / self.scale, self.origin[1] + (y - self.minimum[1]) / self.scale]
-    }
-
     /// Model-space point of a linear anchor, for closed-chain detection.
     pub(super) fn anchor_point(&self, anchor: &Anchor) -> Option<[f64; 2]> {
-        let points = self.targets.get(&(TopoId::parse(&anchor.id)?, anchor.kind))?;
+        let points = self.data.targets.get(&(TopoId::parse(&anchor.id)?, anchor.kind))?;
         Some(points[0])
     }
 
     pub fn targets(&self, direction: LinearDirection) -> impl Iterator<Item = (TopoId, AnchorKind, [[f64; 2]; 2])> + '_ {
-        self.targets
+        self.data
+            .targets
             .iter()
             .filter(move |&(&(_, kind), &points)| supports(kind, points, direction))
-            .map(|(&(id, kind), &points)| (id, kind, points.map(|p| self.sheet_point(p))))
+            .map(|(&(id, kind), &points)| (id, kind, points.map(|p| self.transform.paper(p))))
     }
 
     fn edge_segments<'a>(&'a self, edges: &'a BTreeMap<TopoId, ProjectedStraightEdge>) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + 'a {
-        edges.iter().flat_map(move |(&id, edge)| edge.visible.iter().map(move |segment| (id, segment.map(|p| self.sheet_point(p.into())))))
+        edges.iter().flat_map(move |(&id, edge)| edge.visible.iter().map(move |segment| (id, segment.map(|p| self.transform.paper(p.into())))))
     }
 
     pub fn straight_targets(&self) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
-        self.edge_segments(&self.straight_edges)
+        self.edge_segments(&self.data.straight_edges)
     }
 
     pub fn angular_targets(&self) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
-        self.straight_targets().chain(self.edge_segments(&self.hole_patterns.axes))
+        self.straight_targets().chain(self.edge_segments(&self.data.hole_patterns.axes))
     }
 
     fn angular_lines(&self, edges: &[String; 2]) -> Option<[&ProjectedStraightEdge; 2]> {
         let [a, b] = edges.each_ref().map(|id| {
             let key = TopoId::parse(id)?;
-            self.straight_edges.get(&key).or_else(|| self.hole_patterns.axes.get(&key))
+            self.data.straight_edges.get(&key).or_else(|| self.data.hole_patterns.axes.get(&key))
         });
         let (a, b) = (a?, b?);
         let [p, q] = a.endpoints;
@@ -1228,7 +1236,7 @@ impl DimensionGeometry {
         let side_b = orient2d_det(c, d, b);
         let at = side_a / (side_a - side_b);
         let center = Vec2::new(a.x + at * (b.x - a.x), a.y + at * (b.y - a.y));
-        let origin = self.sheet_point(center.into());
+        let origin = self.transform.paper(center.into());
         let [dx, dy] = std::array::from_fn(|i| dimension.placement[i] - origin[i]);
         let radius_mm = libm::hypot(dx, dy);
         if radius_mm == 0.0 || !(radius_mm * PI).is_finite() {
@@ -1285,7 +1293,7 @@ impl DimensionGeometry {
         edge.visible
             .iter()
             .map(|segment| {
-                let [a, b] = segment.map(|p| ((p.x - center.x) * cos + (p.y - center.y) * sin) / self.scale);
+                let [a, b] = segment.map(|p| ((p.x - center.x) * cos + (p.y - center.y) * sin) / self.transform.scale);
                 radius_mm.clamp(a.min(b), a.max(b)).max(0.0)
             })
             .min_by(|a, b| (a - radius_mm).abs().total_cmp(&(b - radius_mm).abs()))
@@ -1297,7 +1305,7 @@ impl DimensionGeometry {
             return None;
         }
         let [a, b] = dimension.anchors.each_ref().map(|anchor| {
-            let &points = self.targets.get(&(TopoId::parse(&anchor.id)?, anchor.kind))?;
+            let &points = self.data.targets.get(&(TopoId::parse(&anchor.id)?, anchor.kind))?;
             supports(anchor.kind, points, dimension.direction).then_some(points)
         });
         let [a, b] = [a?, b?];
@@ -1305,7 +1313,7 @@ impl DimensionGeometry {
             LinearDirection::Aligned => [a[0], b[0]],
             direction => {
                 let across = usize::from(direction == LinearDirection::Horizontal);
-                let offset = (dimension.placement[across] - self.origin[across]) * self.scale + self.minimum[across];
+                let offset = self.transform.local(dimension.placement)[across];
                 let pick = |[start, end]: [[f64; 2]; 2]| {
                     let mut point = start;
                     point[across] = offset.clamp(start[across].min(end[across]), start[across].max(end[across]));
@@ -1324,7 +1332,7 @@ impl DimensionGeometry {
             return None;
         }
         Some(LinearDimension {
-            anchors: anchors.map(|p| self.sheet_point(p)),
+            anchors: anchors.map(|p| self.transform.paper(p)),
             direction: dimension.direction,
             placement: dimension.placement,
             nominal_mm,
@@ -1343,7 +1351,7 @@ impl DimensionGeometry {
     }
 
     pub(super) fn record_chamfer(&mut self, id: TopoId, leg: Option<f64>) {
-        let Some(edge) = self.straight_edges.get(&id) else { return };
+        let Some(edge) = self.data.straight_edges.get(&id) else { return };
         let Some(leg) = leg else {
             self.chamfer_legs.insert(id, None);
             return;
@@ -1358,7 +1366,7 @@ impl DimensionGeometry {
     }
 
     fn chamfer_edge(&self, id: TopoId, omitted: bool) -> Option<([Vec2; 2], f64)> {
-        let edge = self.straight_edges.get(&id)?;
+        let edge = self.data.straight_edges.get(&id)?;
         let [a, b] = edge.endpoints;
         if edge.visible.is_empty() || a.x == b.x {
             return None;
@@ -1369,7 +1377,7 @@ impl DimensionGeometry {
             None => return None,
         };
         // GOST 2.307-2011 §5.44 limits the leg on paper.
-        (!omitted || leg / self.scale <= 1.0).then_some(([a, b], leg))
+        (!omitted || leg / self.transform.scale <= 1.0).then_some(([a, b], leg))
     }
 
     pub fn chamfer_targets(&self, omitted: bool) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
@@ -1378,7 +1386,7 @@ impl DimensionGeometry {
 
     pub(super) fn resolve_chamfer(&self, dimension: &ChamferDimension) -> Option<LinearDimension> {
         let ([a, b], nominal_mm) = self.chamfer_edge(TopoId::parse(&dimension.chamfer_edge)?, dimension.omitted)?;
-        let anchors = [a, b].map(|p| self.sheet_point(p.into()));
+        let anchors = [a, b].map(|p| self.transform.paper(p.into()));
         let placement = dimension.placement;
         if !placement.iter().all(|v| v.is_finite()) {
             return None;
@@ -1389,7 +1397,7 @@ impl DimensionGeometry {
     }
 
     fn incline(&self, id: TopoId) -> Option<([Vec2; 2], f64)> {
-        let edge = self.straight_edges.get(&id)?;
+        let edge = self.data.straight_edges.get(&id)?;
         let [a, b] = edge.endpoints;
         let slope = (b.y - a.y) / (b.x - a.x);
         (slope.is_finite() && slope != 0.0 && !edge.visible.is_empty()).then_some((edge.endpoints, slope))
@@ -1428,7 +1436,7 @@ impl DimensionGeometry {
 
     pub(super) fn resolve_slope(&self, d: &SlopeDimension) -> Option<SlopeLine> {
         let id = TopoId::parse(&d.slope_edge)?;
-        let edge = self.straight_edges.get(&id)?;
+        let edge = self.data.straight_edges.get(&id)?;
         let [a, b] = edge.endpoints;
         let tip = Vec2::new(a.x + (b.x - a.x) * d.fraction, a.y + (b.y - a.y) * d.fraction);
         let (gradient, segment) = match (&d.opposite, d.format) {
@@ -1451,9 +1459,15 @@ impl DimensionGeometry {
         let baseline = d.direct.then(|| {
             let [p, q] = segment;
             let ordered = if p.x < q.x { [p, q] } else { [q, p] };
-            ordered.map(|v| self.sheet_point(v.into()))
+            ordered.map(|v| self.transform.paper(v.into()))
         });
-        Some(SlopeLine { tip: self.sheet_point(tip.into()), placement: d.placement, gradient: gradient.abs(), rises_right: gradient > 0.0, baseline })
+        Some(SlopeLine {
+            tip: self.transform.paper(tip.into()),
+            placement: d.placement,
+            gradient: gradient.abs(),
+            rises_right: gradient > 0.0,
+            baseline,
+        })
     }
 
     pub fn slope_fraction(&self, id: TopoId, point: [f64; 2]) -> Option<f64> {
@@ -1461,14 +1475,14 @@ impl DimensionGeometry {
     }
 
     pub fn edge_fraction(&self, id: TopoId, point: [f64; 2]) -> Option<f64> {
-        let edge = self.straight_edges.get(&id)?;
+        let edge = self.data.straight_edges.get(&id)?;
         let [a, b] = edge.visible.first().copied().unwrap_or(edge.endpoints);
         Some(self.segment_fraction([a, b], point))
     }
 
     fn segment_fraction(&self, [a, b]: [Vec2; 2], point: [f64; 2]) -> f64 {
-        let [ax, ay] = self.sheet_point(a.into());
-        let [bx, by] = self.sheet_point(b.into());
+        let [ax, ay] = self.transform.paper(a.into());
+        let [bx, by] = self.transform.paper(b.into());
         let (dx, dy) = (bx - ax, by - ay);
         let len_sq = dx * dx + dy * dy;
         if len_sq == 0.0 {
@@ -1480,7 +1494,7 @@ impl DimensionGeometry {
     fn rect_edges_resolved(&self, edges: &[String; 2]) -> Option<[(&ProjectedStraightEdge, f64); 2]> {
         let [a, b] = edges.each_ref().map(|id| {
             let key = TopoId::parse(id)?;
-            self.straight_edges.get(&key).or_else(|| self.hole_patterns.axes.get(&key))
+            self.data.straight_edges.get(&key).or_else(|| self.data.hole_patterns.axes.get(&key))
         });
         let (a, b) = (a?, b?);
         let [p0, p1] = a.endpoints;
@@ -1505,7 +1519,7 @@ impl DimensionGeometry {
         let [(first, first_side_mm), (_, second_side_mm)] = self.rect_edges_resolved(&dimension.rect_edges)?;
         let [a, b] = first.visible.first().copied().unwrap_or(first.endpoints);
         let tip = Vec2::new(a.x + (b.x - a.x) * dimension.fraction, a.y + (b.y - a.y) * dimension.fraction);
-        Some(RectSectionLine { tip: self.sheet_point(tip.into()), placement: dimension.placement, first_side_mm, second_side_mm })
+        Some(RectSectionLine { tip: self.transform.paper(tip.into()), placement: dimension.placement, first_side_mm, second_side_mm })
     }
 
     pub(super) fn corner_guides(&self, dimension: &DrawingDimension) -> [Option<[[f64; 2]; 2]>; 2] {
@@ -1514,7 +1528,7 @@ impl DimensionGeometry {
                 return None;
             }
             let id = TopoId::parse(&anchor.id)?;
-            Some(self.corners.get(&id)?.map(|point| self.sheet_point(point.into())))
+            Some(self.data.corners.get(&id)?.map(|point| self.transform.paper(point.into())))
         })
     }
 
