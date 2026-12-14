@@ -13,7 +13,9 @@ use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use crate::canvas::Canvas;
 
 mod dimensions;
+mod placement;
 use dimensions::DimensionTool;
+pub(crate) use placement::Control;
 
 use datum_drawing::sheet::LayerAssignments;
 pub(crate) const SELECTED: Color32 = Color32::from_rgb(225, 106, 32);
@@ -22,7 +24,7 @@ pub type PreviewResult = Arc<Result<Preview, String>>;
 
 #[derive(Default)]
 pub struct Cache {
-    values: Vec<(TopoId, Option<datum_graph::ValueRef>, [Option<serde_json::Value>; 3])>,
+    values: Vec<(TopoId, Option<datum_graph::ValueRef>, [Option<serde_json::Value>; 4])>,
     preview: Option<PreviewResult>,
 }
 
@@ -46,7 +48,8 @@ impl Cache {
                 (
                     nodes[index].id,
                     evaluated[index].as_ref().ok().cloned(),
-                    [METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY, STANDARD_KEY].map(|key| nodes[index].metadata.get(key)),
+                    [METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY, STANDARD_KEY, datum_model::drawing::VIEWS_KEY]
+                        .map(|key| nodes[index].metadata.get(key)),
                 )
             })
             .collect();
@@ -78,9 +81,12 @@ pub(crate) struct DrawingView {
     canvas: Canvas,
     cap_texture: Option<egui::TextureHandle>,
     dimension: Option<DimensionTool>,
+    placement: Option<placement::Tool>,
+    pub(crate) repair: Option<(String, DrawingAnnotation)>,
 }
 
 pub(crate) enum DrawingAction<'a> {
+    Views(&'a DrawingPage, Vec<datum_model::drawing::DrawingView>),
     Select(&'a DrawingPage, TopoId),
     AddDimension(&'a DrawingPage, DrawingAnnotation),
 }
@@ -131,9 +137,11 @@ impl Preview {
             let painter = painter.with_clip_rect(paper);
             let pointer = pointer.filter(|&at| paper.contains(at));
             let scale = view.canvas.scale as f32;
-            let select_pointer = pointer.filter(|_| view.dimension.is_none());
+            let select_pointer = pointer.filter(|_| view.dimension.is_none() && view.placement.is_none());
             let mut overlay = None;
-            if let Some(tool) = &mut view.dimension {
+            if let Some(tool) = &mut view.dimension
+                && view.repair.as_ref().is_none_or(|(name, _)| name == &page.name)
+            {
                 let cursor =
                     pointer.or(hover).filter(|&at| paper.contains(at)).map(|at| (at, view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0])));
                 if let Some(mut placement) = tool.on_page(page, &painter, point, cursor, pointer.is_some()) {
@@ -146,6 +154,9 @@ impl Preview {
                         placement.dimension.set_placement(resolved);
                         tool.finish(resolved);
                         pick = Some(DrawingAction::AddDimension(page, placement.dimension));
+                        if view.repair.is_some() {
+                            view.dimension = None;
+                        }
                     }
                 }
             }
@@ -155,6 +166,13 @@ impl Preview {
                 })
             {
                 pick = Some(DrawingAction::Select(page, id));
+            }
+            if let Some(tool) = &mut view.placement {
+                let local = |at| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                if let Some(views) = tool.show(page, &painter, point, hover.filter(|&p| paper.contains(p)).map(local), pointer.map(local)) {
+                    pick = Some(DrawingAction::Views(page, views));
+                    view.placement = None;
+                }
             }
             let blocked = overlay.as_ref().map_or_else(|| page.blocked_dimensions(), |overlay| overlay.blocked.as_slice());
             for &placement in page.unresolved_dimensions.iter().chain(blocked) {

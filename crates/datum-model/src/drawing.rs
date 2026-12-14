@@ -27,6 +27,7 @@ use serde_json::Value;
 
 use crate::{library, workspace};
 
+pub mod deletion;
 pub mod dimensions;
 mod linked;
 mod standard;
@@ -89,6 +90,10 @@ fn flatten_properties(prefix: &str, obj: &serde_json::Map<String, Value>, out: &
 
 /// A sheet and the vector primitives of its optional drawing views.
 pub struct DrawingPage {
+    pub body_name: Option<String>,
+    pub lost_supports: BTreeMap<DimensionView, SupportError>,
+    pub views: Vec<DrawingView>,
+    projections: [ProjectionPreview; 3],
     pub can_fill_table: bool,
     pub standard_name: String,
     pub available_standards: Arc<[String]>,
@@ -117,6 +122,7 @@ struct DimensionLayers {
     dimensions: Vec<PlacedDimension>,
     /// Source annotations, kept for closed-chain detection.
     annotations: Vec<DrawingAnnotation>,
+    lost_indices: Vec<usize>,
     contours: Vec<(Stroke<'static>, Option<TopoId>)>,
     contour_views: Vec<(DimensionView, std::ops::Range<usize>)>,
     masked_lines: Vec<(Stroke<'static>, Option<TopoId>)>,
@@ -171,6 +177,13 @@ impl DimensionOverlay {
 }
 
 impl DrawingPage {
+    pub fn lost_dimensions(&self) -> impl Iterator<Item = &DrawingAnnotation> {
+        self.dimensions.lost_indices.iter().map(|&index| &self.dimensions.annotations[index])
+    }
+
+    pub(crate) fn into_annotations(self) -> Vec<DrawingAnnotation> {
+        self.dimensions.annotations
+    }
     // Restore only an unbroken bevel between two axis-aligned contour segments.
     fn omitted_chamfer(&self, view: DimensionView, line: LinearDimension) -> Option<PlacedGeometry> {
         let [a, b] = line.anchors;
@@ -864,6 +877,10 @@ pub fn layout_graph_sheets(
             .unwrap_or_default();
         let (linked_table, table_rows) = source.map_or_else(|| (None, Vec::new()), |(linked, rows)| (Some(linked), rows));
         let mut page = DrawingPage {
+            body_name: None,
+            lost_supports: BTreeMap::new(),
+            views: Vec::new(),
+            projections: Default::default(),
             can_fill_table,
             standard_name: template.name.clone(),
             available_standards: Arc::default(),
@@ -912,6 +929,7 @@ pub fn layout_graph_sheets(
                 (_, value) => {
                     let body =
                         value.body().ok_or_else(|| format!("sheet `{}`: input `{}` must be a body or enabled unfold", node.name, source.name))?;
+                    page.body_name = Some(source.name.clone());
                     layout_body(body, area, template, fonts, &mut page, views)
                 }
             };
@@ -938,7 +956,7 @@ pub fn layout_graph_sheets(
         }
         page.dimensions.reserved_rects = reserved_rects(template, &spec, page.sheet.frame);
         let area = view_area(template, &spec, page.sheet.frame);
-        for dimension in &dimensions {
+        for (index, dimension) in dimensions.iter().enumerate() {
             if let DrawingAnnotation::Radius(radius) = dimension {
                 if let Some(id) = TopoId::parse(&radius.arc) {
                     page.dimensioned_arcs.insert(id);
@@ -952,6 +970,7 @@ pub fn layout_graph_sheets(
             if let Some(resolved) = page.resolve_annotation(dimension) {
                 page.dimensions.dimensions.push(resolved);
             } else {
+                page.dimensions.lost_indices.push(index);
                 page.unresolved_dimensions.push(dimension.placement());
             }
         }
@@ -1066,7 +1085,46 @@ fn vertical_row_axis(view: &datum_brep::OrthographicProjection, mid: f64) -> boo
 
 pub const VIEWS_KEY: &str = "drawing.views";
 
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub struct FaceSupport(pub TopoId);
+
+impl TryFrom<String> for FaceSupport {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        TopoId::parse(&value).map(Self).ok_or("invalid face ID")
+    }
+}
+
+impl From<FaceSupport> for String {
+    fn from(value: FaceSupport) -> Self {
+        format!("{:?}", value.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SupportError {
+    MissingFace,
+    NotPlanar,
+    UnsupportedDirection,
+    DirectionChanged,
+}
+
+impl FaceSupport {
+    pub fn direction(self, body: &Body) -> Result<ProjectionDirection, SupportError> {
+        let index = body.faces().binary_search_by_key(&self.0, |face| face.id).map_err(|_| SupportError::MissingFace)?;
+        let plane = body.faces()[index].surface.plane().ok_or(SupportError::NotPlanar)?;
+        ProjectionDirection::ALL
+            .into_iter()
+            .find(|&direction| {
+                let n = datum_brep::ORTHOGRAPHIC_AXES[direction as usize](plane.normal);
+                n.x == 0. && n.y == 0. && n.z > 0.
+            })
+            .ok_or(SupportError::UnsupportedDirection)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectionDirection {
     Front,
@@ -1074,9 +1132,15 @@ pub enum ProjectionDirection {
     Left,
 }
 
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DrawingView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<FaceSupport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<DimensionView>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
     /// Omit for the original instance identified by its direction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u32>,
@@ -1088,12 +1152,130 @@ pub struct DrawingView {
 }
 
 impl DrawingView {
-    fn key(self) -> DimensionView {
+    pub fn key(self) -> DimensionView {
         self.id.map(DimensionView::Instance).unwrap_or(match self.direction {
             ProjectionDirection::Front => DimensionView::Front,
             ProjectionDirection::Top => DimensionView::Top,
             ProjectionDirection::Left => DimensionView::Left,
         })
+    }
+}
+
+impl ProjectionDirection {
+    const ALL: [Self; 3] = [Self::Front, Self::Top, Self::Left];
+    fn axes(self, lo: datum_math::Vec3, hi: datum_math::Vec3) -> (usize, [f64; 2], [f64; 2]) {
+        let size = hi - lo;
+        match self {
+            Self::Front => (0, [lo.x, lo.z], [size.x, size.z]),
+            Self::Top => (1, [lo.x, lo.y], [size.x, size.y]),
+            Self::Left => (2, [-hi.y, lo.z], [size.y, size.z]),
+        }
+    }
+
+    pub fn shared_axis(self, other: Self) -> Option<usize> {
+        use ProjectionDirection::*;
+        match (self, other) {
+            (Front, Top) | (Top, Front) => Some(0),
+            (Front, Left) | (Left, Front) => Some(1),
+            _ => None,
+        }
+    }
+}
+
+/// Resolve parents before children regardless of metadata order.
+pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
+    let indices: BTreeMap<_, _> = views.iter().enumerate().map(|(i, v)| (v.key(), i)).collect();
+    if indices.len() != views.len() {
+        return Err("drawing.views requires unique view identities".into());
+    }
+    let mut children = vec![Vec::new(); views.len()];
+    let mut ready = Vec::new();
+    for (i, v) in views.iter().enumerate() {
+        if let Some(parent) = v.parent {
+            if v.support.is_some() {
+                return Err("only root views can reference a face".into());
+            }
+            let &j = indices.get(&parent).ok_or_else(|| format!("missing parent {parent:?}"))?;
+            let axis = v.direction.shared_axis(views[j].direction).ok_or("incompatible projection directions")?;
+            if !v.detached && v.scale != views[j].scale {
+                return Err("aligned views require equal scales".into());
+            }
+            children[j].push((i, axis));
+        } else if v.detached {
+            return Err("detached view requires a parent".into());
+        } else {
+            ready.push(i);
+        }
+    }
+    let mut count = 0;
+    while let Some(i) = ready.pop() {
+        count += 1;
+        for &(j, axis) in &children[i] {
+            if !views[j].detached {
+                views[j].origin[axis] = views[i].origin[axis];
+            }
+            ready.push(j);
+        }
+    }
+    if count != views.len() {
+        return Err("cyclic drawing view links".into());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ProjectionPreview {
+    lines: Vec<[Vec2; 2]>,
+    minimum: [f64; 2],
+    size: [f64; 2],
+    label_margin: f64,
+}
+
+impl DrawingPage {
+    fn projection(&self, view: DrawingView) -> &ProjectionPreview {
+        &self.projections[view.direction as usize]
+    }
+
+    pub fn view_size(&self, view: DrawingView) -> [f64; 2] {
+        self.projection(view).size.map(|x| x / view.scale)
+    }
+
+    pub fn initial_scale(&self, direction: ProjectionDirection) -> f64 {
+        let preview = &self.projections[direction as usize];
+        let [w, h] = preview.size;
+        let [width, height] = self.sheet.size_mm;
+        self.views
+            .first()
+            .map(|v| v.scale)
+            .into_iter()
+            .chain(SCALE_DENOMINATORS)
+            .find(|&scale| w / scale <= width && h / scale + preview.label_margin <= height)
+            .unwrap_or(1.)
+    }
+
+    pub fn view_fits(&self, view: DrawingView) -> bool {
+        let [w, h] = self.view_size(view);
+        let [x, y] = view.origin;
+        x >= 0. && y >= 0. && x + w <= self.sheet.size_mm[0] && y + h + self.projection(view).label_margin <= self.sheet.size_mm[1]
+    }
+
+    fn view_transform(&self, view: DrawingView) -> ViewTransform {
+        ViewTransform { origin: view.origin, minimum: self.projection(view).minimum, scale: view.scale }
+    }
+
+    pub fn project_point(&self, view: DrawingView, world: datum_math::Vec3) -> [f64; 2] {
+        let p = datum_brep::ORTHOGRAPHIC_AXES[view.direction as usize](world);
+        self.view_transform(view).paper([p.x, p.y])
+    }
+
+    pub fn view_coordinates(&self, view: DrawingView, paper: [f64; 2]) -> [f64; 2] {
+        self.view_transform(view).local(paper)
+    }
+
+    pub fn view_lines(&self, view: DrawingView) -> impl Iterator<Item = [[f64; 2]; 2]> {
+        let projection = self.projection(view);
+        let transform = self.view_transform(view);
+        projection.lines.iter().map(move |line| line.map(|p| transform.paper(p.into())))
     }
 }
 
@@ -1116,8 +1298,18 @@ fn automatic_views(size: datum_math::Vec3, area: SheetRect, style: &TextStyle) -
 
     // First-angle projection: top below the front, left to its right.
     let origins = [[x, upper], [x, y + text], [x + size.x / scale + gap, upper]];
-    let directions = [ProjectionDirection::Front, ProjectionDirection::Top, ProjectionDirection::Left];
-    Ok((std::array::from_fn(|i| DrawingView { id: None, direction: directions[i], origin: origins[i], scale }), y))
+    Ok((
+        std::array::from_fn(|i| DrawingView {
+            support: None,
+            parent: (i != 0).then_some(DimensionView::Front),
+            detached: false,
+            id: None,
+            direction: ProjectionDirection::ALL[i],
+            origin: origins[i],
+            scale,
+        }),
+        y,
+    ))
 }
 
 fn layout_body(
@@ -1134,9 +1326,7 @@ fn layout_body(
     let (placements, automatic_y) = if let Some(value) = data {
         let mut views: Vec<DrawingView> = serde::Deserialize::deserialize(value).map_err(|e| format!("{VIEWS_KEY}: {e}"))?;
         views.sort_by_key(|v| v.key());
-        if views.is_empty() || views.windows(2).any(|p| p[0].key() == p[1].key()) {
-            return Err("drawing.views requires nonempty, unique view identities".into());
-        }
+        resolve_view_links(&mut views)?;
         for v in &views {
             if !SCALE_DENOMINATORS.contains(&v.scale) && ![2., 2.5, 4., 5., 10., 20., 40., 50., 100.].contains(&(1. / v.scale)) {
                 return Err(format!("unsupported drawing scale for {:?}", v.key()));
@@ -1152,27 +1342,31 @@ fn layout_body(
     let mut views = orthographic_projections(body).map_err(|e| e.to_string())?;
     let mut sources: [Option<(DimensionView, bool)>; 3] = [None, None, None];
     let face = fonts.resolve_style(&style).map_err(|e| e.to_string())?;
-    for placement in placements {
+    page.projections = ProjectionDirection::ALL.map(|direction| {
+        let (index, minimum, size) = direction.axes(lo, hi);
+        ProjectionPreview { lines: std::mem::take(&mut views[index].lines), minimum, size, label_margin: 2. * style.height_mm }
+    });
+    page.views = placements;
+    for &placement in &page.views {
         let view = placement.key();
+        if let Some(face) = placement.support {
+            match face.direction(body) {
+                Ok(direction) if direction == placement.direction => {}
+                result => {
+                    page.lost_supports.insert(view, result.err().unwrap_or(SupportError::DirectionChanged));
+                }
+            }
+        }
         let DrawingView { origin, direction, scale, .. } = placement;
-        let (index, minimum, width) = match direction {
-            ProjectionDirection::Front => (0, [lo.x, lo.z], size.x),
-            ProjectionDirection::Top => (1, [lo.x, lo.y], size.x),
-            ProjectionDirection::Left => (2, [-hi.y, lo.z], size.y),
-        };
-        let height = if matches!(direction, ProjectionDirection::Top) { size.y } else { size.z };
+        let index = direction as usize;
+        let [width, height] = page.projections[index].size;
         // Leave one text height between the outline and the individual scale.
         let scale_y = origin[1] + height / scale + style.height_mm;
-        if data.is_some()
-            && (origin[0] < 0.
-                || origin[1] < 0.
-                || origin[0] + width / scale > page.sheet.size_mm[0]
-                || scale_y + style.height_mm > page.sheet.size_mm[1])
-        {
+        if data.is_some() && !page.view_fits(placement) {
             return Err(format!("view {view:?} lies outside the sheet"));
         }
         let projection = &mut views[index];
-        let transform = ViewTransform { origin, minimum, scale };
+        let transform = page.view_transform(placement);
         let point = |p: Vec2| transform.paper(p.into());
         let mid = f64::midpoint(lo.x, hi.x);
         let (geometry, symmetric) = if let Some((key, symmetric)) = sources[index] {
@@ -1193,7 +1387,7 @@ fn layout_body(
         page.dimensions.masked_lines.extend(circle_centerlines(&geometry, holes, point, scale, symmetry).map(|stroke| (stroke, None)));
         page.dimension_views.insert(view, geometry);
         let start = page.dimensions.contours.len();
-        page.dimensions.contours.extend(projection.lines.iter().copied().map(|[a, b]| {
+        page.dimensions.contours.extend(page.projections[index].lines.iter().copied().map(|[a, b]| {
             (
                 Stroke {
                     element: DrawingElement::Contour,
@@ -1680,6 +1874,11 @@ pub fn write_pdf_rows_with_options(
     for row in rows {
         let (graph, evaluation) = row?;
         let pages = layout_graph_sheets(graph.borrow(), evaluation.borrow(), project, &BTreeMap::new(), &fonts)?;
+        for page in &pages {
+            if let Some((view, reason)) = page.lost_supports.first_key_value() {
+                return Err(format!("sheet `{}`: view {view:?} lost its face ({reason:?})", page.name));
+            }
+        }
         if let Some(page) = pages.iter().find(|page| !page.blocked_dimensions().is_empty()) {
             return Err(format!("sheet `{}`: no clearance for {} dimension number(s)", page.name, page.blocked_dimensions().len()));
         }
@@ -2182,8 +2381,11 @@ mod tests {
         std::fs::write(std::env::temp_dir().join("datum-eskd-instances.pdf"), bytes).unwrap();
         set(&mut graph, json!([small]));
         assert_eq!(layout(&graph).unwrap().unresolved_dimensions, vec![second.placement]);
+        set(&mut graph, json!([]));
+        let empty = layout(&graph).unwrap();
+        assert!(empty.views.is_empty());
+        assert_eq!(empty.unresolved_dimensions, vec![first.placement, second.placement]);
         for bad in [
-            json!([]),
             json!([large, large]),
             json!([small, small]),
             json!([{"direction":"left","origin":[1,20],"scale":0}]),

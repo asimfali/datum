@@ -283,6 +283,7 @@ struct Mark {
 /// What a plane or a face is picked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Purpose {
+    DrawingFace,
     Sketch,
     Look,
     /// A work plane offset from it.
@@ -7341,6 +7342,7 @@ impl Viewer {
             let branch_hint;
             let hint = match purpose {
                 Purpose::Sketch => "Click a plane or a plane face to sketch on · Enter or a right click: XY · Esc: cancel",
+                Purpose::DrawingFace => self.i18n.t("drawing-view-pick","Pick a front, top or left planar face in 3D · Esc to cancel"),
                 Purpose::Look => "Click a face or a plane to look straight at · Esc: cancel",
                 Purpose::Flange => self.i18n.t(
                     "flange-pick",
@@ -7422,6 +7424,7 @@ impl Viewer {
         let aspect = f64::from(rect.width() / rect.height().max(1.0));
         self.toggle_uses(ui, rect, r, offset, aspect);
         let mut chosen = None;
+        let mut drawing_point = None;
         let work = self.work_planes();
         // The extrusion's wait for a sketch also takes an end of sheet metal clicked: a flange.
         let waiting = self.waits_for_sketch();
@@ -7481,6 +7484,11 @@ impl Viewer {
                 }
                 let (anchor, radius) = sphere(&m.scene);
                 let (origin, dir) = d.camera.ray(x / half.0, -y / half.1, aspect, anchor, radius);
+                if purpose == Purpose::DrawingFace {
+                    let hit = m.scene.pick(origin, dir)?;
+                    drawing_point = Some(origin + dir * hit.distance);
+                    return Some(Under::Face(hit));
+                }
                 if purpose == Purpose::Flange {
                     // An end by its edge, within a few pixels, as a flange is picked in Inventor;
                     // else the narrow end face itself under the cursor.
@@ -7707,6 +7715,22 @@ impl Viewer {
                 };
                 self.open_mirror(target, plane, label);
             }
+            Some((Purpose::DrawingFace, Under::Face(hit))) => {
+                let d = &mut self.docs[self.active];
+                let Some(m) = &d.model else { return };
+                let Some(Ok(preview)) = m.drawing.as_deref() else { return };
+                let Some(name) = m.bodies.get(hit.body) else { return };
+                let Some(solid) = m.feature_values.get(name).and_then(|v| v.body()) else { return };
+                let Some(point) = drawing_point else { return };
+                if let Ok(params) = d.drawing_view.pick_support(&preview.pages, name, solid, hit.face, point) {
+                    d.picking = None;
+                    d.under = None;
+                    if let Some(params) = params {
+                        self.send(Request::Command("set_drawing_views", params));
+                    }
+                }
+            }
+            Some((Purpose::DrawingFace, _)) => {}
             Some((Purpose::Branch, Under::Face(f))) => self.branch_click(f.body),
             Some((Purpose::Branch, _)) => {}
             Some((Purpose::Plane, under)) => {
@@ -12467,6 +12491,10 @@ impl Viewer {
             doc.drawing_open = open;
             if !open {
                 doc.drawing_pick = None;
+                if doc.picking == Some(Purpose::DrawingFace) {
+                    doc.picking = None;
+                }
+                doc.drawing_view.cancel_views();
                 doc.table_fill = None;
             }
             self.send(Request::Drawing(open));
@@ -12565,11 +12593,28 @@ impl Viewer {
             ui.weak(self.i18n.t("drawing-empty", "This document has no enabled drawing sheets."));
             return;
         }
-        if preview.pages.iter().any(|page| !page.dimension_views.is_empty()) {
-            doc.drawing_view.dimension_controls(ui, &self.i18n);
+        if doc.drawing_view.wants_face() && doc.picking != Some(Purpose::DrawingFace) {
+            doc.drawing_view.cancel_views();
         }
-        if preview.pages.iter().any(|page| !page.unresolved_dimensions.is_empty()) {
-            ui.colored_label(ui.visuals().error_fg_color, self.i18n.t("drawing-dimension-lost", "Some dimension anchors are missing (?)."));
+        match doc.drawing_view.view_controls(ui, &self.i18n, &preview.pages) {
+            Some(crate::drawing::Control::Pick) => {
+                self.pick(Purpose::DrawingFace);
+                return;
+            }
+            Some(crate::drawing::Control::Delete(params)) => {
+                self.send(Request::Command("delete_drawing_view", params));
+                return;
+            }
+            None => {}
+        }
+        if doc.picking == Some(Purpose::DrawingFace) && !doc.drawing_view.wants_face() {
+            doc.picking = None;
+        }
+        if !doc.drawing_view.placing_view() {
+            doc.drawing_view.repair_controls(ui, &self.i18n, &preview.pages);
+            if preview.pages.iter().any(|page| !page.dimension_views.is_empty()) {
+                doc.drawing_view.dimension_controls(ui, &self.i18n);
+            }
         }
         let active = |page: &datum_model::drawing::DrawingPage, id| {
             doc.drawing_pick == Some(id)
@@ -12589,9 +12634,19 @@ impl Viewer {
                 self.select_model_object(element, false);
                 self.docs[self.active].drawing_pick = Some(id);
             }
+            Some(crate::drawing::DrawingAction::Views(page, views)) => {
+                let params = json!({"sheet": page.name, "views": views});
+                self.send(Request::Command("set_drawing_views", params));
+            }
             Some(crate::drawing::DrawingAction::AddDimension(page, dimension)) => {
-                let params = json!({"sheet": page.name, "dimension": dimension});
-                self.send(Request::Command("add_drawing_dimension", params));
+                let mut params = json!({"sheet": page.name, "dimension": dimension});
+                let command = if let Some((_, previous)) = doc.drawing_view.repair.take() {
+                    params["previous"] = json!(previous);
+                    "replace_drawing_dimension"
+                } else {
+                    "add_drawing_dimension"
+                };
+                self.send(Request::Command(command, params));
             }
             None => {}
         }

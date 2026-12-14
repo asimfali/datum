@@ -190,6 +190,7 @@ mod tests {
             include_str!("app/drawing_settings.rs"),
             include_str!("app/table_fill.rs"),
             include_str!("drawing/dimensions.rs"),
+            include_str!("drawing/placement.rs"),
             include_str!("app/forms/edge_finish.rs"),
             include_str!("app/forms/metadata.rs"),
             include_str!("app/forms/rib.rs"),

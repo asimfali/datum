@@ -82,6 +82,9 @@ pub fn orthographic_views(body: &Body) -> Result<[Vec<Segment>; 3], BrepError> {
     Ok(orthographic_projections(body)?.map(|view| view.lines))
 }
 
+/// Front, top and left in paper axes, with depth increasing towards the viewer.
+pub const ORTHOGRAPHIC_AXES: [fn(Vec3) -> Vec3; 3] = [|p| Vec3::new(p.x, p.z, -p.y), |p| p, |p| Vec3::new(-p.y, p.z, -p.x)];
+
 /// Front (from −Y), top (from +Z), and left (from −X), in model millimetres.
 /// Each view keeps sharp boundaries and silhouettes and clips lines behind nearer faces.
 /// Curved boundaries and surfaces use the kernel's display chord tolerance.
@@ -119,8 +122,8 @@ pub fn orthographic_projections(body: &Body) -> Result<[OrthographicProjection; 
     let sides = if body.faces().iter().any(|face| face.surface.plane().is_none()) { mesh_sides(&triangles) } else { Vec::new() };
     let sectors: Vec<_> = (0..body.faces().len() as Ix).map(|face| torus_sector(body, face)).collect();
     let view = |project| visible_lines(body, &triangles, &edges, &sides, &sectors, chord, project);
-    let (front, (top, left)) =
-        rayon::join(|| view(|p| Vec3::new(p.x, p.z, -p.y)), || rayon::join(|| view(|p| p), || view(|p| Vec3::new(-p.y, p.z, -p.x))));
+    let [a, b, c] = ORTHOGRAPHIC_AXES;
+    let (front, (top, left)) = rayon::join(|| view(a), || rayon::join(|| view(b), || view(c)));
     Ok([front, top, left])
 }
 

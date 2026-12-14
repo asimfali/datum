@@ -980,3 +980,121 @@ fn insert_stamp_places_on_a_face_or_sketch_point_and_rolls_back_a_failed_drop() 
     assert_eq!(placed["inputs"], json!(["plate", "places"]));
     assert_eq!(placed["placements"][0]["point"], "p1");
 }
+
+fn drawing_flange() -> (Session, datum_model::drawing::DrawingPage, Value) {
+    use datum_drawing::dimension::DiameterStyle;
+    use datum_model::drawing::dimensions::DimensionView;
+
+    let mut s = Session::default();
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/models/drawing-flange.json");
+    run(&mut s, "open", json!({"path":path}));
+    let page = s.drawing_pages().unwrap().0.remove(0);
+    let target = page.dimension_views[&DimensionView::Front].diameter_targets(DiameterStyle::Inside)[0].0;
+    let dimension = json!({"view":"front","diameter_target":format!("{target:?}"),"fraction":0.0625,"placement":[143.,267.]});
+    (s, page, dimension)
+}
+
+#[test]
+fn drawing_view_move_and_dimensions_share_one_undo_step() {
+    use datum_model::drawing::{
+        VIEWS_KEY,
+        dimensions::{DimensionView, METADATA_KEY},
+    };
+
+    let (mut s, mut page, dimension) = drawing_flange();
+    run(&mut s, "add_drawing_dimension", json!({"sheet":"drawing","dimension":dimension}));
+    let sheet = s.graph().find("drawing").unwrap() as usize;
+    let before = s.graph().nodes()[sheet].metadata.clone();
+    let front = page.views.iter_mut().find(|v| v.key() == DimensionView::Front).unwrap();
+    front.origin[0] += 2.;
+    front.origin[1] -= 3.;
+    page.views.reverse();
+    let params = json!({"sheet":"drawing","views":page.views});
+    run(&mut s, "set_drawing_views", params.clone());
+    let moved = s.graph().nodes()[sheet].metadata.clone();
+    assert_eq!(moved[METADATA_KEY][0]["placement"], json!([145., 264.]));
+    assert!(moved.contains_key(VIEWS_KEY));
+    let mut missing = params.clone();
+    missing["views"][2]["support"] = json!("0");
+    assert!(s.execute("set_drawing_views", &missing).unwrap_err().contains("invalid support"));
+    let mut invalid = params;
+    invalid["views"][0]["origin"] = json!([-500., -500.]);
+    assert!(s.execute("set_drawing_views", &invalid).is_err());
+    invalid["views"].as_array_mut().unwrap().remove(0);
+    assert!(s.execute("set_drawing_views", &invalid).is_err());
+    assert_eq!(s.graph().nodes()[sheet].metadata, moved);
+    run(&mut s, "undo", Value::Null);
+    assert_eq!(s.graph().nodes()[sheet].metadata, before);
+    run(&mut s, "redo", Value::Null);
+    assert_eq!(s.graph().nodes()[sheet].metadata, moved);
+}
+
+#[test]
+fn drawing_view_deletion_confirms_descendants_and_dimensions_in_one_undo_step() {
+    use datum_model::drawing::{VIEWS_KEY, dimensions::METADATA_KEY};
+
+    let (mut s, page, dimension) = drawing_flange();
+    let sheet = s.graph().find("drawing").unwrap() as usize;
+    let mut views = json!(page.views);
+    views.as_array_mut().unwrap().push(json!({"direction":"front","id":7,"parent":"top","detached":true,"origin":[20.,20.],"scale":1.}));
+    run(&mut s, "set_drawing_views", json!({"sheet":"drawing","views":views}));
+    run(&mut s, "add_drawing_dimension", json!({"sheet":"drawing","dimension":dimension}));
+    let mut request = json!({"sheet":"drawing","view":"top"});
+    let preview = run(&mut s, "delete_drawing_view", request.clone());
+    assert_eq!(preview["confirm"]["views"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["confirm"]["views"][1]["id"], 7);
+    assert_eq!(preview["confirm"]["dimensions"], json!([]));
+    let mut child = dimension.clone();
+    child["view"] = json!({"instance":7});
+    child["placement"] = json!([100., 90.]);
+    run(&mut s, "add_drawing_dimension", json!({"sheet":"drawing","dimension":child}));
+    let before = s.graph().nodes()[sheet].metadata.clone();
+    request["confirm"] = preview["confirm"].clone();
+    assert!(s.execute("delete_drawing_view", &request).is_err());
+    assert_eq!(s.graph().nodes()[sheet].metadata, before);
+    let page = s.drawing_pages().unwrap().0.remove(0);
+    request["confirm"] = json!(page.view_deletion(datum_model::drawing::dimensions::DimensionView::Top).unwrap());
+    assert_eq!(request["confirm"]["dimensions"], json!([child]));
+    run(&mut s, "delete_drawing_view", request);
+    let after = s.graph().nodes()[sheet].metadata.clone();
+    assert_eq!(after[VIEWS_KEY].as_array().unwrap().len(), 2);
+    assert_eq!(after[METADATA_KEY], json!([dimension]));
+    run(&mut s, "undo", Value::Null);
+    assert_eq!(s.graph().nodes()[sheet].metadata, before);
+    run(&mut s, "redo", Value::Null);
+    assert_eq!(s.graph().nodes()[sheet].metadata, after);
+
+    let mut all = json!({"sheet":"drawing","view":"front"});
+    all["confirm"] = run(&mut s, "delete_drawing_view", all.clone())["confirm"].clone();
+    run(&mut s, "delete_drawing_view", all);
+    assert_eq!(s.graph().nodes()[sheet].metadata[VIEWS_KEY], json!([]));
+    assert!(s.drawing_pages().unwrap().0[0].views.is_empty());
+    run(&mut s, "set_drawing_views", json!({"sheet":"drawing","views":after[VIEWS_KEY]}));
+    assert_eq!(s.drawing_pages().unwrap().0[0].views.len(), 2);
+}
+
+#[test]
+fn drawing_dimension_repair_requires_an_exact_lost_annotation_and_valid_target() {
+    use datum_model::drawing::dimensions::METADATA_KEY;
+    let (mut s, _, dimension) = drawing_flange();
+    let sheet = s.graph().find("drawing").unwrap() as usize;
+    let mut previous = dimension.clone();
+    previous["diameter_target"] = json!("00000000000000000000000000000000");
+    run(&mut s, "edit_metadata", json!({"target":"feature","name":"drawing","set":{(METADATA_KEY):[previous]}}));
+    let params = json!({"sheet":"drawing","previous":previous,"dimension":dimension});
+    let mut invalid = params.clone();
+    invalid["previous"]["placement"] = json!([1., 2.]);
+    assert!(s.execute("replace_drawing_dimension", &invalid).is_err());
+    invalid = params.clone();
+    invalid["dimension"] = previous.clone();
+    assert!(s.execute("replace_drawing_dimension", &invalid).is_err());
+    invalid["dimension"]["view"] = json!("top");
+    assert!(s.execute("replace_drawing_dimension", &invalid).is_err());
+    assert_eq!(s.drawing_pages().unwrap().0[0].unresolved_dimensions.len(), 1);
+    run(&mut s, "replace_drawing_dimension", params.clone());
+    assert_eq!(s.graph().nodes()[sheet].metadata[METADATA_KEY], json!([dimension]));
+    assert!(s.drawing_pages().unwrap().0[0].unresolved_dimensions.is_empty());
+    assert!(s.execute("replace_drawing_dimension", &params).is_err());
+    run(&mut s, "undo", Value::Null);
+    assert_eq!(s.graph().nodes()[sheet].metadata[METADATA_KEY], json!([previous]));
+}

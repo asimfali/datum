@@ -12,6 +12,7 @@ use datum_math::expr::{ExprError, Num, parameter_values};
 use datum_ops::{Flat, PartDef, PatternInstance, Placed, Placement};
 use serde_json::{Map, Value, json};
 
+use crate::drawing::dimensions::{DimensionView, DrawingAnnotation};
 use crate::levels::Doc;
 use crate::workspace;
 use crate::{SketchPatch, add_feature, feature_json, library, parse_doc, to_json_doc};
@@ -712,7 +713,33 @@ const COMMANDS: &[Command] = &[
             if dimension.view != crate::drawing::dimensions::DimensionView::Flat {
                 return Err("expected a flat-pattern dimension".to_owned());
             }
-            s.add_drawing_dimension(sheet, crate::drawing::dimensions::DrawingAnnotation::Linear(dimension))
+            s.place_drawing_dimension(sheet, DrawingAnnotation::Linear(dimension), None)
+        },
+    },
+    Command {
+        name: "set_drawing_views",
+        description: "Set the full list of orthographic views on a body sheet. Add or move views without removing existing ones. Origins are in sheet millimetres. Dimensions follow their views.",
+        params: || {
+            json!({"type":"object","required":["sheet","views"],"additionalProperties":false,
+            "properties":{"sheet":{"type":"string"},"views":schemars::schema_for!(Vec<crate::drawing::DrawingView>)}})
+        },
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let views = serde_json::from_value(p.get("views").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid drawing views: {e}"))?;
+            s.set_drawing_views(sheet, views)
+        },
+    },
+    Command {
+        name: "delete_drawing_view",
+        description: "Preview removal of a view, its descendants and their dimensions. Repeat with the returned confirm object to delete exactly those items in one undo step.",
+        params: || {
+            json!({"type":"object","required":["sheet","view"],"additionalProperties":false,
+            "properties":{"sheet":{"type":"string"},"view":schemars::schema_for!(DimensionView),
+            "confirm":schemars::schema_for!(crate::drawing::deletion::ViewDeletion)}})
+        },
+        run: |s, p| {
+            let view = serde_json::from_value(p.get("view").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid drawing view: {e}"))?;
+            s.delete_drawing_view(text(p, "sheet")?, view, p.get("confirm"))
         },
     },
     Command {
@@ -722,12 +749,17 @@ const COMMANDS: &[Command] = &[
             json!({"type": "object", "required": ["sheet", "dimension"], "additionalProperties": false,
             "properties": {"sheet": {"type": "string"}, "dimension": schemars::schema_for!(crate::drawing::dimensions::DrawingAnnotation)}})
         },
-        run: |s, p| {
-            let sheet = text(p, "sheet")?;
-            let dimension =
-                serde_json::from_value(p.get("dimension").cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid drawing dimension: {e}"))?;
-            s.add_drawing_dimension(sheet, dimension)
+        run: |s, p| s.place_drawing_dimension(text(p, "sheet")?, drawing_annotation(p, "dimension")?, None),
+    },
+    Command {
+        name: "replace_drawing_dimension",
+        description: "Repair an unresolved dimension. Supply the exact previous annotation and a valid replacement of the same kind on the same view.",
+        params: || {
+            let annotation = schemars::schema_for!(DrawingAnnotation);
+            json!({"type":"object","required":["sheet","previous","dimension"],"additionalProperties":false,
+            "properties":{"sheet":{"type":"string"},"previous":annotation,"dimension":annotation}})
         },
+        run: |s, p| s.place_drawing_dimension(text(p, "sheet")?, drawing_annotation(p, "dimension")?, Some(drawing_annotation(p, "previous")?)),
     },
     Command {
         name: "update_sheet_standard",
@@ -1599,6 +1631,10 @@ fn rule_report(v: &mut Value, rule: Option<String>, rules: &library::Library, ma
     v["rule"] = json!(rule);
 }
 
+fn drawing_annotation(p: &Map<String, Value>, key: &str) -> Result<DrawingAnnotation, String> {
+    serde_json::from_value(p.get(key).cloned().unwrap_or(Value::Null)).map_err(|e| format!("invalid drawing {key}: {e}"))
+}
+
 fn text<'p>(p: &'p Map<String, Value>, key: &str) -> Result<&'p str, String> {
     p.get(key).and_then(Value::as_str).ok_or_else(|| format!("`{key}` must be a string"))
 }
@@ -1978,12 +2014,99 @@ impl Session {
         &self.graph
     }
 
-    fn add_drawing_dimension(&mut self, sheet: &str, mut dimension: crate::drawing::dimensions::DrawingAnnotation) -> Result<Value, String> {
+    fn drawing_page(&self, sheet: &str) -> Result<crate::drawing::DrawingPage, String> {
+        self.drawing_pages()?.0.into_iter().find(|p| p.name == sheet).ok_or_else(|| format!("missing drawing sheet `{sheet}`"))
+    }
+
+    fn delete_drawing_view(&mut self, sheet: &str, view: DimensionView, confirm: Option<&Value>) -> Result<Value, String> {
+        use crate::drawing::{VIEWS_KEY, dimensions::METADATA_KEY};
+        let ix = self.find(sheet)?;
+        let mut page = self.drawing_page(sheet)?;
+        let deletion = page.view_deletion(view).ok_or_else(|| format!("missing view {view:?} on sheet `{sheet}`"))?;
+        let Some(confirm) = confirm else {
+            return Ok(json!({"confirm": deletion}));
+        };
+        if *confirm != json!(deletion) {
+            return Err("drawing view dependencies changed, review deletion again".into());
+        }
+        let keys: BTreeSet<_> = deletion.views.iter().map(|v| v.key()).collect();
+        page.views.retain(|v| !keys.contains(&v.key()));
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        metadata.insert(VIEWS_KEY.into(), json!(page.views));
+        if !deletion.dimensions.is_empty() {
+            let mut annotations = page.into_annotations();
+            annotations.retain(|d| !keys.contains(&d.view()));
+            metadata.insert(METADATA_KEY.into(), json!(annotations));
+        }
+        self.graph.set_metadata(ix, metadata);
+        self.drawing_pages()?;
+        Ok(self.rebuild())
+    }
+
+    fn set_drawing_views(&mut self, sheet: &str, mut views: Vec<crate::drawing::DrawingView>) -> Result<Value, String> {
+        use crate::drawing::{VIEWS_KEY, dimensions::METADATA_KEY, resolve_view_links};
+        let ix = self.find(sheet)?;
+        views.sort_by_key(|v| v.key());
+        resolve_view_links(&mut views)?;
+        let page = self.drawing_page(sheet)?;
+        if page.body_name.is_none() {
+            return Err(format!("`{sheet}` must be an enabled drawing sheet with a body"));
+        }
+        let mut supports_to_check: BTreeSet<_> = views.iter().filter(|v| v.support.is_some()).map(|v| v.key()).collect();
+        let mut shifts = BTreeMap::new();
+        for old in &page.views {
+            let new = views
+                .binary_search_by_key(&old.key(), |v| v.key())
+                .ok()
+                .map(|i| &views[i])
+                .filter(|v| v.direction == old.direction)
+                .ok_or_else(|| format!("cannot remove or replace view {:?}", old.key()))?;
+            if new.support == old.support {
+                supports_to_check.remove(&new.key());
+            }
+            if new.origin != old.origin {
+                shifts.insert(old.key(), [new.origin[0] - old.origin[0], new.origin[1] - old.origin[1]]);
+            }
+        }
+        let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
+        let mut annotations = page.into_annotations();
+        let mut changed = false;
+        for dimension in &mut annotations {
+            if let Some([dx, dy]) = shifts.get(&dimension.view()) {
+                let [x, y] = dimension.placement();
+                dimension.set_placement([x + dx, y + dy]);
+                changed = true;
+            }
+        }
+        if changed {
+            metadata.insert(METADATA_KEY.into(), json!(annotations));
+        }
+        metadata.insert(VIEWS_KEY.into(), json!(views));
+        self.graph.set_metadata(ix, metadata);
+        // Session::run rolls back both the views and their annotations if layout fails.
+        let updated = self.drawing_page(sheet)?;
+        if let Some(key) = supports_to_check.iter().find(|key| updated.lost_supports.contains_key(*key)) {
+            return Err(format!("invalid support for view {key:?}"));
+        }
+        Ok(self.rebuild())
+    }
+
+    fn place_drawing_dimension(
+        &mut self,
+        sheet: &str,
+        mut dimension: DrawingAnnotation,
+        previous: Option<DrawingAnnotation>,
+    ) -> Result<Value, String> {
         use crate::drawing::dimensions::METADATA_KEY;
         let ix = self.find(sheet)?;
-        let (pages, _) = self.drawing_pages()?;
-        let Some(page) = pages.iter().find(|page| page.name == sheet) else {
-            return Err(format!("drawing dimension has invalid anchors on sheet `{sheet}`"));
+        let mut page = self.drawing_page(sheet)?;
+        let replace = if let Some(old) = previous {
+            if old.view() != dimension.view() || std::mem::discriminant(&old) != std::mem::discriminant(&dimension) {
+                return Err("a replacement must keep the same view and dimension kind".into());
+            }
+            Some(page.take_lost_dimension(&old)?)
+        } else {
+            None
         };
         if !page.dimension_resolves(&dimension) {
             return Err(format!("drawing dimension has invalid anchors on sheet `{sheet}`"));
@@ -1997,7 +2120,13 @@ impl Session {
             return Err("Cannot add dimensions to a linked table sheet".into());
         }
         let dimensions = metadata.entry(METADATA_KEY.to_owned()).or_insert_with(|| json!([]));
-        dimensions.as_array_mut().ok_or("drawing dimensions must be an array")?.push(serde_json::to_value(dimension).map_err(|e| e.to_string())?);
+        let dimensions = dimensions.as_array_mut().ok_or("drawing dimensions must be an array")?;
+        let value = serde_json::to_value(dimension).map_err(|e| e.to_string())?;
+        if let Some(index) = replace {
+            dimensions[index] = value;
+        } else {
+            dimensions.push(value);
+        }
         self.graph.set_metadata(ix, metadata);
         Ok(self.rebuild())
     }
