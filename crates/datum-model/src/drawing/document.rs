@@ -223,10 +223,11 @@ impl DrawingDocument {
     }
 }
 
-type ModelKey = (PathBuf, Option<String>);
+pub(super) type ModelKey = (PathBuf, Option<String>);
 
 #[derive(Default)]
 pub(super) struct Models {
+    pub(super) legacy: Option<ModelKey>,
     loaded: BTreeMap<ModelKey, (Graph, Evaluation)>,
     sheets: BTreeMap<String, Vec<Group>>,
 }
@@ -238,10 +239,10 @@ struct Group {
 }
 
 impl Models {
-    pub(super) fn groups(&self, name: &str) -> impl Iterator<Item = (&Graph, &Evaluation, u32, &Value)> {
+    pub(super) fn groups(&self, name: &str) -> impl Iterator<Item = (&Graph, &Evaluation, u32, &Value, &ModelKey)> {
         self.sheets.get(name).into_iter().flatten().map(|group| {
             let (graph, evaluation) = &self.loaded[&group.model];
-            (graph, evaluation, group.output, &group.views)
+            (graph, evaluation, group.output, &group.views, &group.model)
         })
     }
 }
@@ -382,7 +383,8 @@ impl DrawingDocument {
         mut issues: Option<&mut BTreeMap<(String, DimensionView), String>>,
     ) -> Result<(Graph, Models), String> {
         let mut models = Models::default();
-        if self.source().is_some() {
+        if let Some(path) = self.source() {
+            models.legacy = Some((self.path.with_file_name(path), level.map(str::to_owned)));
             return Ok((self.resolve(level)?, models));
         }
         for (index, sheet) in self.file.sheets.iter_mut().enumerate() {

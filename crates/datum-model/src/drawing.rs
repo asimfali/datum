@@ -90,8 +90,18 @@ fn flatten_properties(prefix: &str, obj: &serde_json::Map<String, Value>, out: &
     }
 }
 
+/// Exact evaluated output used for a placed projection, including its configuration.
+pub struct ViewTarget {
+    pub document: std::path::PathBuf,
+    pub level: Option<String>,
+    pub name: String,
+    pub value: datum_graph::ValueRef,
+    pub size: [f64; 2],
+}
+
 /// A sheet and the vector primitives of its optional drawing views.
 pub struct DrawingPage {
+    pub targets: BTreeMap<DimensionView, ViewTarget>,
     pub body_name: Option<String>,
     pub lost_supports: BTreeMap<DimensionView, SupportError>,
     pub views: Vec<DrawingView>,
@@ -899,6 +909,7 @@ fn layout_sources(
             .unwrap_or_default();
         let (linked_table, table_rows) = source.map_or_else(|| (None, Vec::new()), |(linked, rows)| (Some(linked), rows));
         let mut page = DrawingPage {
+            targets: BTreeMap::new(),
             view_area: view_area(template, &spec, laid.frame),
             centers: template.formats.get(&spec.format).and_then(|fmt| fmt.centers(spec.orientation)),
             body_name: None,
@@ -936,14 +947,14 @@ fn layout_sources(
             return Err(format!("sheet `{}`: the first input must be the previous sheet", node.name));
         }
         let views = node.metadata.get(VIEWS_KEY);
-        let local = drawing_source.map(|ix| (graph, evaluation, ix, views));
-        let external = models.groups(&node.name).map(|(g, e, ix, v)| (g, e, ix, Some(v)));
+        let local = drawing_source.map(|ix| (graph, evaluation, ix, views, models.legacy.as_ref()));
+        let external = models.groups(&node.name).map(|(g, e, ix, v, key)| (g, e, ix, Some(v), Some(key)));
         let mut inputs = local.into_iter().chain(external).peekable();
         if views.is_some() && inputs.peek().is_none() && !models.has_sheet(&node.name) {
             return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
         }
         let mut placed = Vec::new();
-        for (graph, evaluation, ix, views) in inputs {
+        for (graph, evaluation, ix, views, model) in inputs {
             page.work_planes.clear();
             let source = &graph.nodes()[ix as usize];
             let value = evaluation.results[ix as usize].as_ref().map_err(|e| format!("sheet `{}`, source `{}`: {e}", node.name, source.name))?;
@@ -971,6 +982,15 @@ fn layout_sources(
                 }
             };
             result.map_err(|e| format!("sheet `{}`: {e}", node.name))?;
+            if let Some((document, level)) = model {
+                for &view in &page.views {
+                    let size = page.projection(view.direction).ok_or("missing view projection")?.view_size(view);
+                    page.targets.insert(
+                        view.key(),
+                        ViewTarget { document: document.clone(), level: level.clone(), name: source.name.clone(), value: Arc::clone(value), size },
+                    );
+                }
+            }
             let mut feature = source;
             let external_values =
                 (drawing_source.is_none() && matches!(source.op, Op::EdgeFinish { .. })).then(|| parameter_values(graph.parameters()));

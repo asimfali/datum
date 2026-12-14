@@ -79,6 +79,7 @@ impl Cache {
 #[derive(Default)]
 pub(crate) struct DrawingView {
     canvas: Canvas,
+    selected_view: Option<(usize, datum_model::drawing::dimensions::DimensionView)>,
     cap_texture: Option<egui::TextureHandle>,
     dimension: Option<DimensionTool>,
     placement: Option<placement::Tool>,
@@ -104,7 +105,7 @@ pub(crate) struct Standalone {
     pending: std::sync::mpsc::Receiver<Result<LoadedDrawing, String>>,
     loaded: Option<Result<LoadedDrawing, String>>,
     view: DrawingView,
-    selection: Option<(String, TopoId)>,
+    pub(crate) isolation: Option<crate::app::Isolation>,
 }
 
 struct LoadedDrawing {
@@ -120,7 +121,7 @@ impl Standalone {
             let _ = tx.send(Self::load(&input));
             ctx.request_repaint();
         });
-        Self { path, pending, loaded: None, view: Default::default(), selection: None }
+        Self { path, pending, loaded: None, view: Default::default(), isolation: None }
     }
 
     fn load(path: &std::path::Path) -> Result<LoadedDrawing, String> {
@@ -131,10 +132,25 @@ impl Standalone {
         Ok(LoadedDrawing { preview: Preview { pages: result.pages, fonts: result.fonts }, warnings })
     }
 
+    pub(crate) fn clear_selection(&mut self) {
+        self.view.selected_view = None;
+        self.isolation = None;
+    }
+
+    pub(crate) fn selection(&self) -> Option<(usize, datum_model::drawing::dimensions::DimensionView)> {
+        self.view.selected_view
+    }
+
+    pub(crate) fn target(&self) -> Option<&datum_model::drawing::ViewTarget> {
+        let (index, key) = self.selection()?;
+        self.loaded.as_ref()?.as_ref().ok()?.preview.pages.get(index)?.targets.get(&key)
+    }
+
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, colors: &BTreeMap<String, [u8; 3]>, title: &str, reload: &str) {
         ui.horizontal(|ui| {
             if ui.button(reload).clicked() {
                 let mut next = Self::open(self.path.clone(), ui.ctx().clone());
+                self.clear_selection();
                 next.view = std::mem::take(&mut self.view);
                 *self = next;
             }
@@ -162,10 +178,7 @@ impl Standalone {
         if !drawing.warnings.is_empty() {
             ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {}", drawing.warnings.len())).on_hover_text(drawing.warnings.join("\n"));
         }
-        let selected = |page: &DrawingPage, id| self.selection.as_ref().is_some_and(|(name, pick)| name == &page.name && *pick == id);
-        if let Some(DrawingAction::Select(page, id)) = drawing.preview.show(ui, &mut self.view, colors, selected) {
-            self.selection = Some((page.name.clone(), id));
-        }
+        drawing.preview.show(ui, &mut self.view, colors, |_, _| false);
     }
 }
 
@@ -197,9 +210,13 @@ impl Preview {
         painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
         let pointer =
             (response.clicked() && (view.dimension.is_some() || !response.double_clicked())).then(|| response.interact_pointer_pos()).flatten();
+        if response.clicked() {
+            view.selected_view = None;
+            ui.ctx().request_repaint();
+        }
         let hover = response.hover_pos();
         let mut pick = None;
-        for page in &self.pages {
+        for (index, page) in self.pages.iter().enumerate() {
             let point = |[x, y]: [f64; 2]| view.canvas.screen(rect, [x + page.sheet.origin_x_mm, y]);
             let paper = Rect::from_two_pos(point([0.0, 0.0]), point(page.sheet.size_mm));
             if !painter.clip_rect().intersects(paper) {
@@ -211,6 +228,27 @@ impl Preview {
             let pointer = pointer.filter(|&at| paper.contains(at));
             let scale = view.canvas.scale as f32;
             let select_pointer = pointer.filter(|_| view.dimension.is_none() && view.placement.is_none());
+            if !page.targets.is_empty() {
+                let bounds = |v: &datum_model::drawing::DrawingView| {
+                    let [x, y] = v.origin;
+                    let [w, h] = page.targets.get(&v.key())?.size;
+                    Some(Rect::from_two_pos(point([x, y]), point([x + w, y + h])))
+                };
+                if let Some(at) = select_pointer {
+                    let mut hits = page.views.iter().filter(|v| bounds(v).is_some_and(|rect| rect.expand(3.).contains(at)));
+                    if let Some(v) = hits.next()
+                        && hits.next().is_none()
+                    {
+                        view.selected_view = Some((index, v.key()));
+                    }
+                }
+                if let Some((selected_page, key)) = &view.selected_view
+                    && *selected_page == index
+                    && let Some(rect) = page.views.iter().find(|v| v.key() == *key).and_then(bounds)
+                {
+                    painter.rect_stroke(rect.expand(3.), 0., Stroke::new(1.5, SELECTED), egui::StrokeKind::Outside);
+                }
+            }
             let mut overlay = None;
             if let Some(tool) = &mut view.dimension
                 && view.repair.as_ref().is_none_or(|(name, _)| name == &page.name)
@@ -467,6 +505,38 @@ mod tests {
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].sheet.origin_x_mm, 0.0);
         assert_eq!(pages[1].sheet.origin_x_mm, pages[0].sheet.size_mm[0]);
+    }
+
+    #[test]
+    fn clicking_a_view_on_the_second_sheet_and_then_blank_paper() {
+        use datum_model::drawing::dimensions::DimensionView;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let loaded = Standalone::load(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut view = DrawingView::default();
+        let mut frame = |click: Option<[f64; 2]>| {
+            let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100., 750.))), ..Default::default() };
+            if let Some(at) = click {
+                let pos = view.canvas.screen(input.screen_rect.unwrap(), at);
+                input.events.push(egui::Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                loaded.preview.show(ui, &mut view, &Default::default(), |_, _| false);
+            });
+            output.textures_delta.clear();
+            view.selected_view
+        };
+        assert_eq!(frame(None), None);
+        assert_eq!(frame(Some([210. + 135., 225.])), Some((1, DimensionView::Instance(2))));
+        assert_eq!(frame(Some([210. + 25., 135.])), None);
     }
 
     #[test]

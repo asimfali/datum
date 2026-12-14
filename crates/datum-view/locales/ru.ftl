@@ -995,6 +995,7 @@ pane-drawing = Чертёж
 act-view-drawing-about = Листы чертежа и виды развёртки
 drawing-loading = Загрузка чертежа…
 drawing-read-only = Только просмотр
+drawing-isolated = Изоляция вида
 drawing-reload = Перечитать с диска
 drawing-empty = В документе нет включённых листов чертежа.
 drawing-dimension-horizontal = Горизонтальный размер

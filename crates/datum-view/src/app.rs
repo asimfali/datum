@@ -1437,6 +1437,29 @@ fn stamp_dimensions(ui: &mut egui::Ui, keep: &mut Keep, i18n: &crate::i18n::I18n
 /// picture width, height and whether smooth.
 type Drawn = (usize, [f32; 16], [f32; 4], [u32; 3], Option<usize>);
 
+/// A read-only view of the exact drawing output. Never sent to the model worker.
+pub(crate) struct Isolation {
+    scene: Scene,
+    geometry: Arc<Geometry>,
+    camera: Camera,
+    fitted: bool,
+    label: String,
+}
+
+impl Isolation {
+    fn for_document(target: &datum_model::drawing::ViewTarget, doc: &Document) -> Option<Self> {
+        let path = doc.path.as_deref()?;
+        if doc.model.is_none() || doc.sketch.is_some() || Viewer::drawing_document_key(path) != Viewer::drawing_document_key(&target.document) {
+            return None;
+        }
+        let camera = doc.camera;
+        let scene = Scene::new(&[target.value.as_ref()], &mut MeshCache::default());
+        let geometry = Arc::new(Geometry::new(&scene, scene.anchor()));
+        let label = target.level.as_ref().map_or_else(|| target.name.clone(), |level| format!("{} · {level}", target.name));
+        Some(Self { scene, geometry, camera, fitted: false, label })
+    }
+}
+
 struct ElementHighlight {
     geometry: Arc<Geometry>,
     elements: Vec<(String, bool)>,
@@ -2954,8 +2977,16 @@ impl Viewer {
         self.restore_drawing();
     }
 
+    fn clear_drawing_selection(&mut self) {
+        if let Some(drawing) = &mut self.standalone {
+            drawing.clear_selection();
+            self.drawn = None;
+        }
+    }
+
     /// The model's file, and with it the project whose library elements are listed.
     fn set_path(&mut self, path: Option<PathBuf>) {
+        self.clear_drawing_selection();
         if let Some(p) = &path {
             remember(&mut self.recent, std::path::absolute(p).unwrap_or_else(|_| p.clone()));
         }
@@ -3280,6 +3311,7 @@ impl Viewer {
         if i != self.active {
             self.cancel_stamp_placement();
             self.playing = None;
+            self.clear_drawing_selection();
             self.active = i;
             self.restore_drawing_dock();
             self.drawn = None;
@@ -6929,10 +6961,80 @@ impl Viewer {
         }
     }
 
+    fn paint_frame(&mut self, ui: &egui::Ui, rs: Option<&egui_wgpu::RenderState>, rect: egui::Rect, frame: Frame) {
+        let Frame { ref geometry, ref highlight, view_projection, eye } = frame;
+        let ppp = ui.ctx().pixels_per_point();
+        let [w, h] = [rect.width(), rect.height()].map(|x| (x * ppp).round() as u32);
+        if w == 0 || h == 0 {
+            return;
+        }
+        // While the camera moves, frames are drawn without multisampling, twice as fast on a weak
+        // GPU; once it stops, the view is drawn smooth again.
+        let moving = self.drawn.is_some_and(|d| (d.1, d.2) != (view_projection, eye));
+        let smooth_now = self.smooth && !moving;
+        let drawn = (
+            Arc::as_ptr(geometry) as usize,
+            view_projection,
+            eye,
+            [w, h, u32::from(smooth_now)],
+            highlight.as_ref().map(|p| Arc::as_ptr(p) as usize),
+        );
+        // No GPU (the lessons' test on a machine without one): all but the picture works.
+        if self.drawn != Some(drawn)
+            && let Some(rs) = rs
+        {
+            let renderer = self.renderer.get_or_insert_with(|| Renderer::new(&rs.device));
+
+            let encoder = renderer.draw(&rs.device, &rs.queue, &frame, w, h, smooth_now);
+            // Submitted before egui's own commands of this frame, which show the picture.
+            rs.queue.submit([encoder.finish()]);
+            if self.smooth && !smooth_now {
+                ui.ctx().request_repaint();
+            }
+            if let Some(picture) = renderer.picture()
+                && self.texture.is_none_or(|t| t.1 != [w, h])
+            {
+                let view = picture.create_view(&Default::default());
+                let mut egui_renderer = rs.renderer.write();
+                let id = match self.texture {
+                    Some((id, _)) => {
+                        egui_renderer.update_egui_texture_from_wgpu_texture(&rs.device, &view, wgpu::FilterMode::Nearest, id);
+                        id
+                    }
+                    None => egui_renderer.register_native_texture(&rs.device, &view, wgpu::FilterMode::Nearest),
+                };
+                self.texture = Some((id, [w, h]));
+            }
+            self.drawn = Some(drawn);
+        }
+        if let Some((id, _)) = self.texture {
+            ui.painter().image(id, rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+        }
+    }
+
     fn viewport(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
         let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         self.docs[self.active].viewport = rect;
         let aspect = f64::from(rect.width() / rect.height().max(1.0));
+        if let Some(isolated) = self.standalone.as_mut().and_then(|drawing| drawing.isolation.as_mut()) {
+            if !isolated.fitted || r.double_clicked() {
+                isolated.camera.fit(isolated.scene.bounds, aspect);
+                isolated.fitted = true;
+            }
+            Self::navigate_camera(&mut isolated.camera, ui, rect, &r, self.touchpad);
+            let (view_projection, eye) = isolated.camera.matrices(isolated.scene.anchor(), aspect, sphere(&isolated.scene).1);
+            let frame = Frame { geometry: isolated.geometry.clone(), highlight: None, view_projection, eye };
+            let label = format!("{} · {} · Esc", self.i18n.t("drawing-isolated", "Isolated view"), isolated.label);
+            self.paint_frame(ui, rs, rect, frame);
+            ui.painter().text(
+                rect.left_top() + egui::vec2(10., 10.),
+                egui::Align2::LEFT_TOP,
+                label,
+                egui::FontId::proportional(15.),
+                crate::drawing::SELECTED,
+            );
+            return;
+        }
         let offset = r.hover_pos().or(r.interact_pointer_pos()).map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
         // A sketch on the blank is edited in the flat pattern pane: here the model stays a model.
         let sketched = self.sketch_in_3d().is_some();
@@ -7052,15 +7154,6 @@ impl Viewer {
             Some(sk) => sk.camera.matrices(anchor, aspect, radius),
             None => self.docs[self.active].camera.matrices(anchor, aspect, radius),
         };
-        let ppp = ui.ctx().pixels_per_point();
-        let [w, h] = [rect.width(), rect.height()].map(|x| (x * ppp).round() as u32);
-        if w == 0 || h == 0 {
-            return;
-        }
-        // While the camera moves, frames are drawn without multisampling, twice as fast on a weak
-        // GPU; once it stops, the view is drawn smooth again.
-        let moving = self.drawn.is_some_and(|d| (d.1, d.2) != (view_projection, eye));
-        let smooth_now = self.smooth && !moving;
         let document = &self.docs[self.active];
         let elements: Vec<_> = document
             .model_selection
@@ -7090,44 +7183,10 @@ impl Viewer {
             }
             self.element_highlight.as_ref().map(|cached| cached.faces.clone())
         };
-        let drawn = (
-            Arc::as_ptr(&document.geometry) as usize,
-            view_projection,
-            eye,
-            [w, h, u32::from(smooth_now)],
-            highlight.as_ref().map(|p| Arc::as_ptr(p) as usize),
-        );
-        // No GPU (the lessons' test on a machine without one): all but the picture works.
-        if self.drawn != Some(drawn)
-            && let Some(rs) = rs
-        {
-            let renderer = self.renderer.get_or_insert_with(|| Renderer::new(&rs.device));
-            let frame = Frame { geometry: document.geometry.clone(), highlight, view_projection, eye };
-            let encoder = renderer.draw(&rs.device, &rs.queue, &frame, w, h, smooth_now);
-            // Submitted before egui's own commands of this frame, which show the picture.
-            rs.queue.submit([encoder.finish()]);
-            if self.smooth && !smooth_now {
-                ui.ctx().request_repaint();
-            }
-            if let Some(picture) = renderer.picture()
-                && self.texture.is_none_or(|t| t.1 != [w, h])
-            {
-                let view = picture.create_view(&Default::default());
-                let mut egui_renderer = rs.renderer.write();
-                let id = match self.texture {
-                    Some((id, _)) => {
-                        egui_renderer.update_egui_texture_from_wgpu_texture(&rs.device, &view, wgpu::FilterMode::Nearest, id);
-                        id
-                    }
-                    None => egui_renderer.register_native_texture(&rs.device, &view, wgpu::FilterMode::Nearest),
-                };
-                self.texture = Some((id, [w, h]));
-            }
-            self.drawn = Some(drawn);
-        }
-        if let Some((id, _)) = self.texture {
-            ui.painter().image(id, rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-        }
+        let frame = Frame { geometry: document.geometry.clone(), highlight, view_projection, eye };
+        self.paint_frame(ui, rs, rect, frame);
+        let document = &self.docs[self.active];
+        let Some(m) = &document.model else { return };
         let painter = ui.painter().with_clip_rect(rect);
         if sketched {
             self.paint_sketch(&painter, rect);
@@ -10531,18 +10590,26 @@ impl Viewer {
                 ui.ctx().request_repaint();
             }
         }
-        let nav = navigation(ui, r, self.touchpad);
+        if Self::navigate_camera(&mut self.docs[self.active].camera, ui, rect, r, self.touchpad) {
+            self.docs[self.active].turn = None;
+        }
+    }
+
+    fn navigate_camera(camera: &mut Camera, ui: &egui::Ui, rect: egui::Rect, r: &egui::Response, touchpad: bool) -> bool {
+        let mut orbited = false;
+        let nav = navigation(ui, r, touchpad);
         if r.dragged_by(egui::PointerButton::Primary) && !nav.space {
             let d = r.drag_delta();
-            self.docs[self.active].turn = None;
-            self.docs[self.active].camera.orbit(f64::from(d.x), f64::from(d.y));
+            orbited = true;
+            camera.orbit(f64::from(d.x), f64::from(d.y));
         }
         if nav.pan != egui::Vec2::ZERO {
-            self.docs[self.active].camera.pan(f64::from(nav.pan.x), f64::from(nav.pan.y), f64::from(rect.height()));
+            camera.pan(f64::from(nav.pan.x), f64::from(nav.pan.y), f64::from(rect.height()));
         }
         if nav.zoom != 1.0 {
-            self.docs[self.active].camera.zoom(nav.zoom);
+            camera.zoom(nav.zoom);
         }
+        orbited
     }
 
     fn drawing_direction(&mut self, pick: crate::drawing::DirectionPick) {
@@ -12681,7 +12748,13 @@ impl Viewer {
 
     fn drawing_pane(&mut self, ui: &mut egui::Ui) {
         if let Some(drawing) = &mut self.standalone {
+            let before = drawing.selection();
             drawing.show(ui, &self.screen_colors, self.i18n.t("drawing-read-only", "Read only"), self.i18n.t("drawing-reload", "Reload from disk"));
+            if before != drawing.selection() {
+                drawing.isolation = drawing.target().and_then(|target| Isolation::for_document(target, &self.docs[self.active]));
+                self.drawn = None;
+                ui.ctx().request_repaint();
+            }
             return;
         }
         let doc = &mut self.docs[self.active];
@@ -13001,6 +13074,11 @@ impl eframe::App for Viewer {
 impl Viewer {
     /// One frame of the whole window; no render state: all but the 3D picture.
     fn window(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>) {
+        if self.standalone.as_ref().is_some_and(|drawing| drawing.selection().is_some())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.clear_drawing_selection();
+        }
         if self.shown < 2 {
             self.shown += 1;
             if self.shown == 2 && self.maximized {
@@ -17053,6 +17131,32 @@ mod tests {
         assert_eq!(v.working_folder(), Some("/work/examples".into()));
         v.set_path(None);
         assert_eq!(v.working_folder(), Some("/work/examples".into()), "closed: where it was");
+    }
+
+    #[test]
+    fn drawing_isolation_uses_the_view_output_and_leaves_the_model_alone() {
+        use datum_model::drawing::{DrawingDocument, DrawingPreview, dimensions::DimensionView::Instance};
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants");
+        let drawing = DrawingDocument::open(&dir.join("example.drawing.json")).unwrap();
+        let preview = DrawingPreview::default().render(&drawing).unwrap();
+        let targets = &preview.pages[1].targets;
+        let (mut v, inbox) = viewer("symmetric_plate.json");
+        let doc = &mut v.docs[0];
+        doc.path = Some(dir.join("a.json"));
+        let camera = doc.camera;
+        let geometry = doc.geometry.clone();
+        for (id, height) in [(1, 15.), (2, 30.), (3, 15.), (4, 30.)] {
+            let target = &targets[&Instance(id)];
+            let mut isolated = Isolation::for_document(target, doc).unwrap();
+            assert_eq!(isolated.scene.bodies.len(), 1);
+            let (lo, hi) = isolated.scene.bounds.unwrap();
+            assert_eq!(hi.z - lo.z, height);
+            isolated.camera.orbit(15., 20.);
+        }
+        assert!(Isolation::for_document(&targets[&Instance(5)], doc).is_none());
+        assert_eq!(doc.camera, camera);
+        assert!(Arc::ptr_eq(&geometry, &doc.geometry));
+        assert!(inbox.try_iter().next().is_none());
     }
 
     #[test]
