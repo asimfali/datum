@@ -283,6 +283,7 @@ struct Mark {
 /// What a plane or a face is picked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Purpose {
+    DrawingDirection,
     Sketch,
     Look,
     /// A work plane offset from it.
@@ -7341,6 +7342,7 @@ impl Viewer {
             let branch_hint;
             let hint = match purpose {
                 Purpose::Sketch => "Click a plane or a plane face to sketch on · Enter or a right click: XY · Esc: cancel",
+                Purpose::DrawingDirection => self.i18n.t("drawing-view-pick","Pick on the cube, a plane or a planar face · Esc to cancel"),
                 Purpose::Look => "Click a face or a plane to look straight at · Esc: cancel",
                 Purpose::Flange => self.i18n.t(
                     "flange-pick",
@@ -7422,6 +7424,7 @@ impl Viewer {
         let aspect = f64::from(rect.width() / rect.height().max(1.0));
         self.toggle_uses(ui, rect, r, offset, aspect);
         let mut chosen = None;
+        let mut drawing_point = None;
         let work = self.work_planes();
         // The extrusion's wait for a sketch also takes an end of sheet metal clicked: a flange.
         let waiting = self.waits_for_sketch();
@@ -7534,6 +7537,9 @@ impl Viewer {
                         .map(Under::Face);
                 }
                 if let Some(f) = m.scene.pick(origin, dir) {
+                    if purpose == Purpose::DrawingDirection {
+                        drawing_point = Some(origin + dir * f.distance);
+                    }
                     if purpose == Purpose::Mirror
                         && !m
                             .bodies
@@ -7706,6 +7712,19 @@ impl Viewer {
                     Under::Spot(_) | Under::Line(_) => return,
                 };
                 self.open_mirror(target, plane, label);
+            }
+            Some((Purpose::DrawingDirection, under)) => {
+                use crate::drawing::DirectionPick;
+                let pick = match under {
+                    Under::Origin(k) => DirectionPick::Origin(datum_ops::OriginPlane::ALL[k]),
+                    Under::Work(k) => DirectionPick::Work(work[k].0.clone()),
+                    Under::Face(hit) => {
+                        let (Some(name), Some(point)) = (body(self, hit), drawing_point) else { return };
+                        DirectionPick::Face { body: name, face: hit.face, point }
+                    }
+                    _ => return,
+                };
+                self.drawing_direction(pick);
             }
             Some((Purpose::Branch, Under::Face(f))) => self.branch_click(f.body),
             Some((Purpose::Branch, _)) => {}
@@ -10424,6 +10443,18 @@ impl Viewer {
         }
     }
 
+    fn drawing_direction(&mut self, pick: crate::drawing::DirectionPick) {
+        let doc = &mut self.docs[self.active];
+        let Some(Ok(preview)) = doc.model.as_ref().and_then(|m| m.drawing.as_deref()) else { return };
+        if let Ok(params) = doc.drawing_view.pick_direction(&preview.pages, pick) {
+            doc.picking = None;
+            doc.under = None;
+            if let Some(params) = params {
+                self.send(Request::Command("set_drawing_views", params));
+            }
+        }
+    }
+
     /// The navigation cube over the model's view; not while a sketch is edited, whose view
     /// looks straight at it.
     fn view_cube(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
@@ -10432,6 +10463,9 @@ impl Viewer {
         }
         let now = ui.input(|i| i.time);
         match crate::cube::show(ui, rect, &self.docs[self.active].camera, &self.i18n) {
+            Some(crate::cube::Ask::Look(d)) if self.docs[self.active].picking == Some(Purpose::DrawingDirection) => {
+                self.drawing_direction(crate::drawing::DirectionPick::Cube(d));
+            }
             Some(crate::cube::Ask::Look(d)) => {
                 let d = datum_math::Vec3::new(d[0].into(), d[1].into(), d[2].into());
                 self.docs[self.active].turn = Some(crate::cube::Turn::toward(&self.docs[self.active].camera, d, now, false));
@@ -12467,6 +12501,10 @@ impl Viewer {
             doc.drawing_open = open;
             if !open {
                 doc.drawing_pick = None;
+                if doc.picking == Some(Purpose::DrawingDirection) {
+                    doc.picking = None;
+                }
+                doc.drawing_view.cancel_views();
                 doc.table_fill = None;
             }
             self.send(Request::Drawing(open));
@@ -12565,11 +12603,32 @@ impl Viewer {
             ui.weak(self.i18n.t("drawing-empty", "This document has no enabled drawing sheets."));
             return;
         }
-        if preview.pages.iter().any(|page| !page.dimension_views.is_empty()) {
-            doc.drawing_view.dimension_controls(ui, &self.i18n);
+        if doc.drawing_view.wants_direction() && doc.picking != Some(Purpose::DrawingDirection) {
+            doc.drawing_view.cancel_views();
         }
-        if preview.pages.iter().any(|page| !page.unresolved_dimensions.is_empty()) {
-            ui.colored_label(ui.visuals().error_fg_color, self.i18n.t("drawing-dimension-lost", "Some dimension anchors are missing (?)."));
+        match doc.drawing_view.view_controls(ui, &self.i18n, &preview.pages) {
+            Some(crate::drawing::Control::Pick) => {
+                self.pick(Purpose::DrawingDirection);
+                return;
+            }
+            Some(crate::drawing::Control::Plane(pick)) => {
+                self.drawing_direction(pick);
+                return;
+            }
+            Some(crate::drawing::Control::Delete(params)) => {
+                self.send(Request::Command("delete_drawing_view", params));
+                return;
+            }
+            None => {}
+        }
+        if doc.picking == Some(Purpose::DrawingDirection) && !doc.drawing_view.wants_direction() {
+            doc.picking = None;
+        }
+        if !doc.drawing_view.placing_view() {
+            doc.drawing_view.repair_controls(ui, &self.i18n, &preview.pages);
+            if preview.pages.iter().any(|page| !page.dimension_views.is_empty()) {
+                doc.drawing_view.dimension_controls(ui, &self.i18n);
+            }
         }
         let active = |page: &datum_model::drawing::DrawingPage, id| {
             doc.drawing_pick == Some(id)
@@ -12589,9 +12648,19 @@ impl Viewer {
                 self.select_model_object(element, false);
                 self.docs[self.active].drawing_pick = Some(id);
             }
+            Some(crate::drawing::DrawingAction::Views(page, views)) => {
+                let params = json!({"sheet": page.name, "views": views});
+                self.send(Request::Command("set_drawing_views", params));
+            }
             Some(crate::drawing::DrawingAction::AddDimension(page, dimension)) => {
-                let params = json!({"sheet": page.name, "dimension": dimension});
-                self.send(Request::Command("add_drawing_dimension", params));
+                let mut params = json!({"sheet": page.name, "dimension": dimension});
+                let command = if let Some((_, previous)) = doc.drawing_view.repair.take() {
+                    params["previous"] = json!(previous);
+                    "replace_drawing_dimension"
+                } else {
+                    "add_drawing_dimension"
+                };
+                self.send(Request::Command(command, params));
             }
             None => {}
         }
@@ -13714,6 +13783,49 @@ mod tests {
         v.sync_sketch(v.active);
         assert!(v.docs[v.active].sketch.is_none());
         assert!(matches!(inbox.try_recv(), Ok(Request::Editing(None))));
+    }
+
+    #[test]
+    fn drawing_cube_click_selects_a_direction_without_turning_the_camera() {
+        use egui_kittest::kittest::Queryable;
+        let (mut viewer, _inbox) = viewer("drawing-flange.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path":reference_model("drawing-flange.json")})).unwrap();
+        viewer.docs[0].model.as_mut().unwrap().drawing = Some(Arc::new(crate::drawing::Preview::new(&session)));
+        let camera = viewer.docs[0].camera;
+        let size = egui::vec2(900., 600.);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut h = egui_kittest::Harness::builder().with_size(size).build_ui_state(
+            |ui, v: &mut Viewer| {
+                let doc = &mut v.docs[0];
+                let preview = doc.model.as_ref().unwrap().drawing.as_ref().unwrap().as_ref().as_ref().unwrap();
+                if let Some(crate::drawing::Control::Pick) = doc.drawing_view.view_controls(ui, &v.i18n, &preview.pages) {
+                    v.pick(Purpose::DrawingDirection);
+                }
+                let (_, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                let offset = r.hover_pos().map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
+                v.pick_input(ui, rect, &r, offset);
+                v.view_cube(ui, rect);
+            },
+            viewer,
+        );
+        h.run();
+        h.get_by_label("Views").click();
+        h.run();
+        h.get_by_label("New view from 3D · drawing").click();
+        h.run();
+        assert_eq!(h.state().docs[0].picking, Some(Purpose::DrawingDirection));
+        let pos = crate::cube::face_middle(&camera, rect, datum_math::Vec3::new(0., 0., 1.));
+        h.hover_at(pos);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        h.run();
+        let doc = &h.state().docs[0];
+        assert!(doc.picking.is_none() && doc.turn.is_none());
+        h.get_by_label("Click to place · Esc to cancel");
     }
 
     /// The navigation cube in the model's view, as the window has it: a click on the top's

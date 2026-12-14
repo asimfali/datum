@@ -68,6 +68,8 @@ pub(super) struct Placement {
 
 pub(super) struct DimensionTool {
     mode: Mode,
+    repair_view: Option<DimensionView>,
+    reference: bool,
     series: Series,
     ordinate_placement: Option<[f64; 2]>,
     step: Step,
@@ -82,6 +84,8 @@ impl DimensionTool {
     fn new(mode: Mode) -> Self {
         Self {
             mode,
+            repair_view: None,
+            reference: false,
             series: Series::Single,
             ordinate_placement: None,
             step: Step::First,
@@ -92,12 +96,99 @@ impl DimensionTool {
             sphere: SpherePrefix::None,
         }
     }
+
+    fn repair(dimension: &DrawingAnnotation) -> Self {
+        let mut tool = Self::new(match dimension {
+            DrawingAnnotation::Linear(d) => Mode::Linear(d.direction),
+            DrawingAnnotation::Angular(_) => Mode::Angular,
+            DrawingAnnotation::ArcLength(_) => Mode::ArcLength,
+            DrawingAnnotation::Radius(d) if d.shared_arcs.is_empty() => Mode::Radius(d.line_style),
+            DrawingAnnotation::Radius(_) => Mode::SharedRadius,
+            DrawingAnnotation::Diameter(d) => Mode::Diameter(d.diameter_style),
+            DrawingAnnotation::Chamfer(_) => Mode::Chamfer,
+            DrawingAnnotation::RectSection(_) => Mode::RectSection,
+            DrawingAnnotation::Slope(d) => Mode::Slope(d.format),
+        });
+        tool.repair_view = Some(dimension.view());
+        match dimension {
+            DrawingAnnotation::Linear(d) => {
+                tool.square = d.square;
+                tool.reference = d.reference;
+                if d.from_zero {
+                    tool.series = Series::Ordinate;
+                }
+            }
+            DrawingAnnotation::Angular(d) => {
+                tool.reference = d.reference;
+                if d.from_zero {
+                    tool.series = Series::Ordinate;
+                }
+            }
+            DrawingAnnotation::Radius(d) => tool.sphere = d.sphere,
+            DrawingAnnotation::Diameter(d) => tool.sphere = d.sphere,
+            DrawingAnnotation::Slope(d) => tool.direct = d.direct,
+            DrawingAnnotation::Chamfer(d) => tool.omitted = d.omitted,
+            DrawingAnnotation::ArcLength(_) | DrawingAnnotation::RectSection(_) => {}
+        }
+        tool
+    }
+}
+
+pub(super) fn view_label(i18n: &crate::i18n::I18n, key: DimensionView) -> String {
+    match key {
+        DimensionView::Flat => i18n.t("pane-flat", "Flat pattern").to_owned(),
+        DimensionView::Front => i18n.t("cube-front", "FRONT").to_owned(),
+        DimensionView::Top => i18n.t("cube-top", "TOP").to_owned(),
+        DimensionView::Left => i18n.t("cube-left", "LEFT").to_owned(),
+        DimensionView::Instance(id) => format!("#{id}"),
+    }
 }
 
 impl DrawingView {
+    pub(crate) fn repair_controls(&mut self, ui: &mut egui::Ui, i18n: &crate::i18n::I18n, pages: &[DrawingPage]) {
+        let mut current = false;
+        let mut start = None;
+        for page in pages.iter().filter(|p| !p.unresolved_dimensions.is_empty()) {
+            for dimension in page.lost_dimensions() {
+                let view = dimension.view();
+                let [x, y] = dimension.placement();
+                let exists = page.dimension_views.contains_key(&view);
+                let selected = exists
+                    && self.repair.as_ref().is_some_and(|(sheet, original)| {
+                        sheet == &page.name
+                            && original.view() == view
+                            && original.placement() == [x, y]
+                            && serde_json::to_value(original).ok() == serde_json::to_value(dimension).ok()
+                    });
+                current |= selected;
+                ui.horizontal_wrapped(|ui| {
+                    let reason = if exists {
+                        i18n.t("drawing-repair-anchor", "Dimension anchors unavailable on this view")
+                    } else {
+                        i18n.t("drawing-repair-view", "Dimension view missing")
+                    };
+                    let label = view_label(i18n, view);
+                    ui.colored_label(ui.visuals().error_fg_color, format!("{reason} · {} · {label} · ({x:.2}, {y:.2})", page.name));
+                    if selected {
+                        ui.label(i18n.t("drawing-repair-active", "Picking anchors · Esc to cancel"));
+                    } else if exists && ui.button(i18n.t("drawing-repair-start", "Pick anchors")).clicked() {
+                        start = Some((page.name.clone(), dimension.clone()));
+                    }
+                });
+            }
+        }
+        if let Some((sheet, dimension)) = start {
+            self.dimension = Some(DimensionTool::repair(&dimension));
+            self.repair = Some((sheet, dimension));
+        } else if !current && self.repair.take().is_some() {
+            self.dimension = None;
+        }
+    }
+
     pub(crate) fn dimension_controls(&mut self, ui: &mut egui::Ui, i18n: &crate::i18n::I18n) {
         if self.dimension.is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.dimension = None;
+            self.repair = None;
         }
         ui.horizontal_wrapped(|ui| {
             for (mode, label) in [
@@ -120,6 +211,7 @@ impl DrawingView {
                         || matches!((tool.mode, mode), (Mode::Diameter(_), Mode::Diameter(_)))
                 });
                 if ui.selectable_label(active, label).clicked() {
+                    self.repair = None;
                     self.dimension = (!active).then(|| DimensionTool::new(mode));
                 }
             }
@@ -321,7 +413,7 @@ impl DimensionTool {
                     placement,
                     square: self.square && !from_zero,
                     from_zero,
-                    reference: false,
+                    reference: self.reference,
                 }))
             }
             (Mode::Angular, Target::Edge(a), Some(Target::Edge(b))) => {
@@ -332,7 +424,7 @@ impl DimensionTool {
                     edges: [format!("{a:?}"), format!("{b:?}")],
                     placement,
                     from_zero,
-                    reference: false,
+                    reference: self.reference,
                 }))
             }
             (Mode::Chamfer, Target::Edge(id), None) => {
@@ -354,7 +446,7 @@ impl DimensionTool {
         clicked: bool,
     ) -> Option<Placement> {
         let (active_view, selected) = match &self.step {
-            Step::First => (None, [None, None]),
+            Step::First => (self.repair_view, [None, None]),
             Step::Second { sheet, view, first } if *sheet == page.name => (Some(*view), [Some(*first), None]),
             Step::SecondRadius { sheet, view, arc, .. } if *sheet == page.name => (Some(*view), [Some(Target::Arc(*arc)), None]),
             Step::SecondLeader { sheet, view, first_edge, .. } if *sheet == page.name => (Some(*view), [Some(Target::LeaderEdge(*first_edge)), None]),
@@ -931,26 +1023,72 @@ mod tests {
         output.textures_delta.clear();
     }
 
-    #[test]
-    fn diameter_clicks_select_the_instance_at_each_scale() {
+    fn flange_instances(dimensions: serde_json::Value) -> Vec<DrawingPage> {
         use serde_json::json;
         let mut graph = datum_model::parse(include_str!("../../../../tests/models/drawing-flange.json")).unwrap();
         let views = json!([
             {"direction":"front","origin":[89.,238.],"scale":2.},
             {"id":17,"direction":"front","origin":[36.,77.],"scale":0.5}
         ]);
-        graph.set_metadata(graph.find("drawing").unwrap(), [(datum_model::drawing::VIEWS_KEY.to_owned(), views)].into());
+        graph.set_metadata(
+            graph.find("drawing").unwrap(),
+            [(datum_model::drawing::VIEWS_KEY.to_owned(), views), (datum_model::drawing::dimensions::METADATA_KEY.to_owned(), dimensions)].into(),
+        );
         let evaluation = datum_graph::Evaluator::default().evaluate(&graph);
         let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
-        let pages = datum_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap();
+        datum_model::drawing::layout_graph_sheets(&graph, &evaluation, None, &Default::default(), &fonts).unwrap()
+    }
+
+    fn flange_screen([x, y]: [f64; 2]) -> Pos2 {
+        egui::pos2((x * 5.) as f32, ((297. - y) * 5.) as f32)
+    }
+
+    #[test]
+    fn lost_diameter_repair_stays_on_its_instance_until_cancelled() {
+        use egui_kittest::kittest::Queryable;
+        let pages = flange_instances(serde_json::json!([{
+            "view":{"instance":17}, "diameter_target":"lost", "fraction":0.25, "placement":[143.,177.]
+        }]));
+        let i18n = crate::i18n::I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([900., 400.]).build_ui_state(
+            |ui, view: &mut DrawingView| {
+                view.repair_controls(ui, &i18n, &pages);
+                view.dimension_controls(ui, &i18n);
+            },
+            DrawingView::default(),
+        );
+        h.get_by_label("Pick anchors").click();
+        h.run();
+        assert_eq!(h.state().repair.as_ref().unwrap().1.view(), DimensionView::Instance(17));
+        let tool = h.state_mut().dimension.as_mut().unwrap();
+        let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+            for (point, allowed) in [([106.5, 273.], false), ([106., 217.], true)] {
+                tool.on_page(&pages[0], ui.painter(), flange_screen, Some((flange_screen(point), point)), true);
+                assert_eq!(matches!(tool.step, Step::PlaceDiameter { view: DimensionView::Instance(17), .. }), allowed);
+            }
+        });
+        output.textures_delta.clear();
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().repair.is_none() && h.state().dimension.is_none());
+        h.get_by_label("Pick anchors").click();
+        h.run();
+        h.get_by_label("Angular dimension").click();
+        h.run();
+        assert!(h.state().repair.is_none());
+        assert!(h.state().dimension.as_ref().unwrap().mode == Mode::Angular);
+    }
+
+    #[test]
+    fn diameter_clicks_select_the_instance_at_each_scale() {
+        let pages = flange_instances(serde_json::json!([]));
         let page = &pages[0];
-        let screen = |[x, y]: [f64; 2]| egui::pos2((x * 5.) as f32, ((297. - y) * 5.) as f32);
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let mut target = None;
             for (view, point) in [(DimensionView::Front, [106.5, 273.]), (DimensionView::Instance(17), [106., 217.])] {
                 let mut tool = DimensionTool::new(Mode::Diameter(DiameterStyle::Inside));
-                let mut pick = |point| tool.on_page(page, ui.painter(), screen, Some((screen(point), point)), true);
+                let mut pick = |point| tool.on_page(page, ui.painter(), flange_screen, Some((flange_screen(point), point)), true);
                 pick(point);
                 let Some(Placement { dimension: DrawingAnnotation::Diameter(d), confirmed: true }) = pick([point[0] + 10., point[1] + 5.]) else {
                     panic!("expected a diameter on {view:?}");
