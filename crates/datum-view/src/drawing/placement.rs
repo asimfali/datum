@@ -43,6 +43,12 @@ enum Action {
 }
 
 impl DrawingView {
+    /// The view picked on a sheet by the views tool, with its sheet.
+    pub(crate) fn selected<'a>(&self, pages: &'a [DrawingPage]) -> Option<(&'a DrawingPage, View)> {
+        let tool = self.placement.as_ref()?;
+        pages.iter().find_map(|page| tool.selected_on(page).map(|view| (page, view)))
+    }
+
     pub(crate) fn placing_view(&self) -> bool {
         self.placement.is_some()
     }
@@ -56,6 +62,7 @@ impl DrawingView {
     }
 
     pub(crate) fn pick_direction(&mut self, pages: &[DrawingPage], pick: DirectionPick) -> Result<Option<serde_json::Value>, ()> {
+        let scale = self.scale;
         let tool = self.placement.as_mut().ok_or(())?;
         let (sheet, existing) = tool.picking.as_ref().ok_or(())?;
         let page = pages.iter().find(|p| p.name == *sheet).ok_or(())?;
@@ -99,7 +106,7 @@ impl DrawingView {
         let projection = page.prepare_projection(direction).map_err(|_| {
             tool.error = Some(SupportError::UnsupportedDirection);
         })?;
-        let scale = projection.initial_scale(page);
+        let scale = scale.unwrap_or_else(|| projection.initial_scale(page));
         let view = View { id: Some(id), direction, parent: None, detached: false, support, plane, scale, origin: [0.; 2] };
         tool.root = Some(Root { sheet: sheet.clone(), view, marker, projection });
         tool.picking = None;
@@ -493,5 +500,22 @@ mod support_tests {
         assert_ne!(fixed[0].views[0].support, Some(old));
         session.execute("undo", &json!({})).unwrap();
         assert_eq!(session.drawing_pages().unwrap().0[0].lost_supports, changed[0].lost_supports);
+    }
+
+    #[test]
+    fn chosen_scale_replaces_the_automatic_one_for_a_new_view() {
+        let mut session = Session::default();
+        session.execute("add", &json!({"name":"part","op":"prism","polygon":[[0,0],[40,0],[40,30],[0,30]],"z0":0,"z1":10})).unwrap();
+        session.execute("add", &json!({"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4"})).unwrap();
+        let pages = session.drawing_pages().unwrap().0;
+        let create = |scale: Option<f64>| {
+            let mut editor =
+                DrawingView { scale, placement: Some(Tool { picking: Some(("drawing".into(), None)), ..Default::default() }), ..Default::default() };
+            editor.pick_direction(&pages, DirectionPick::Cube([0, -1, 0])).unwrap();
+            editor.placement.unwrap().root.unwrap().view.scale
+        };
+        let automatic = create(None);
+        let chosen = if automatic == 2.0 { 0.5 } else { 2.0 };
+        assert_eq!(create(Some(chosen)), chosen);
     }
 }

@@ -784,6 +784,52 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "update_sheet_format",
+        description: "Change the format or the orientation of one drawing sheet. The sheets after it in the chain move with it.",
+        params: || {
+            json!({"type":"object","required":["sheet"],"additionalProperties":false,
+            "properties":{"sheet":{"type":"string"},"format":{"type":"string"},
+            "orientation":{"type":"string","enum":["portrait","landscape"]}}})
+        },
+        run: |s, p| {
+            let sheet = text(p, "sheet")?;
+            let ix = s.find(sheet)?;
+            let node = &s.graph.nodes()[ix as usize];
+            let Op::DrawingSheet { standard, .. } = &node.op else { return Err(format!("`{sheet}` is not a drawing sheet")) };
+            let template = match node.metadata.get(crate::drawing::STANDARD_KEY) {
+                Some(snapshot) => crate::drawing::resolve_standard(snapshot)?,
+                None => crate::drawing::load_standard(standard, s.project().as_deref())?,
+            };
+            let format = p.get("format").map(|value| value.as_str().ok_or("format must be a string".to_owned())).transpose()?;
+            if let Some(name) = format
+                && !template.formats.contains_key(name)
+            {
+                return Err(format!("`{name}` is not a format of standard `{}`", template.name));
+            }
+            let orientation: Option<datum_ops::DrawingOrientation> = p
+                .get("orientation")
+                .map(|value| serde_json::from_value(value.clone()).map_err(|e| format!("invalid orientation: {e}")))
+                .transpose()?;
+            let mut op = node.op.clone();
+            if let Op::DrawingSheet { format: current, orientation: current_orientation, .. } = &mut op {
+                if let Some(name) = format {
+                    *current = name.to_owned();
+                }
+                if orientation.is_some() {
+                    *current_orientation = orientation;
+                }
+            }
+            s.graph.set_op(ix, op).map_err(|e| e.to_string())?;
+            // Session::run rolls back the edit if the proposed pages cannot be laid out.
+            let summary = s.rebuild();
+            let (pages, _) = s.drawing_pages()?;
+            if !pages.iter().any(|page| page.name == sheet) {
+                return Err("Sheet is disabled".into());
+            }
+            Ok(summary)
+        },
+    },
+    Command {
         name: "set_sheet_table",
         description: "Fill a separate drawing sheet from parameters, bends or holes. Pass null to remove the table.",
         params: || json!({"type":"object","required":["sheet","table"],"additionalProperties":false,"properties":{"sheet":{"type":"string"},"table":schemars::schema_for!(Option<crate::drawing::LinkedTable>)}}),
