@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
 
 use datum_math::expr::Num;
 
@@ -89,6 +90,19 @@ struct File {
     /// The product's variants by name (D169): each part's variant and the parts hidden.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     sets: BTreeMap<String, levels::Set>,
+}
+
+/// The graph of model `path`, of its root or of level `level`, as it is built: sheet metal by
+/// its parts' rules from the model's project library (D193).
+pub fn load_graph(path: &Path, level: Option<&str>) -> Result<Graph, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    build_graph(path, level, &text)
+}
+
+fn build_graph(path: &Path, level: Option<&str>, text: &str) -> Result<Graph, String> {
+    let doc = parse_doc(text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let g = doc.graph(level).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(doc.built(&g, level, workspace::project_root(path).as_deref()).into_owned())
 }
 
 /// The root's graph of a model file (its levels left out).

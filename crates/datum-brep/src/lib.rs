@@ -13,6 +13,7 @@ mod orthographic;
 mod prism;
 mod profile;
 mod revolve;
+mod section;
 mod step;
 mod terrain;
 mod tess;

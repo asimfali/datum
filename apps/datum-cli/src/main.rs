@@ -10,9 +10,10 @@ use std::{
 };
 
 use datum_brep::{Body, Mesh, tessellate};
-use datum_graph::{Evaluator, Graph, Value};
+use datum_graph::{Evaluator, Value};
 use datum_math::expr::Num;
 use datum_model::drawing::PdfOverrides;
+use datum_model::load_graph as load;
 
 mod export;
 
@@ -25,8 +26,8 @@ const USAGE: &str = "usage:
                                                         flat blank of an unfold feature as DXF (R2000);
                                                         --approximate: curves with no exact entity
                                                         (a trim's cut) as polylines (D147, D211)
-  datum pdf <model.json>... --out <file.pdf> [--monochrome|--color] [--thin-lines|--standard-lines]
-                                                        vector PDF, one drawing row per model
+  datum pdf <drawing.json|model.json>... --out <file.pdf> [--monochrome|--color] [--thin-lines|--standard-lines]
+                                                        vector PDF, one row per drawing or legacy model
                                                         in the supplied top-to-bottom order;
                                                         omitted options follow each sheet's standard
   datum determinism-check <model.json|dir>...           same result on 1, 4 and 16 threads (C4)
@@ -111,15 +112,6 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         _ => Err(USAGE.into()),
     }
-}
-
-/// The graph of model `path`, of its root or of level `level`, as it is built: sheet metal by
-/// its parts' rules from the model's project library (D193).
-fn load(path: &Path, level: Option<&str>) -> Result<Graph, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let doc = datum_model::parse_doc(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let g = doc.graph(level).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(doc.built(&g, level, datum_model::workspace::project_root(path).as_deref()).into_owned())
 }
 
 fn hex8(h: [u8; 32]) -> String {
@@ -213,7 +205,7 @@ fn cmd_pdf(args: &[String], level: Option<&str>) -> Result<(), String> {
         if datum_model::workspace::project_root(path) != project {
             return Err(format!("{model}: all PDF rows must belong to the same project"));
         }
-        let graph = load(path, level)?;
+        let graph = datum_model::drawing::load_pdf_graph(path, level)?;
         let evaluation = evaluator.evaluate(&graph);
         Ok((graph, evaluation))
     });
