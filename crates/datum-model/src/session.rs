@@ -2052,7 +2052,7 @@ impl Session {
         if page.body_name.is_none() {
             return Err(format!("`{sheet}` must be an enabled drawing sheet with a body"));
         }
-        let mut supports_to_check: BTreeSet<_> = views.iter().filter(|v| v.support.is_some()).map(|v| v.key()).collect();
+        let mut supports_to_check: BTreeSet<_> = views.iter().filter(|v| v.support.is_some() || v.plane.is_some()).map(|v| v.key()).collect();
         let mut shifts = BTreeMap::new();
         for old in &page.views {
             let new = views
@@ -2061,7 +2061,7 @@ impl Session {
                 .map(|i| &views[i])
                 .filter(|v| v.direction == old.direction)
                 .ok_or_else(|| format!("cannot remove or replace view {:?}", old.key()))?;
-            if new.support == old.support {
+            if new.support == old.support && new.plane == old.plane {
                 supports_to_check.remove(&new.key());
             }
             if new.origin != old.origin {

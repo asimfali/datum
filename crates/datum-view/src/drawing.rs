@@ -15,7 +15,7 @@ use crate::canvas::Canvas;
 mod dimensions;
 mod placement;
 use dimensions::DimensionTool;
-pub(crate) use placement::Control;
+pub(crate) use placement::{Control, DirectionPick};
 
 use datum_drawing::sheet::LayerAssignments;
 pub(crate) const SELECTED: Color32 = Color32::from_rgb(225, 106, 32);
@@ -42,7 +42,7 @@ impl Cache {
         let values: Vec<_> = nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| matches!(node.op, datum_ops::Op::DrawingSheet { .. }))
+            .filter(|(_, node)| matches!(node.op, datum_ops::Op::DrawingSheet { .. } | datum_ops::Op::Plane { .. }))
             .flat_map(|(index, node)| std::iter::once(index).chain(node.inputs.iter().map(|&input| input as usize)))
             .map(|index| {
                 (

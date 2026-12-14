@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use datum_brep::orthographic_views;
-use datum_brep::{Body, TopoId, orthographic_projections};
+use datum_brep::{Body, STANDARD_FRAMES, TopoId, projections_in_frames};
 use datum_drawing::dimension::{
     AngularLine, ArcLengthLine, ArrowClearance, ChamferCallout, DiameterLine, DimensionLayout, LinearDimension, LinearDirection, LinearMark,
     RadiusLine, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, break_around_arrows, break_centerline, stroke_inside_rect,
@@ -20,8 +20,8 @@ use datum_drawing::sheet::{
     layout_technical_requirements, merge_properties, reserved_rects, view_area,
 };
 use datum_graph::{Evaluation, Graph};
-use datum_math::Vec2;
 use datum_math::expr::{ExprError, parameter_values};
+use datum_math::{Vec2, Vec3};
 use datum_ops::{BendDirection, DrawingOrientation, Flat, FlatPiece, Op, Value as Feature};
 use serde_json::Value;
 
@@ -93,7 +93,9 @@ pub struct DrawingPage {
     pub body_name: Option<String>,
     pub lost_supports: BTreeMap<DimensionView, SupportError>,
     pub views: Vec<DrawingView>,
-    projections: [ProjectionPreview; 3],
+    projections: Vec<Arc<ProjectionPreview>>,
+    source_body: Option<datum_graph::ValueRef>,
+    pub work_planes: BTreeMap<String, (ViewReference, ProjectionDirection)>,
     pub can_fill_table: bool,
     pub standard_name: String,
     pub available_standards: Arc<[String]>,
@@ -880,7 +882,9 @@ pub fn layout_graph_sheets(
             body_name: None,
             lost_supports: BTreeMap::new(),
             views: Vec::new(),
-            projections: Default::default(),
+            projections: Vec::new(),
+            source_body: None,
+            work_planes: BTreeMap::new(),
             can_fill_table,
             standard_name: template.name.clone(),
             available_standards: Arc::default(),
@@ -926,9 +930,15 @@ pub fn layout_graph_sheets(
                     page.unfold = source.inputs.first().map(|&body| (source.name.clone(), graph.nodes()[body as usize].name.clone()));
                     layout_flat(flat, area, template, fonts, &mut page)
                 }
-                (_, value) => {
+                (_, feature) => {
+                    page.source_body = Some(Arc::clone(value));
+                    for (node, result) in graph.nodes().iter().zip(&evaluation.results) {
+                        if let Some(plane) = result.as_ref().ok().and_then(|value| value.plane()) {
+                            page.work_planes.insert(node.name.clone(), (ViewReference(node.id), ProjectionDirection::from_plane(plane)));
+                        }
+                    }
                     let body =
-                        value.body().ok_or_else(|| format!("sheet `{}`: input `{}` must be a body or enabled unfold", node.name, source.name))?;
+                        feature.body().ok_or_else(|| format!("sheet `{}`: input `{}` must be a body or enabled unfold", node.name, source.name))?;
                     page.body_name = Some(source.name.clone());
                     layout_body(body, area, template, fonts, &mut page, views)
                 }
@@ -1087,17 +1097,17 @@ pub const VIEWS_KEY: &str = "drawing.views";
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
-pub struct FaceSupport(pub TopoId);
+pub struct ViewReference(pub TopoId);
 
-impl TryFrom<String> for FaceSupport {
+impl TryFrom<String> for ViewReference {
     type Error = &'static str;
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        TopoId::parse(&value).map(Self).ok_or("invalid face ID")
+        TopoId::parse(&value).map(Self).ok_or("invalid drawing reference ID")
     }
 }
 
-impl From<FaceSupport> for String {
-    fn from(value: FaceSupport) -> Self {
+impl From<ViewReference> for String {
+    fn from(value: ViewReference) -> Self {
         format!("{:?}", value.0)
     }
 }
@@ -1105,22 +1115,22 @@ impl From<FaceSupport> for String {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SupportError {
     MissingFace,
+    MissingPlane,
+    WrongBody,
     NotPlanar,
     UnsupportedDirection,
     DirectionChanged,
 }
 
-impl FaceSupport {
+impl ViewReference {
     pub fn direction(self, body: &Body) -> Result<ProjectionDirection, SupportError> {
         let index = body.faces().binary_search_by_key(&self.0, |face| face.id).map_err(|_| SupportError::MissingFace)?;
         let plane = body.faces()[index].surface.plane().ok_or(SupportError::NotPlanar)?;
-        ProjectionDirection::ALL
-            .into_iter()
-            .find(|&direction| {
-                let n = datum_brep::ORTHOGRAPHIC_AXES[direction as usize](plane.normal);
-                n.x == 0. && n.y == 0. && n.z > 0.
-            })
-            .ok_or(SupportError::UnsupportedDirection)
+        if let Some(direction) = ProjectionDirection::standard(plane.normal) {
+            return Ok(direction);
+        }
+        let plane = datum_ops::face_plane(body, &format!("{:?}", self.0)).map_err(|_| SupportError::UnsupportedDirection)?;
+        Ok(ProjectionDirection::from_plane(&plane))
     }
 }
 
@@ -1130,13 +1140,19 @@ pub enum ProjectionDirection {
     Front,
     Top,
     Left,
+    Back,
+    Bottom,
+    Right,
+    Inclined { x_axis: [f64; 3], normal: [f64; 3] },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DrawingView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub support: Option<FaceSupport>,
+    pub support: Option<ViewReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<ViewReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<DimensionView>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1157,26 +1173,41 @@ impl DrawingView {
             ProjectionDirection::Front => DimensionView::Front,
             ProjectionDirection::Top => DimensionView::Top,
             ProjectionDirection::Left => DimensionView::Left,
+            _ => DimensionView::Flat, // Rejected by resolve_view_links before layout.
         })
     }
 }
 
 impl ProjectionDirection {
-    const ALL: [Self; 3] = [Self::Front, Self::Top, Self::Left];
-    fn axes(self, lo: datum_math::Vec3, hi: datum_math::Vec3) -> (usize, [f64; 2], [f64; 2]) {
-        let size = hi - lo;
-        match self {
-            Self::Front => (0, [lo.x, lo.z], [size.x, size.z]),
-            Self::Top => (1, [lo.x, lo.y], [size.x, size.y]),
-            Self::Left => (2, [-hi.y, lo.z], [size.y, size.z]),
+    const STANDARD: [Self; 6] = [Self::Front, Self::Top, Self::Left, Self::Back, Self::Bottom, Self::Right];
+
+    fn standard(normal: Vec3) -> Option<Self> {
+        STANDARD_FRAMES.iter().position(|[x, y, n]| normal.dot(*x) == 0. && normal.dot(*y) == 0. && normal.dot(*n) > 0.).map(|i| Self::STANDARD[i])
+    }
+
+    pub fn from_plane(plane: &datum_ops::SketchPlane) -> Self {
+        Self::standard(plane.normal).unwrap_or_else(|| Self::Inclined { x_axis: plane.x_axis.into(), normal: plane.normal.into() })
+    }
+
+    pub fn from_cube(d: [i8; 3]) -> Self {
+        let normal = Vec3::from(d.map(f64::from));
+        Self::standard(normal).unwrap_or_else(|| Self::Inclined { x_axis: [-normal.y, normal.x, 0.], normal: normal.into() })
+    }
+
+    fn frame(self) -> Result<[Vec3; 3], String> {
+        if let Self::Inclined { x_axis, normal } = self {
+            let plane = datum_ops::SketchPlane { origin: Vec3::ZERO, x_axis: x_axis.into(), normal: normal.into() };
+            let [_, x, y, z] = plane.axes().map_err(|e| e.to_string())?;
+            return Ok([x, y, z]);
         }
+        Self::STANDARD.iter().position(|&d| d == self).map(|i| STANDARD_FRAMES[i]).ok_or("invalid projection direction".into())
     }
 
     pub fn shared_axis(self, other: Self) -> Option<usize> {
         use ProjectionDirection::*;
         match (self, other) {
-            (Front, Top) | (Top, Front) => Some(0),
-            (Front, Left) | (Left, Front) => Some(1),
+            (Front, Top | Bottom) | (Top | Bottom, Front) => Some(0),
+            (Front | Back, Left | Right) | (Left | Right, Front | Back) => Some(1),
             _ => None,
         }
     }
@@ -1191,9 +1222,15 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
     let mut children = vec![Vec::new(); views.len()];
     let mut ready = Vec::new();
     for (i, v) in views.iter().enumerate() {
+        if v.key() == DimensionView::Flat {
+            return Err("additional projection directions require an instance ID".into());
+        }
+        if v.support.is_some() && v.plane.is_some() {
+            return Err("choose either a plane or a face".into());
+        }
         if let Some(parent) = v.parent {
-            if v.support.is_some() {
-                return Err("only root views can reference a face".into());
+            if v.support.is_some() || v.plane.is_some() {
+                return Err("only root views can reference a face or plane".into());
             }
             let &j = indices.get(&parent).ok_or_else(|| format!("missing parent {parent:?}"))?;
             let axis = v.direction.shared_axis(views[j].direction).ok_or("incompatible projection directions")?;
@@ -1223,8 +1260,9 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Default)]
-struct ProjectionPreview {
+pub struct ProjectionPreview {
+    direction: ProjectionDirection,
+    frame: [Vec3; 3],
     lines: Vec<[Vec2; 2]>,
     minimum: [f64; 2],
     size: [f64; 2],
@@ -1232,50 +1270,84 @@ struct ProjectionPreview {
 }
 
 impl DrawingPage {
-    fn projection(&self, view: DrawingView) -> &ProjectionPreview {
-        &self.projections[view.direction as usize]
+    pub fn face_direction(&self, id: ViewReference) -> Result<ProjectionDirection, SupportError> {
+        id.direction(self.source_body.as_ref().and_then(|value| value.body()).ok_or(SupportError::MissingFace)?)
+    }
+
+    pub fn projection(&self, direction: ProjectionDirection) -> Option<&Arc<ProjectionPreview>> {
+        self.projections.iter().find(|p| p.direction == direction)
+    }
+
+    pub fn prepare_projection(&self, direction: ProjectionDirection) -> Result<Arc<ProjectionPreview>, String> {
+        if let Some(p) = self.projection(direction) {
+            return Ok(Arc::clone(p));
+        }
+        let body = self.source_body.as_ref().and_then(|v| v.body()).ok_or("missing drawing body")?;
+        let margin = self.projections.first().ok_or("missing drawing style")?.label_margin;
+        let frame = direction.frame()?;
+        let projection = projections_in_frames(body, &[frame]).map_err(|e| e.to_string())?.pop().ok_or("missing projection")?;
+        Ok(Arc::new(ProjectionPreview::new(direction, frame, body, projection.lines, margin)))
+    }
+}
+
+impl ProjectionPreview {
+    fn new(direction: ProjectionDirection, frame: [Vec3; 3], body: &Body, lines: Vec<[Vec2; 2]>, label_margin: f64) -> Self {
+        let (lo, hi) = body.bounds();
+        let [x, y, _] = frame;
+        let (minimum, size) = if matches!(direction, ProjectionDirection::Inclined { .. }) {
+            let mut min = [f64::INFINITY; 2];
+            let mut max = [f64::NEG_INFINITY; 2];
+            for p in lines.iter().flatten() {
+                for (i, v) in [p.x, p.y].into_iter().enumerate() {
+                    min[i] = min[i].min(v);
+                    max[i] = max[i].max(v);
+                }
+            }
+            (min, [max[0] - min[0], max[1] - min[1]])
+        } else {
+            ([x.dot(lo).min(x.dot(hi)), y.dot(lo).min(y.dot(hi))], [x.dot(hi - lo).abs(), y.dot(hi - lo).abs()])
+        };
+        Self { direction, frame, lines, minimum, size, label_margin }
     }
 
     pub fn view_size(&self, view: DrawingView) -> [f64; 2] {
-        self.projection(view).size.map(|x| x / view.scale)
+        self.size.map(|v| v / view.scale)
     }
 
-    pub fn initial_scale(&self, direction: ProjectionDirection) -> f64 {
-        let preview = &self.projections[direction as usize];
-        let [w, h] = preview.size;
-        let [width, height] = self.sheet.size_mm;
-        self.views
+    pub fn initial_scale(&self, page: &DrawingPage) -> f64 {
+        let [w, h] = self.size;
+        let [width, height] = page.sheet.size_mm;
+        page.views
             .first()
             .map(|v| v.scale)
             .into_iter()
             .chain(SCALE_DENOMINATORS)
-            .find(|&scale| w / scale <= width && h / scale + preview.label_margin <= height)
+            .find(|&s| w / s <= width && h / s + self.label_margin <= height)
             .unwrap_or(1.)
     }
 
-    pub fn view_fits(&self, view: DrawingView) -> bool {
+    pub fn fits(&self, page: &DrawingPage, view: DrawingView) -> bool {
         let [w, h] = self.view_size(view);
         let [x, y] = view.origin;
-        x >= 0. && y >= 0. && x + w <= self.sheet.size_mm[0] && y + h + self.projection(view).label_margin <= self.sheet.size_mm[1]
+        x >= 0. && y >= 0. && x + w <= page.sheet.size_mm[0] && y + h + self.label_margin <= page.sheet.size_mm[1]
     }
 
-    fn view_transform(&self, view: DrawingView) -> ViewTransform {
-        ViewTransform { origin: view.origin, minimum: self.projection(view).minimum, scale: view.scale }
+    fn transform(&self, view: DrawingView) -> ViewTransform {
+        ViewTransform { origin: view.origin, minimum: self.minimum, scale: view.scale }
     }
 
-    pub fn project_point(&self, view: DrawingView, world: datum_math::Vec3) -> [f64; 2] {
-        let p = datum_brep::ORTHOGRAPHIC_AXES[view.direction as usize](world);
-        self.view_transform(view).paper([p.x, p.y])
+    pub fn project_point(&self, view: DrawingView, world: Vec3) -> [f64; 2] {
+        let [x, y, _] = self.frame;
+        self.transform(view).paper([world.dot(x), world.dot(y)])
     }
 
     pub fn view_coordinates(&self, view: DrawingView, paper: [f64; 2]) -> [f64; 2] {
-        self.view_transform(view).local(paper)
+        self.transform(view).local(paper)
     }
 
     pub fn view_lines(&self, view: DrawingView) -> impl Iterator<Item = [[f64; 2]; 2]> {
-        let projection = self.projection(view);
-        let transform = self.view_transform(view);
-        projection.lines.iter().map(move |line| line.map(|p| transform.paper(p.into())))
+        let transform = self.transform(view);
+        self.lines.iter().map(move |line| line.map(|p| transform.paper(p.into())))
     }
 }
 
@@ -1301,10 +1373,11 @@ fn automatic_views(size: datum_math::Vec3, area: SheetRect, style: &TextStyle) -
     Ok((
         std::array::from_fn(|i| DrawingView {
             support: None,
+            plane: None,
             parent: (i != 0).then_some(DimensionView::Front),
             detached: false,
             id: None,
-            direction: ProjectionDirection::ALL[i],
+            direction: ProjectionDirection::STANDARD[i],
             origin: origins[i],
             scale,
         }),
@@ -1326,6 +1399,23 @@ fn layout_body(
     let (placements, automatic_y) = if let Some(value) = data {
         let mut views: Vec<DrawingView> = serde::Deserialize::deserialize(value).map_err(|e| format!("{VIEWS_KEY}: {e}"))?;
         views.sort_by_key(|v| v.key());
+        let parents: BTreeSet<_> = views.iter().filter_map(|v| v.parent).collect();
+        for view in &mut views {
+            if let Some(id) = view.plane {
+                match page.work_planes.values().find(|(key, _)| *key == id) {
+                    Some((_, dir)) if view.direction == *dir => {}
+                    Some((_, dir)) if view.id.is_some() && !parents.contains(&view.key()) => {
+                        view.direction = *dir;
+                    }
+                    Some(_) => {
+                        page.lost_supports.insert(view.key(), SupportError::DirectionChanged);
+                    }
+                    None => {
+                        page.lost_supports.insert(view.key(), SupportError::MissingPlane);
+                    }
+                }
+            }
+        }
         resolve_view_links(&mut views)?;
         for v in &views {
             if !SCALE_DENOMINATORS.contains(&v.scale) && ![2., 2.5, 4., 5., 10., 20., 40., 50., 100.].contains(&(1. / v.scale)) {
@@ -1339,13 +1429,22 @@ fn layout_body(
     };
     let contour = template.resolved_layer(DrawingElement::Contour);
     let centerline_layer = template.resolved_layer(DrawingElement::Centerline);
-    let mut views = orthographic_projections(body).map_err(|e| e.to_string())?;
-    let mut sources: [Option<(DimensionView, bool)>; 3] = [None, None, None];
+    let mut directions = ProjectionDirection::STANDARD[..3].to_vec();
+    for v in &placements {
+        if !directions.contains(&v.direction) {
+            directions.push(v.direction);
+        }
+    }
+    let frames = directions.iter().map(|d| d.frame()).collect::<Result<Vec<_>, _>>()?;
+    let mut views = projections_in_frames(body, &frames).map_err(|e| e.to_string())?;
+    let mut sources: Vec<Option<(DimensionView, bool)>> = vec![None; views.len()];
     let face = fonts.resolve_style(&style).map_err(|e| e.to_string())?;
-    page.projections = ProjectionDirection::ALL.map(|direction| {
-        let (index, minimum, size) = direction.axes(lo, hi);
-        ProjectionPreview { lines: std::mem::take(&mut views[index].lines), minimum, size, label_margin: 2. * style.height_mm }
-    });
+    page.projections = directions
+        .iter()
+        .zip(frames)
+        .zip(&mut views)
+        .map(|((&dir, frame), p)| Arc::new(ProjectionPreview::new(dir, frame, body, std::mem::take(&mut p.lines), 2. * style.height_mm)))
+        .collect();
     page.views = placements;
     for &placement in &page.views {
         let view = placement.key();
@@ -1358,15 +1457,15 @@ fn layout_body(
             }
         }
         let DrawingView { origin, direction, scale, .. } = placement;
-        let index = direction as usize;
+        let index = directions.iter().position(|&d| d == direction).ok_or("missing drawing direction")?;
         let [width, height] = page.projections[index].size;
         // Leave one text height between the outline and the individual scale.
         let scale_y = origin[1] + height / scale + style.height_mm;
-        if data.is_some() && !page.view_fits(placement) {
+        if data.is_some() && !page.projections[index].fits(page, placement) {
             return Err(format!("view {view:?} lies outside the sheet"));
         }
         let projection = &mut views[index];
-        let transform = page.view_transform(placement);
+        let transform = page.projections[index].transform(placement);
         let point = |p: Vec2| transform.paper(p.into());
         let mid = f64::midpoint(lo.x, hi.x);
         let (geometry, symmetric) = if let Some((key, symmetric)) = sources[index] {
@@ -1876,7 +1975,7 @@ pub fn write_pdf_rows_with_options(
         let pages = layout_graph_sheets(graph.borrow(), evaluation.borrow(), project, &BTreeMap::new(), &fonts)?;
         for page in &pages {
             if let Some((view, reason)) = page.lost_supports.first_key_value() {
-                return Err(format!("sheet `{}`: view {view:?} lost its face ({reason:?})", page.name));
+                return Err(format!("sheet `{}`: view {view:?} lost its support ({reason:?})", page.name));
             }
         }
         if let Some(page) = pages.iter().find(|page| !page.blocked_dimensions().is_empty()) {

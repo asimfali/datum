@@ -23,8 +23,8 @@ pub use build::{CurveSpec, FaceSpec, build, build_with_curves};
 pub use curve::{Arc, Bicubic, Cone, Cubic, CubicWall, Curve, Cylinder, Development, Meet, Rolled, Surface, Torus, Trace, Wave};
 pub use id::{Origin, TopoId};
 pub use orthographic::{
-    ORTHOGRAPHIC_AXES, OrthographicProjection, ProjectedArc, ProjectedCircle, ProjectedCylinder, ProjectedStraightEdge, orthographic_projections,
-    orthographic_views,
+    OrthographicProjection, ProjectedArc, ProjectedCircle, ProjectedCylinder, ProjectedStraightEdge, STANDARD_FRAMES, orthographic_projections,
+    orthographic_views, projections_in_frames,
 };
 pub use prism::{Region, cuboid, extrude, prism};
 pub use profile::{Box2, ProfileArc, ProfileLoop, overlap, overlapping};

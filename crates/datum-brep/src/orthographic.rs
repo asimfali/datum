@@ -82,13 +82,31 @@ pub fn orthographic_views(body: &Body) -> Result<[Vec<Segment>; 3], BrepError> {
     Ok(orthographic_projections(body)?.map(|view| view.lines))
 }
 
-/// Front, top and left in paper axes, with depth increasing towards the viewer.
-pub const ORTHOGRAPHIC_AXES: [fn(Vec3) -> Vec3; 3] = [|p| Vec3::new(p.x, p.z, -p.y), |p| p, |p| Vec3::new(-p.y, p.z, -p.x)];
+/// Orthonormal [right, up, towards the viewer] axes in front, top, left, back,
+/// bottom and right order. Depth increases towards the viewer.
+pub const STANDARD_FRAMES: [[Vec3; 3]; 6] = {
+    const X: Vec3 = Vec3::new(1., 0., 0.);
+    const Y: Vec3 = Vec3::new(0., 1., 0.);
+    const Z: Vec3 = Vec3::new(0., 0., 1.);
+    const NEG_X: Vec3 = Vec3::new(-1., 0., 0.);
+    const NEG_Y: Vec3 = Vec3::new(0., -1., 0.);
+    const NEG_Z: Vec3 = Vec3::new(0., 0., -1.);
+    [[X, Z, NEG_Y], [X, Y, Z], [NEG_Y, Z, NEG_X], [NEG_X, Z, Y], [X, NEG_Y, NEG_Z], [Y, Z, X]]
+};
 
 /// Front (from −Y), top (from +Z), and left (from −X), in model millimetres.
 /// Each view keeps sharp boundaries and silhouettes and clips lines behind nearer faces.
 /// Curved boundaries and surfaces use the kernel's display chord tolerance.
 pub fn orthographic_projections(body: &Body) -> Result<[OrthographicProjection; 3], BrepError> {
+    projections_in_frames(body, &STANDARD_FRAMES[..3])?.try_into().map_err(|_| BrepError::Invalid("expected three projections".into()))
+}
+
+/// One projection per right-handed orthonormal [right, up, towards the viewer]
+/// frame, in input order. Mesh and edge preparation are shared across frames.
+pub fn projections_in_frames(body: &Body, frames: &[[Vec3; 3]]) -> Result<Vec<OrthographicProjection>, BrepError> {
+    if frames.is_empty() {
+        return Ok(Vec::new());
+    }
     let chord = if body.has_curves() { body.chord() } else { 0.0 };
     let meshes = in_order((0..body.faces().len() as Ix).into_par_iter().map(|face| face_mesh(body, face, false, chord)))?;
     let triangles: Vec<_> = meshes
@@ -121,10 +139,13 @@ pub fn orthographic_projections(body: &Body) -> Result<[OrthographicProjection; 
     }
     let sides = if body.faces().iter().any(|face| face.surface.plane().is_none()) { mesh_sides(&triangles) } else { Vec::new() };
     let sectors: Vec<_> = (0..body.faces().len() as Ix).map(|face| torus_sector(body, face)).collect();
-    let view = |project| visible_lines(body, &triangles, &edges, &sides, &sectors, chord, project);
-    let [a, b, c] = ORTHOGRAPHIC_AXES;
-    let (front, (top, left)) = rayon::join(|| view(a), || rayon::join(|| view(b), || view(c)));
-    Ok([front, top, left])
+    Ok(frames
+        .par_iter()
+        .map(|&[right, up, eye]| {
+            let project = |p: Vec3| Vec3::new(p.dot(right), p.dot(up), p.dot(eye));
+            visible_lines(body, &triangles, &edges, &sides, &sectors, chord, project)
+        })
+        .collect())
 }
 
 fn same_direction(a: Vec3, b: Vec3) -> bool {
@@ -201,7 +222,7 @@ fn torus_sector(body: &Body, face: Ix) -> Option<TorusSector> {
 }
 
 impl TorusSector {
-    fn outline(self, project: fn(Vec3) -> Vec3, chord: f64) -> Option<Vec<[Vec3; 2]>> {
+    fn outline(self, project: impl Fn(Vec3) -> Vec3 + Copy, chord: f64) -> Option<Vec<[Vec3; 2]>> {
         let axis = project(self.surface.axis);
         if axis.z != 0.0 {
             return None;
@@ -253,7 +274,7 @@ fn visible_lines(
     sides: &[MeshSide],
     sectors: &[Option<TorusSector>],
     chord: f64,
-    project: fn(Vec3) -> Vec3,
+    project: impl Fn(Vec3) -> Vec3 + Copy,
 ) -> OrthographicProjection {
     let mut front = Vec::new();
     let mut facing = Vec::with_capacity(triangles.len());
@@ -847,6 +868,20 @@ mod tests {
         let (rim, face) = top.hole_faces.first_key_value().unwrap();
         assert_eq!(*face, caps[1]);
         assert_eq!(top.projected_circles[rim].radius, 2.);
+        let reverse = projections_in_frames(&body, &[STANDARD_FRAMES[4]]).unwrap();
+        assert_eq!(reverse[0].hole_faces.values().copied().collect::<Vec<_>>(), [caps[0]]);
+    }
+
+    #[test]
+    fn an_inclined_view_exposes_the_near_corner_and_hides_the_far_one() {
+        let body = crate::cuboid(TopoId::derive("box").finish(), Vec3::ZERO, Vec3::new(5., 5., 2.)).unwrap();
+        let frame = [Vec3::new(0.6, 0.8, 0.), Vec3::new(0., 0., 1.), Vec3::new(0.8, -0.6, 0.)];
+        let views = projections_in_frames(&body, &[frame, STANDARD_FRAMES[0], frame]).unwrap();
+        let corner = |x, y| body.vertices().iter().find(|v| v.point == Vec3::new(x, y, 2.)).unwrap().id;
+        assert_eq!(views[0].vertices[&corner(5., 0.)], Vec2::new(3., 2.));
+        assert!(!views[0].vertices.contains_key(&corner(0., 5.)));
+        assert_eq!(views[1].vertices[&corner(5., 0.)], Vec2::new(5., 2.));
+        assert_eq!(views[0].lines, views[2].lines);
     }
 
     #[test]
