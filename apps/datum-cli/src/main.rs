@@ -199,17 +199,7 @@ fn pdf_args(args: &[String]) -> Result<(Vec<&str>, &Path, PdfOverrides), String>
 fn cmd_pdf(args: &[String], level: Option<&str>) -> Result<(), String> {
     let (models, output, options) = pdf_args(args)?;
     let project = datum_model::workspace::project_root(Path::new(models[0]));
-    let evaluator = Evaluator::default();
-    let rows = models.into_iter().map(|model| {
-        let path = Path::new(model);
-        if datum_model::workspace::project_root(path) != project {
-            return Err(format!("{model}: all PDF rows must belong to the same project"));
-        }
-        let graph = datum_model::drawing::load_pdf_graph(path, level)?;
-        let evaluation = evaluator.evaluate(&graph);
-        Ok((graph, evaluation))
-    });
-    datum_model::drawing::write_pdf_rows_with_options(rows, project.as_deref(), output, options)?;
+    datum_model::drawing::write_pdf_files(models.into_iter().map(Path::new), level, project.as_deref(), output, options)?;
     Ok(())
 }
 

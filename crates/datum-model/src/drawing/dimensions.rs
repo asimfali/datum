@@ -427,7 +427,7 @@ mod hole_pattern_tests {
 }
 
 // Instances of one projection share model-space references and visible fragments.
-struct ProjectionTargets {
+pub(super) struct ProjectionTargets {
     targets: BTreeMap<(TopoId, AnchorKind), [[f64; 2]; 2]>,
     straight_edges: BTreeMap<TopoId, ProjectedStraightEdge>,
     arcs: BTreeMap<TopoId, ProjectedArc>,
@@ -574,16 +574,7 @@ impl DimensionGeometry {
         }
     }
 
-    pub(super) fn placed(&self, transform: super::ViewTransform) -> Self {
-        Self { transform, ..self.clone() }
-    }
-
-    pub(super) fn orthographic(
-        projection: &mut OrthographicProjection,
-        transform: super::ViewTransform,
-        template: &StandardTemplate,
-        text_style: TextStyle,
-    ) -> Self {
+    pub(super) fn projection_targets(projection: &mut OrthographicProjection) -> std::sync::Arc<ProjectionTargets> {
         let mut targets: BTreeMap<_, _> = projection
             .vertices
             .iter()
@@ -610,26 +601,35 @@ impl DimensionGeometry {
                 }
             }
         }
+        std::sync::Arc::new(ProjectionTargets {
+            targets,
+            straight_edges: std::mem::take(&mut projection.straight_edges),
+            arcs: std::mem::take(&mut projection.arcs),
+            circles: projection.circles.clone(),
+            hole_patterns: HolePatterns::detect(
+                projection.hole_faces.iter().map(|(&id, &face)| {
+                    let circle = &projection.projected_circles[&id];
+                    (Some(face), id, circle.center, circle.radius)
+                }),
+                &projection.circles,
+            ),
+            projected_circles: std::mem::take(&mut projection.projected_circles),
+            cylinders: std::mem::take(&mut projection.cylinders),
+            spheres: std::mem::take(&mut projection.spheres),
+            corners,
+            small_fillet_corners,
+        })
+    }
+
+    pub(super) fn orthographic(
+        data: std::sync::Arc<ProjectionTargets>,
+        transform: super::ViewTransform,
+        template: &StandardTemplate,
+        text_style: TextStyle,
+    ) -> Self {
         Self {
             chamfer_legs: BTreeMap::new(),
-            data: std::sync::Arc::new(ProjectionTargets {
-                targets,
-                straight_edges: std::mem::take(&mut projection.straight_edges),
-                arcs: std::mem::take(&mut projection.arcs),
-                circles: projection.circles.clone(),
-                hole_patterns: HolePatterns::detect(
-                    projection.hole_faces.iter().map(|(&id, &face)| {
-                        let circle = &projection.projected_circles[&id];
-                        (Some(face), id, circle.center, circle.radius)
-                    }),
-                    &projection.circles,
-                ),
-                projected_circles: std::mem::take(&mut projection.projected_circles),
-                cylinders: std::mem::take(&mut projection.cylinders),
-                spheres: std::mem::take(&mut projection.spheres),
-                corners,
-                small_fillet_corners,
-            }),
+            data,
             transform,
             style: template.dimensions,
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),

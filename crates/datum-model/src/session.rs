@@ -280,6 +280,11 @@ const COMMANDS: &[Command] = &[
             let ix = add_feature(&mut s.graph, p.clone())?;
             if matches!(s.graph.nodes()[ix as usize].op, Op::DrawingSheet { .. }) {
                 s.accept_standard(ix)?;
+                let summary = s.rebuild();
+                if s.initialize_sheet_views(ix)? {
+                    return Ok(s.rebuild());
+                }
+                return Ok(summary);
             }
             Ok(s.rebuild_recording(ix))
         },
@@ -795,7 +800,9 @@ const COMMANDS: &[Command] = &[
             let sheet = text(p, "sheet")?;
             let ix = s.find(sheet)?;
             let node = &s.graph.nodes()[ix as usize];
-            let Op::DrawingSheet { standard, .. } = &node.op else { return Err(format!("`{sheet}` is not a drawing sheet")) };
+            let Op::DrawingSheet { standard, format: old_format, orientation: old_orientation, .. } = &node.op else {
+                return Err(format!("`{sheet}` is not a drawing sheet"));
+            };
             let template = match node.metadata.get(crate::drawing::STANDARD_KEY) {
                 Some(snapshot) => crate::drawing::resolve_standard(snapshot)?,
                 None => crate::drawing::load_standard(standard, s.project().as_deref())?,
@@ -817,6 +824,19 @@ const COMMANDS: &[Command] = &[
                 }
                 if orientation.is_some() {
                     *current_orientation = orientation;
+                }
+            }
+            if let Op::DrawingSheet { format, orientation, .. } = &op
+                && let Some(fmt) = template.formats.get(format)
+                && let Some(centers) = fmt.centers(orientation.map(crate::drawing::sheet_orientation))
+                && (format != old_format
+                    || orientation.map(crate::drawing::sheet_orientation).unwrap_or(fmt.default_orientation)
+                        != old_orientation.map(crate::drawing::sheet_orientation).unwrap_or(fmt.default_orientation))
+                && !node.inputs.is_empty()
+            {
+                let page = s.drawing_page(sheet)?;
+                if let Some(views) = page.centered_views(&page.views, centers) {
+                    s.store_drawing_views(ix, page, views)?;
                 }
             }
             s.graph.set_op(ix, op).map_err(|e| e.to_string())?;
@@ -2089,8 +2109,43 @@ impl Session {
         Ok(self.rebuild())
     }
 
+    fn initialize_sheet_views(&mut self, ix: NodeIx) -> Result<bool, String> {
+        use crate::drawing::{ProjectionDirection, VIEWS_KEY, dimensions::METADATA_KEY};
+        let node = &self.graph.nodes()[ix as usize];
+        if node.metadata.contains_key(VIEWS_KEY) || node.metadata.contains_key(METADATA_KEY) {
+            return Ok(false);
+        }
+        let Some(&source) = node.inputs.last() else { return Ok(false) };
+        let Some(body) = self.last.results[source as usize].as_ref().ok().and_then(|v| v.body()) else { return Ok(false) };
+        let source = &self.graph.nodes()[source as usize];
+        let profile = match (&source.op, source.inputs.as_slice()) {
+            (Op::Plate { .. } | Op::Sheet { .. }, [sketch]) => match self.last.results[*sketch as usize].as_deref() {
+                Ok(Feature::Sketch(sketch)) => {
+                    let [_, x_axis, _, normal] = sketch.frame;
+                    Some(ProjectionDirection::from_plane(&datum_ops::SketchPlane { origin: Vec3::ZERO, x_axis, normal }))
+                }
+                _ => None,
+            },
+            (Op::Flange { path: false, .. } | Op::Bend { .. }, _) => {
+                // Conservatively keep three views for cylinders on different axes.
+                let mut axes = body.faces().iter().filter_map(|face| match face.surface {
+                    Surface::Cylinder(c) => Some(c.axis),
+                    _ => None,
+                });
+                axes.next().filter(|&axis| axes.all(|other| other == axis || other == -axis)).map(ProjectionDirection::from_normal)
+            }
+            _ => None,
+        };
+        let Some(page) = self.drawing_pages()?.0.into_iter().find(|p| p.name == node.name) else { return Ok(false) };
+        let Some(views) = page.initial_views(profile)? else { return Ok(false) };
+        let mut metadata = node.metadata.clone();
+        metadata.insert(VIEWS_KEY.into(), json!(views));
+        self.graph.set_metadata(ix, metadata);
+        Ok(true)
+    }
+
     fn set_drawing_views(&mut self, sheet: &str, mut views: Vec<crate::drawing::DrawingView>) -> Result<Value, String> {
-        use crate::drawing::{VIEWS_KEY, dimensions::METADATA_KEY, resolve_view_links};
+        use crate::drawing::resolve_view_links;
         let ix = self.find(sheet)?;
         views.sort_by_key(|v| v.key());
         resolve_view_links(&mut views)?;
@@ -2098,6 +2153,22 @@ impl Session {
         if page.body_name.is_none() {
             return Err(format!("`{sheet}` must be an enabled drawing sheet with a body"));
         }
+        let supports_to_check = self.store_drawing_views(ix, page, views)?;
+        // Session::run rolls back both the views and their annotations if layout fails.
+        let updated = self.drawing_page(sheet)?;
+        if let Some(key) = supports_to_check.iter().find(|key| updated.lost_supports.contains_key(*key)) {
+            return Err(format!("invalid support for view {key:?}"));
+        }
+        Ok(self.rebuild())
+    }
+
+    fn store_drawing_views(
+        &mut self,
+        ix: NodeIx,
+        page: crate::drawing::DrawingPage,
+        views: Vec<crate::drawing::DrawingView>,
+    ) -> Result<BTreeSet<DimensionView>, String> {
+        use crate::drawing::{VIEWS_KEY, dimensions::METADATA_KEY};
         let mut supports_to_check: BTreeSet<_> = views.iter().filter(|v| v.support.is_some() || v.plane.is_some()).map(|v| v.key()).collect();
         let mut shifts = BTreeMap::new();
         for old in &page.views {
@@ -2129,12 +2200,7 @@ impl Session {
         }
         metadata.insert(VIEWS_KEY.into(), json!(views));
         self.graph.set_metadata(ix, metadata);
-        // Session::run rolls back both the views and their annotations if layout fails.
-        let updated = self.drawing_page(sheet)?;
-        if let Some(key) = supports_to_check.iter().find(|key| updated.lost_supports.contains_key(*key)) {
-            return Err(format!("invalid support for view {key:?}"));
-        }
-        Ok(self.rebuild())
+        Ok(supports_to_check)
     }
 
     fn place_drawing_dimension(

@@ -1709,6 +1709,7 @@ struct Viewer {
     worked_in: Option<PathBuf>,
     recent: Vec<PathBuf>,
     last_opened: Option<PathBuf>,
+    standalone: Option<crate::drawing::Standalone>,
     drawing_documents: BTreeSet<PathBuf>,
     /// The project open (its folder): where a new model is saved and the dialogs look while no
     /// model file says otherwise; it stays when a model of another project is opened (D142).
@@ -2896,6 +2897,7 @@ impl Viewer {
             worked_in: None,
             recent: Vec::new(),
             last_opened: None,
+            standalone: None,
             drawing_documents: BTreeSet::new(),
             project,
             recent_projects: Vec::new(),
@@ -3315,6 +3317,11 @@ impl Viewer {
     /// a new one; a changed file is reloaded there, asked about if the tab is dirty.
     fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.last_opened = Some(std::path::absolute(&path).unwrap_or_else(|_| path.clone()));
+        if path.file_name().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().ends_with(".drawing.json")) {
+            self.standalone = Some(crate::drawing::Standalone::open(path, ctx.clone()));
+            crate::dock::open(&mut self.dock, crate::dock::Pane::Drawing);
+            return;
+        }
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let found =
             self.docs.iter().position(|d| d.path.as_ref().is_some_and(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canonical));
@@ -5120,7 +5127,9 @@ impl Viewer {
             ui.separator();
             self.material_and_rule(ui);
             self.selection_mode_menu(ui);
-            self.drawing_sheet_fields(ui);
+            if self.standalone.is_none() {
+                self.drawing_sheet_fields(ui);
+            }
         });
         let dropped = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| p.extension().is_some_and(|e| e == "json")));
         if let Some(p) = dropped {
@@ -12022,6 +12031,10 @@ impl Viewer {
             Act::NextTab => self.cycle_tab(1),
             Act::PreviousTab => self.cycle_tab(-1),
             Act::Drawing => {
+                if self.standalone.take().is_some() {
+                    self.restore_drawing_dock();
+                    return;
+                }
                 self.set_drawing_open(!self.docs[self.active].drawing_open);
                 self.restore_drawing_dock();
                 self.remember_drawing();
@@ -12641,7 +12654,7 @@ impl Viewer {
 
     fn restore_drawing_dock(&mut self) {
         use crate::dock::{Pane, close, is_open, open};
-        if self.docs[self.active].drawing_open {
+        if self.standalone.is_some() || self.docs[self.active].drawing_open {
             if !is_open(&self.dock, Pane::Drawing) {
                 open(&mut self.dock, Pane::Drawing);
             }
@@ -12667,6 +12680,10 @@ impl Viewer {
     }
 
     fn drawing_pane(&mut self, ui: &mut egui::Ui) {
+        if let Some(drawing) = &mut self.standalone {
+            drawing.show(ui, &self.screen_colors, self.i18n.t("drawing-read-only", "Read only"), self.i18n.t("drawing-reload", "Reload from disk"));
+            return;
+        }
         let doc = &mut self.docs[self.active];
         let Some(model) = &doc.model else { return };
         let preview = match model.drawing.as_deref() {
@@ -13066,7 +13083,12 @@ impl Viewer {
             self.dock = dock;
         });
         let drawing_open = crate::dock::is_open(&self.dock, crate::dock::Pane::Drawing);
-        if self.docs[self.active].drawing_open != drawing_open {
+        if self.standalone.is_some() {
+            if !drawing_open {
+                self.standalone = None;
+                self.restore_drawing_dock();
+            }
+        } else if self.docs[self.active].drawing_open != drawing_open {
             self.set_drawing_open(drawing_open);
             self.remember_drawing();
         }
@@ -13247,6 +13269,7 @@ mod tests {
             worked_in: None,
             recent: Vec::new(),
             last_opened: None,
+            standalone: None,
             drawing_documents: BTreeSet::new(),
             project: None,
             recent_projects: Vec::new(),
@@ -17030,6 +17053,21 @@ mod tests {
         assert_eq!(v.working_folder(), Some("/work/examples".into()));
         v.set_path(None);
         assert_eq!(v.working_folder(), Some("/work/examples".into()), "closed: where it was");
+    }
+
+    #[test]
+    fn standalone_drawing_stays_beside_models_without_replacing_them() {
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let (second, _other) = document("parametric.json");
+        v.docs.push(second);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        v.open_path(&egui::Context::default(), path);
+        assert_eq!(v.docs.len(), 2);
+        assert_eq!(v.active, 0);
+        assert!(v.standalone.is_some());
+        v.activate(1);
+        assert!(crate::dock::is_open(&v.dock, crate::dock::Pane::Drawing));
+        assert!(v.docs.iter().all(|d| !d.drawing_open));
     }
 
     #[test]

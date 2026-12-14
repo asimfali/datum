@@ -98,6 +98,77 @@ pub struct Preview {
     fonts: FontStore,
 }
 
+/// Independent of the active model tab and its editing tools.
+pub(crate) struct Standalone {
+    path: std::path::PathBuf,
+    pending: std::sync::mpsc::Receiver<Result<LoadedDrawing, String>>,
+    loaded: Option<Result<LoadedDrawing, String>>,
+    view: DrawingView,
+    selection: Option<(String, TopoId)>,
+}
+
+struct LoadedDrawing {
+    preview: Preview,
+    warnings: Vec<String>,
+}
+
+impl Standalone {
+    pub(crate) fn open(path: std::path::PathBuf, ctx: egui::Context) -> Self {
+        let (tx, pending) = std::sync::mpsc::channel();
+        let input = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Self::load(&input));
+            ctx.request_repaint();
+        });
+        Self { path, pending, loaded: None, view: Default::default(), selection: None }
+    }
+
+    fn load(path: &std::path::Path) -> Result<LoadedDrawing, String> {
+        use datum_model::drawing::{DrawingDocument, DrawingPreview};
+        let doc = DrawingDocument::open(path)?;
+        let result = DrawingPreview::default().render(&doc)?;
+        let warnings = result.unavailable.into_iter().map(|((sheet, view), error)| format!("{sheet} · {view:?} — {error}")).collect();
+        Ok(LoadedDrawing { preview: Preview { pages: result.pages, fonts: result.fonts }, warnings })
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, colors: &BTreeMap<String, [u8; 3]>, title: &str, reload: &str) {
+        ui.horizontal(|ui| {
+            if ui.button(reload).clicked() {
+                let mut next = Self::open(self.path.clone(), ui.ctx().clone());
+                next.view = std::mem::take(&mut self.view);
+                *self = next;
+            }
+            ui.label(format!("{title} · {}", self.path.file_name().unwrap_or_default().to_string_lossy()))
+                .on_hover_text(self.path.display().to_string());
+        });
+        if self.loaded.is_none() {
+            match self.pending.try_recv() {
+                Ok(result) => self.loaded = Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.spinner();
+                    return;
+                }
+                Err(error) => self.loaded = Some(Err(error.to_string())),
+            }
+        }
+        let drawing = match &self.loaded {
+            None => return,
+            Some(Ok(data)) => data,
+            Some(Err(error)) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                return;
+            }
+        };
+        if !drawing.warnings.is_empty() {
+            ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {}", drawing.warnings.len())).on_hover_text(drawing.warnings.join("\n"));
+        }
+        let selected = |page: &DrawingPage, id| self.selection.as_ref().is_some_and(|(name, pick)| name == &page.name && *pick == id);
+        if let Some(DrawingAction::Select(page, id)) = drawing.preview.show(ui, &mut self.view, colors, selected) {
+            self.selection = Some((page.name.clone(), id));
+        }
+    }
+}
+
 impl Preview {
     pub fn new(session: &datum_model::Session) -> Result<Self, String> {
         let (pages, fonts) = session.drawing_pages()?;
@@ -386,6 +457,17 @@ pub(crate) fn path_distance_sq(at: Pos2, path: &[Pos2]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_keeps_all_sheets_on_one_canvas() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let drawing = Standalone::load(&path).unwrap();
+        assert!(drawing.warnings.is_empty());
+        let pages = &drawing.preview.pages;
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].sheet.origin_x_mm, 0.0);
+        assert_eq!(pages[1].sheet.origin_x_mm, pages[0].sheet.size_mm[0]);
+    }
 
     #[test]
     fn preview_refreshes_after_accepting_a_standard_and_undoing_it() {
