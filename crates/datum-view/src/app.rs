@@ -5120,6 +5120,7 @@ impl Viewer {
             ui.separator();
             self.material_and_rule(ui);
             self.selection_mode_menu(ui);
+            self.drawing_sheet_fields(ui);
         });
         let dropped = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| p.extension().is_some_and(|e| e == "json")));
         if let Some(p) = dropped {
@@ -5198,6 +5199,98 @@ impl Viewer {
                 d.model_selection
                     .extend(edges.filter(|id| model.edge_segments(body, *id).is_some()).map(|id| ModelSelection::Edge(body.to_owned(), id)));
             }
+        }
+    }
+
+    /// The top toolbar's drawing fields: the scale of a new or picked view, the format and the
+    /// orientation of the active sheet. Greyed out while the document has no drawing sheets.
+    fn drawing_sheet_fields(&mut self, ui: &mut egui::Ui) {
+        let mut command = None;
+        {
+            let doc = &mut self.docs[self.active];
+            let pages = doc
+                .model
+                .as_ref()
+                .and_then(|model| model.drawing.as_deref())
+                .and_then(|drawing| drawing.as_ref().ok())
+                .map(|preview| preview.pages.as_slice())
+                .unwrap_or_default();
+            let selected = selected_drawing_view(&doc.drawing_view, doc.drawing_pick, pages);
+            let page = selected.map(|(page, _)| page).or(pages.first());
+            let i18n = &self.i18n;
+            ui.separator();
+            ui.add_enabled_ui(!pages.is_empty(), |ui| {
+                ui.label(i18n.t("drawing-scale", "Scale"));
+                let current = selected.map(|(_, view)| view.scale).or(doc.drawing_view.scale);
+                let text = current.map_or_else(|| i18n.t("drawing-scale-auto", "Auto").to_owned(), |scale| scale_name(scale).to_owned());
+                egui::ComboBox::from_id_salt("drawing-scale").selected_text(text).show_ui(ui, |ui| {
+                    if ui.selectable_label(current.is_none(), i18n.t("drawing-scale-auto", "Auto")).clicked() {
+                        doc.drawing_view.scale = None;
+                        ui.close();
+                    }
+                    for &(scale, label) in &datum_model::drawing::DRAWING_SCALES {
+                        if ui.selectable_label(current == Some(scale), label).clicked() {
+                            doc.drawing_view.scale = Some(scale);
+                            if current != Some(scale)
+                                && let Some((page, view)) = selected
+                            {
+                                command = Some(("set_drawing_views", json!({"sheet":page.name,"views":scaled_views(page, view.key(), scale)})));
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+                ui.label(i18n.t("drawing-format", "Format"));
+                let format = page.map_or("—", |page| page.sheet.format.as_str());
+                egui::ComboBox::from_id_salt("drawing-format").selected_text(format).show_ui(ui, |ui| {
+                    let Some(page) = page else { return };
+                    let project = datum_model::workspace::project_of(doc.path.as_deref(), self.project.as_deref());
+                    match datum_model::drawing::load_standard(&page.standard_name, project.as_deref()) {
+                        Ok(template) => {
+                            for name in template.formats.into_keys().rev() {
+                                let selected = name == page.sheet.format;
+                                if ui.selectable_label(selected, &name).clicked() && !selected {
+                                    let orientation = orientation_name(sheet_orientation(page));
+                                    command = Some(("update_sheet_format", json!({"sheet":page.name,"format":name,"orientation":orientation})));
+                                    ui.close();
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
+                        }
+                    }
+                });
+                let landscape = page.is_some_and(|page| sheet_orientation(page) == datum_ops::DrawingOrientation::Landscape);
+                for (portrait, label) in
+                    [(true, i18n.t("drawing-orientation-portrait", "Portrait")), (false, i18n.t("drawing-orientation-landscape", "Landscape"))]
+                {
+                    let response = ui.selectable_label(landscape != portrait, label);
+                    if response.on_hover_text(i18n.t("drawing-orientation-hint", "V — portrait, H — landscape")).clicked()
+                        && landscape == portrait
+                        && let Some(page) = page
+                    {
+                        let orientation = if portrait { "portrait" } else { "landscape" };
+                        command = Some(("update_sheet_format", json!({"sheet":page.name,"orientation":orientation})));
+                    }
+                }
+            });
+            if command.is_none()
+                && !pages.is_empty()
+                && doc.sketch.is_none()
+                && !ui.ctx().text_edit_focused()
+                && let Some(page) = page
+            {
+                let landscape = sheet_orientation(page) == datum_ops::DrawingOrientation::Landscape;
+                let (v, h) = ui.input(|input| (input.key_pressed(egui::Key::V), input.key_pressed(egui::Key::H)));
+                if (v && !landscape) || (h && landscape) {
+                    let orientation = if v { "portrait" } else { "landscape" };
+                    command = Some(("update_sheet_format", json!({"sheet":page.name,"orientation":orientation})));
+                }
+            }
+        }
+        if let Some((name, params)) = command {
+            self.send(Request::Command(name, params));
         }
     }
 
@@ -12369,6 +12462,68 @@ struct Tabs<'a> {
     rs: Option<&'a egui_wgpu::RenderState>,
 }
 
+/// The view picked on a sheet, with its sheet: the views tool's pick, else the view the sheet's
+/// picked face supports, else the first sheet.
+fn selected_drawing_view<'a>(
+    view: &crate::drawing::DrawingView,
+    pick: Option<datum_brep::TopoId>,
+    pages: &'a [datum_model::drawing::DrawingPage],
+) -> Option<(&'a datum_model::drawing::DrawingPage, datum_model::drawing::DrawingView)> {
+    view.selected(pages).or_else(|| {
+        let pick = pick?;
+        let reference = datum_model::drawing::ViewReference(pick);
+        pages.iter().find_map(|page| {
+            page.views.iter().find(|view| view.support == Some(reference) || view.plane == Some(reference)).map(|view| (page, *view))
+        })
+    })
+}
+
+/// Every drawing format is upright with its short side first, so the laid-out size tells the
+/// orientation of the sheet.
+fn sheet_orientation(page: &datum_model::drawing::DrawingPage) -> datum_ops::DrawingOrientation {
+    if page.sheet.size_mm[0] > page.sheet.size_mm[1] { datum_ops::DrawingOrientation::Landscape } else { datum_ops::DrawingOrientation::Portrait }
+}
+
+fn orientation_name(orientation: datum_ops::DrawingOrientation) -> &'static str {
+    match orientation {
+        datum_ops::DrawingOrientation::Portrait => "portrait",
+        datum_ops::DrawingOrientation::Landscape => "landscape",
+    }
+}
+
+fn scale_name(scale: f64) -> &'static str {
+    datum_model::drawing::DRAWING_SCALES.iter().find(|&&(value, _)| value == scale).map_or("—", |&(_, label)| label)
+}
+
+/// `view` and every view linked to it through `parent`, transitively, all at `scale`. Origins stay
+/// where they are: a view is pinned to the lower left of its bounds.
+fn scaled_views(
+    page: &datum_model::drawing::DrawingPage,
+    view: datum_model::drawing::dimensions::DimensionView,
+    scale: f64,
+) -> Vec<datum_model::drawing::DrawingView> {
+    let mut linked = BTreeSet::from([view]);
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for candidate in &page.views {
+            if let Some(parent) = candidate.parent
+                && linked.contains(&parent)
+                && linked.insert(candidate.key())
+            {
+                grew = true;
+            }
+        }
+    }
+    let mut views = page.views.clone();
+    for view in &mut views {
+        if linked.contains(&view.key()) {
+            view.scale = scale;
+        }
+    }
+    views
+}
+
 impl egui_dock::TabViewer for Tabs<'_> {
     type Tab = crate::dock::Pane;
 
@@ -12525,76 +12680,83 @@ impl Viewer {
                 return;
             }
         };
-        let command = ui
-            .horizontal_wrapped(|ui| {
-                if ui.button(self.i18n.t("table-fill-new-sheet", "Add A4 sheet for table (ESKD)")).clicked() {
-                    let name = free_feature_name(&model.inspect, "table_sheet");
-                    return Some(("add", json!({"name":name,"op":"drawing_sheet","standard":"ESKD","format":"A4","title_block":"form2"})));
-                }
-                if !preview.pages.is_empty() {
-                    let i18n = &self.i18n;
-                    let title = if preview.pages.iter().any(|page| page.standard_changes.as_ref().is_ok_and(|changes| !changes.is_empty())) {
-                        i18n.t("sheet-standard-available", "Sheet standard · Update available")
-                    } else {
-                        i18n.t("sheet-standard", "Sheet standard")
-                    };
-                    let mut update = None;
-                    ui.menu_button(title, |ui| {
-                        ui.set_max_width(440.0);
-                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                            let mut shown = BTreeSet::new();
-                            for page in &preview.pages {
-                                if !shown.insert(&page.name) {
-                                    continue;
-                                }
-                                if shown.len() > 1 {
-                                    ui.separator();
-                                }
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.strong(&page.name);
-                                    egui::ComboBox::from_id_salt(("sheet-standard", &page.name)).selected_text(&page.standard_name).show_ui(
-                                        ui,
-                                        |ui| {
-                                            for name in page.available_standards.iter() {
-                                                let selected = name == &page.standard_name;
-                                                if ui.selectable_label(selected, name).clicked() && !selected {
-                                                    update = Some(("update_sheet_standard", json!({"sheet":page.name,"standard":name})));
-                                                    ui.close();
-                                                }
-                                            }
-                                        },
-                                    );
-                                });
-                                match &page.standard_changes {
-                                    Err(error) => {
-                                        ui.colored_label(ui.visuals().error_fg_color, error);
-                                    }
-                                    Ok(changes) if changes.is_empty() => {
-                                        ui.weak(i18n.t("sheet-standard-current", "Up to date"));
-                                    }
-                                    Ok(changes) => {
-                                        if ui.button(i18n.t("sheet-standard-update", "Update")).clicked() {
-                                            update = Some(("update_sheet_standard", json!({"sheet":page.name})));
+        let page = selected_drawing_view(&doc.drawing_view, doc.drawing_pick, &preview.pages).map(|(page, _)| page).or(preview.pages.first());
+        let i18n = &self.i18n;
+        let mut command: Option<(&'static str, Json)> = None;
+        let (add_format, add_orientation) =
+            page.map_or(("A4".to_owned(), datum_ops::DrawingOrientation::Portrait), |page| (page.sheet.format.clone(), sheet_orientation(page)));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(i18n.t("table-fill-new-sheet", "Add sheet for table (ESKD)")).clicked() {
+                let name = free_feature_name(&model.inspect, "table_sheet");
+                let orientation = orientation_name(add_orientation);
+                command = Some((
+                    "add",
+                    json!({"name":name,"op":"drawing_sheet","standard":"ESKD","format":add_format,"title_block":"form2","orientation":orientation}),
+                ));
+                return;
+            }
+            if !preview.pages.is_empty() {
+                let title = if preview.pages.iter().any(|page| page.standard_changes.as_ref().is_ok_and(|changes| !changes.is_empty())) {
+                    i18n.t("sheet-standard-available", "Sheet standard · Update available")
+                } else {
+                    i18n.t("sheet-standard", "Sheet standard")
+                };
+                let mut update = None;
+                ui.menu_button(title, |ui| {
+                    ui.set_max_width(440.0);
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        let mut shown = BTreeSet::new();
+                        for page in &preview.pages {
+                            if !shown.insert(&page.name) {
+                                continue;
+                            }
+                            if shown.len() > 1 {
+                                ui.separator();
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(&page.name);
+                                egui::ComboBox::from_id_salt(("sheet-standard", &page.name)).selected_text(&page.standard_name).show_ui(ui, |ui| {
+                                    for name in page.available_standards.iter() {
+                                        let selected = name == &page.standard_name;
+                                        if ui.selectable_label(selected, name).clicked() && !selected {
+                                            update = Some(("update_sheet_standard", json!({"sheet":page.name,"standard":name})));
                                             ui.close();
                                         }
-                                        for change in changes {
-                                            ui.add(egui::Label::new(change).wrap());
-                                        }
+                                    }
+                                });
+                            });
+                            match &page.standard_changes {
+                                Err(error) => {
+                                    ui.colored_label(ui.visuals().error_fg_color, error);
+                                }
+                                Ok(changes) if changes.is_empty() => {
+                                    ui.weak(i18n.t("sheet-standard-current", "Up to date"));
+                                }
+                                Ok(changes) => {
+                                    if ui.button(i18n.t("sheet-standard-update", "Update")).clicked() {
+                                        update = Some(("update_sheet_standard", json!({"sheet":page.name})));
+                                        ui.close();
+                                    }
+                                    for change in changes {
+                                        ui.add(egui::Label::new(change).wrap());
                                     }
                                 }
                             }
-                        });
+                        }
                     });
-                    if update.is_some() {
-                        return update;
-                    }
+                });
+                if update.is_some() {
+                    command = update;
                 }
-                table_fill::show(ui, &mut doc.table_fill, &preview.pages, &self.i18n, || {
+            }
+            if command.is_none()
+                && let Some(params) = table_fill::show(ui, &mut doc.table_fill, &preview.pages, i18n, || {
                     datum_model::workspace::project_of(doc.path.as_deref(), self.project.as_deref())
                 })
-                .map(|params| ("set_sheet_table", params))
-            })
-            .inner;
+            {
+                command = Some(("set_sheet_table", params));
+            }
+        });
         if let Some((name, params)) = command {
             self.send(Request::Command(name, params));
             return;

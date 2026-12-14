@@ -1044,7 +1044,32 @@ impl ViewTransform {
     }
 }
 
-// Reduction scales from GOST 2.302-68, in order of preference for a plotted blank.
+/// Scales of GOST 2.302-68 as `(scale, inscription)`, where `scale` is model millimetres per paper
+/// millimetre (D445): `0.5` is `2:1`, `2.0` is `1:2`. Enlargements come first, then the natural
+/// size and the reductions in order of preference for a plotted blank.
+pub const DRAWING_SCALES: [(f64, &str); 19] = [
+    (0.5, "2:1"),
+    (0.4, "2,5:1"),
+    (0.25, "4:1"),
+    (0.2, "5:1"),
+    (0.1, "10:1"),
+    (1.0, "1:1"),
+    (2.0, "1:2"),
+    (2.5, "1:2,5"),
+    (4.0, "1:4"),
+    (5.0, "1:5"),
+    (10.0, "1:10"),
+    (15.0, "1:15"),
+    (20.0, "1:20"),
+    (25.0, "1:25"),
+    (40.0, "1:40"),
+    (50.0, "1:50"),
+    (75.0, "1:75"),
+    (100.0, "1:100"),
+    (200.0, "1:200"),
+];
+
+// The natural size and the reductions of `DRAWING_SCALES`, in order of preference for a blank.
 const SCALE_DENOMINATORS: [f64; 14] = [1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 15.0, 20.0, 25.0, 40.0, 50.0, 75.0, 100.0, 200.0];
 
 fn view_text_style(template: &StandardTemplate) -> TextStyle {
@@ -2002,6 +2027,16 @@ mod tests {
     fn repo_fonts() -> FontStore {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
         FontStore::load_dirs(&[root.join("fonts")]).unwrap()
+    }
+
+    #[test]
+    fn gost_scales_carry_their_inscriptions_and_the_automatic_reductions() {
+        for &(scale, label) in &DRAWING_SCALES {
+            assert_eq!(scale_label(scale), label);
+        }
+        let reductions: Vec<_> = DRAWING_SCALES.iter().map(|&(scale, _)| scale).filter(|&scale| scale >= 1.0).collect();
+        assert_eq!(reductions, SCALE_DENOMINATORS);
+        assert!(DRAWING_SCALES.iter().any(|&(scale, _)| scale < 1.0), "enlargements are listed");
     }
 
     #[test]

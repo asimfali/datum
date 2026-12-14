@@ -83,6 +83,8 @@ pub(crate) struct DrawingView {
     dimension: Option<DimensionTool>,
     placement: Option<placement::Tool>,
     pub(crate) repair: Option<(String, DrawingAnnotation)>,
+    /// The scale chosen for new views; `None` lets the sheet's blank pick one.
+    pub(crate) scale: Option<f64>,
 }
 
 pub(crate) enum DrawingAction<'a> {

@@ -557,4 +557,56 @@ mod tests {
 
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    fn two_sheets() -> crate::Session {
+        let mut s = crate::Session::default();
+        s.execute("add", &json!({"op":"drawing_sheet","name":"first","standard":"ESKD","format":"A4"})).unwrap();
+        s.execute("add", &json!({"op":"drawing_sheet","name":"second","standard":"ESKD","format":"A4"})).unwrap();
+        s
+    }
+
+    #[test]
+    fn sheet_format_and_orientation_move_the_next_sheet_of_the_chain() {
+        let mut s = two_sheets();
+        let (pages, _) = s.drawing_pages().unwrap();
+        assert_eq!(pages[0].sheet.size_mm, [210., 297.]);
+        assert_eq!(pages[1].sheet.origin_x_mm, 210.);
+
+        s.execute("update_sheet_format", &json!({"sheet":"first","format":"A3"})).unwrap();
+        let (pages, _) = s.drawing_pages().unwrap();
+        assert_eq!(pages[0].sheet.size_mm, [420., 297.], "A3 comes landscape");
+        assert_eq!(pages[1].sheet.origin_x_mm, 420.);
+
+        s.execute("update_sheet_format", &json!({"sheet":"first","orientation":"portrait"})).unwrap();
+        let (pages, _) = s.drawing_pages().unwrap();
+        assert_eq!(pages[0].sheet.size_mm, [297., 420.]);
+        assert_eq!(pages[1].sheet.origin_x_mm, 297.);
+
+        s.execute("undo", &json!({})).unwrap();
+        let (pages, _) = s.drawing_pages().unwrap();
+        assert_eq!(pages[0].sheet.size_mm, [420., 297.], "one command, one undo step");
+        assert_eq!(pages[1].sheet.origin_x_mm, 420.);
+    }
+
+    #[test]
+    fn unknown_format_leaves_the_sheet_as_it_was() {
+        let mut s = two_sheets();
+        for format in ["B5", "A4x3"] {
+            let error = s.execute("update_sheet_format", &json!({"sheet":"first","format":format})).unwrap_err();
+            assert!(error.contains("is not a format of standard `ESKD`"), "{error}");
+        }
+        assert!(s.execute("update_sheet_format", &json!({"sheet":"first","orientation":"sideways"})).is_err());
+        let (pages, _) = s.drawing_pages().unwrap();
+        assert_eq!(pages[0].sheet.format, "A4");
+        assert_eq!(pages[0].sheet.size_mm, [210., 297.]);
+        assert_eq!(pages[1].sheet.origin_x_mm, 210.);
+    }
+
+    #[test]
+    fn format_command_refuses_a_feature_that_is_not_a_sheet() {
+        let mut s = two_sheets();
+        s.execute("add", &json!({"name":"part","op":"prism","polygon":[[0,0],[10,0],[10,10],[0,10]],"z0":0,"z1":5})).unwrap();
+        let error = s.execute("update_sheet_format", &json!({"sheet":"part","format":"A3"})).unwrap_err();
+        assert!(error.contains("is not a drawing sheet"), "{error}");
+    }
 }
