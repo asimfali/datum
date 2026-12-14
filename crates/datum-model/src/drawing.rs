@@ -113,7 +113,7 @@ pub struct DrawingPage {
 
 #[derive(Default)]
 struct DimensionLayers {
-    top_row_axis: Option<f64>,
+    top_row_axes: BTreeMap<DimensionView, f64>,
     dimensions: Vec<PlacedDimension>,
     /// Source annotations, kept for closed-chain detection.
     annotations: Vec<DrawingAnnotation>,
@@ -321,14 +321,13 @@ impl DrawingPage {
         let ordinate_key = |placed: &PlacedDimension| {
             let PlacedGeometry::Linear(d, _) = &placed.geometry else { return None };
             let [[x, y], [target, ty]] = d.anchors;
-            (placed.view == DimensionView::Top
-                && d.mark == LinearMark::Ordinate
+            (d.mark == LinearMark::Ordinate
                 && d.direction == LinearDirection::Horizontal
-                && Some(x) == layers.top_row_axis
+                && Some(&x) == layers.top_row_axes.get(&placed.view)
                 && y == ty)
-                .then(|| ((coordinate_key(y), coordinate_key(d.placement[1]), coordinate_key(d.nominal_mm), d.reference), target > x))
+                .then(|| ((placed.view, coordinate_key(y), coordinate_key(d.placement[1]), coordinate_key(d.nominal_mm), d.reference), target > x))
         };
-        if layers.top_row_axis.is_some() {
+        if !layers.top_row_axes.is_empty() {
             for placed in dimensions.clone() {
                 if let Some((key, true)) = ordinate_key(placed) {
                     right.insert(key);
@@ -813,7 +812,8 @@ pub fn layout_graph_sheets(
         };
         let free = node.inputs.iter().all(|&ix| matches!(graph.nodes()[ix as usize].op, Op::DrawingSheet { .. }))
             && !node.metadata.contains_key(TECHNICAL_REQUIREMENTS_KEY)
-            && !node.metadata.contains_key(METADATA_KEY);
+            && !node.metadata.contains_key(METADATA_KEY)
+            && !node.metadata.contains_key(VIEWS_KEY);
         if let Some(data) = node.metadata.get(TABLE_KEY) {
             if !free {
                 return Err(format!("sheet `{}`: linked table requires a separate sheet", node.name));
@@ -892,6 +892,10 @@ pub fn layout_graph_sheets(
         if previous.is_some_and(|ix| !matches!(graph.nodes()[ix as usize].op, Op::DrawingSheet { .. })) {
             return Err(format!("sheet `{}`: the first input must be the previous sheet", node.name));
         }
+        let views = node.metadata.get(VIEWS_KEY);
+        if views.is_some() && drawing_source.is_none() {
+            return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
+        }
         if let Some(ix) = drawing_source {
             let source = &graph.nodes()[ix as usize];
             let value = evaluation.results[ix as usize].as_ref().map_err(|e| format!("sheet `{}`, source `{}`: {e}", node.name, source.name))?;
@@ -899,13 +903,16 @@ pub fn layout_graph_sheets(
             let area = view_area(template, &spec, page.sheet.frame);
             let result = match (&source.op, value.as_ref()) {
                 (Op::Unfold { .. }, Feature::Flat(flat)) => {
+                    if views.is_some() {
+                        return Err(format!("sheet `{}`: drawing.views requires a body", node.name));
+                    }
                     page.unfold = source.inputs.first().map(|&body| (source.name.clone(), graph.nodes()[body as usize].name.clone()));
                     layout_flat(flat, area, template, fonts, &mut page)
                 }
                 (_, value) => {
                     let body =
                         value.body().ok_or_else(|| format!("sheet `{}`: input `{}` must be a body or enabled unfold", node.name, source.name))?;
-                    layout_body(body, area, template, fonts, &mut page)
+                    layout_body(body, area, template, fonts, &mut page, views)
                 }
             };
             result.map_err(|e| format!("sheet `{}`: {e}", node.name))?;
@@ -989,6 +996,25 @@ pub fn layout_graph_sheets(
     Ok(out)
 }
 
+/// Maps projected model millimetres (or blank coordinates) to paper millimetres.
+#[derive(Clone, Copy)]
+struct ViewTransform {
+    origin: [f64; 2],
+    minimum: [f64; 2],
+    // Model length per paper millimetre, e.g. 0.5 for 2:1.
+    scale: f64,
+}
+
+impl ViewTransform {
+    fn paper(self, point: [f64; 2]) -> [f64; 2] {
+        std::array::from_fn(|i| self.origin[i] + (point[i] - self.minimum[i]) / self.scale)
+    }
+
+    fn local(self, point: [f64; 2]) -> [f64; 2] {
+        std::array::from_fn(|i| (point[i] - self.origin[i]) * self.scale + self.minimum[i])
+    }
+}
+
 // Reduction scales from GOST 2.302-68, in order of preference for a plotted blank.
 const SCALE_DENOMINATORS: [f64; 14] = [1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 15.0, 20.0, 25.0, 40.0, 50.0, 75.0, 100.0, 200.0];
 
@@ -1005,6 +1031,9 @@ fn view_text_style(template: &StandardTemplate) -> TextStyle {
 }
 
 fn scale_label(scale: f64) -> String {
+    if scale < 1. {
+        return format!("{}:1", (1. / scale).to_string().replace('.', ","));
+    }
     format!("1:{}", scale.to_string().replace('.', ","))
 }
 
@@ -1035,10 +1064,40 @@ fn vertical_row_axis(view: &datum_brep::OrthographicProjection, mid: f64) -> boo
     circles(1.) == circles(-1.) && lines(1.) == lines(-1.)
 }
 
-fn layout_body(body: &Body, area: SheetRect, template: &StandardTemplate, fonts: &FontStore, page: &mut DrawingPage) -> Result<(), String> {
-    let (lo, hi) = body.bounds();
-    let size = hi - lo;
-    let style = view_text_style(template);
+pub const VIEWS_KEY: &str = "drawing.views";
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionDirection {
+    Front,
+    Top,
+    Left,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DrawingView {
+    /// Omit for the original instance identified by its direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    pub direction: ProjectionDirection,
+    /// Lower left of the projected bounds, in sheet millimetres.
+    pub origin: [f64; 2],
+    /// Model length per millimetre of paper.
+    pub scale: f64,
+}
+
+impl DrawingView {
+    fn key(self) -> DimensionView {
+        self.id.map(DimensionView::Instance).unwrap_or(match self.direction {
+            ProjectionDirection::Front => DimensionView::Front,
+            ProjectionDirection::Top => DimensionView::Top,
+            ProjectionDirection::Left => DimensionView::Left,
+        })
+    }
+}
+
+fn automatic_views(size: datum_math::Vec3, area: SheetRect, style: &TextStyle) -> Result<([DrawingView; 3], f64), String> {
     let margin = (2.0 * style.height_mm).max(15.0);
     let min_gap = 3.0 * style.height_mm;
     let text = 2.0 * style.height_mm;
@@ -1057,28 +1116,84 @@ fn layout_body(body: &Body, area: SheetRect, template: &StandardTemplate, fonts:
 
     // First-angle projection: top below the front, left to its right.
     let origins = [[x, upper], [x, y + text], [x + size.x / scale + gap, upper]];
-    let minima = [Vec2::new(lo.x, lo.z), Vec2::new(lo.x, lo.y), Vec2::new(-hi.y, lo.z)];
+    let directions = [ProjectionDirection::Front, ProjectionDirection::Top, ProjectionDirection::Left];
+    Ok((std::array::from_fn(|i| DrawingView { id: None, direction: directions[i], origin: origins[i], scale }), y))
+}
+
+fn layout_body(
+    body: &Body,
+    area: SheetRect,
+    template: &StandardTemplate,
+    fonts: &FontStore,
+    page: &mut DrawingPage,
+    data: Option<&Value>,
+) -> Result<(), String> {
+    let (lo, hi) = body.bounds();
+    let size = hi - lo;
+    let style = view_text_style(template);
+    let (placements, automatic_y) = if let Some(value) = data {
+        let mut views: Vec<DrawingView> = serde::Deserialize::deserialize(value).map_err(|e| format!("{VIEWS_KEY}: {e}"))?;
+        views.sort_by_key(|v| v.key());
+        if views.is_empty() || views.windows(2).any(|p| p[0].key() == p[1].key()) {
+            return Err("drawing.views requires nonempty, unique view identities".into());
+        }
+        for v in &views {
+            if !SCALE_DENOMINATORS.contains(&v.scale) && ![2., 2.5, 4., 5., 10., 20., 40., 50., 100.].contains(&(1. / v.scale)) {
+                return Err(format!("unsupported drawing scale for {:?}", v.key()));
+            }
+        }
+        (views, None)
+    } else {
+        let (automatic, y) = automatic_views(size, area, &style)?;
+        (Vec::from(automatic), Some(y))
+    };
     let contour = template.resolved_layer(DrawingElement::Contour);
     let centerline_layer = template.resolved_layer(DrawingElement::Centerline);
-    let views = orthographic_projections(body).map_err(|e| e.to_string())?;
-    for (((view, mut projection), [x, y]), min) in
-        [DimensionView::Front, DimensionView::Top, DimensionView::Left].into_iter().zip(views).zip(origins).zip(minima)
-    {
-        let point = |p: Vec2| [x + (p.x - min.x) / scale, y + (p.y - min.y) / scale];
+    let mut views = orthographic_projections(body).map_err(|e| e.to_string())?;
+    let mut sources: [Option<(DimensionView, bool)>; 3] = [None, None, None];
+    let face = fonts.resolve_style(&style).map_err(|e| e.to_string())?;
+    for placement in placements {
+        let view = placement.key();
+        let DrawingView { origin, direction, scale, .. } = placement;
+        let (index, minimum, width) = match direction {
+            ProjectionDirection::Front => (0, [lo.x, lo.z], size.x),
+            ProjectionDirection::Top => (1, [lo.x, lo.y], size.x),
+            ProjectionDirection::Left => (2, [-hi.y, lo.z], size.y),
+        };
+        let height = if matches!(direction, ProjectionDirection::Top) { size.y } else { size.z };
+        // Leave one text height between the outline and the individual scale.
+        let scale_y = origin[1] + height / scale + style.height_mm;
+        if data.is_some()
+            && (origin[0] < 0.
+                || origin[1] < 0.
+                || origin[0] + width / scale > page.sheet.size_mm[0]
+                || scale_y + style.height_mm > page.sheet.size_mm[1])
+        {
+            return Err(format!("view {view:?} lies outside the sheet"));
+        }
+        let projection = &mut views[index];
+        let transform = ViewTransform { origin, minimum, scale };
+        let point = |p: Vec2| transform.paper(p.into());
         let mid = f64::midpoint(lo.x, hi.x);
-        if view == DimensionView::Top && vertical_row_axis(&projection, mid) {
+        let (geometry, symmetric) = if let Some((key, symmetric)) = sources[index] {
+            (page.dimension_views[&key].placed(transform), symmetric)
+        } else {
+            let symmetric = matches!(direction, ProjectionDirection::Top) && vertical_row_axis(projection, mid);
+            sources[index] = Some((view, symmetric));
+            (DimensionGeometry::orthographic(projection, transform, template, style.clone()), symmetric)
+        };
+        if symmetric {
             let center = point(Vec2::new(mid, f64::midpoint(lo.y, hi.y)));
-            page.dimensions.top_row_axis = Some(center[0]);
+            page.dimensions.top_row_axes.insert(view, center[0]);
             let axis = centerline(center, size.y / (2. * scale), true, centerline_layer.width_mm, centerline_layer.dash_mm);
             page.dimensions.masked_lines.push((axis, None));
         }
-        let geometry = DimensionGeometry::orthographic(&mut projection, [x, y], min, scale, template, style.clone());
         let holes = geometry.hole_centers(&projection.hole_faces);
-        let symmetry = (view == DimensionView::Top).then_some(page.dimensions.top_row_axis).flatten();
+        let symmetry = page.dimensions.top_row_axes.get(&view).copied();
         page.dimensions.masked_lines.extend(circle_centerlines(&geometry, holes, point, scale, symmetry).map(|stroke| (stroke, None)));
         page.dimension_views.insert(view, geometry);
         let start = page.dimensions.contours.len();
-        page.dimensions.contours.extend(projection.lines.into_iter().map(|[a, b]| {
+        page.dimensions.contours.extend(projection.lines.iter().copied().map(|[a, b]| {
             (
                 Stroke {
                     element: DrawingElement::Contour,
@@ -1092,19 +1207,21 @@ fn layout_body(body: &Body, area: SheetRect, template: &StandardTemplate, fonts:
             )
         }));
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
+        if data.is_some() || view == DimensionView::Left {
+            let text = scale_label(scale);
+            let width_mm = face.measure_width_mm(&text, style.height_mm, style.width_factor);
+            let y = automatic_y.unwrap_or(scale_y);
+            page.sheet.texts.push(PlacedText {
+                element: DrawingElement::Text,
+                text,
+                anchor: [origin[0] + (width / scale - width_mm) / 2.0, y],
+                width_mm,
+                style: style.clone(),
+                align: Align::Center,
+                compressed: false,
+            });
+        }
     }
-    let text = scale_label(scale);
-    let face = fonts.resolve_style(&style).map_err(|e| e.to_string())?;
-    let width_mm = face.measure_width_mm(&text, style.height_mm, style.width_factor);
-    page.sheet.texts.push(PlacedText {
-        element: DrawingElement::Text,
-        text,
-        anchor: [origins[2][0] + (size.y / scale - width_mm) / 2.0, y],
-        width_mm,
-        style,
-        align: Align::Center,
-        compressed: false,
-    });
     Ok(())
 }
 
@@ -1125,12 +1242,13 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
     let h = flat.size.y / scale;
     let x = area.x + (area.w - w) / 2.0;
     let y = area.y + (area.h - h) / 2.0;
-    let point = |p: Vec2| [x + p.x / scale, y + p.y / scale];
+    let transform = ViewTransform { origin: [x, y], minimum: [0.; 2], scale };
+    let point = |p: Vec2| transform.paper(p.into());
     let style = view_text_style(template);
     let contour = template.resolved_layer(DrawingElement::Contour);
     let bend_up = (DrawingElement::BendUp, template.resolved_layer(DrawingElement::BendUp));
     let bend_down = (DrawingElement::BendDown, template.resolved_layer(DrawingElement::BendDown));
-    let flat_geometry = DimensionGeometry::flat(flat, [x, y], scale, template, style.clone());
+    let flat_geometry = DimensionGeometry::flat(flat, transform, template, style.clone());
     let mut piece_strokes = Vec::new();
     for (index, piece) in flat.pieces.iter().enumerate() {
         let source_id = flat.ids.get(index).copied();
@@ -1970,6 +2088,112 @@ mod tests {
         assert_eq!(pdf(&preview_strokes), pdf(&page.strokes));
     }
 
+    fn drawing_flange() -> (Graph, Evaluation) {
+        let graph = crate::parse(include_str!("../../../tests/models/drawing-flange.json")).unwrap();
+        let eval = Evaluator::default().evaluate(&graph);
+        (graph, eval)
+    }
+
+    #[test]
+    fn flange_61_separates_the_axial_bore_from_the_bolt_circle() {
+        use datum_drawing::dimension::DiameterStyle;
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let volume = std::f64::consts::PI * ((35. * 35. - 9. * 25.) * 15. + (12.5 * 12.5 - 25.) * 20.);
+        assert!(datum_ops::within_rounding(body.volume() - volume, volume));
+        let fonts = repo_fonts();
+        let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+        let front = &page.dimension_views[&DimensionView::Front];
+        let ring = front.rings().next().unwrap();
+        assert_eq!(ring.angles.len(), 8);
+        assert!(datum_ops::within_rounding(ring.circle.radius - 24., 24.));
+        assert_eq!(front.diameter_targets(DiameterStyle::Holes).len(), 8);
+        let sheets = [datum_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }];
+        std::fs::write(std::env::temp_dir().join("datum-eskd-flange.pdf"), datum_drawing::pdf::export(&sheets, &fonts).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn flange_instances_keep_dimensions_when_reordered_and_reopened() {
+        use datum_drawing::dimension::DiameterStyle;
+        use serde_json::json;
+        let (mut graph, eval) = drawing_flange();
+        let sheet = graph.find("drawing").unwrap();
+        let fonts = repo_fonts();
+        let layout = |graph: &Graph| layout_graph_sheets(graph, &eval, None, &BTreeMap::new(), &fonts).map(|mut pages| pages.remove(0));
+        let original = layout(&graph).unwrap();
+        let (outer, _) = original.dimension_views[&DimensionView::Front]
+            .diameter_targets(DiameterStyle::Inside)
+            .into_iter()
+            .find(|(_, g)| matches!(g, Geometry::Arc { radius_mm: 35., .. }))
+            .unwrap();
+        let dimension = |view, placement| dimensions::DiameterDimension {
+            view,
+            diameter_target: format!("{outer:?}"),
+            fraction: 1. / 16.,
+            placement,
+            diameter_style: DiameterStyle::Inside,
+            sphere: SpherePrefix::None,
+        };
+        let first = dimension(DimensionView::Front, [143., 267.]);
+        let second = dimension(DimensionView::Instance(17), [148., 159.]);
+        let small = json!({"direction":"front","origin":[89.,238.],"scale":2.});
+        let large = json!({"id":17,"direction":"front","origin":[36.,77.],"scale":0.5});
+        let set = |graph: &mut Graph, views| {
+            graph.set_metadata(sheet, BTreeMap::from([(VIEWS_KEY.to_owned(), views), (METADATA_KEY.to_owned(), json!([first, second]))]));
+        };
+        set(&mut graph, json!([small, large]));
+        let render = |page: &DrawingPage| {
+            assert!(page.unresolved_dimensions.is_empty());
+            assert_eq!(page.dimension_views.len(), 2);
+            for (label, center, top, limit) in [("1:2", 106.5, 273., 297.), ("2:1", 106., 217., 238.)] {
+                let text = page.sheet.texts.iter().find(|t| t.text == label).unwrap();
+                assert!(text.anchor[1] > top && text.anchor[1] + text.style.height_mm < limit);
+                assert_eq!(text.anchor[0] + text.width_mm / 2., center);
+            }
+            let labels: Vec<_> = page.sheet.texts.iter().filter(|t| t.text == "⌀70").collect();
+            assert_eq!(labels.len(), 2);
+            assert_eq!(labels[0].style.height_mm, labels[1].style.height_mm);
+            let arrows: Vec<_> = page
+                .strokes
+                .iter()
+                .filter_map(|s| {
+                    let Geometry::Triangle { points: [tip, b, c] } = s.geometry else { return None };
+                    Some(libm::hypot(tip[0] - b[0].midpoint(c[0]), tip[1] - b[1].midpoint(c[1])))
+                })
+                .collect();
+            assert_eq!(arrows.len(), 4);
+            let length = page.dimension_views[&first.view].style.arrow_length_mm;
+            assert!(arrows.iter().all(|a| datum_ops::within_rounding(a - length, page.sheet.size_mm[1])), "{arrows:?} != {length}");
+            for (d, expected, r) in [(&first, [106.5, 255.5], 17.5), (&second, [106., 147.], 70.)] {
+                let Some(DiameterLine::Inside { center, radius_mm, nominal_mm, .. }) = page.dimension_views[&d.view].resolve_diameter(d) else {
+                    panic!()
+                };
+                assert_eq!((center, radius_mm, nominal_mm), (expected, r, 70.));
+            }
+            datum_drawing::pdf::export(&[datum_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap()
+        };
+        let bytes = render(&layout(&graph).unwrap());
+        set(&mut graph, json!([large, small]));
+        let reopened = crate::parse(&crate::to_json(&graph)).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-instances.json"), crate::to_json(&reopened)).unwrap();
+        let rebuilt = Evaluator::default().evaluate(&reopened);
+        let page = layout_graph_sheets(&reopened, &rebuilt, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+        assert!(render(&page) == bytes, "reordering views changed the PDF");
+        std::fs::write(std::env::temp_dir().join("datum-eskd-instances.pdf"), bytes).unwrap();
+        set(&mut graph, json!([small]));
+        assert_eq!(layout(&graph).unwrap().unresolved_dimensions, vec![second.placement]);
+        for bad in [
+            json!([]),
+            json!([large, large]),
+            json!([small, small]),
+            json!([{"direction":"left","origin":[1,20],"scale":0}]),
+            json!([{"direction":"left","origin":[200,200],"scale":1}]),
+        ] {
+            set(&mut graph, bad);
+            assert!(layout(&graph).is_err());
+        }
+    }
+
     #[test]
     fn circular_holes_follow_station_geometry_and_pitch_diameter() {
         use datum_drawing::dimension::DiameterStyle;
@@ -2299,7 +2523,8 @@ mod tests {
         let body = evaluated.results[1].as_ref().unwrap().body().unwrap();
         let flat = datum_ops::unfold_side(body, false, 0.5).unwrap();
         let template = load_standard("ESKD", None).unwrap();
-        let geometry = DimensionGeometry::flat(&flat, [10.0, 15.0], 2.0, &template, view_text_style(&template));
+        let geometry =
+            DimensionGeometry::flat(&flat, ViewTransform { origin: [10., 15.], minimum: [0.; 2], scale: 2. }, &template, view_text_style(&template));
         let targets: Vec<_> = geometry.targets(LinearDirection::Horizontal).collect();
         let (id, _, [point, _]) = targets.iter().find(|(_, kind, _)| *kind == AnchorKind::RoundedCorner).copied().unwrap();
         let (other, kind, _) = targets.iter().find(|(_, kind, [p, _])| *kind == AnchorKind::Start && p[0] != point[0]).copied().unwrap();
@@ -4535,7 +4760,7 @@ mod tests {
         let done3 = row(-5., "axis-zero-chain.json");
         let done4 = row(0., "axis-zero-pitch.json");
         assert!(done4[0].sheet.texts.iter().any(|t| t.text == "2×30=60*"));
-        assert!(done3[0].dimensions.top_row_axis.is_none());
+        assert!(done3[0].dimensions.top_row_axes.is_empty());
         let texts3: Vec<_> = done3[0].sheet.texts.iter().filter(|t| t.element == DrawingElement::DimensionText).map(|t| t.text.clone()).collect();
         assert!(texts3.iter().any(|t| t == "60*"), "closing overall as reference: {texts3:?}");
 
