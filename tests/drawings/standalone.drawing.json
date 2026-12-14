@@ -1,0 +1,11 @@
+{
+  "format": "datum-drawing/1",
+  "sheets": [
+    {
+      "name": "sheet",
+      "op": "drawing_sheet",
+      "standard": "ESKD",
+      "format": "A4"
+    }
+  ]
+}

@@ -29,6 +29,8 @@ use crate::{library, workspace};
 
 pub mod deletion;
 pub mod dimensions;
+mod document;
+pub use document::load_pdf_graph;
 mod linked;
 mod standard;
 pub use datum_drawing::pdf::PdfOverrides;
@@ -2425,6 +2427,32 @@ mod tests {
         let graph = crate::parse(include_str!("../../../tests/models/drawing-flange.json")).unwrap();
         let eval = Evaluator::default().evaluate(&graph);
         (graph, eval)
+    }
+
+    #[test]
+    fn flange_section_xy() {
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let hash = body.hash();
+        let rings = body.cylindrical_section_xy(0.).unwrap();
+        let expected = [
+            vec![[-35., 0.], [-29., 0.], [-29., 15.], [-35., 15.]],
+            vec![[-19., 0.], [-5., 0.], [-5., 35.], [-12.5, 35.], [-12.5, 15.], [-19., 15.]],
+            vec![[5., 0.], [19., 0.], [19., 15.], [12.5, 15.], [12.5, 35.], [5., 35.]],
+            vec![[29., 0.], [35., 0.], [35., 15.], [29., 15.]],
+        ];
+        assert_eq!(rings, expected.map(|ring| ring.into_iter().map(datum_math::Vec2::from).collect::<Vec<_>>()));
+        for z in [-3., 3.] {
+            let shifted = body.cylindrical_section_xy(z).unwrap();
+            assert_eq!(shifted.len(), 4);
+            assert_eq!(shifted[2][0].x, 4.);
+            assert_eq!(shifted[2][1].x, 20.);
+        }
+        for z in [5., -12.5, 35.] {
+            assert!(matches!(body.cylindrical_section_xy(z), Err(datum_brep::BrepError::Degenerate(_))));
+        }
+        assert!(body.cylindrical_section_xy(36.).unwrap().is_empty());
+        assert_eq!(body.hash(), hash);
     }
 
     #[test]

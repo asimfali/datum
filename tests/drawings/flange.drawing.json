@@ -1,0 +1,13 @@
+{
+  "format": "datum-drawing/1",
+  "source": "../models/flange.json",
+  "sheets": [
+    {
+      "name": "drawing",
+      "op": "drawing_sheet",
+      "inputs": ["flange"],
+      "standard": "ESKD",
+      "format": "A4"
+    }
+  ]
+}
