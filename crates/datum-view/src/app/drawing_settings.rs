@@ -676,6 +676,49 @@ impl DrawingSettings {
                 self.draft.chain_gap_mm = b.chain_gap_mm;
             }
         });
+        for name in &formats {
+            for (key, label, orientation) in [
+                ("portrait_centers", i18n.t("drawing-orientation-portrait", "Portrait"), Orientation::Portrait),
+                ("landscape_centers", i18n.t("drawing-orientation-landscape", "Landscape"), Orientation::Landscape),
+            ] {
+                let Some(mut centers) = self.draft.formats[name].centers(Some(orientation)) else { continue };
+                let origin = self.field_origin(&["formats", name, key], &json!(centers));
+                if self.only_overridden && origin != Some(ValueOrigin::Overridden) {
+                    continue;
+                }
+                shown = true;
+                ui.collapsing(format!("{name} · {label} · {}", i18n.t("drawing-view-centers", "View centers, mm")), |ui| {
+                    if let Some(origin) = &origin {
+                        show_origin_badge(ui, origin, i18n);
+                        if *origin == ValueOrigin::Overridden
+                            && ui.small_button(i18n.t("drawing-settings-inherit", "Inherit")).clicked()
+                            && let Some(original) = base.as_ref().and_then(|b| b.formats.get(name))
+                        {
+                            centers = original.centers(Some(orientation)).unwrap_or(centers);
+                        }
+                    }
+                    for (caption, coords) in [
+                        (i18n.t("drawing-center-single", "Single"), centers.single.as_mut_slice()),
+                        (i18n.t("drawing-center-horizontal", "Horizontal pair"), centers.horizontal.as_mut_slice()),
+                        (i18n.t("drawing-center-vertical", "Vertical pair"), centers.vertical.as_mut_slice()),
+                        (i18n.t("drawing-center-triple", "Three views"), centers.triple.as_mut_slice()),
+                    ] {
+                        ui.label(caption);
+                        ui.horizontal_wrapped(|ui| {
+                            for coord in coords {
+                                ui.add(crate::number::drag(coord).speed(0.5));
+                            }
+                        });
+                    }
+                });
+                if let Some(fmt) = self.draft.formats.get_mut(name) {
+                    match orientation {
+                        Orientation::Portrait => fmt.portrait_centers = Some(centers),
+                        Orientation::Landscape => fmt.landscape_centers = Some(centers),
+                    }
+                }
+            }
+        }
         if !shown {
             ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
         }
@@ -1952,7 +1995,10 @@ fn default_sample_text_block() -> TextBlock {
 
 fn placeholder_template() -> StandardTemplate {
     let mut formats = BTreeMap::new();
-    formats.insert("A4".to_string(), FormatSpec { short_mm: 210.0, long_mm: 297.0, default_orientation: Orientation::Portrait });
+    formats.insert(
+        "A4".to_string(),
+        FormatSpec { short_mm: 210.0, long_mm: 297.0, default_orientation: Orientation::Portrait, portrait_centers: None, landscape_centers: None },
+    );
     let mut title_blocks = BTreeMap::new();
     title_blocks.insert(
         "form1".to_string(),

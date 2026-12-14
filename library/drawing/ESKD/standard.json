@@ -19,27 +19,87 @@
     "A4": {
       "short_mm": 210.0,
       "long_mm": 297.0,
-      "default_orientation": "portrait"
+      "default_orientation": "portrait",
+      "portrait_centers": {
+        "single": [112, 168],
+        "horizontal": [74, 168, 161],
+        "vertical": [112, 218, 119],
+        "triple": [74, 218, 161, 119]
+      },
+      "landscape_centers": {
+        "single": [156, 125],
+        "horizontal": [99, 125, 227],
+        "vertical": [156, 155, 95],
+        "triple": [99, 155, 227, 95]
+      }
     },
     "A3": {
       "short_mm": 297.0,
       "long_mm": 420.0,
-      "default_orientation": "landscape"
+      "default_orientation": "landscape",
+      "portrait_centers": {
+        "single": [156, 230],
+        "horizontal": [99, 230, 227],
+        "vertical": [156, 308, 152],
+        "triple": [99, 308, 227, 152]
+      },
+      "landscape_centers": {
+        "single": [218, 168],
+        "horizontal": [135, 168, 320],
+        "vertical": [218, 218, 119],
+        "triple": [135, 218, 320, 119]
+      }
     },
     "A2": {
       "short_mm": 420.0,
       "long_mm": 594.0,
-      "default_orientation": "landscape"
+      "default_orientation": "landscape",
+      "portrait_centers": {
+        "single": [218, 317],
+        "horizontal": [135, 317, 320],
+        "vertical": [218, 435, 199],
+        "triple": [135, 435, 320, 199]
+      },
+      "landscape_centers": {
+        "single": [304, 230],
+        "horizontal": [185, 230, 452],
+        "vertical": [304, 308, 152],
+        "triple": [185, 308, 452, 152]
+      }
     },
     "A1": {
       "short_mm": 594.0,
       "long_mm": 841.0,
-      "default_orientation": "landscape"
+      "default_orientation": "landscape",
+      "portrait_centers": {
+        "single": [304, 440],
+        "horizontal": [185, 440, 452],
+        "vertical": [304, 616, 265],
+        "triple": [185, 616, 452, 265]
+      },
+      "landscape_centers": {
+        "single": [428, 317],
+        "horizontal": [257, 317, 640],
+        "vertical": [428, 435, 199],
+        "triple": [257, 435, 640, 199]
+      }
     },
     "A0": {
       "short_mm": 841.0,
       "long_mm": 1189.0,
-      "default_orientation": "landscape"
+      "default_orientation": "landscape",
+      "portrait_centers": {
+        "single": [428, 614],
+        "horizontal": [257, 614, 640],
+        "vertical": [428, 870, 359],
+        "triple": [257, 870, 640, 359]
+      },
+      "landscape_centers": {
+        "single": [602, 440],
+        "horizontal": [358, 440, 905],
+        "vertical": [602, 616, 265],
+        "triple": [358, 616, 905, 265]
+      }
     }
   },
   "multiples": {

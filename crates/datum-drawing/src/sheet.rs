@@ -212,6 +212,38 @@ impl CellBorders {
     }
 }
 
+/// Fixed view centres on paper (D456). Aligned projections share one coordinate.
+/// The first two entries are the main view's X and Y. The remaining entries
+/// are the side view's X and/or the top view's Y, in that order.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewCenters {
+    pub single: [f64; 2],
+    pub horizontal: [f64; 3],
+    pub vertical: [f64; 3],
+    pub triple: [f64; 4],
+}
+
+impl ViewCenters {
+    fn valid(self, [w, h]: [f64; 2]) -> bool {
+        let inside = |[x, y]: [f64; 2]| x > 0. && x < w && y > 0. && y < h;
+        let [hx, hy, right] = self.horizontal;
+        let [vx, vy, below] = self.vertical;
+        let [x, y, side, top] = self.triple;
+        inside(self.single)
+            && inside([hx, hy])
+            && hx < right
+            && right < w
+            && inside([vx, vy])
+            && below > 0.
+            && below < vy
+            && inside([x, y])
+            && inside([side, top])
+            && x < side
+            && top < y
+    }
+}
+
 /// A base sheet format (e.g. A4 = 210 × 297 mm).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -219,6 +251,19 @@ pub struct FormatSpec {
     pub short_mm: f64,
     pub long_mm: f64,
     pub default_orientation: Orientation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait_centers: Option<ViewCenters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landscape_centers: Option<ViewCenters>,
+}
+
+impl FormatSpec {
+    pub fn centers(&self, orientation: Option<Orientation>) -> Option<ViewCenters> {
+        match orientation.unwrap_or(self.default_orientation) {
+            Orientation::Portrait => self.portrait_centers,
+            Orientation::Landscape => self.landscape_centers,
+        }
+    }
 }
 
 /// Rule for derived multiple formats of a base format (e.g. `A4x3`..`A4x9`).
@@ -722,6 +767,13 @@ impl StandardTemplate {
             return Err(SheetError::InvalidTemplate("`chain_gap_mm` must be non-negative".into()));
         }
         for (name, fmt) in &self.formats {
+            for orientation in [Orientation::Portrait, Orientation::Landscape] {
+                if let Some(centers) = fmt.centers(Some(orientation))
+                    && !centers.valid(orient_dims(fmt.short_mm, fmt.long_mm, orientation))
+                {
+                    return Err(SheetError::InvalidTemplate(format!("invalid view centers for {name} {orientation:?}")));
+                }
+            }
             if !fmt.short_mm.is_finite() || fmt.short_mm <= 0.0 || !fmt.long_mm.is_finite() || fmt.long_mm <= 0.0 {
                 return Err(SheetError::InvalidTemplate(format!("format `{name}` has non-positive dimensions")));
             }

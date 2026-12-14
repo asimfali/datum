@@ -566,6 +566,85 @@ mod tests {
     }
 
     #[test]
+    fn view_centers_validate_each_orientation_and_allow_legacy_formats() {
+        let mut template = load_standard("ESKD", None).unwrap();
+        let format = template.formats.get_mut("A4").unwrap();
+        format.landscape_centers.as_mut().unwrap().single[1] = 250.;
+        assert!(template.validate().is_err());
+        let format = template.formats.get_mut("A4").unwrap();
+        format.landscape_centers = None;
+        format.portrait_centers.as_mut().unwrap().vertical = [90., 80., 100.];
+        assert!(template.validate().is_err());
+        template.formats.get_mut("A4").unwrap().portrait_centers = None;
+        let value = json!(template);
+        assert!(value["formats"]["A4"].get("portrait_centers").is_none());
+        assert_eq!(resolve_standard(&value).unwrap(), template);
+    }
+
+    #[test]
+    fn fixed_centers_reset_manual_moves_only_when_format_or_orientation_changes() {
+        let mut s = crate::Session::default();
+        s.execute("add", &json!({"op":"prism","name":"part","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10})).unwrap();
+        s.execute("add", &json!({"op":"drawing_sheet","name":"drawing","inputs":["part"],"standard":"ESKD","format":"A4"})).unwrap();
+        let page = |s: &crate::Session| s.drawing_pages().unwrap().0.remove(0);
+        let first = page(&s);
+        let origins = |views: &[crate::drawing::DrawingView]| views.iter().map(|v| v.origin).collect::<Vec<_>>();
+        assert_eq!(origins(&first.views), [[59., 213.], [59., 109.], [151., 213.]]);
+        let centers = first.centers.unwrap();
+        let [main, top, side] = first.views[..] else { panic!("expected three views") };
+        assert_eq!(origins(&first.centered_views(&[side, main], centers).unwrap()), [[151., 163.], [59., 163.]]);
+        assert_eq!(origins(&first.centered_views(&[top, main], centers).unwrap()), [[97., 109.], [97., 213.]]);
+        let mut moved = first.views.clone();
+        moved[0].origin = [45., 180.];
+        s.execute("set_drawing_views", &json!({"sheet":"drawing","views":moved})).unwrap();
+        let manual = page(&s).views;
+        assert_eq!(origins(&manual), [[45., 180.], [45., 109.], [151., 180.]]);
+        let path = std::env::temp_dir().join(format!("datum-centers-{}.json", std::process::id()));
+        s.execute("save", &json!({"path":path})).unwrap();
+        s.execute("open", &json!({"path":path})).unwrap();
+        std::fs::remove_file(path).unwrap();
+        s.execute("update_sheet_format", &json!({"sheet":"drawing","format":"A4"})).unwrap();
+        assert_eq!(page(&s).views, manual);
+        s.execute("update_sheet_format", &json!({"sheet":"drawing","format":"A3"})).unwrap();
+        let wide = page(&s).views;
+        assert_eq!(origins(&wide), [[120., 213.], [120., 109.], [310., 213.]]);
+        s.execute("update_sheet_format", &json!({"sheet":"drawing","orientation":"portrait"})).unwrap();
+        let mut tall = page(&s).views;
+        assert_eq!(origins(&tall), [[84., 303.], [84., 142.], [217., 303.]]);
+        tall[1].origin[1] += 7.;
+        s.execute("set_drawing_views", &json!({"sheet":"drawing","views":tall})).unwrap();
+        assert_eq!(page(&s).views, tall);
+        s.execute("undo", &json!({})).unwrap();
+        s.execute("undo", &json!({})).unwrap();
+        assert_eq!(page(&s).views, wide);
+        s.execute("undo", &json!({})).unwrap();
+        assert_eq!(page(&s).views, manual);
+    }
+
+    #[test]
+    fn fixed_centers_place_one_profile_for_a_plate_or_a_swept_sheet() {
+        for (file, part) in [("stamp-slot", "plate"), ("sheet_flange", "l"), ("sheet_flange", "flanged"), ("flange_180", "hem")] {
+            let mut s = crate::Session::default();
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/models/{file}.json"));
+            s.execute("open", &json!({"path":path})).unwrap();
+            s.execute("add", &json!({"op":"drawing_sheet","name":"drawing","inputs":[part],"standard":"ESKD","format":"A4"})).unwrap();
+            let page = s.drawing_pages().unwrap().0.remove(0);
+            let [view] = page.views[..] else { panic!("expected one profile") };
+            let size = page.projection(view.direction).unwrap().view_size(view);
+            assert_eq!([view.origin[0] + size[0] / 2., view.origin[1] + size[1] / 2.], page.centers.unwrap().single);
+        }
+    }
+
+    #[test]
+    fn bends_on_distinct_axes_keep_the_three_views() {
+        let mut s = crate::Session::default();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/sheet_side_flange.json");
+        s.execute("open", &json!({"path":path})).unwrap();
+        s.execute("add", &json!({"op":"drawing_sheet","name":"drawing","inputs":["side_flanged"],"standard":"ESKD","format":"A4"})).unwrap();
+        assert_eq!(s.drawing_pages().unwrap().0[0].views.len(), 3);
+    }
+
+    #[test]
     fn sheet_format_and_orientation_move_the_next_sheet_of_the_chain() {
         let mut s = two_sheets();
         let (pages, _) = s.drawing_pages().unwrap();

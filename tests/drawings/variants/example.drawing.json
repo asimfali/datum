@@ -1,0 +1,32 @@
+{
+  "format": "datum-drawing/1",
+  "sheets": [
+    {
+      "name":"part","op":"drawing_sheet","standard":"ESKD","format":"A4",
+      "properties":{"designation":"А.003-02","title":"Деталь 3, исп. 2","scale":"2:1"},
+      "metadata":{"drawing.views":[
+        {"direction":"front","origin":[52,185],"scale":0.5,"source":{"document":"a.json","level":"02","output":"33ee5a75aed04872254146205ba50f0c"}},
+        {"direction":"top","parent":"front","origin":[52,95],"scale":0.5}
+      ]}
+    },
+    {
+      "name":"compare","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4",
+      "properties":{"designation":"А.003","title":"Исполнения А.003","scale":"1:1"},
+      "metadata":{
+        "drawing.views":[
+          {"direction":"front","id":1,"origin":[42,218],"scale":1,"source":{"document":"a.json","level":"01","output":"33ee5a75aed04872254146205ba50f0c"}},
+          {"direction":"front","id":2,"origin":[123,218],"scale":1,"source":{"document":"a.json","level":"02","output":"33ee5a75aed04872254146205ba50f0c"}},
+          {"direction":"top","parent":{"instance":1},"id":3,"origin":[42,170],"scale":1},
+          {"direction":"top","parent":{"instance":2},"id":4,"origin":[123,170],"scale":1},
+          {"direction":"top","id":5,"origin":[92,110],"scale":1,"source":{"document":"b.json","output":"33ee5a75aed04872254146205ba50f0c"}}
+        ],
+        "drawing.dimensions":[
+          {"view":{"instance":1},"direction":"vertical","placement":[32,225],"anchors":[{"id":"b257306a42e17811228d273969d829ee","kind":"vertex"},{"id":"1a4902940915531fd1ad97fa4942a5a5","kind":"vertex"}]},
+          {"view":{"instance":2},"direction":"vertical","placement":[194,225],"anchors":[{"id":"b257306a42e17811228d273969d829ee","kind":"vertex"},{"id":"1a4902940915531fd1ad97fa4942a5a5","kind":"vertex"}]},
+          {"view":{"instance":5},"direction":"vertical","placement":[145,122],"reference":true,"anchors":[{"id":"047cac7f9cd1f32ef917e0b6593d604f","kind":"vertex"},{"id":"a85d9fc98041a5608448d7cb89223b7a","kind":"vertex"}]}
+        ],
+        "drawing.technical_requirements":["Слева — А.003-01, справа — А.003-02.","Внизу — деталь из документа Б."]
+      }
+    }
+  ]
+}

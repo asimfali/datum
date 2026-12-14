@@ -1,0 +1,13 @@
+{
+  "format": "datum/1",
+  "parameters": {"height": 10},
+  "features": [
+    {"name":"part1","op":"prism","polygon":[[0,0],[10,0],[10,10],[0,10]],"z0":0,"z1":5},
+    {"name":"part2","op":"prism","polygon":[[0,0],[20,0],[20,10],[0,10]],"z0":0,"z1":8},
+    {"name":"part3","op":"prism","polygon":[[0,0],[60,0],[60,20],[50,30],[10,30],[0,20]],"z0":0,"z1":"height"}
+  ],
+  "levels": {
+    "01":{"part":"part3","parameters":{"height":15}},
+    "02":{"part":"part3","parameters":{"height":30}}
+  }
+}

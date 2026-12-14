@@ -275,8 +275,13 @@ impl Tool {
             }
         };
         target.detached = self.detached;
-        let size = page.projection(target.direction)?.view_size(*target);
-        target.origin = std::array::from_fn(|i| at[i] - size[i] / 2.);
+        page.projection(target.direction)?.center_on(target, at);
+        if matches!(action, Action::Add(_))
+            && let Some(centers) = page.centers
+            && let Some(placed) = page.centered_views(&views, centers)
+        {
+            return Some(placed);
+        }
         resolve_view_links(&mut views).ok()?;
         Some(views)
     }
@@ -310,8 +315,8 @@ impl Tool {
             }
             let at = click.or(hover)?;
             let mut view = root.view;
-            let size = root.projection.view_size(view);
-            view.origin = std::array::from_fn(|i| at[i] - size[i] / 2.);
+            let center = page.centers.filter(|_| page.views.is_empty()).map_or(at, |c| c.single);
+            root.projection.center_on(&mut view, center);
             if let Some(anchor) = root.marker {
                 painter.circle_filled(point(root.projection.project_point(view, anchor)), 3., SELECTED);
             }
