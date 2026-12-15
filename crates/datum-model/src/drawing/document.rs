@@ -2,17 +2,19 @@
 //! The combined graph is transient and must never be saved as the part.
 use std::path::{Component, Path, PathBuf};
 
+use datum_drawing::sheet::{Orientation, StandardTemplate};
 use datum_graph::{Evaluation, Evaluator, Graph};
-use datum_ops::Op;
+use datum_ops::{DrawingOrientation, Op};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-use super::{DimensionView, DrawingView, VIEWS_KEY, ViewReference, resolve_view_links};
+use super::{DimensionView, DrawingView, STANDARD_KEY, VIEWS_KEY, ViewReference, load_standard, resolve_standard, resolve_view_links};
+use crate::session::UNDO_DEPTH;
 use crate::{add_feature, build_graph};
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct DrawingFile {
     format: String,
@@ -89,7 +91,7 @@ fn check_path(path: &Path, source: &Path) -> Result<(), String> {
 }
 
 /// Editable drawing data. Relative references stay anchored to the opened file.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DrawingDocument {
     path: PathBuf,
     file: DrawingFile,
@@ -99,10 +101,70 @@ fn read(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn absolute_path(path: &Path) -> Result<PathBuf, String> {
+    let joined = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_err(|e| e.to_string())?.join(path) };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => out.push(component.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+
+/// Relative reference from the folder of `drawing` to `model`, with `..` where needed.
+fn relative_path(drawing: &Path, model: &Path) -> Result<PathBuf, String> {
+    let base = absolute_path(drawing.parent().unwrap_or(Path::new("")))?;
+    let target = absolute_path(model)?;
+    if base == target {
+        return Err("circular drawing source".into());
+    }
+    let base: Vec<_> = base.components().collect();
+    let target: Vec<_> = target.components().collect();
+    let common = base.iter().zip(&target).take_while(|(a, b)| a == b).count();
+    let mut relative = PathBuf::new();
+    for _ in common..base.len() {
+        relative.push("..");
+    }
+    for component in &target[common..] {
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            return Err("expected a relative drawing source".into());
+        }
+        relative.push(component.as_os_str());
+    }
+    Ok(relative)
+}
+
+fn sheet_fields(name: &str, standard: &str, format: &str) -> Sheet {
+    let mut sheet = Sheet::new();
+    sheet.insert("name".into(), Value::String(name.into()));
+    sheet.insert("op".into(), Value::String("drawing_sheet".into()));
+    sheet.insert("standard".into(), Value::String(standard.into()));
+    sheet.insert("format".into(), Value::String(format.into()));
+    sheet
+}
+
 impl DrawingDocument {
     /// Open without loading the source, even when it is offline.
     pub fn open(path: &Path) -> Result<Self, String> {
         let file = serde_json::from_str(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::new(path, file)
+    }
+
+    /// New standalone drawing with one default sheet; nothing is written until `save`.
+    pub fn new_empty(path: &Path) -> Result<Self, String> {
+        let file = DrawingFile { format: "datum-drawing/1".into(), source: None, sheets: vec![sheet_fields("sheet", "ESKD", "A4")] };
+        Self::new(path, file)
+    }
+
+    /// New standalone drawing with a relative model source and one default sheet.
+    pub fn new_from_model(path: &Path, model: &Path) -> Result<Self, String> {
+        let source = relative_path(path, model).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = DrawingFile { format: "datum-drawing/1".into(), source: Some(source), sheets: vec![sheet_fields("sheet", "ESKD", "A4")] };
         Self::new(path, file)
     }
 
@@ -135,6 +197,35 @@ impl DrawingDocument {
 
     pub fn sheets_mut(&mut self) -> &mut [Map<String, Value>] {
         &mut self.file.sheets
+    }
+
+    /// The file this document was opened or will be saved to.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The standard template of the sheet, including its accepted snapshot in metadata.
+    pub fn sheet_standard(&self, index: usize) -> Result<StandardTemplate, String> {
+        let sheet = self.file.sheets.get(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+        let standard = sheet.get("standard").and_then(Value::as_str).ok_or("expected sheet standard")?;
+        let snapshot = sheet.get("metadata").and_then(|metadata| metadata.get(STANDARD_KEY));
+        standard_template(self, standard, snapshot)
+    }
+
+    /// Formats of the sheet's accepted standard, longest first.
+    pub fn sheet_formats(&self, index: usize) -> Result<Vec<String>, String> {
+        Ok(self.sheet_standard(index)?.formats.into_keys().rev().collect())
+    }
+
+    /// The explicit sheet orientation or the accepted standard format's default.
+    pub fn sheet_orientation(&self, index: usize) -> Result<Orientation, String> {
+        let sheet = self.file.sheets.get(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+        if let Some(value) = sheet.get("orientation") {
+            return serde_json::from_value::<Orientation>(value.clone()).map_err(|e| format!("invalid orientation: {e}"));
+        }
+        let format = sheet.get("format").and_then(Value::as_str).ok_or("expected sheet format")?;
+        let template = self.sheet_standard(index)?;
+        Ok(template.formats.get(format).map_or(Orientation::Portrait, |spec| spec.default_orientation))
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -220,6 +311,230 @@ impl DrawingDocument {
             Graph::default()
         };
         attach_sheets(graph, sheets, outputs)
+    }
+}
+
+/// Editable standalone drawing with undo, redo and a saved snapshot.
+#[derive(Debug)]
+pub struct DrawingSession {
+    doc: DrawingDocument,
+    saved: DrawingFile,
+    undo: Vec<DrawingDocument>,
+    redo: Vec<DrawingDocument>,
+}
+
+fn standard_template(doc: &DrawingDocument, standard: &str, snapshot: Option<&Value>) -> Result<StandardTemplate, String> {
+    match snapshot {
+        Some(snapshot) => resolve_standard(snapshot),
+        None => load_standard(standard, crate::workspace::project_root(&doc.path).as_deref()),
+    }
+}
+
+fn next_sheet_name(doc: &DrawingDocument) -> String {
+    let taken: BTreeSet<String> = doc
+        .file
+        .sheets
+        .iter()
+        .flat_map(|sheet| {
+            let name = sheet.get("name").and_then(Value::as_str).map(str::to_owned);
+            let title = sheet.get("title").and_then(Value::as_str).map(|title| title.trim().to_owned()).filter(|title| !title.is_empty());
+            name.into_iter().chain(title)
+        })
+        .collect();
+    if !taken.contains("sheet") {
+        return "sheet".into();
+    }
+    let mut number = 2_u64;
+    loop {
+        let candidate = format!("sheet{number}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+impl DrawingSession {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Ok(Self::new(DrawingDocument::open(path)?))
+    }
+
+    pub fn new_empty(path: &Path) -> Result<Self, String> {
+        Ok(Self::new(DrawingDocument::new_empty(path)?))
+    }
+
+    pub fn new_from_model(path: &Path, model: &Path) -> Result<Self, String> {
+        Ok(Self::new(DrawingDocument::new_from_model(path, model)?))
+    }
+
+    fn new(doc: DrawingDocument) -> Self {
+        let saved = doc.file.clone();
+        Self { doc, saved, undo: Vec::new(), redo: Vec::new() }
+    }
+
+    pub fn doc(&self) -> &DrawingDocument {
+        &self.doc
+    }
+
+    pub fn is_modified(&self) -> bool {
+        self.doc.file != self.saved
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo(&mut self) -> Result<(), String> {
+        let previous = self.undo.pop().ok_or("nothing to undo")?;
+        let current = std::mem::replace(&mut self.doc, previous);
+        self.redo.push(current);
+        Ok(())
+    }
+
+    pub fn redo(&mut self) -> Result<(), String> {
+        let next = self.redo.pop().ok_or("nothing to redo")?;
+        let current = std::mem::replace(&mut self.doc, next);
+        self.undo.push(current);
+        Ok(())
+    }
+
+    /// Apply a change to a copy; only a changed, validated document becomes a history step.
+    pub fn edit<R>(&mut self, edit: impl FnOnce(&mut DrawingDocument) -> Result<R, String>) -> Result<R, String> {
+        let mut candidate = self.doc.clone();
+        let result = edit(&mut candidate)?;
+        candidate.validate()?;
+        if candidate.file == self.doc.file {
+            return Ok(result);
+        }
+        let previous = std::mem::replace(&mut self.doc, candidate);
+        self.undo.push(previous);
+        if self.undo.len() > UNDO_DEPTH {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        Ok(result)
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        self.doc.save()?;
+        self.saved = self.doc.file.clone();
+        Ok(())
+    }
+
+    pub fn add_sheet(&mut self, standard: &str, format: &str) -> Result<usize, String> {
+        self.edit(|doc| {
+            let template = standard_template(doc, standard, None)?;
+            if !template.formats.contains_key(format) {
+                return Err(format!("`{format}` is not a format of standard `{}`", template.name));
+            }
+            let name = next_sheet_name(doc);
+            let index = doc.file.sheets.len();
+            doc.file.sheets.push(sheet_fields(&name, standard, format));
+            Ok(index)
+        })
+    }
+
+    pub fn remove_sheet(&mut self, index: usize) -> Result<(), String> {
+        self.edit(|doc| {
+            if index >= doc.file.sheets.len() {
+                return Err(format!("unknown drawing sheet {index}"));
+            }
+            if doc.file.sheets.len() == 1 {
+                return Err("cannot remove the last drawing sheet".into());
+            }
+            doc.file.sheets.remove(index);
+            Ok(())
+        })
+    }
+
+    pub fn rename_sheet(&mut self, index: usize, name: &str) -> Result<(), String> {
+        self.edit(|doc| {
+            let old = doc
+                .file
+                .sheets
+                .get(index)
+                .ok_or_else(|| format!("unknown drawing sheet {index}"))?
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("expected sheet name")?
+                .to_owned();
+            if name.trim().is_empty() {
+                return Err("sheet name cannot be empty".into());
+            }
+            if old == name {
+                return Ok(());
+            }
+            for (other_index, other) in doc.file.sheets.iter().enumerate() {
+                if other_index == index {
+                    continue;
+                }
+                let same_name = other.get("name").and_then(Value::as_str) == Some(name);
+                let same_title = other.get("title").and_then(Value::as_str).is_some_and(|title| title.trim() == name);
+                if same_name || same_title {
+                    return Err(format!("sheet `{name}` already exists"));
+                }
+            }
+            doc.file.sheets[index].insert("name".into(), Value::String(name.into()));
+            for sheet in &mut doc.file.sheets {
+                let Some(inputs) = sheet.get_mut("inputs").and_then(Value::as_array_mut) else { continue };
+                for input in inputs {
+                    if input.as_str() == Some(&old) {
+                        *input = Value::String(name.into());
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn update_sheet_format(&mut self, index: usize, format: &str, orientation: Option<&str>) -> Result<(), String> {
+        self.edit(|doc| {
+            let template = doc.sheet_standard(index)?;
+            let orientation = orientation
+                .map(|value| {
+                    serde_json::from_value::<DrawingOrientation>(Value::String(value.into())).map_err(|e| format!("invalid orientation: {e}"))
+                })
+                .transpose()?;
+            if !template.formats.contains_key(format) {
+                return Err(format!("`{format}` is not a format of standard `{}`", template.name));
+            }
+            let sheet = doc.file.sheets.get_mut(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+            sheet.insert("format".into(), Value::String(format.into()));
+            if let Some(orientation) = orientation {
+                sheet.insert("orientation".into(), serde_json::to_value(orientation).map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn update_sheet_standard(&mut self, index: usize, standard: &str) -> Result<(), String> {
+        self.edit(|doc| {
+            let format = doc
+                .file
+                .sheets
+                .get(index)
+                .ok_or_else(|| format!("unknown drawing sheet {index}"))?
+                .get("format")
+                .and_then(Value::as_str)
+                .ok_or("expected sheet format")?
+                .to_owned();
+            let template = load_standard(standard, crate::workspace::project_root(&doc.path).as_deref())?;
+            if !template.formats.contains_key(&format) {
+                return Err(format!("`{format}` is not a format of standard `{}`", template.name));
+            }
+            let sheet = doc.file.sheets.get_mut(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+            sheet.insert("standard".into(), Value::String(standard.into()));
+            if let Some(metadata) = sheet.get_mut("metadata").and_then(Value::as_object_mut)
+                && metadata.contains_key(STANDARD_KEY)
+            {
+                metadata.insert(STANDARD_KEY.into(), serde_json::to_value(&template).map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -812,6 +1127,252 @@ mod tests {
         }
         fs::rename(&part, dir.join("moved.json")).unwrap();
         assert!(load_pdf_graph(&first, None).unwrap_err().contains("part.json"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("datum-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn drawing_session_new_empty_saves_and_opens_round_trip() {
+        let dir = temp_dir("drawing-session-empty");
+        let path = dir.join("drawing.drawing.json");
+        let direct = DrawingDocument::new_empty(&dir.join("direct.json")).unwrap();
+        assert_eq!(direct.sheets().len(), 1);
+        assert!(!dir.join("direct.json").exists());
+
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        assert!(!path.exists());
+        let sheet = &session.doc().sheets()[0];
+        assert_eq!(sheet["name"], json!("sheet"));
+        assert_eq!(sheet["op"], json!("drawing_sheet"));
+        assert_eq!(sheet["standard"], json!("ESKD"));
+        assert_eq!(sheet["format"], json!("A4"));
+        assert!(session.doc().source().is_none());
+        assert!(!session.is_modified());
+        assert!(!session.can_undo());
+        assert!(!session.can_redo());
+        assert!(session.undo().unwrap_err().contains("nothing to undo"));
+        assert!(session.redo().unwrap_err().contains("nothing to redo"));
+
+        assert_eq!(session.add_sheet("ESKD", "A3").unwrap(), 1);
+        assert_eq!(session.doc().sheets()[1]["name"], json!("sheet2"));
+        assert!(session.is_modified());
+        assert!(session.can_undo());
+        session.save().unwrap();
+        assert!(!session.is_modified());
+        assert!(session.can_undo());
+        let bytes = fs::read(&path).unwrap();
+        let file: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(file["format"], json!("datum-drawing/1"));
+        assert!(file.get("source").is_none());
+        assert!(!String::from_utf8(bytes).unwrap().contains("failed"));
+
+        let reopened = DrawingSession::open(&path).unwrap();
+        assert!(!reopened.is_modified());
+        assert_eq!(reopened.doc().sheets(), session.doc().sheets());
+        session.undo().unwrap();
+        assert!(session.is_modified());
+        assert!(session.can_redo());
+        assert_eq!(session.doc().sheets().len(), 1);
+        session.redo().unwrap();
+        assert!(!session.is_modified());
+        assert_eq!(session.doc().sheets().len(), 2);
+        assert!(session.redo().unwrap_err().contains("nothing to redo"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sheet_orientation_and_formats_follow_the_accepted_standard() {
+        let dir = temp_dir("drawing-sheet-orientation");
+        let path = dir.join("drawing.drawing.json");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        assert_eq!(session.doc().sheet_orientation(0).unwrap(), Orientation::Portrait);
+        assert!(session.doc().sheet_formats(0).unwrap().contains(&"A3".to_string()));
+
+        session.update_sheet_format(0, "A3", None).unwrap();
+        assert_eq!(session.doc().sheet_orientation(0).unwrap(), Orientation::Landscape);
+        session.update_sheet_format(0, "A3", Some("portrait")).unwrap();
+        assert_eq!(session.doc().sheet_orientation(0).unwrap(), Orientation::Portrait);
+
+        let mut standard = super::super::load_standard("ESKD", None).unwrap();
+        standard.formats.get_mut("A3").unwrap().default_orientation = Orientation::Portrait;
+        let snapshot = serde_json::to_value(&standard).unwrap();
+        session.update_sheet_format(0, "A4", None).unwrap();
+        session
+            .edit(|doc| {
+                doc.sheets_mut()[0].insert("metadata".into(), json!({STANDARD_KEY: snapshot}));
+                doc.sheets_mut()[0].remove("orientation");
+                Ok(())
+            })
+            .unwrap();
+        session.update_sheet_format(0, "A3", None).unwrap();
+        assert_eq!(session.doc().sheet_orientation(0).unwrap(), Orientation::Portrait, "the accepted snapshot wins");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drawing_session_new_from_model_keeps_a_relative_source_and_the_model_bytes() {
+        let dir = temp_dir("drawing-session-model");
+        fs::create_dir_all(dir.join("sheets")).unwrap();
+        let model = dir.join("part.json");
+        let model_bytes = include_str!("../../../../tests/models/flange.json").as_bytes().to_vec();
+        fs::write(&model, &model_bytes).unwrap();
+        let path = dir.join("sheets/flange.drawing.json");
+
+        let session = DrawingSession::new_from_model(&path, &model).unwrap();
+        assert!(!path.exists());
+        assert_eq!(session.doc().source(), Some(Path::new("../part.json")));
+        assert!(!session.is_modified());
+        assert_eq!(session.doc().sheets().len(), 1);
+        let other = DrawingSession::new_from_model(&path, &dir.join("other.json")).unwrap();
+        assert_eq!(other.doc().source(), Some(Path::new("../other.json")));
+        assert!(DrawingDocument::new_from_model(&path, &model).is_ok());
+        assert!(DrawingSession::new_from_model(&path, &path).unwrap_err().contains("circular"));
+        assert!(DrawingDocument::new_from_model(&path, &dir.join("sheets/./flange.drawing.json")).unwrap_err().contains("circular"));
+
+        let mut session = DrawingSession::new_from_model(&path, &model).unwrap();
+        session.add_sheet("ESKD", "A3").unwrap();
+        session.rename_sheet(0, "main").unwrap();
+        session.update_sheet_format(0, "A3", Some("landscape")).unwrap();
+        session.save().unwrap();
+        assert_eq!(fs::read(&model).unwrap(), model_bytes);
+        let reopened = DrawingSession::open(&path).unwrap();
+        assert_eq!(reopened.doc().source(), Some(Path::new("../part.json")));
+        assert_eq!(reopened.doc().sheets(), session.doc().sheets());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drawing_session_sheet_operations_validate_and_update_dependencies() {
+        let dir = temp_dir("drawing-session-operations");
+        let path = dir.join("drawing.drawing.json");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        let initial = session.doc().sheets().to_vec();
+
+        assert!(session.remove_sheet(0).unwrap_err().contains("last"));
+        assert!(session.remove_sheet(9).unwrap_err().contains("unknown"));
+        assert!(session.rename_sheet(9, "x").unwrap_err().contains("unknown"));
+        assert!(session.rename_sheet(0, "").unwrap_err().contains("empty"));
+        assert!(session.update_sheet_format(9, "A4", None).unwrap_err().contains("unknown"));
+        assert!(session.update_sheet_standard(9, "ESKD").unwrap_err().contains("unknown"));
+        assert!(session.update_sheet_format(0, "B5", None).unwrap_err().contains("is not a format of standard `ESKD`"));
+        assert!(session.update_sheet_format(0, "A4x3", None).unwrap_err().contains("is not a format of standard `ESKD`"));
+        assert!(session.update_sheet_format(0, "A4", Some("sideways")).unwrap_err().contains("invalid orientation"));
+        assert!(session.update_sheet_standard(0, "NoSuchStandard").is_err());
+        assert!(session.add_sheet("ESKD", "B5").unwrap_err().contains("is not a format of standard `ESKD`"));
+        assert!(session.add_sheet("NoSuchStandard", "A4").is_err());
+        assert_eq!(session.doc().sheets(), initial.as_slice());
+        assert!(!session.can_undo());
+
+        assert_eq!(session.add_sheet("ESKD", "A3").unwrap(), 1);
+        assert_eq!(session.add_sheet("ESKD", "A4").unwrap(), 2);
+        assert_eq!(session.doc().sheets()[1]["name"], json!("sheet2"));
+        assert_eq!(session.doc().sheets()[2]["name"], json!("sheet3"));
+        assert!(session.rename_sheet(1, "sheet").unwrap_err().contains("already exists"));
+        assert!(session.rename_sheet(1, "sheet3").unwrap_err().contains("already exists"));
+
+        session
+            .edit(|doc| {
+                doc.sheets_mut()[2].insert("inputs".into(), json!(["sheet"]));
+                Ok(())
+            })
+            .unwrap();
+        session.rename_sheet(0, "main").unwrap();
+        assert_eq!(session.doc().sheets()[0]["name"], json!("main"));
+        assert_eq!(session.doc().sheets()[2]["inputs"], json!(["main"]));
+
+        let before = session.doc().sheets().to_vec();
+        assert!(session.remove_sheet(0).unwrap_err().contains("expected an earlier sheet"));
+        assert_eq!(session.doc().sheets(), before.as_slice());
+        session.remove_sheet(1).unwrap();
+        assert_eq!(session.doc().sheets().iter().filter_map(|s| s["name"].as_str()).collect::<Vec<_>>(), ["main", "sheet3"]);
+
+        session.update_sheet_format(0, "A3", Some("portrait")).unwrap();
+        let sheet = &session.doc().sheets()[0];
+        assert_eq!(sheet["format"], json!("A3"));
+        assert_eq!(sheet["orientation"], json!("portrait"));
+        session.update_sheet_format(0, "A4", None).unwrap();
+        let sheet = &session.doc().sheets()[0];
+        assert_eq!(sheet["format"], json!("A4"));
+        assert_eq!(sheet["orientation"], json!("portrait"));
+
+        fs::write(dir.join("datum-project.json"), "{}").unwrap();
+        let mut shop = load_standard("ESKD", None).unwrap();
+        shop.name = "Shop".into();
+        crate::library::save_drawing_settings(&json!(shop), None, Some(&dir)).unwrap();
+        session.update_sheet_standard(0, "Shop").unwrap();
+        assert_eq!(session.doc().sheets()[0]["standard"], json!("Shop"));
+        assert!(session.doc().sheets()[0].get("metadata").is_none());
+        session.undo().unwrap();
+        assert_eq!(session.doc().sheets()[0]["standard"], json!("ESKD"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drawing_session_history_caps_depth_and_skips_failed_or_empty_edits() {
+        let dir = temp_dir("drawing-session-history");
+        let path = dir.join("drawing.drawing.json");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        session.update_sheet_format(0, "A3", None).unwrap();
+        assert!(
+            session
+                .edit(|doc| {
+                    doc.sheets_mut()[0].insert("format".into(), json!("A4"));
+                    Err::<(), _>("boom".to_owned())
+                })
+                .unwrap_err()
+                .contains("boom")
+        );
+        assert_eq!(session.doc().sheets()[0]["format"], json!("A3"));
+        assert!(
+            session
+                .edit(|doc| {
+                    doc.sheets_mut()[0].insert("op".into(), json!("prism"));
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(session.doc().sheets()[0]["op"], json!("drawing_sheet"));
+        session.edit(|_| Ok(())).unwrap();
+        session.undo().unwrap();
+        assert_eq!(session.doc().sheets()[0]["format"], json!("A4"));
+        assert!(!session.can_undo());
+        assert!(session.can_redo());
+        session.update_sheet_format(0, "A3", None).unwrap();
+        assert!(!session.can_redo());
+        assert!(session.can_undo());
+
+        let mut depth = DrawingSession::new_empty(&dir.join("depth.drawing.json")).unwrap();
+        for step in 0..crate::session::UNDO_DEPTH + 5 {
+            depth.update_sheet_format(0, if step % 2 == 0 { "A3" } else { "A4" }, None).unwrap();
+        }
+        let mut undone = 0;
+        while depth.can_undo() {
+            depth.undo().unwrap();
+            undone += 1;
+        }
+        assert_eq!(undone, crate::session::UNDO_DEPTH);
+        assert!(depth.undo().unwrap_err().contains("nothing to undo"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drawing_save_rejects_invalid_without_partial_file() {
+        let dir = temp_dir("drawing-save-invalid");
+        let path = dir.join("drawing.drawing.json");
+        let bytes = include_str!("../../../../tests/drawings/standalone.drawing.json").as_bytes().to_vec();
+        fs::write(&path, &bytes).unwrap();
+        let mut doc = DrawingDocument::open(&path).unwrap();
+        doc.sheets_mut()[0].insert("op".into(), json!("prism"));
+        let error = doc.save().unwrap_err();
+        assert!(error.contains("drawing_sheet"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 }
