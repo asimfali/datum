@@ -136,7 +136,7 @@ pub fn face_mesh(body: &Body, f: Ix, delaunay: bool, chord: f64) -> Result<FaceM
         return wall_mesh(body, f, &w, chord);
     }
     if let Surface::Torus(t) = face.surface {
-        return torus_mesh(body, f, &t, chord);
+        return torus_mesh(body, f, &t, chord, delaunay);
     }
     let (mut points, mut vertices, mut next, mut angles) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let frame = face.surface.revolution().map(|c| crate::curve::frame(&c));
@@ -331,7 +331,7 @@ fn wall_mesh(body: &Body, f: Ix, w: &crate::Rolled, chord: f64) -> Result<FaceMe
 /// through a pole, which a face may hold: it is projected stereographically from the point
 /// opposite the face, where Delaunay in the plane is Delaunay on the sphere (circles stay circles)
 /// and the pole is a point like any other.
-fn torus_mesh(body: &Body, f: Ix, t: &crate::Torus, chord: f64) -> Result<FaceMesh, BrepError> {
+fn torus_mesh(body: &Body, f: Ix, t: &crate::Torus, chord: f64, display: bool) -> Result<FaceMesh, BrepError> {
     use std::f64::consts::TAU;
     let (mut points, mut vertices, mut next, mut loop_ranges) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for l in body.face_loops(f) {
@@ -387,7 +387,14 @@ fn torus_mesh(body: &Body, f: Ix, t: &crate::Torus, chord: f64) -> Result<FaceMe
         }
     }
     let round = |radius: f64| radius * TAU / crate::curve::per_turn(radius, chord);
-    let step = if sphere.is_some() { [round(r); 2] } else { [round(wide), round(r)] };
+    // The moving outline crosses both grid directions on a torus. Halve
+    // the display step inside the patch, keeping the shared rim unchanged.
+    let step = if sphere.is_some() {
+        [round(r); 2]
+    } else {
+        let scale = if display { 0.5 } else { 1.0 };
+        [round(wide) * scale, round(r) * scale]
+    };
     let mut triangles = Polygon::new(&flat, next)
         .and_then(|poly| poly.triangulate(true))
         .map_err(|()| BrepError::Degenerate(format!("face {:?} cannot be triangulated", body.faces()[f as usize].id)))?;

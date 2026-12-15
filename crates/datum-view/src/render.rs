@@ -23,7 +23,7 @@ pub fn backends() -> wgpu::Backends {
 }
 
 const SHADER: &str = r"
-struct U { vp: mat4x4<f32>, eye: vec4<f32> };
+struct U { vp: mat4x4<f32>, eye: vec4<f32>, viewport: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 
 struct TriOut {
@@ -58,13 +58,47 @@ struct LineOut { @builtin(position) clip: vec4<f32>, @location(0) colour: vec4<f
     return o;
 }
 
-// An edge of a sphere's or a torus's triangles, on the outline only when its two triangles turn
-// to different sides of the eye; any other is sent outside the picture whole.
-@vertex fn vs_contour(@location(0) pos: vec3<f32>, @location(1) mid: vec3<f32>, @location(2) a: vec3<f32>, @location(3) b: vec3<f32>, @location(4) colour: vec4<f32>) -> LineOut {
+// Interpolate the zero of the facing function along both crossed sides.
+// Always interpolate from the front vertex so adjacent triangles agree.
+fn crossing(p: vec3<f32>, q: vec3<f32>, np: vec3<f32>, nq: vec3<f32>, a: f32, b: f32) -> vec4<f32> {
+    let front = a > 0.0;
+    let t = select(b, a, front) / abs(a - b);
+    let chord = mix(select(q, p, front), select(p, q, front), t);
+    // Quadratic correction from the tangent planes at the endpoints.
+    let d = q - p;
+    let offset = 0.5 * t * (1.0 - t) * (nq * dot(nq, d) - np * dot(np, d));
+    let base = u.vp * vec4<f32>(chord, 1.0);
+    let curved = base + u.vp * vec4<f32>(offset, 0.0);
+    if base.w <= 0.0 || curved.w <= 0.0 { return base; }
+    // Keep the line within half a pixel of the filled mesh even at high zoom.
+    let delta = curved.xy / curved.w - base.xy / base.w;
+    let shift = delta / max(1.0, length(delta * u.viewport.xy));
+    return vec4<f32>(base.xy + shift * base.w, base.zw);
+}
+
+@vertex fn vs_contour(
+    @location(0) p: vec3<f32>, @location(1) q: vec3<f32>, @location(2) r: vec3<f32>,
+    @location(3) np: vec3<f32>, @location(4) nq: vec3<f32>, @location(5) nr: vec3<f32>,
+    @location(6) end: f32, @location(7) colour: vec4<f32>
+) -> LineOut {
+    let a = dot(np, u.eye.xyz - p * u.eye.w);
+    let b = dot(nq, u.eye.xyz - q * u.eye.w);
+    let c = dot(nr, u.eye.xyz - r * u.eye.w);
+    let ab = (a > 0.0) != (b > 0.0);
+    let bc = (b > 0.0) != (c > 0.0);
     var o: LineOut;
-    let to_eye = u.eye.xyz - mid * u.eye.w;
-    o.clip = select(vec4<f32>(2.0, 2.0, 2.0, 1.0), u.vp * vec4<f32>(pos, 1.0), (dot(a, to_eye) <= 0.0) != (dot(b, to_eye) <= 0.0));
     o.colour = colour;
+    if !ab && !bc {
+        o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return o;
+    }
+    if end == 0.0 && ab {
+        o.clip = crossing(p, q, np, nq, a, b);
+    } else if end != 0.0 && bc {
+        o.clip = crossing(q, r, nq, nr, b, c);
+    } else {
+        o.clip = crossing(r, p, nr, np, c, a);
+    }
     return o;
 }
 
@@ -143,7 +177,7 @@ impl Renderer {
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("datum_view"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("datum_view_uniform"),
-            size: 80,
+            size: 96,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -235,7 +269,7 @@ impl Renderer {
                 "vs_contour",
                 "fs_line",
                 CONTOUR_VERTEX,
-                &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Unorm8x4],
+                &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Float32x3, 5 => Float32x3, 6 => Float32, 7 => Unorm8x4],
                 wgpu::PrimitiveTopology::LineList,
                 None,
                 wgpu::DepthBiasState::default(),
@@ -248,7 +282,7 @@ impl Renderer {
     /// Draws `frame` into the picture, `width × height` (made anew when the size changes),
     /// multisampled if `smooth`, and returns the commands to submit, for a read-back to be appended.
     pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &Frame, width: u32, height: u32, smooth: bool) -> wgpu::CommandEncoder {
-        self.prepare(device, queue, frame);
+        self.prepare(device, queue, frame, [width as f32, height as f32, 0.0, 0.0]);
         let fresh = self.target.as_ref().is_none_or(|t| (t.width, t.height) != (width, height));
         if fresh {
             self.target = Some(Target::new(device, width, height));
@@ -299,7 +333,7 @@ impl Renderer {
     }
 
     /// Uploads the frame's geometry when it is new, and its camera.
-    fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &Frame) {
+    fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &Frame, viewport: [f32; 4]) {
         // The key is the geometry's identity, not a number: tabs hold their own models and
         // have no counter in common, so equal numbers would keep a tab showing another's
         // geometry. The identity holds because a rebuilt model is a new Arc: Geometry is
@@ -346,8 +380,8 @@ impl Renderer {
             None => self.highlight = None,
         }
         self.visible = [&frame.geometry.triangles, &frame.geometry.lines, &frame.geometry.contours].map(|p| visible(p, &frame.view_projection));
-        let mut u = Vec::with_capacity(80);
-        for f in frame.view_projection.iter().chain(&frame.eye) {
+        let mut u = Vec::with_capacity(96);
+        for f in frame.view_projection.iter().chain(&frame.eye).chain(&viewport) {
             u.extend_from_slice(&f.to_le_bytes());
         }
         queue.write_buffer(&self.uniform, 0, &u);

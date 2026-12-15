@@ -303,6 +303,11 @@ impl DrawingPreview {
     /// Replace a moved model in all explicit views as one edit. Keep the
     /// original references if a configuration, support or annotation is lost.
     pub fn relink(&mut self, doc: &mut DrawingDocument, old: &Path, new: &Path) -> Result<PreviewResult, String> {
+        self.relink_with(doc, old, new, &|_| None)
+    }
+
+    /// Validate the replacement against the same open models as the preview.
+    pub fn relink_with(&mut self, doc: &mut DrawingDocument, old: &Path, new: &Path, lookup: &Lookup<'_>) -> Result<PreviewResult, String> {
         check_path(&doc.path, new)?;
         let mut candidate = doc.clone();
         let mut affected = BTreeSet::new();
@@ -323,7 +328,7 @@ impl DrawingPreview {
         if affected.is_empty() {
             return Err(format!("no views reference {}", old.display()));
         }
-        let result = self.render(&candidate)?;
+        let result = self.render_with(&candidate, lookup)?;
         for (sheet, key) in &affected {
             if let Some(reason) = result.unavailable.get(&(sheet.clone(), *key)) {
                 return Err(reason.clone());
