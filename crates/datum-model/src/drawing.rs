@@ -3740,32 +3740,60 @@ mod tests {
 
     #[test]
     fn projects_the_groove_as_a_continuous_meridian() {
-        let graph = crate::parse(include_str!("../../../tests/models/revolve_groove.json")).unwrap();
+        check_groove([28.0, 30.0], [40.0, 30.0], [34.0, 30.0]);
+    }
+
+    #[test]
+    fn projects_the_overhanging_groove_without_mesh_spikes_or_a_split_seam() {
+        check_groove([27.744133232399697, 34.34140802422407], [40.33841725603935, 29.994771178755855], [33.22275792314112, 29.796453785933434]);
+    }
+
+    fn check_groove(left: [f64; 2], right: [f64; 2], [cx, cy]: [f64; 2]) {
+        const PROJECTION_TOLERANCE: f64 = 1e-10;
+        let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/revolve_groove.json")).unwrap();
+        let points = &mut model["features"][0]["sketch"]["points"];
+        for (name, point) in [("i", left), ("g", right), ("gc", [cx, cy])] {
+            points[name] = serde_json::json!(point);
+        }
+        let r2 = (left[0] - cx).powi(2) + (left[1] - cy).powi(2);
+        let graph = crate::parse(&model.to_string()).unwrap();
         let evaluation = Evaluator::default().evaluate(&graph);
         let body = evaluation.final_values(&graph).into_iter().find_map(|value| value.body()).unwrap();
         let [front, top, _] = orthographic_views(body).unwrap();
 
         for view in [front, top] {
+            // Only the two lips may project to vertical segments inside the groove.
+            assert!(!view.iter().any(|[a, b]| a.x == b.x && a.x - left[0] > PROJECTION_TOLERANCE && right[0] - a.x > PROJECTION_TOLERANCE));
             for sign in [-1.0, 1.0] {
                 let mut groove: Vec<_> = view
                     .iter()
                     .filter_map(|&[a, b]| {
                         let mut ends = [a, b];
                         ends.sort_by(|a, b| a.x.total_cmp(&b.x));
-                        (ends[0].x >= 28.0 && ends[1].x <= 40.0 && ends[0].x < ends[1].x && ends.iter().all(|p| sign * p.y > 22.0)).then_some(ends)
+                        (ends[1].x - left[0] > PROJECTION_TOLERANCE
+                            && right[0] - ends[0].x > PROJECTION_TOLERANCE
+                            && ends[0].x < ends[1].x
+                            && ends.iter().all(|p| sign * p.y > 22.0))
+                        .then_some(ends)
                     })
                     .collect();
                 groove.sort_by(|a, b| a[0].x.total_cmp(&b[0].x));
-                let mut previous = (28.0, 30.0 * sign);
+                let mut previous = (left[0], (cy - (left[1] - cy).abs()) * sign);
                 for [a, b] in groove {
-                    assert!((a.x - previous.0).abs() < 1e-10 && (a.y - previous.1).abs() < 1e-10, "{previous:?} -> {a:?} -> {b:?}");
+                    assert!(
+                        (a.x - previous.0).abs() < PROJECTION_TOLERANCE && (a.y - previous.1).abs() < PROJECTION_TOLERANCE,
+                        "{previous:?} -> {a:?} -> {b:?}"
+                    );
                     for p in [a, b] {
-                        let radius_squared = (p.x - 34.0).powi(2) + (p.y - 30.0 * sign).powi(2);
-                        assert!((radius_squared - 36.0).abs() < 1e-10);
+                        let radius_squared = (p.x - cx).powi(2) + (p.y - cy * sign).powi(2);
+                        assert!((radius_squared - r2).abs() < PROJECTION_TOLERANCE);
                     }
                     previous = (b.x, b.y);
                 }
-                assert!((previous.0 - 40.0).abs() < 1e-10 && (previous.1 - 30.0 * sign).abs() < 1e-10);
+                assert!(
+                    (previous.0 - right[0]).abs() < PROJECTION_TOLERANCE
+                        && (previous.1 - (cy - (right[1] - cy).abs()) * sign).abs() < PROJECTION_TOLERANCE
+                );
             }
         }
     }

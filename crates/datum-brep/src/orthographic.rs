@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use datum_math::{Sign, Vec2, Vec3, orient2d, orient2d_det, orient3d_det, parallel2d};
+use datum_math::{Sign, Vec2, Vec3, orient2d, orient2d_det, orient3d_coords, orient3d_det, parallel2d};
 use rayon::prelude::*;
 
 use crate::{Arc, Body, Box2, BrepError, Ix, Surface, TopoId, Torus, edge_points, face_mesh, in_order, overlap};
@@ -127,7 +127,13 @@ pub fn projections_in_frames(body: &Body, frames: &[[Vec3; 3]]) -> Result<Vec<Or
         let half = &body.half_edges()[edge.half as usize];
         let faces = [edge.half, half.twin].map(|h| body.loops()[body.half_edges()[h as usize].loop_ix as usize].face);
         let surfaces = faces.map(|f| &body.faces()[f as usize].surface);
-        if surfaces[0] == surfaces[1] || matches!(surfaces.map(|s| s.plane()), [Some(a), Some(b)] if same_direction(a.normal, b.normal)) {
+        // Adjacent torus patches sharing the generating circle's centre line
+        // and an edge have the same minor radius, even when reconstructed from
+        // different endpoints of a split sketch arc.
+        let torus_seam = matches!(surfaces, [Surface::Torus(a), Surface::Torus(b)]
+            if a.center == b.center && a.axis == b.axis && a.major == b.major && a.convex == b.convex);
+        if torus_seam || surfaces[0] == surfaces[1] || matches!(surfaces.map(|s| s.plane()), [Some(a), Some(b)] if same_direction(a.normal, b.normal))
+        {
             continue;
         }
         let incident_faces = faces.map(Some);
@@ -206,14 +212,33 @@ fn torus_sector(body: &Body, face: Ix) -> Option<TorusSector> {
         if same_direction(arc.axis, surface.axis) || same_direction(arc.axis, -surface.axis) {
             parallels.push((arc, ends));
         } else if arc.axis.dot(surface.axis) == 0.0 {
-            // The meridian must be monotone axially. A radial extremum in the normal field
-            // inside this arc would give the face an additional silhouette along a parallel.
+            // At an axial extremum the silhouette can also follow a parallel.
             let sweep = arc.sweep(ends[0], ends[1]);
-            let along = arc.axis.cross(surface.axis);
-            let start_radial = (ends[0] - arc.center).dot(along);
-            let end_radial = (ends[1] - arc.center).dot(along);
-            if sweep > std::f64::consts::PI || start_radial * end_radial < 0.0 {
-                return None;
+            let side_of_diameter = |p| orient3d_coords(arc.axis, surface.axis, p - arc.center, Vec3::default());
+            let [a, b] = ends.map(side_of_diameter);
+            let mut ends = ends;
+            if sweep > std::f64::consts::PI || (a != b && a != Sign::Zero && b != Sign::Zero) {
+                // In a full annular groove the lips hide the returning branches.
+                // Reflect each overhanging lip about the circle's axial diameter
+                // to start the visible inner arc at exactly the same station.
+                let twin = body.half_edges()[side as usize].twin;
+                let neighbour = body.loops()[body.half_edges()[twin as usize].loop_ix as usize].face;
+                let radial = (arc.center - surface.center) * (1.0 / surface.major);
+                // The oriented chord must run in the direction of the inner branch.
+                let travel = orient3d_coords(ends[1] - ends[0], radial, arc.axis, Vec3::default());
+                if surface.convex
+                    || surface.major <= surface.minor
+                    || body.faces()[neighbour as usize].surface != Surface::Torus(surface)
+                    || travel != Sign::Positive
+                {
+                    return None;
+                }
+                let outward = orient3d_coords(arc.axis, surface.axis, radial, Vec3::default());
+                for (p, side) in ends.iter_mut().zip([a, b]) {
+                    if side == outward {
+                        *p = *p - radial * (2.0 * (*p - arc.center).dot(radial));
+                    }
+                }
             }
             meridians.push((arc, ends));
         }
