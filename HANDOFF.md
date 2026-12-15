@@ -4,6 +4,8 @@
 
 ## Задача
 
+**В1.5, D467–D468.** В `feat/drawing-tab` масштаб и формат вернули наверх. [Следующий шаг В1.5](status/drawing-documents.md) по VISION §9 — показывать дерево чертежа вместо дерева модели слева. Состав команд открыт. Проверка — scripts/check.sh.
+
 **[Типовые центры видов](status/ESKD/views.md), D456.** Реализованы схемы А4–А0 в СТП, создание и смена формата с переносом размеров. Ручная доводка сохраняется до смены формата или ориентации. Тесты в drawing/standard.rs, проверка scripts/check.sh. Осталась ручная приёмка в Windows.
 
 **[В1.5](status/drawing-documents.md), D452–D455.** #364 и #365 влиты, D464–D466 в `fix/drawing-links-and-torus`. D455–D460 — `DrawingDocument` в datum-model, пример tests/drawings/variants/example.drawing.json. В datum-view Ctrl+O и перетаскивание *.drawing.json открывают холст рядом с 3D. D461 — временная изоляция тела в исполнении вида, Esc восстанавливает показ модели. ViewTarget в datum-model/src/drawing.rs. D462 — открытие и «Обновить чертёж» учитывают несохранённые правки открытых моделей, после закрытия обновление читает диск. Тест drawing_source_includes_pending_edits. D463 — щелчок по ребру проекции подсвечивает его на виде и в изоляции 3D. D464 — восстановление ссылок видов через «Указать файл…» в datum-view/src/drawing.rs, тест standalone_relink, scripts/check.sh. D465 — канавка втулки, datum-brep/src/orthographic.rs, тесты projects_the_ в datum-model. D466 — 3D-силуэт втулки, tess.rs, scene.rs, render.rs. Тест a_rotating_bush. D464–D466 приняты в Windows. Сборки ждут модели вхождений. MCP использует встроенные листы.
