@@ -2915,6 +2915,12 @@ enum DrawingClose {
     Cancel,
 }
 
+enum DrawingFieldAction {
+    Scale(Option<f64>, bool),
+    Format { sheet: usize, format: String, orientation: &'static str },
+    Orientation { sheet: usize, orientation: &'static str },
+}
+
 impl Viewer {
     fn new(path: Option<PathBuf>, project: Option<PathBuf>, ctx: egui::Context) -> Self {
         let settings = crate::settings::path();
@@ -5481,9 +5487,7 @@ impl Viewer {
             ui.separator();
             self.material_and_rule(ui);
             self.selection_mode_menu(ui);
-            if self.standalone.is_none() {
-                self.drawing_sheet_fields(ui);
-            }
+            self.drawing_sheet_fields(ui);
         });
         let dropped = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| p.extension().is_some_and(|e| e == "json")));
         if let Some(p) = dropped {
@@ -5568,6 +5572,10 @@ impl Viewer {
     /// The top toolbar's drawing fields: the scale of a new or picked view, the format and the
     /// orientation of the active sheet. Greyed out while the document has no drawing sheets.
     fn drawing_sheet_fields(&mut self, ui: &mut egui::Ui) {
+        if self.drawing_active() {
+            self.standalone_drawing_sheet_fields(ui);
+            return;
+        }
         let mut command = None;
         {
             let doc = &mut self.docs[self.active];
@@ -5597,7 +5605,10 @@ impl Viewer {
                             if current != Some(scale)
                                 && let Some((page, view)) = selected
                             {
-                                command = Some(("set_drawing_views", json!({"sheet":page.name,"views":scaled_views(page, view.key(), scale)})));
+                                command = Some((
+                                    "set_drawing_views",
+                                    json!({"sheet":page.name,"views":crate::drawing::scaled_views(page, view.key(), scale)}),
+                                ));
                             }
                             ui.close();
                         }
@@ -5654,6 +5665,110 @@ impl Viewer {
         }
         if let Some((name, params)) = command {
             self.send(Request::Command(name, params));
+        }
+    }
+
+    fn standalone_drawing_sheet_fields(&mut self, ui: &mut egui::Ui) {
+        let Some(drawing) = self.standalone.as_ref() else { return };
+        let i18n = &self.i18n;
+        let pages = drawing.pages();
+        let selected = drawing.selected_view();
+        let page = selected.map(|(page, _)| page).or_else(|| pages.first());
+        let selected_view = selected.map(|(_, view)| view);
+        let scale_current = selected_view.map(|view| view.scale).or_else(|| drawing.view_scale());
+        let sheet_index = page.and_then(|page| {
+            drawing.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Json::as_str) == Some(page.name.as_str())))
+        });
+        let format_current = page.map_or("—", |page| page.sheet.format.as_str()).to_string();
+        let landscape = page.is_some_and(|page| sheet_orientation(page) == datum_ops::DrawingOrientation::Landscape);
+        let orientation =
+            orientation_name(if landscape { datum_ops::DrawingOrientation::Landscape } else { datum_ops::DrawingOrientation::Portrait });
+        let enabled = !pages.is_empty();
+        let mut action = None;
+        ui.separator();
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.label(i18n.t("drawing-scale", "Scale"));
+            let text = scale_current.map_or_else(|| i18n.t("drawing-scale-auto", "Auto").to_owned(), |scale| scale_name(scale).to_owned());
+            egui::ComboBox::from_id_salt("drawing-scale").selected_text(text).show_ui(ui, |ui| {
+                if ui.selectable_label(scale_current.is_none(), i18n.t("drawing-scale-auto", "Auto")).clicked() {
+                    action = Some(DrawingFieldAction::Scale(None, false));
+                    ui.close();
+                }
+                for &(scale, label) in &datum_model::drawing::DRAWING_SCALES {
+                    if ui.selectable_label(scale_current == Some(scale), label).clicked() {
+                        let update_selected = selected_view.is_some() && scale_current != Some(scale);
+                        action = Some(DrawingFieldAction::Scale(Some(scale), update_selected));
+                        ui.close();
+                    }
+                }
+            });
+            ui.label(i18n.t("drawing-format", "Format"));
+            egui::ComboBox::from_id_salt("drawing-format").selected_text(&format_current).show_ui(ui, |ui| {
+                let Some(index) = sheet_index else { return };
+                match drawing.doc().map(|doc| doc.sheet_formats(index)) {
+                    Some(Ok(formats)) => {
+                        for name in formats {
+                            let selected = name == format_current;
+                            if ui.selectable_label(selected, &name).clicked() && !selected {
+                                action = Some(DrawingFieldAction::Format { sheet: index, format: name, orientation });
+                                ui.close();
+                            }
+                        }
+                    }
+                    Some(Err(error)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                    None => {}
+                }
+            });
+            for (portrait, label) in
+                [(true, i18n.t("drawing-orientation-portrait", "Portrait")), (false, i18n.t("drawing-orientation-landscape", "Landscape"))]
+            {
+                let response = ui.selectable_label(landscape != portrait, label);
+                if response.on_hover_text(i18n.t("drawing-orientation-hint", "V — portrait, H — landscape")).clicked()
+                    && landscape == portrait
+                    && let Some(index) = sheet_index
+                {
+                    let orientation = if portrait { "portrait" } else { "landscape" };
+                    action = Some(DrawingFieldAction::Orientation { sheet: index, orientation });
+                }
+            }
+        });
+        if action.is_none()
+            && enabled
+            && !ui.ctx().text_edit_focused()
+            && let Some(index) = sheet_index
+        {
+            let (v, h) = ui.input(|input| (input.key_pressed(egui::Key::V), input.key_pressed(egui::Key::H)));
+            if (v && !landscape) || (h && landscape) {
+                let orientation = if v { "portrait" } else { "landscape" };
+                action = Some(DrawingFieldAction::Orientation { sheet: index, orientation });
+            }
+        }
+        if let Some(action) = action {
+            let Some(drawing) = self.standalone.as_mut() else { return };
+            match action {
+                DrawingFieldAction::Scale(scale, update_selected) => {
+                    drawing.set_view_scale(scale);
+                    if let (Some(scale), true) = (scale, update_selected) {
+                        let _ = drawing.scale_selected_view(scale);
+                    }
+                }
+                DrawingFieldAction::Format { sheet, format, orientation } => {
+                    let _ = drawing.update_sheet_format(sheet, &format, Some(orientation));
+                }
+                DrawingFieldAction::Orientation { sheet, orientation } => {
+                    let format = drawing
+                        .doc()
+                        .and_then(|doc| doc.sheets().get(sheet))
+                        .and_then(|sheet| sheet.get("format"))
+                        .and_then(Json::as_str)
+                        .map(str::to_owned);
+                    if let Some(format) = format {
+                        let _ = drawing.update_sheet_format(sheet, &format, Some(orientation));
+                    }
+                }
+            }
         }
     }
 
@@ -12956,35 +13071,6 @@ fn scale_name(scale: f64) -> &'static str {
     datum_model::drawing::DRAWING_SCALES.iter().find(|&&(value, _)| value == scale).map_or("—", |&(_, label)| label)
 }
 
-/// `view` and every view linked to it through `parent`, transitively, all at `scale`. Origins stay
-/// where they are: a view is pinned to the lower left of its bounds.
-fn scaled_views(
-    page: &datum_model::drawing::DrawingPage,
-    view: datum_model::drawing::dimensions::DimensionView,
-    scale: f64,
-) -> Vec<datum_model::drawing::DrawingView> {
-    let mut linked = BTreeSet::from([view]);
-    let mut grew = true;
-    while grew {
-        grew = false;
-        for candidate in &page.views {
-            if let Some(parent) = candidate.parent
-                && linked.contains(&parent)
-                && linked.insert(candidate.key())
-            {
-                grew = true;
-            }
-        }
-    }
-    let mut views = page.views.clone();
-    for view in &mut views {
-        if linked.contains(&view.key()) {
-            view.scale = scale;
-        }
-    }
-    views
-}
-
 impl egui_dock::TabViewer for Tabs<'_> {
     type Tab = crate::dock::Pane;
 
@@ -17985,6 +18071,128 @@ mod tests {
         assert!(v.docs[v.active].pdf_export.is_some());
         drop(v);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn standalone_top_bar_drives_scale_format_and_orientation() {
+        let dir = std::env::temp_dir().join(format!("datum-view-topbar-drawing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("standalone.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        std::fs::copy(fixture, &path).unwrap();
+        let (mut v, inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path.clone());
+        assert!(v.drawing_active());
+        v.standalone.as_mut().unwrap().wait_preview();
+        let mut h = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
+        h.run();
+        assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("Format").is_some());
+        assert!(h.query_by_label("Portrait").is_some());
+        assert!(h.query_by_label("Landscape").is_some());
+        assert!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count() >= 5);
+
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(3).unwrap().click();
+        h.run();
+        h.get_by_label("1:1").click();
+        h.run();
+        assert_eq!(h.state().standalone.as_ref().unwrap().view_scale(), Some(1.0));
+        assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command(..))));
+
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(4).unwrap().click();
+        h.run();
+        h.get_by_label("A3").click();
+        h.run();
+        let sheet = &h.state().standalone.as_ref().unwrap().doc().unwrap().sheets()[0];
+        assert_eq!(sheet["format"], json!("A3"));
+        assert_eq!(sheet["orientation"], json!("portrait"), "format keeps the current orientation");
+
+        h.get_by_label("Landscape").click();
+        h.run();
+        let sheet = &h.state().standalone.as_ref().unwrap().doc().unwrap().sheets()[0];
+        assert_eq!(sheet["format"], json!("A3"), "orientation keeps the format");
+        assert_eq!(sheet["orientation"], json!("landscape"));
+
+        h.key_press(egui::Key::V);
+        h.run();
+        let sheet = &h.state().standalone.as_ref().unwrap().doc().unwrap().sheets()[0];
+        assert_eq!(sheet["orientation"], json!("portrait"));
+        assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command(..))));
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn standalone_top_bar_scales_the_selected_view_in_the_session() {
+        use datum_model::drawing::dimensions::DimensionView;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path);
+        v.standalone.as_mut().unwrap().wait_preview();
+        v.standalone.as_mut().unwrap().select_view(0, DimensionView::Front);
+        let mut h = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
+        h.run();
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(3).unwrap().click();
+        h.run();
+        h.get_by_label("1:1").click();
+        h.run();
+        let sheet = &h.state().standalone.as_ref().unwrap().doc().unwrap().sheets()[0];
+        let views = sheet["metadata"]["drawing.views"].as_array().unwrap();
+        assert_eq!(views[0]["scale"], json!(1.0));
+        assert_eq!(views[1]["scale"], json!(1.0), "a child view follows its parent");
+        assert_eq!(views[0]["source"]["document"], json!("a.json"));
+        drop(h);
+    }
+
+    #[test]
+    fn model_top_bar_keeps_its_composition_and_model_path_with_a_standalone_open() {
+        let model_path = reference_model("drawing-flange.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": model_path.display().to_string()})).unwrap();
+        let preview = Arc::new(crate::drawing::Preview::new(&session));
+        let page_name = preview.as_ref().as_ref().unwrap().pages[0].name.clone();
+        let (mut v, inbox) = viewer("drawing-flange.json");
+        v.docs[0].path = Some(model_path);
+        v.docs[0].model.as_mut().unwrap().drawing = Some(preview);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path.to_path_buf());
+        assert!(v.drawing_active());
+        v.activate(0);
+        assert!(!v.drawing_active());
+        assert!(v.standalone.is_some());
+        let drawing_before = v.standalone.as_ref().unwrap().doc().unwrap().sheets().to_vec();
+        let mut h = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
+        h.run();
+        assert!(h.query_by_label("Scale").is_some());
+        assert!(h.query_by_label("Format").is_some());
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(3).unwrap().click();
+        h.run();
+        h.get_by_label("1:1").click();
+        h.run();
+        assert_eq!(h.state().docs[0].drawing_view.scale, Some(1.0), "the model's new-view scale");
+        h.get_by_label("Landscape").click();
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(
+            sent.iter().any(|request| matches!(request, Request::Command("update_sheet_format", params) if params["sheet"] == page_name && params["orientation"] == "landscape")),
+            "{sent:?}"
+        );
+        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets(), drawing_before.as_slice());
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(4).unwrap().click();
+        h.run();
+        h.get_by_label("A3").click();
+        h.run();
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(
+            sent.iter().any(|request| matches!(request, Request::Command("update_sheet_format", params) if params["sheet"] == page_name && params["format"] == "A3")),
+            "{sent:?}"
+        );
+        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets(), drawing_before.as_slice());
+        drop(h);
     }
 
     #[test]
