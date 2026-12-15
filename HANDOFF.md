@@ -4,11 +4,11 @@
 
 ## Задача
 
-**В1.5, D467–D468.** В `feat/drawing-tab` масштаб и формат вернули наверх. [Следующий шаг В1.5](status/drawing-documents.md) по VISION §9 — показывать дерево чертежа вместо дерева модели слева. Состав команд открыт. Проверка — scripts/check.sh.
+**В1.5, D467–D468.** Дерево чертежа в левой панели и команды по контексту реализованы (рабочее дерево, не закоммичено): в `drawing.rs` дерево листов, видов (вложенность по `parent`), размеров и ТТ, выбор листа и вида, добавить/удалить/переименовать/стандарт; в `app.rs` `side` и `toolbar` меняют дерево и команды по вкладке, новые `DrawingSheetAdd/DrawingSheetRemove/DrawingReload`, значки и `ru.ftl`; масштаб, формат и ориентация остаются в верхней панели. Тесты `standalone_tree_*`, `drawing_tab_switches_*`, `drawing_picked_sheet_*`, `drawing_context_availability_*`; `scripts/check.sh` зелёный. Осталась приёмка в Windows; состав команд открыт.
 
 **[Типовые центры видов](status/ESKD/views.md), D456.** Реализованы схемы А4–А0 в СТП, создание и смена формата с переносом размеров. Ручная доводка сохраняется до смены формата или ориентации. Тесты в drawing/standard.rs, проверка scripts/check.sh. Осталась ручная приёмка в Windows.
 
-**[В1.5](status/drawing-documents.md), D452–D455.** #364 и #365 влиты, D464–D466 в `fix/drawing-links-and-torus`. D455–D460 — `DrawingDocument` в datum-model, пример tests/drawings/variants/example.drawing.json. В datum-view Ctrl+O и перетаскивание *.drawing.json открывают холст рядом с 3D. D461 — временная изоляция тела в исполнении вида, Esc восстанавливает показ модели. ViewTarget в datum-model/src/drawing.rs. D462 — открытие и «Обновить чертёж» учитывают несохранённые правки открытых моделей, после закрытия обновление читает диск. Тест drawing_source_includes_pending_edits. D463 — щелчок по ребру проекции подсвечивает его на виде и в изоляции 3D. D464 — восстановление ссылок видов через «Указать файл…» в datum-view/src/drawing.rs, тест standalone_relink, scripts/check.sh. D465 — канавка втулки, datum-brep/src/orthographic.rs, тесты projects_the_ в datum-model. D466 — 3D-силуэт втулки, tess.rs, scene.rs, render.rs. Тест a_rotating_bush. D464–D466 приняты в Windows. Сборки ждут модели вхождений. MCP использует встроенные листы.
+**[В1.5](status/drawing-documents.md), D452–D466.** `DrawingDocument` и `DrawingSession` в datum-model, пример tests/drawings/variants/example.drawing.json; Ctrl+O и перетаскивание *.drawing.json открывают холст рядом с 3D. D461 — изоляция тела в исполнении вида, Esc восстанавливает показ. D462–D463 — открытие и «Обновить чертёж» берут несохранённые правки, выбор ребра подсвечивает его на виде и в 3D. D464 — «Указать файл…», тест standalone_relink. D465–D466 — канавка втулки и силуэт тора; тесты projects_the_, a_rotating_bush. D464–D466 приняты в Windows. MCP использует встроенные листы.
 
 **[Поля масштаба и формата](status/drawing-panel-scale-format.md), D450.** Влито #362 (`5832a73`), принято в Windows. «Масштаб», «Формат» и ориентация — в верхней панели; правка масштаба выделенного вида — при открытом инструменте «Виды».
 
@@ -34,7 +34,7 @@
 
 ## Следующий шаг
 
-- В1.5 — дерево чертежа в левой панели по D468; далее фрагменты, общие команды CLI/MCP и В2 (разрез, видимость, штриховка).
+- В1.5 — фрагменты (D453), общие команды открытия, правки, сохранения и PDF из окна, CLI и MCP, затем В2 (разрез, видимость, штриховка).
 - Массив и зеркало: осталась ручная приёмка (`test17.json`). [План](status/mirror-flange-group.md).
 - Массив листа (D339–D341): дальше — ветвящиеся развёртки и перенос узлов. [План](status/part-feature-pattern.md).
 - Осталась ручная приёмка «Кромки». [План](status/part-feature-selection.md). Уточнить приёмку `test11.json` (фланец до грани, [план](status/flange-to-face-side.md)).

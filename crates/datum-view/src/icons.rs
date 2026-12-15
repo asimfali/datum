@@ -59,6 +59,10 @@ pub enum Icon {
     Failed,
     /// A triangle with an exclamation mark: something to know.
     Warning,
+    /// A sheet with a plus, a sheet with a minus, and a circular arrow: drawing sheet commands.
+    SheetAdd,
+    SheetRemove,
+    Refresh,
 }
 
 /// A square button with `paint` drawing its face in the given colour: `name` for screen
@@ -307,6 +311,27 @@ pub fn paint(painter: &Painter, c: Pos2, icon: Icon, colour: Color32) {
             for t in [2.5, 5.0, 7.5] {
                 painter.line_segment([at(-7.0 + t, 3.0 - t), at(-5.0 + t, 5.0 - t)], stroke);
             }
+        }
+        Icon::SheetAdd => {
+            painter.add(egui::Shape::closed_line(vec![at(-6.0, -6.0), at(6.0, -6.0), at(6.0, 6.0), at(-6.0, 6.0)], stroke));
+            painter.line_segment([at(-3.0, 0.0), at(3.0, 0.0)], stroke);
+            painter.line_segment([at(0.0, -3.0), at(0.0, 3.0)], stroke);
+        }
+        Icon::SheetRemove => {
+            painter.add(egui::Shape::closed_line(vec![at(-6.0, -6.0), at(6.0, -6.0), at(6.0, 6.0), at(-6.0, 6.0)], stroke));
+            painter.line_segment([at(-3.0, 0.0), at(3.0, 0.0)], stroke);
+        }
+        Icon::Refresh => {
+            let r = 5.0;
+            let pts: Vec<Pos2> = (0..=24)
+                .map(|k| {
+                    let a = (40.0 + 300.0 * k as f32 / 24.0).to_radians();
+                    at(r * a.cos(), r * a.sin())
+                })
+                .collect();
+            let end = pts[pts.len() - 1];
+            painter.add(egui::Shape::line(pts, stroke));
+            painter.add(egui::Shape::line(vec![end + Vec2::new(-3.5, -1.0), end, end + Vec2::new(-0.5, 3.5)], stroke));
         }
     }
 }

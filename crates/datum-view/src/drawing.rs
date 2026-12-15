@@ -1,6 +1,6 @@
 //! Paper preview of the same laid-out drawing exported to PDF.
 
-use datum_model::drawing::{DrawingDocument, DrawingPreview, DrawingSession, VIEWS_KEY};
+use datum_model::drawing::{DrawingDocument, DrawingPreview, DrawingSession, ProjectionDirection, VIEWS_KEY};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use datum_drawing::pdf::Geometry;
 use datum_model::drawing::dimensions::{DimensionView, DrawingAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
 use datum_model::drawing::{DimensionOverlay, DrawingPage, STANDARD_KEY, TABLE_KEY};
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
+use serde_json::Value;
 
 use crate::app::OpenModels;
 use crate::canvas::Canvas;
@@ -113,6 +114,9 @@ pub(crate) struct Standalone {
     replacement: Option<Replacement>,
     error: Option<String>,
     view: DrawingView,
+    selected_sheet: usize,
+    rename: Option<(usize, String)>,
+    standards: Option<Vec<String>>,
     render_needed: bool,
     pub(crate) isolation: Option<crate::app::Isolation>,
 }
@@ -176,16 +180,189 @@ impl LoadedDrawing {
     }
 }
 
-fn metadata_view_key(view: &serde_json::Value) -> Option<DimensionView> {
-    if let Some(id) = view.get("id").and_then(serde_json::Value::as_u64) {
+fn metadata_view_key(view: &Value) -> Option<DimensionView> {
+    if let Some(id) = view.get("id").and_then(Value::as_u64) {
         return u32::try_from(id).ok().map(DimensionView::Instance);
     }
-    match view.get("direction").and_then(serde_json::Value::as_str) {
+    match view.get("direction").and_then(Value::as_str) {
         Some("front") => Some(DimensionView::Front),
         Some("top") => Some(DimensionView::Top),
         Some("left") => Some(DimensionView::Left),
         _ => None,
     }
+}
+
+fn metadata_parent_key(view: &Value) -> Option<DimensionView> {
+    let parent = view.get("parent").filter(|parent| !parent.is_null())?;
+    match parent {
+        Value::String(name) => match name.as_str() {
+            "front" => Some(DimensionView::Front),
+            "top" => Some(DimensionView::Top),
+            "left" => Some(DimensionView::Left),
+            _ => None,
+        },
+        Value::Object(map) => map.get("instance").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).map(DimensionView::Instance),
+        _ => None,
+    }
+}
+
+fn dimension_view_name(key: DimensionView) -> String {
+    match key {
+        DimensionView::Flat => "flat".into(),
+        DimensionView::Front => "front".into(),
+        DimensionView::Top => "top".into(),
+        DimensionView::Left => "left".into(),
+        DimensionView::Instance(id) => format!("instance: {id}"),
+    }
+}
+
+fn preview_direction_name(direction: ProjectionDirection) -> &'static str {
+    match direction {
+        ProjectionDirection::Front => "front",
+        ProjectionDirection::Top => "top",
+        ProjectionDirection::Left => "left",
+        ProjectionDirection::Back => "back",
+        ProjectionDirection::Bottom => "bottom",
+        ProjectionDirection::Right => "right",
+        ProjectionDirection::Inclined { .. } => "inclined",
+    }
+}
+
+struct SheetRow {
+    name: String,
+    standard: String,
+    format: String,
+    page_index: usize,
+    views: Vec<ViewRow>,
+    dimensions: Option<Vec<String>>,
+    requirements: Option<Vec<String>>,
+}
+
+struct ViewRow {
+    key: DimensionView,
+    label: String,
+    depth: usize,
+}
+
+struct ViewEntry {
+    key: DimensionView,
+    parent: Option<DimensionView>,
+    label: String,
+}
+
+fn nested_views(entries: Vec<ViewEntry>) -> Vec<ViewRow> {
+    let keys: BTreeSet<DimensionView> = entries.iter().map(|entry| entry.key).collect();
+    let mut used = BTreeSet::new();
+    let mut rows = Vec::new();
+    collect_views(&entries, None, 0, &keys, &mut used, &mut rows);
+    rows
+}
+
+fn collect_views(
+    entries: &[ViewEntry],
+    parent: Option<DimensionView>,
+    depth: usize,
+    keys: &BTreeSet<DimensionView>,
+    used: &mut BTreeSet<DimensionView>,
+    rows: &mut Vec<ViewRow>,
+) {
+    for entry in entries {
+        let top = entry.parent.is_none_or(|parent| !keys.contains(&parent));
+        let matches = match parent {
+            None => top,
+            Some(parent) => entry.parent == Some(parent),
+        };
+        if matches && used.insert(entry.key) {
+            rows.push(ViewRow { key: entry.key, label: entry.label.clone(), depth });
+            collect_views(entries, Some(entry.key), depth + 1, keys, used, rows);
+        }
+    }
+}
+
+fn metadata_layout(entries: &[Value], lang: &crate::i18n::I18n) -> Vec<ViewEntry> {
+    entries
+        .iter()
+        .filter_map(|view| {
+            let key = metadata_view_key(view)?;
+            let direction = view.get("direction").and_then(Value::as_str).unwrap_or("?");
+            let mut label = match view.get("id").and_then(Value::as_u64) {
+                Some(id) => format!("{direction} #{id}"),
+                None => direction.to_string(),
+            };
+            if let Some(parent) = view.get("parent").filter(|parent| !parent.is_null()) {
+                let text = match parent {
+                    Value::String(text) => text.clone(),
+                    Value::Object(map) if map.len() == 1 => map
+                        .iter()
+                        .map(|(key, value)| match value.as_u64() {
+                            Some(number) => format!("{key}: {number}"),
+                            None => format!("{key}: {value}"),
+                        })
+                        .next()
+                        .unwrap_or_default(),
+                    _ => parent.to_string(),
+                };
+                if !text.is_empty() {
+                    label.push_str(&format!(" · {} {text}", lang.t("drawing-view-parent", "parent")));
+                }
+            } else if let Some(source) = view.get("source").and_then(Value::as_object) {
+                let document = source.get("document").and_then(Value::as_str).unwrap_or_default();
+                let level = source.get("level").and_then(Value::as_str);
+                let output = source.get("output").and_then(Value::as_str).unwrap_or_default();
+                let text = match (document.is_empty(), level) {
+                    (false, Some(level)) => format!("{document} [{level}]"),
+                    (false, None) => document.to_string(),
+                    (true, _) => output.to_string(),
+                };
+                if !text.is_empty() {
+                    label.push_str(&format!(" · {} {text}", lang.t("drawing-view-source", "source")));
+                }
+            }
+            Some(ViewEntry { key, parent: metadata_parent_key(view), label })
+        })
+        .collect()
+}
+
+fn preview_layout(page: &DrawingPage, lang: &crate::i18n::I18n) -> Vec<ViewEntry> {
+    page.views
+        .iter()
+        .map(|view| {
+            let direction = preview_direction_name(view.direction);
+            let mut label = match view.id {
+                Some(id) => format!("{direction} #{id}"),
+                None => direction.to_string(),
+            };
+            if let Some(parent) = view.parent {
+                label.push_str(&format!(" · {} {}", lang.t("drawing-view-parent", "parent"), dimension_view_name(parent)));
+            }
+            ViewEntry { key: view.key(), parent: view.parent, label }
+        })
+        .collect()
+}
+
+fn dimension_lines(metadata: Option<&Value>) -> Option<Vec<String>> {
+    metadata.and_then(|metadata| metadata.get(METADATA_KEY)).and_then(Value::as_array).map(|dimensions| {
+        dimensions
+            .iter()
+            .enumerate()
+            .map(|(index, dimension)| {
+                let direction = dimension.get("direction").and_then(Value::as_str).unwrap_or("?");
+                let view = match dimension.get("view") {
+                    Some(Value::String(view)) => view.clone(),
+                    Some(view) => view.to_string(),
+                    None => "flat".into(),
+                };
+                format!("{}: {direction} ({view})", index + 1)
+            })
+            .collect()
+    })
+}
+
+fn requirement_lines(metadata: Option<&Value>) -> Option<Vec<String>> {
+    metadata
+        .and_then(|metadata| metadata.get(TECHNICAL_REQUIREMENTS_KEY))
+        .and_then(Value::as_array)
+        .map(|lines| lines.iter().map(|line| line.as_str().map(str::to_owned).unwrap_or_else(|| line.to_string())).collect())
 }
 
 fn linked_view_keys(page: &DrawingPage, view: DimensionView) -> BTreeSet<DimensionView> {
@@ -229,6 +406,9 @@ impl Standalone {
             replacement: None,
             error: None,
             view: Default::default(),
+            selected_sheet: 0,
+            rename: None,
+            standards: None,
             render_needed: false,
             isolation: None,
         };
@@ -351,6 +531,8 @@ impl Standalone {
             Ok(()) => {
                 self.render_needed = true;
                 self.error = None;
+                self.rename = None;
+                self.clamp_selected_sheet();
             }
             Err(error) => self.error = Some(error.clone()),
         }
@@ -366,6 +548,8 @@ impl Standalone {
             Ok(()) => {
                 self.render_needed = true;
                 self.error = None;
+                self.rename = None;
+                self.clamp_selected_sheet();
             }
             Err(error) => self.error = Some(error.clone()),
         }
@@ -387,17 +571,26 @@ impl Standalone {
         result
     }
 
-    #[allow(dead_code)]
     pub(crate) fn add_sheet(&mut self, standard: &str, format: &str) -> Result<usize, String> {
-        self.session_edit(|session| session.add_sheet(standard, format))
+        let result = self.session_edit(|session| session.add_sheet(standard, format));
+        if let Ok(index) = result {
+            self.selected_sheet = index;
+            self.rename = None;
+            self.clamp_selected_sheet();
+        }
+        result
     }
 
-    #[allow(dead_code)]
     pub(crate) fn remove_sheet(&mut self, index: usize) -> Result<(), String> {
-        self.session_edit(|session| session.remove_sheet(index))
+        let result = self.session_edit(|session| session.remove_sheet(index));
+        if result.is_ok() {
+            self.clear_selection();
+            self.rename = None;
+            self.clamp_selected_sheet();
+        }
+        result
     }
 
-    #[allow(dead_code)]
     pub(crate) fn rename_sheet(&mut self, index: usize, name: &str) -> Result<(), String> {
         self.session_edit(|session| session.rename_sheet(index, name))
     }
@@ -406,9 +599,50 @@ impl Standalone {
         self.session_edit(|session| session.update_sheet_format(index, format, orientation))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn update_sheet_standard(&mut self, index: usize, standard: &str) -> Result<(), String> {
         self.session_edit(|session| session.update_sheet_standard(index, standard))
+    }
+
+    pub(crate) fn add_sheet_copy(&mut self) -> Result<usize, String> {
+        let selected = self.selected_sheet();
+        let (standard, format) = self
+            .doc()
+            .and_then(|doc| doc.sheets().get(selected))
+            .map(|sheet| {
+                (
+                    sheet.get("standard").and_then(Value::as_str).unwrap_or("ESKD").to_string(),
+                    sheet.get("format").and_then(Value::as_str).unwrap_or("A4").to_string(),
+                )
+            })
+            .unwrap_or_else(|| ("ESKD".to_string(), "A4".to_string()));
+        self.add_sheet(&standard, &format)
+    }
+
+    pub(crate) fn remove_selected_sheet(&mut self) -> Result<(), String> {
+        let index = self.selected_sheet();
+        self.remove_sheet(index)
+    }
+
+    fn clamp_selected_sheet(&mut self) {
+        let len = self.doc().map_or(0, |doc| doc.sheets().len());
+        if len == 0 {
+            self.selected_sheet = 0;
+        } else if self.selected_sheet >= len {
+            self.selected_sheet = len - 1;
+        }
+    }
+
+    pub(crate) fn selected_sheet(&self) -> usize {
+        let len = self.doc().map_or(0, |doc| doc.sheets().len());
+        if len == 0 { 0 } else { self.selected_sheet.min(len - 1) }
+    }
+
+    fn ensure_standards(&mut self) {
+        if self.standards.is_none() {
+            let root = datum_model::workspace::project_root(&self.path);
+            self.standards =
+                Some(datum_model::library::load("drawing", root.as_deref()).entries.iter().map(|entry| entry.name().to_string()).collect());
+        }
     }
 
     pub(crate) fn pages(&self) -> &[DrawingPage] {
@@ -459,12 +693,205 @@ impl Standalone {
     #[cfg(test)]
     pub(crate) fn select_view(&mut self, index: usize, key: DimensionView) {
         self.view.selected_view = Some((index, key));
+        let name = self.pages().get(index).map(|page| page.name.clone());
+        let sheet = name.and_then(|name| {
+            self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Value::as_str) == Some(name.as_str())))
+        });
+        self.selected_sheet = sheet.unwrap_or(index);
+        self.clamp_selected_sheet();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_sheet(&mut self, index: usize) {
+        self.selected_sheet = index;
+        self.rename = None;
+        self.clamp_selected_sheet();
     }
 
     pub(crate) fn clear_selection(&mut self) {
         self.view.selected_view = None;
         self.view.selected_edge = None;
         self.isolation = None;
+    }
+
+    fn sheet_tree(&self, lang: &crate::i18n::I18n) -> Vec<SheetRow> {
+        let Some(doc) = self.doc() else { return Vec::new() };
+        let pages = self.pages();
+        doc.sheets()
+            .iter()
+            .enumerate()
+            .map(|(sheet_index, sheet)| {
+                let name = sheet.get("name").and_then(Value::as_str).unwrap_or("?").to_string();
+                let metadata = sheet.get("metadata");
+                let views = metadata.and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).filter(|views| !views.is_empty());
+                let views = match views {
+                    Some(views) => nested_views(metadata_layout(views, lang)),
+                    None => pages.iter().find(|page| page.name == name).map_or_else(Vec::new, |page| nested_views(preview_layout(page, lang))),
+                };
+                let page_index = pages.iter().position(|page| page.name == name).unwrap_or(sheet_index);
+                SheetRow {
+                    standard: sheet.get("standard").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    format: sheet.get("format").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    name,
+                    page_index,
+                    views,
+                    dimensions: dimension_lines(metadata),
+                    requirements: requirement_lines(metadata),
+                }
+            })
+            .collect()
+    }
+
+    fn sync_selected_sheet(&mut self) {
+        let Some((page_index, _)) = self.view.selected_view else { return };
+        let name = self.current().and_then(|drawing| drawing.preview.pages.get(page_index)).map(|page| page.name.clone());
+        if let Some(name) = name {
+            let sheet =
+                self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Value::as_str) == Some(name.as_str())));
+            self.selected_sheet = sheet.unwrap_or(page_index);
+            self.clamp_selected_sheet();
+        }
+    }
+
+    pub(crate) fn show_tree(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
+        if self.session.is_none() {
+            if let Some(error) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            return;
+        }
+        let rows = self.sheet_tree(lang);
+        if rows.is_empty() {
+            return;
+        }
+        self.clamp_selected_sheet();
+        let selected = self.selected_sheet();
+        self.ensure_standards();
+        let standards = self.standards.clone().unwrap_or_default();
+        let selected_view = self.view.selected_view;
+        let mut rename = self.rename.take();
+        let mut sheet_click = None;
+        let mut view_click = None;
+        let mut start_rename = None;
+        let mut commit_rename = None;
+        let mut cancel_rename = false;
+        let mut add = false;
+        let mut remove = false;
+        let mut standard_change = None;
+        let tree_height = (ui.available_height() - 140.0).max(120.0);
+        egui::ScrollArea::vertical().max_height(tree_height).id_salt("drawing-document-tree").auto_shrink([false, true]).show(ui, |ui| {
+            for (index, row) in rows.iter().enumerate() {
+                let title = format!("{} — {} {}", row.name, row.standard, row.format);
+                if ui.selectable_label(selected == index, title).clicked() {
+                    sheet_click = Some(index);
+                }
+                if row.views.is_empty() && row.dimensions.is_none() && row.requirements.is_none() {
+                    continue;
+                }
+                ui.indent(("drawing-sheet-details", index), |ui| {
+                    for view in &row.views {
+                        ui.horizontal(|ui| {
+                            if view.depth > 0 {
+                                ui.add_space(view.depth as f32 * 16.0);
+                            }
+                            let on = selected_view == Some((row.page_index, view.key));
+                            if ui.selectable_label(on, view.label.as_str()).clicked() {
+                                view_click = Some((index, row.page_index, view.key));
+                            }
+                        });
+                    }
+                    if let Some(dimensions) = &row.dimensions {
+                        ui.label(format!("{}: {}", lang.t("drawing-dimensions", "Dimensions"), dimensions.len()));
+                        for dimension in dimensions {
+                            ui.weak(dimension.as_str());
+                        }
+                    }
+                    if let Some(requirements) = &row.requirements {
+                        ui.label(format!("{}: {}", lang.t("drawing-technical-requirements", "Technical requirements"), requirements.len()));
+                        for line in requirements {
+                            ui.weak(line.as_str());
+                        }
+                    }
+                });
+            }
+        });
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(lang.t("drawing-sheet-add", "Add sheet")).clicked() {
+                add = true;
+            }
+            if ui.add_enabled(rows.len() > 1, egui::Button::new(lang.t("drawing-sheet-remove", "Remove sheet"))).clicked() {
+                remove = true;
+            }
+        });
+        let row = &rows[selected];
+        ui.horizontal_wrapped(|ui| {
+            if let Some((index, text)) = &mut rename {
+                if *index == selected {
+                    ui.label(lang.t("drawing-sheet-name", "Name"));
+                    let response = ui.add(egui::TextEdit::singleline(text).id_salt("drawing-sheet-rename").desired_width(140.0));
+                    let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    let clicked = ui.button(lang.t("drawing-sheet-rename", "Rename")).clicked();
+                    if escape {
+                        cancel_rename = true;
+                    } else if clicked || enter || response.lost_focus() {
+                        commit_rename = Some((*index, text.clone()));
+                    }
+                }
+            } else if ui.button(lang.t("drawing-sheet-rename", "Rename")).clicked() {
+                start_rename = Some((selected, row.name.clone()));
+            }
+            ui.label(lang.t("drawing-sheet-standard", "Standard"));
+            egui::ComboBox::from_id_salt("drawing-sheet-standard").selected_text(&row.standard).show_ui(ui, |ui| {
+                for name in &standards {
+                    if ui.selectable_label(*name == row.standard, name).clicked() && *name != row.standard {
+                        standard_change = Some(name.clone());
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if let Some((index, text)) = start_rename {
+            rename = Some((index, text));
+        }
+        if cancel_rename {
+            rename = None;
+        }
+        if let Some((index, text)) = commit_rename {
+            if self.rename_sheet(index, &text).is_ok() {
+                rename = None;
+            } else {
+                rename = Some((index, text));
+            }
+        }
+        if let Some(index) = sheet_click {
+            self.selected_sheet = index;
+            self.clear_selection();
+            rename = None;
+        }
+        if let Some((sheet, page_index, key)) = view_click {
+            self.selected_sheet = sheet;
+            self.view.selected_view = Some((page_index, key));
+            self.view.selected_edge = None;
+            rename = None;
+        }
+        if add {
+            let _ = self.add_sheet_copy();
+            rename = None;
+        }
+        if remove {
+            let _ = self.remove_selected_sheet();
+            rename = None;
+        }
+        if let Some(name) = standard_change {
+            let _ = self.update_sheet_standard(selected, &name);
+        }
+        self.rename = rename;
+        self.clamp_selected_sheet();
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
     }
 
     pub(crate) fn selection(&self) -> Option<(usize, datum_model::drawing::dimensions::DimensionView)> {
@@ -482,6 +909,29 @@ impl Standalone {
 
     fn current(&self) -> Option<&LoadedDrawing> {
         self.replacement.as_ref().map(|r| &r.drawing).or_else(|| self.loaded.as_ref()?.as_ref().ok())
+    }
+
+    /// Re-reads the drawing and its linked models, asking about unsaved changes; keeps the view
+    /// and clamps the selected sheet.
+    pub(crate) fn refresh(&mut self, ctx: &egui::Context, lang: &crate::i18n::I18n, sources: OpenModels) {
+        let cancel = self.is_modified()
+            && rfd::MessageDialog::new()
+                .set_title("Datum")
+                .set_description(lang.t("drawing-reload-unsaved", "The drawing has unsaved changes. Reload and discard them?"))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                != rfd::MessageDialogResult::Yes;
+        if cancel {
+            return;
+        }
+        let selected_sheet = self.selected_sheet;
+        let mut next = Self::open(self.path.clone(), ctx.clone(), sources);
+        self.clear_selection();
+        next.view = std::mem::take(&mut self.view);
+        *self = next;
+        self.selected_sheet = selected_sheet;
+        self.clamp_selected_sheet();
+        self.rename = None;
     }
 
     pub(crate) fn show(
@@ -548,6 +998,9 @@ impl Standalone {
             }
             if let Some(candidate) = &self.replacement {
                 candidate.drawing.preview.show(ui, &mut self.view, colors, |_, _| false);
+            }
+            self.sync_selected_sheet();
+            if self.replacement.is_some() {
                 return;
             }
         }
@@ -559,20 +1012,8 @@ impl Standalone {
             })
             .inner;
         if reload {
-            let cancel = self.is_modified()
-                && rfd::MessageDialog::new()
-                    .set_title("Datum")
-                    .set_description(lang.t("drawing-reload-unsaved", "The drawing has unsaved changes. Reload and discard them?"))
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .show()
-                    != rfd::MessageDialogResult::Yes;
-            if !cancel {
-                let mut next = Self::open(self.path.clone(), ui.ctx().clone(), sources());
-                self.clear_selection();
-                next.view = std::mem::take(&mut self.view);
-                *self = next;
-                return;
-            }
+            self.refresh(ui.ctx(), lang, sources());
+            return;
         }
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -621,6 +1062,7 @@ impl Standalone {
                 ui.spinner();
             }
         }
+        self.sync_selected_sheet();
         if self.render_needed && self.session.is_some() {
             self.start_render(ui.ctx().clone(), sources());
         }
@@ -1354,5 +1796,168 @@ mod tests {
         assert_eq!(views.right(), unfold.left());
         assert_eq!(views.bottom(), unfold.bottom());
         assert!((views.width() - unfold.width()).abs() < 0.001);
+    }
+    #[test]
+    fn standalone_tree_lists_sheets_views_and_layout_and_selects_sheet_and_view() {
+        use datum_model::drawing::dimensions::DimensionView;
+        use egui_kittest::kittest::Queryable;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx, OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let lang = crate::i18n::I18n::of("en");
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([420.0, 900.0])
+            .build_ui_state(|ui, drawing: &mut Standalone| drawing.show_tree(ui, &lang), drawing);
+        h.run();
+        for label in [
+            "part — ESKD A4",
+            "compare — ESKD A4",
+            "front · source a.json [02]",
+            "top · parent front",
+            "front #1 · source a.json [01]",
+            "front #2 · source a.json [02]",
+            "top #3 · parent instance: 1",
+            "top #4 · parent instance: 2",
+            "top #5 · source b.json",
+            "Dimensions: 3",
+            "Technical requirements: 2",
+        ] {
+            assert!(h.query_by_label(label).is_some(), "{label}");
+        }
+        assert!(h.query_by_label_contains("1: vertical").is_some());
+        assert!(h.query_by_label("Слева — А.003-01, справа — А.003-02.").is_some());
+        let sheet = h.get_by_label("part — ESKD A4").rect();
+        let front = h.get_by_label("front · source a.json [02]").rect();
+        let top = h.get_by_label("top · parent front").rect();
+        assert!(front.left() > sheet.left(), "views are indented under the sheet");
+        assert!(top.left() > front.left(), "a child view is indented under its parent");
+
+        h.get_by_label_contains("front #2").click();
+        h.run();
+        assert_eq!(h.state().selection(), Some((1, DimensionView::Instance(2))));
+        assert_eq!(h.state().selected_sheet(), 1);
+        h.get_by_label("part — ESKD A4").click();
+        h.run();
+        assert_eq!(h.state().selection(), None);
+        assert_eq!(h.state().selected_sheet(), 0);
+        h.get_by_label_contains("top #3").click();
+        h.run();
+        assert_eq!(h.state().selection(), Some((1, DimensionView::Instance(3))));
+        assert_eq!(h.state().selected_sheet(), 1);
+        h.get_by_label("Remove sheet").click();
+        h.run();
+        assert_eq!(h.state().doc().unwrap().sheets().len(), 1);
+        assert_eq!(h.state().selected_sheet(), 0);
+        assert!(h.state().selection().is_none(), "removing the sheet clears the selected view");
+    }
+
+    #[test]
+    fn standalone_tree_edits_sheets_rename_and_undo_and_keeps_errors() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("datum-ui-tree-edits-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("standalone.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        fs::copy(fixture, &path).unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx, OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let lang = crate::i18n::I18n::of("en");
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([420.0, 900.0])
+            .build_ui_state(|ui, drawing: &mut Standalone| drawing.show_tree(ui, &lang), drawing);
+        h.run();
+        assert!(h.get_by_label("Remove sheet").accesskit_node().is_disabled());
+        h.get_by_label("Add sheet").click();
+        h.run();
+        assert_eq!(h.state().doc().unwrap().sheets().len(), 2);
+        assert_eq!(h.state().selected_sheet(), 1);
+        assert!(h.state().is_modified());
+        assert_eq!(h.state().doc().unwrap().sheets()[1]["standard"], serde_json::json!("ESKD"));
+        assert_eq!(h.state().doc().unwrap().sheets()[1]["format"], serde_json::json!("A4"));
+        assert!(!h.get_by_label("Remove sheet").accesskit_node().is_disabled());
+        h.get_by_label("Remove sheet").click();
+        h.run();
+        assert_eq!(h.state().doc().unwrap().sheets().len(), 1);
+        assert_eq!(h.state().selected_sheet(), 0);
+        assert!(h.state().selection().is_none());
+        assert!(h.get_by_label("Remove sheet").accesskit_node().is_disabled());
+
+        h.get_by_label("Rename").click();
+        h.run();
+        assert!(matches!(h.state().rename, Some((0, ref text)) if text == "sheet"));
+        h.state_mut().rename = Some((0, "main".into()));
+        h.run();
+        h.get_by_label("Rename").click();
+        h.run();
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["name"], serde_json::json!("main"));
+        assert!(h.state().rename.is_none());
+        assert!(h.state().is_modified());
+
+        h.state_mut().rename = Some((0, String::new()));
+        h.run();
+        h.get_by_label("Rename").click();
+        h.run();
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["name"], serde_json::json!("main"));
+        assert!(h.state().error.as_deref().is_some_and(|error| error.contains("empty")));
+        assert!(h.state().rename.is_some(), "the failed rename keeps the field");
+        assert!(h.query_by_label_contains("sheet name cannot be empty").is_some());
+        assert!(h.query_by_role(egui::accesskit::Role::TextInput).is_some());
+
+        h.state_mut().rename = Some((0, "other".into()));
+        h.run();
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().rename.is_none());
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["name"], serde_json::json!("main"));
+
+        h.get_by_label("Add sheet").click();
+        h.run();
+        assert_eq!(h.state().selected_sheet(), 1);
+        h.state_mut().rename = Some((1, "temporary".into()));
+        h.run();
+        h.state_mut().undo().unwrap();
+        h.run();
+        assert_eq!(h.state().doc().unwrap().sheets().len(), 1);
+        assert!(h.state().selected_sheet() < h.state().doc().unwrap().sheets().len());
+        assert!(h.state().rename.is_none());
+        h.state_mut().redo().unwrap();
+        h.run();
+        assert_eq!(h.state().doc().unwrap().sheets().len(), 2);
+        assert!(h.state().selected_sheet() < h.state().doc().unwrap().sheets().len());
+        assert!(h.state().rename.is_none());
+        drop(h);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn standalone_refresh_rereads_and_keeps_view_and_clamps_state() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("datum-ui-refresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("standalone.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        fs::copy(fixture, &path).unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        drawing.view.scale = Some(1.0);
+        drawing.selected_sheet = 4;
+        drawing.rename = Some((0, "lost".into()));
+        let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        saved["sheets"][0]["format"] = serde_json::json!("A3");
+        fs::write(&path, serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+        drawing.refresh(&ctx, &crate::i18n::I18n::of("en"), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.doc().unwrap().sheets()[0]["format"], serde_json::json!("A3"));
+        assert_eq!(drawing.view_scale(), Some(1.0));
+        assert_eq!(drawing.selected_sheet(), 0);
+        assert!(drawing.rename.is_none());
+        assert!(!drawing.is_modified());
+        fs::remove_dir_all(dir).unwrap();
     }
 }
