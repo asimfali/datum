@@ -56,13 +56,49 @@ fn a_rib_shows_its_foot_but_not_the_seams_of_its_tool() {
     assert!(BodyMesh::new(body, true).edges.len() < plain.edges.len(), "the flag would have changed a revolve");
 }
 
-/// A ball's outline is drawn though it has no edge: every side of its triangles is shared, across
-/// the seams too, and in the picture some pixels are as dark as lines and no surface is.
+/// The quarter-round on the bush has a major radius of 22 and a tool radius of 8.
+/// Check the line alone against the torus tangency points, without the fill masking gaps.
+#[test]
+fn a_rotating_bush_follows_the_round_over() {
+    let mut s = scene("revolve_groove.json");
+    s.context = std::mem::take(&mut s.bodies);
+    s.faded = true;
+    let size = 1024;
+    for turn in [0.0, 26.0, -21.0] {
+        let mut cam = Camera::default();
+        cam.fit(s.bounds, 1.0);
+        cam.orbit(turn, turn);
+        let pixels = match datum_view::capture::picture(&s, &cam, size, size) {
+            Ok(p) => p,
+            Err(e) if e.contains("no GPU adapter") => return eprintln!("skipping: {e}"),
+            Err(e) => panic!("{e}"),
+        };
+        let anchor = s.anchor();
+        let (lo, hi) = s.bounds.unwrap();
+        let radius = (hi - lo).dot(hi - lo).sqrt() * 0.5;
+        let (matrix, _) = cam.matrices(anchor, 1.0, radius);
+        for i in -30..=30 {
+            let (sin, cos) = libm::sincos(f64::from(i) / 60.0);
+            let normal = cam.right * cos + cam.up * sin;
+            let radial = Vec3::new(0.0, normal.y, normal.z);
+            let point = Vec3::new(52.0, 0.0, 0.0) + radial * (22.0 / radial.dot(radial).sqrt()) + normal * 8.0 - anchor;
+            let [x, y, _] = project(&matrix, [point.x as f32, point.y as f32, point.z as f32]);
+            let x = ((1.0 + x) * 0.5 * size as f32) as u32;
+            let y = ((1.0 - y) * 0.5 * size as f32) as u32;
+            assert!(
+                (y - 1..=y + 1).any(|v| (x - 1..=x + 1).any(|u| pixels[((v * size + u) * 4) as usize] < 230)),
+                "missing outline at {x},{y}, turn {turn}"
+            );
+        }
+    }
+}
+
+/// A ball's outline is drawn though it has no edge: all its triangles can carry the contour, and in the picture some pixels are as dark as lines and no surface is.
 #[test]
 fn a_ball_is_outlined_from_any_view() {
     let s = scene("revolve_ball.json");
     let m = &s.bodies[0];
-    assert_eq!(m.contours.len() * 2, m.triangles.len() * 3);
+    assert_eq!(m.contours.len(), m.triangles.len());
     let (w, h) = (200, 200);
     for turn in [0.0, 1.0] {
         let mut cam = Camera::default();

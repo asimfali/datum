@@ -39,8 +39,8 @@ pub struct BodyMesh {
     /// The corners of each flat face, as indices into `finish_edges`: a flat end picked by its
     /// outline.
     pub(crate) finish_edges_of: BTreeMap<TopoId, Vec<usize>>,
-    /// What can become the outline of a sphere or a torus on screen.
-    pub contours: Vec<Contour>,
+    /// Triangle indices that can carry a sphere or torus silhouette.
+    pub contours: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -51,37 +51,6 @@ pub(crate) struct FinishEdge {
     pub faces: [TopoId; 2],
     /// Cross-section edge leaving each half-edge tip on its own face.
     sides: [Vec3; 2],
-}
-
-/// An edge of the triangles of spheres and tori: drawn only while one of its two triangles faces
-/// the eye and the other does not, so that the lines drawn are the outline from where one looks.
-#[derive(Clone, Copy)]
-pub struct Contour {
-    ends: [Vec3; 2],
-    /// Which way the surface looks at each of the two triangles, of any length: only the side
-    /// matters. The surface's normals at the corners: a thin triangle along a seam has a plane of
-    /// its own, nothing like the surface.
-    normals: [[f32; 3]; 2],
-}
-
-/// The contours of `triangles` among those numbered `round`: edges two of them share. Across a
-/// seam of a sphere too: faces next to each other have the same points along their common edge.
-fn contours(triangles: &[[Vec3; 3]], normals: &[[[f32; 3]; 3]], round: &[usize]) -> Vec<Contour> {
-    // Adding zero makes -0 the same as 0.
-    let bits = |p: Vec3| [p.x, p.y, p.z].map(|c| (c + 0.0).to_bits());
-    let mut sides: Vec<_> = round
-        .iter()
-        .flat_map(|&t| {
-            (0..3).map(move |k| {
-                let (a, b) = (bits(triangles[t][k]), bits(triangles[t][(k + 1) % 3]));
-                (if a < b { [a, b] } else { [b, a] }, t)
-            })
-        })
-        .collect();
-    sides.par_sort_unstable();
-    let normal = |t: usize| [0, 1, 2].map(|k| normals[t].iter().map(|n| n[k]).sum::<f32>());
-    let point = |p: [u64; 3]| Vec3::new(f64::from_bits(p[0]), f64::from_bits(p[1]), f64::from_bits(p[2]));
-    sides.windows(2).filter(|w| w[0].0 == w[1].0).map(|w| Contour { ends: w[0].0.map(point), normals: [normal(w[0].1), normal(w[1].1)] }).collect()
 }
 
 impl BodyMesh {
@@ -109,16 +78,14 @@ impl BodyMesh {
             })
             .collect();
         let mut mesh = Self::default();
-        let mut round = Vec::new();
         for (f, face) in faces.into_iter().zip(body.faces()) {
             if matches!(face.surface, Surface::Torus(_)) {
-                round.extend(mesh.triangles.len()..mesh.triangles.len() + f.triangles.len());
+                mesh.contours.extend(mesh.triangles.len()..mesh.triangles.len() + f.triangles.len());
             }
             mesh.triangles.extend(f.triangles);
             mesh.normals.extend(f.normals);
             mesh.faces.extend(f.faces);
         }
-        mesh.contours = contours(&mesh.triangles, &mesh.normals, &round);
         for (id, points, edge) in drawn_body_edges(body, formed, chord) {
             let start = mesh.edges.len();
             mesh.edges.extend(points.windows(2).map(|w| [w[0], w[1]]));
@@ -418,9 +385,13 @@ const CHUNK: usize = 4096;
 
 impl Part {
     /// The part of primitives `(group, item)` keyed by `order` (a Morton code first), each with
-    /// corners `corners(group, item)`: vertex bytes, a position (3 × f32) first. Chunks are made
+    /// corners `corners(group, item)`: vertex bytes, positions (3 × f32 each) first. Chunks are made
     /// in parallel, each with its own vertices: one shared across a chunk's border is repeated.
-    fn new<const N: usize, const K: usize>(mut order: Vec<(u64, u32, u32)>, corners: impl Fn(u32, u32) -> [[u8; N]; K] + Sync) -> Self {
+    fn new<const N: usize, const K: usize>(
+        mut order: Vec<(u64, u32, u32)>,
+        positions: usize,
+        corners: impl Fn(u32, u32) -> [[u8; N]; K] + Sync,
+    ) -> Self {
         // `(group, item)` is unique: the order is total.
         order.par_sort_unstable();
         let chunks: Vec<(Vec<u8>, Vec<u32>, Chunk)> = order
@@ -432,10 +403,12 @@ impl Part {
                 let mut seen: HashMap<[u8; N], u32> = HashMap::with_capacity(run.len() * K);
                 for &(_, group, item) in run {
                     for v in corners(group, item) {
-                        for k in 0..3 {
-                            let x = f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]]);
-                            c.lo[k] = c.lo[k].min(x);
-                            c.hi[k] = c.hi[k].max(x);
+                        for point in v.as_chunks::<12>().0.iter().take(positions) {
+                            for (k, bytes) in point.as_chunks::<4>().0.iter().enumerate() {
+                                let x = f32::from_le_bytes(*bytes);
+                                c.lo[k] = c.lo[k].min(x);
+                                c.hi[k] = c.hi[k].max(x);
+                            }
                         }
                         let next = (vertices.len() / N) as u32;
                         indices.push(*seen.entry(v).or_insert_with(|| {
@@ -481,14 +454,14 @@ pub struct Geometry {
     pub triangles: Part,
     /// Per vertex: position (3 × f32), colour (4 × u8); pairs of indices.
     pub lines: Part,
-    /// Per vertex: position, the edge's middle and its two triangles' normals (3 × f32 each),
+    /// Per vertex: three positions, their normals, endpoint selector,
     /// colour (4 × u8); pairs of indices.
     pub contours: Part,
 }
 
 pub const TRIANGLE_VERTEX: u64 = 28;
 pub const LINE_VERTEX: u64 = 16;
-pub const CONTOUR_VERTEX: u64 = 52;
+pub const CONTOUR_VERTEX: u64 = 80;
 
 const BODY: [u8; 4] = [168, 182, 199, 255];
 const EDGE: [u8; 4] = [32, 36, 44, 255];
@@ -524,7 +497,7 @@ impl Geometry {
         let bodies = &solid;
         let colours: Vec<[u8; 4]> = (0..solid.len()).map(|b| if scene.copies.contains(&b) { COPY } else { BODY }).collect();
         let triangles = bodies.iter().enumerate().flat_map(|(b, m)| m.triangles.iter().enumerate().map(move |(i, t)| key(t, b, i))).collect();
-        let triangles = Part::new(triangles, |b, i| {
+        let triangles = Part::new(triangles, 1, |b, i| {
             let (m, i) = (bodies[b as usize], i as usize);
             let (t, n) = (m.triangles[i], m.normals[i]);
             [0, 1, 2].map(|k| {
@@ -542,21 +515,24 @@ impl Geometry {
             .chain([(&scene.sketch_lines[..], SKETCH)])
             .collect();
         let lines = groups.iter().enumerate().flat_map(|(g, (e, _))| e.iter().enumerate().map(move |(i, e)| key(e, g, i))).collect::<Vec<_>>();
-        let lines = Part::new(lines, |g, i| {
+        let lines = Part::new(lines, 1, |g, i| {
             let (e, colour) = groups[g as usize];
             e[i as usize].map(|p| vertex::<16>(&rel(p), colour))
         });
         // The outlines of the bodies, then of the product around them.
         let meshes: Vec<(&BodyMesh, [u8; 4])> =
             scene.bodies.iter().map(|m| (&**m, EDGE)).chain(scene.context.iter().map(|m| (&**m, around))).collect();
-        let order = meshes.iter().enumerate().flat_map(|(g, (m, _))| m.contours.iter().enumerate().map(move |(i, c)| key(&c.ends, g, i))).collect();
-        let contours = Part::new(order, |g, i| {
+        let order = meshes.iter().enumerate().flat_map(|(g, (m, _))| m.contours.iter().map(move |&i| key(&m.triangles[i], g, i))).collect();
+        let contours = Part::new(order, 3, |g, i| {
             let (m, colour) = meshes[g as usize];
-            let Contour { ends, normals: [a, b] } = m.contours[i as usize];
-            let mid = rel((ends[0] + ends[1]) * 0.5);
-            ends.map(|p| {
-                let p = rel(p);
-                vertex::<52>(&[p[0], p[1], p[2], mid[0], mid[1], mid[2], a[0], a[1], a[2], b[0], b[1], b[2]], colour)
+            let points = m.triangles[i as usize].map(rel);
+            let normals = m.normals[i as usize];
+            let mut data = [0.0; 19];
+            data[..9].copy_from_slice(points.as_flattened());
+            data[9..18].copy_from_slice(normals.as_flattened());
+            [0.0, 1.0].map(|end| {
+                data[18] = end;
+                vertex::<80>(&data, colour)
             })
         });
         Self { triangles, lines, contours }
@@ -578,7 +554,7 @@ pub(crate) fn highlight_faces(scene: &Scene, colour: impl Fn(TopoId) -> Option<[
             }
         }
     }
-    Part::new(order, |body, item| {
+    Part::new(order, 1, |body, item| {
         let mesh = &scene.bodies[body as usize];
         let (index, colour) = colours[item as usize];
         [0, 1, 2].map(|k| {
