@@ -13,7 +13,7 @@
 | `architect-sol` | `cliproxy/gpt-6.2-sol#high` | самая сложная задача: новый контракт, неясная геометрия |
 | `worker-light` | `cliproxy/deepseek-v4.1-flash#low` | механические правки: тексты, переименования, документация |
 | `worker` | `cliproxy/deepseek-v4.1-flash#high` | реализация по брифу |
-| `worker-max` | `cliproxy/deepseek-v4-pro#max` | тяжёлые участки: сложная геометрия, отладка |
+| `worker-max` | `cliproxy/deepseek-v4.1-flash#max` | тяжёлые участки: сложная геометрия, отладка |
 | `reviewer` | `cliproxy/deepseek-v4.1-flash-200k#high` | ревью diff (окно 200k) |
 | `reviewer-pro` | `cliproxy/deepseek-v4-pro#high` | тяжёлое ревью, только по прямой просьбе |
 

@@ -1,7 +1,7 @@
 ---
-description: Работник для тяжёлых участков (DeepSeek V4 Pro max) — сложная геометрия, отладка, разбор ошибок.
+description: Работник для тяжёлых участков (DeepSeek V4.1 Flash max) — сложная геометрия, отладка, разбор ошибок.
 mode: subagent
-model: cliproxy/deepseek-v4-pro#max
+model: cliproxy/deepseek-v4.1-flash#max
 permission:
   edit: allow
   bash:
