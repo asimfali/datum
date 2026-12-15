@@ -1777,6 +1777,8 @@ struct Viewer {
     recent: Vec<PathBuf>,
     last_opened: Option<PathBuf>,
     standalone: Option<crate::drawing::Standalone>,
+    /// The standalone drawing tab has the focus of the window: its commands, title and undo.
+    drawing_focus: bool,
     drawing_documents: BTreeSet<PathBuf>,
     /// The project open (its folder): where a new model is saved and the dialogs look while no
     /// model file says otherwise; it stays when a model of another project is opened (D142).
@@ -2882,6 +2884,15 @@ fn reopen(found: bool, disk: Option<(SystemTime, u64)>, known: Option<(SystemTim
     }
 }
 
+/// Drawing files always end in `.drawing.json`: `plan` and `plan.json` both become `plan.drawing.json`.
+pub(crate) fn normalize_drawing_path(path: PathBuf) -> PathBuf {
+    if path.file_name().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().ends_with(".drawing.json")) {
+        return path;
+    }
+    let Some(stem) = path.file_stem().map(|stem| stem.to_string_lossy().to_string()) else { return path };
+    path.with_file_name(format!("{stem}.drawing.json"))
+}
+
 /// A file's modification time and size, when it can be read.
 fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     let meta = std::fs::metadata(path).ok()?;
@@ -2892,6 +2903,14 @@ fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Quit {
     SaveAll,
+    Discard,
+    Cancel,
+}
+
+/// The standalone drawing's choice when closing it with unsaved changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawingClose {
+    Save,
     Discard,
     Cancel,
 }
@@ -2965,6 +2984,7 @@ impl Viewer {
             recent: Vec::new(),
             last_opened: None,
             standalone: None,
+            drawing_focus: false,
             drawing_documents: BTreeSet::new(),
             project,
             recent_projects: Vec::new(),
@@ -3014,6 +3034,7 @@ impl Viewer {
     }
 
     fn open(&mut self, path: PathBuf) {
+        self.drawing_focus = false;
         self.leave();
         self.set_path(Some(path.clone()));
         self.docs[self.active].file_state = None;
@@ -3026,6 +3047,199 @@ impl Viewer {
             drawing.clear_selection();
             self.drawn = None;
         }
+    }
+
+    fn drawing_active(&self) -> bool {
+        self.drawing_focus && self.standalone.is_some()
+    }
+
+    fn title_path(&self) -> Option<&Path> {
+        if self.drawing_active() { self.standalone.as_ref().map(crate::drawing::Standalone::path) } else { self.docs[self.active].path.as_deref() }
+    }
+
+    fn show_drawing(&mut self, drawing: crate::drawing::Standalone) {
+        self.clear_drawing_selection();
+        self.cancel_stamp_placement();
+        self.drawn = None;
+        self.standalone = Some(drawing);
+        self.drawing_focus = true;
+        crate::dock::open(&mut self.dock, crate::dock::Pane::Drawing);
+    }
+
+    fn drawing_replace_choice(&mut self, choice: DrawingClose) -> bool {
+        if self.standalone.as_ref().is_none_or(|drawing| !drawing.is_modified()) {
+            return true;
+        }
+        match choice {
+            DrawingClose::Cancel => false,
+            DrawingClose::Discard => true,
+            DrawingClose::Save => self.standalone.as_mut().is_some_and(|drawing| drawing.save().is_ok()),
+        }
+    }
+
+    fn open_drawing_with(&mut self, ctx: &egui::Context, path: PathBuf, choice: DrawingClose) -> bool {
+        if !self.drawing_replace_choice(choice) {
+            return false;
+        }
+        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs));
+        if !drawing.is_open() {
+            let error = drawing.error_text().unwrap_or_else(|| "cannot open the drawing".into());
+            if let Some(current) = &mut self.standalone {
+                current.report_error(error);
+            } else {
+                self.show_drawing(drawing);
+            }
+            return false;
+        }
+        self.show_drawing(drawing);
+        true
+    }
+
+    fn open_drawing(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let choice =
+            if self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified()) { self.ask_close_drawing() } else { DrawingClose::Discard };
+        self.open_drawing_with(ctx, path, choice);
+    }
+
+    fn toggle_drawing_with(&mut self, choice: DrawingClose) -> bool {
+        if self.standalone.is_some() {
+            return self.apply_drawing_close(choice);
+        }
+        self.set_drawing_open(!self.docs[self.active].drawing_open);
+        self.restore_drawing_dock();
+        self.remember_drawing();
+        true
+    }
+
+    fn toggle_drawing(&mut self) {
+        if self.standalone.is_some() {
+            let choice =
+                if self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified()) { self.ask_close_drawing() } else { DrawingClose::Discard };
+            self.apply_drawing_close(choice);
+        } else {
+            self.toggle_drawing_with(DrawingClose::Discard);
+        }
+    }
+
+    fn ask_overwrite_drawing(&self, path: &Path) -> bool {
+        let file = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().to_string());
+        let question = self.i18n.f("drawing-overwrite", "The drawing { $file } already exists. Overwrite it?", &[("file", &file)]);
+        rfd::MessageDialog::new().set_title("Datum").set_description(question).set_buttons(rfd::MessageButtons::YesNo).show()
+            == rfd::MessageDialogResult::Yes
+    }
+
+    fn new_drawing_path(&self, chosen: PathBuf, ask: impl FnOnce(&Path) -> bool) -> Option<PathBuf> {
+        let path = normalize_drawing_path(chosen);
+        if path.exists() && !ask(&path) {
+            return None;
+        }
+        Some(path)
+    }
+
+    fn close_drawing(&mut self) -> bool {
+        if self.standalone.is_none() {
+            return true;
+        }
+        let choice =
+            if self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified()) { self.ask_close_drawing() } else { DrawingClose::Discard };
+        self.apply_drawing_close(choice)
+    }
+
+    fn ask_close_drawing(&self) -> DrawingClose {
+        let file = self
+            .standalone
+            .as_ref()
+            .and_then(|drawing| drawing.path().file_name())
+            .map_or_else(|| "drawing".to_string(), |name| name.to_string_lossy().to_string());
+        let answer = rfd::MessageDialog::new()
+            .set_title("Datum")
+            .set_description(self.i18n.f("save-changes", "Save the changes to { $file }?", &[("file", &file)]))
+            .set_buttons(rfd::MessageButtons::YesNoCancel)
+            .show();
+        match answer {
+            rfd::MessageDialogResult::Yes => DrawingClose::Save,
+            rfd::MessageDialogResult::No => DrawingClose::Discard,
+            _ => DrawingClose::Cancel,
+        }
+    }
+
+    fn apply_drawing_close(&mut self, choice: DrawingClose) -> bool {
+        if self.standalone.is_none() {
+            return true;
+        }
+        match choice {
+            DrawingClose::Cancel => {
+                self.restore_drawing_dock();
+                return false;
+            }
+            DrawingClose::Save => {
+                if self.standalone.as_mut().is_none_or(|drawing| drawing.save().is_err()) {
+                    self.restore_drawing_dock();
+                    return false;
+                }
+            }
+            DrawingClose::Discard => {}
+        }
+        self.clear_drawing_selection();
+        self.standalone = None;
+        self.drawing_focus = false;
+        self.drawn = None;
+        self.restore_drawing_dock();
+        true
+    }
+
+    fn new_drawing(&mut self, from_model: bool, ctx: &egui::Context) {
+        let model = if from_model {
+            let doc = &self.docs[self.active];
+            match (&doc.model, &doc.path) {
+                (Some(_), Some(path)) => Some(path.clone()),
+                _ => {
+                    let said = self.i18n.t("drawing-model-needs-file", "Save the model to a file first: a drawing references the model's path");
+                    rfd::MessageDialog::new().set_title("Datum").set_description(said).show();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let title =
+            if from_model { self.i18n.t("drawing-from-model-title", "Drawing from model") } else { self.i18n.t("drawing-new-title", "New drawing") };
+        let default_name = model
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map_or_else(|| "drawing.drawing.json".to_string(), |stem| format!("{}.drawing.json", stem.to_string_lossy()));
+        let Some(path) = self.where_working().set_title(title).set_file_name(default_name).save_file() else { return };
+        let Some(path) = self.new_drawing_path(path, |path| self.ask_overwrite_drawing(path)) else { return };
+        let choice =
+            if self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified()) { self.ask_close_drawing() } else { DrawingClose::Discard };
+        if let Err(error) = self.create_drawing_with(ctx, path, model.as_deref(), choice) {
+            rfd::MessageDialog::new().set_title("Datum").set_description(error).show();
+        }
+    }
+
+    #[cfg(test)]
+    fn create_drawing(&mut self, ctx: &egui::Context, path: PathBuf, model: Option<&Path>) -> Result<(), String> {
+        let choice =
+            if self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified()) { self.ask_close_drawing() } else { DrawingClose::Discard };
+        self.create_drawing_with(ctx, path, model, choice).map(|_| ())
+    }
+
+    fn create_drawing_with(&mut self, ctx: &egui::Context, path: PathBuf, model: Option<&Path>, choice: DrawingClose) -> Result<bool, String> {
+        let path = normalize_drawing_path(path);
+        if !self.drawing_replace_choice(choice) {
+            return Ok(false);
+        }
+        let mut session = match model {
+            Some(model) => datum_model::drawing::DrawingSession::new_from_model(&path, model)?,
+            None => datum_model::drawing::DrawingSession::new_empty(&path)?,
+        };
+        session.save()?;
+        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs));
+        if !drawing.is_open() {
+            return Err(drawing.error_text().unwrap_or_else(|| "cannot open the new drawing".into()));
+        }
+        self.show_drawing(drawing);
+        Ok(true)
     }
 
     /// The model's file, and with it the project whose library elements are listed.
@@ -3137,6 +3351,10 @@ impl Viewer {
     }
 
     fn pdf_dialog(&mut self, ctx: &egui::Context) {
+        if self.drawing_active() {
+            self.docs[self.active].pdf_export = None;
+            return;
+        }
         let Some(options) = &mut self.docs[self.active].pdf_export else { return };
         let i18n = &self.i18n;
         let mut export = false;
@@ -3352,6 +3570,7 @@ impl Viewer {
     /// Shows tab `i`: the window's picture is drawn again, the title follows its file. A lesson
     /// plays on the tab it started in: another tab ends it.
     fn activate(&mut self, i: usize) {
+        self.drawing_focus = false;
         if i != self.active {
             self.cancel_stamp_placement();
             self.playing = None;
@@ -3383,10 +3602,24 @@ impl Viewer {
             .map_or_else(|| self.i18n.t("tab-untitled", "Untitled").to_string(), |s| s.to_string_lossy().to_string())
     }
 
-    /// Shows the tab `step` away, round: Ctrl+Tab and Ctrl+Shift+Tab.
+    /// Shows the tab `step` away, round: Ctrl+Tab and Ctrl+Shift+Tab. A standalone drawing is
+    /// the last tab in the strip.
     fn cycle_tab(&mut self, step: isize) {
-        let n = self.docs.len() as isize;
-        self.activate((self.active as isize + step).rem_euclid(n) as usize);
+        let models = self.docs.len();
+        if self.standalone.is_none() {
+            let n = models as isize;
+            self.activate((self.active as isize + step).rem_euclid(n) as usize);
+            return;
+        }
+        let total = (models + 1) as isize;
+        let current = if self.drawing_active() { models as isize } else { self.active as isize };
+        let next = (current + step).rem_euclid(total) as usize;
+        if next < models {
+            self.activate(next);
+        } else {
+            self.drawing_focus = true;
+            self.cancel_stamp_placement();
+        }
     }
 
     /// Opens `path` (D134): the tab that already shows it, the active tab while it is intact, or
@@ -3394,8 +3627,7 @@ impl Viewer {
     fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.last_opened = Some(std::path::absolute(&path).unwrap_or_else(|_| path.clone()));
         if path.file_name().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().ends_with(".drawing.json")) {
-            self.standalone = Some(crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs)));
-            crate::dock::open(&mut self.dock, crate::dock::Pane::Drawing);
+            self.open_drawing(ctx, path);
             return;
         }
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -3501,7 +3733,20 @@ impl Viewer {
                 saved = false;
             }
         }
+        if self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified())
+            && self.standalone.as_mut().is_some_and(|drawing| drawing.save().is_err())
+        {
+            saved = false;
+        }
         saved
+    }
+
+    fn unsaved_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = (0..self.docs.len()).filter(|&i| self.dirty(i)).map(|i| self.tab_name(i)).collect();
+        if let Some(drawing) = self.standalone.as_ref().filter(|drawing| drawing.is_modified()) {
+            names.push(drawing.path().file_name().map_or_else(|| "drawing".to_string(), |name| name.to_string_lossy().to_string()));
+        }
+        names
     }
 
     /// The one dialog for leaving with changes (D134): every changed tab, one choice.
@@ -3509,7 +3754,7 @@ impl Viewer {
         if !self.quitting_dialog {
             return;
         }
-        let changed: Vec<String> = (0..self.docs.len()).filter(|&i| self.dirty(i)).map(|i| self.tab_name(i)).collect();
+        let changed = self.unsaved_names();
         let mut choice = None;
         egui::Modal::new(egui::Id::new("datum_unsaved_tabs")).show(ctx, |ui| {
             ui.set_min_width(320.0);
@@ -3542,6 +3787,8 @@ impl Viewer {
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let mut activate = None;
         let mut close = None;
+        let mut drawing_focus = false;
+        let mut drawing_close = false;
         egui::ScrollArea::horizontal().id_salt("datum_tabs_scroll").show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -3549,7 +3796,7 @@ impl Viewer {
                     let name = self.tab_name(i);
                     let label = if self.dirty(i) { format!("• {name}") } else { name };
                     ui.horizontal(|ui| {
-                        let r = ui.selectable_label(i == self.active, label);
+                        let r = ui.selectable_label(i == self.active && !self.drawing_active(), label);
                         if r.clicked() {
                             activate = Some(i);
                         }
@@ -3566,13 +3813,43 @@ impl Viewer {
                         }
                     });
                 }
+                if let Some(drawing) = &self.standalone {
+                    let name = drawing
+                        .path()
+                        .file_name()
+                        .map_or_else(|| self.i18n.t("tab-untitled", "Untitled").to_string(), |name| name.to_string_lossy().to_string());
+                    let label = if drawing.is_modified() { format!("• {name}") } else { name };
+                    ui.horizontal(|ui| {
+                        let r = ui.selectable_label(self.drawing_active(), label);
+                        if r.clicked() {
+                            drawing_focus = true;
+                        }
+                        if r.middle_clicked() {
+                            drawing_close = true;
+                        }
+                        let x = ui.add(egui::Button::new(egui::RichText::new("×").size(14.0)).frame(false).min_size(egui::vec2(12.0, 0.0)));
+                        if x.has_focus() {
+                            ui.painter().rect_stroke(x.rect, 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+                        }
+                        if x.on_hover_text(self.i18n.t("tab-close", "Close the tab")).clicked() {
+                            drawing_close = true;
+                        }
+                    });
+                }
             });
         });
+        if drawing_focus {
+            self.drawing_focus = true;
+            self.cancel_stamp_placement();
+        }
         if let Some(i) = activate {
             self.activate(i);
         }
         if let Some(i) = close {
             self.close_tab(i);
+        }
+        if drawing_close {
+            self.close_drawing();
         }
     }
 
@@ -3604,6 +3881,7 @@ impl Viewer {
 
     /// An empty model (New, Ctrl+N): the active tab while it is intact, else a new one (D134).
     fn new_model(&mut self, ctx: &egui::Context) {
+        self.drawing_focus = false;
         if self.pristine(self.active) {
             self.leave();
             self.set_path(None);
@@ -12023,6 +12301,19 @@ impl Viewer {
         if self.docs[self.active].forming_owner.is_some() && matches!(a.act, Act::Extrude | Act::Revolve | Act::WorkPlane) {
             return false;
         }
+        if self.drawing_active() {
+            match a.act {
+                Act::Save => return self.standalone.as_ref().is_some_and(|drawing| drawing.session().is_some()),
+                Act::SaveAs => return false,
+                Act::Undo => return self.standalone.as_ref().is_some_and(|drawing| drawing.can_undo()),
+                Act::Redo => return self.standalone.as_ref().is_some_and(|drawing| drawing.can_redo()),
+                Act::Close => return true,
+                Act::NewDrawing => return true,
+                Act::DrawingFromModel => return self.docs[self.active].model.is_some() && self.docs[self.active].path.is_some(),
+                Act::ExportPdf => return false,
+                _ => {}
+            }
+        }
         let here = match a.context {
             Context::Anywhere => true,
             Context::Model => self.docs[self.active].sketch.is_none(),
@@ -12045,6 +12336,8 @@ impl Viewer {
             | Act::ToolTable
             | Act::Rib
             | Act::Loft => self.docs[self.active].model.is_some(),
+            Act::NewDrawing => true,
+            Act::DrawingFromModel => self.docs[self.active].model.is_some() && self.docs[self.active].path.is_some(),
             Act::EdgeFinish => {
                 self.docs[self.active].edge_finish.is_some()
                     || self.docs[self.active].model.as_ref().is_some_and(|m| m.scene.bodies.iter().any(|b| !b.finish_edges.is_empty()))
@@ -12146,32 +12439,60 @@ impl Viewer {
         match act {
             Act::New => self.new_model(ui.ctx()),
             Act::Open => self.open_by_dialog(ui.ctx()),
+            Act::NewDrawing => self.new_drawing(false, ui.ctx()),
+            Act::DrawingFromModel => self.new_drawing(true, ui.ctx()),
             Act::Save => {
-                self.save(false);
+                if self.drawing_active() {
+                    if let Some(drawing) = &mut self.standalone {
+                        let _ = drawing.save();
+                    }
+                } else {
+                    self.save(false);
+                }
             }
             Act::SaveAs => {
-                self.save(true);
+                if !self.drawing_active() {
+                    self.save(true);
+                }
             }
-            Act::Close => self.close_tab(self.active),
+            Act::Close => {
+                if self.drawing_active() {
+                    self.close_drawing();
+                } else {
+                    self.close_tab(self.active);
+                }
+            }
             Act::NextTab => self.cycle_tab(1),
             Act::PreviousTab => self.cycle_tab(-1),
-            Act::Drawing => {
-                if self.standalone.take().is_some() {
-                    self.restore_drawing_dock();
-                    return;
+            Act::Drawing => self.toggle_drawing(),
+            Act::ExportPdf => {
+                if !self.drawing_active() {
+                    self.docs[self.active].pdf_export = Some(Default::default());
                 }
-                self.set_drawing_open(!self.docs[self.active].drawing_open);
-                self.restore_drawing_dock();
-                self.remember_drawing();
             }
-            Act::ExportPdf => self.docs[self.active].pdf_export = Some(Default::default()),
             Act::ExportStep => self.export_step(),
             Act::Exit => ui.send_viewport_cmd(egui::ViewportCommand::Close),
             Act::NewProject => self.project_by_dialog(true),
             Act::OpenProject => self.project_by_dialog(false),
             Act::CloseProject => self.set_project(None),
-            Act::Undo => self.send(Request::Command("undo", json!({}))),
-            Act::Redo => self.send(Request::Command("redo", json!({}))),
+            Act::Undo => {
+                if self.drawing_active() {
+                    if let Some(drawing) = &mut self.standalone {
+                        let _ = drawing.undo();
+                    }
+                } else {
+                    self.send(Request::Command("undo", json!({})));
+                }
+            }
+            Act::Redo => {
+                if self.drawing_active() {
+                    if let Some(drawing) = &mut self.standalone {
+                        let _ = drawing.redo();
+                    }
+                } else {
+                    self.send(Request::Command("redo", json!({})));
+                }
+            }
             Act::SmoothEdges => self.smooth = !self.smooth,
             Act::Touchpad => self.touchpad = !self.touchpad,
             Act::Perspective => self.docs[self.active].camera.perspective = !self.docs[self.active].camera.perspective,
@@ -12422,6 +12743,8 @@ impl Viewer {
         let r = ui.menu_button(self.i18n.t("menu-file", "File").to_string(), |ui| {
             self.item(ui, Act::New, true);
             self.item(ui, Act::Open, true);
+            self.item(ui, Act::NewDrawing, true);
+            self.item(ui, Act::DrawingFromModel, true);
             ui.add_enabled_ui(!self.recent.is_empty(), |ui| {
                 ui.menu_button(self.i18n.t("menu-open-recent", "Open recent").to_string(), |ui| {
                     if let Some(p) = recent_menu(ui, &self.recent, std::path::Path::exists) {
@@ -13150,10 +13473,12 @@ impl Viewer {
         self.receive();
         self.spots.clear();
         // eframe delivers Close as a new close request, which must pass once exit is confirmed.
-        let ready_to_quit =
-            self.quitting == Some(false) || (self.quitting == Some(true) && (0..self.docs.len()).all(|i| !self.docs[i].busy && !self.dirty(i)));
+        let ready_to_quit = self.quitting == Some(false)
+            || (self.quitting == Some(true)
+                && (0..self.docs.len()).all(|i| !self.docs[i].busy && !self.dirty(i))
+                && self.standalone.as_ref().is_none_or(|drawing| !drawing.is_modified()));
         if ui.input(|i| i.viewport().close_requested()) {
-            let changed = (0..self.docs.len()).any(|i| self.dirty(i));
+            let changed = (0..self.docs.len()).any(|i| self.dirty(i)) || self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified());
             if !ready_to_quit && (changed || self.quitting_dialog || self.quitting.is_some()) {
                 ui.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if changed && self.quitting.is_none() {
@@ -13167,7 +13492,7 @@ impl Viewer {
         egui::Panel::top("datum_toolbar").show(ui, |ui| self.top_row(ui));
         egui::Panel::top("datum_tabs").frame(egui::Frame::NONE.fill(ui.visuals().panel_fill)).exact_size(30.0).show(ui, |ui| self.tab_bar(ui));
         // The title follows the active tab, once a click on the strip has chosen it.
-        let t = title(self.project.as_deref(), self.docs[self.active].path.as_deref());
+        let t = title(self.project.as_deref(), self.title_path());
         if t != self.titled {
             ui.send_viewport_cmd(egui::ViewportCommand::Title(t.clone()));
             self.titled = t;
@@ -13221,8 +13546,7 @@ impl Viewer {
         let drawing_open = crate::dock::is_open(&self.dock, crate::dock::Pane::Drawing);
         if self.standalone.is_some() {
             if !drawing_open {
-                self.standalone = None;
-                self.restore_drawing_dock();
+                self.close_drawing();
             }
         } else if self.docs[self.active].drawing_open != drawing_open {
             self.set_drawing_open(drawing_open);
@@ -13406,6 +13730,7 @@ mod tests {
             recent: Vec::new(),
             last_opened: None,
             standalone: None,
+            drawing_focus: false,
             drawing_documents: BTreeSet::new(),
             project: None,
             recent_projects: Vec::new(),
@@ -17257,6 +17582,433 @@ mod tests {
     }
 
     #[test]
+    fn drawing_creation_from_nothing_or_model_is_editable_and_leaves_model_untouched() {
+        let dir = std::env::temp_dir().join(format!("datum-view-drawing-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model_path = dir.join("part.json");
+        let model_bytes = std::fs::read(reference_model("flange.json")).unwrap();
+        std::fs::write(&model_path, &model_bytes).unwrap();
+        let (mut v, inbox) = viewer("flange.json");
+        assert!(!v.available(Act::DrawingFromModel.action()), "the model has no file yet");
+        v.docs[v.active].path = Some(model_path.clone());
+        assert!(v.available(Act::DrawingFromModel.action()));
+        let ctx = egui::Context::default();
+
+        let empty_path = dir.join("empty.drawing.json");
+        v.create_drawing(&ctx, empty_path.clone(), None).unwrap();
+        assert!(v.drawing_active());
+        assert_eq!(v.docs[0].path.as_deref(), Some(model_path.as_path()));
+        assert_eq!(std::fs::read(&model_path).unwrap(), model_bytes);
+        {
+            let drawing = v.standalone.as_mut().unwrap();
+            assert_eq!(drawing.doc().unwrap().source(), None);
+            assert!(!drawing.is_modified());
+            assert_eq!(drawing.doc().unwrap().sheets().len(), 1);
+            drawing.add_sheet("ESKD", "A3").unwrap();
+            assert!(drawing.is_modified());
+            drawing.save().unwrap();
+            assert!(!drawing.is_modified());
+            drawing.undo().unwrap();
+            assert!(drawing.is_modified());
+            drawing.redo().unwrap();
+            assert!(!drawing.is_modified());
+        }
+        let saved: Json = serde_json::from_slice(&std::fs::read(&empty_path).unwrap()).unwrap();
+        assert_eq!(saved["sheets"].as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read(&model_path).unwrap(), model_bytes);
+
+        let from_model_path = dir.join("part.drawing.json");
+        v.create_drawing(&ctx, from_model_path.clone(), Some(&model_path)).unwrap();
+        assert!(v.drawing_active());
+        assert_eq!(v.docs[0].path.as_deref(), Some(model_path.as_path()));
+        assert_eq!(std::fs::read(&model_path).unwrap(), model_bytes);
+        assert!(from_model_path.exists());
+        {
+            let drawing = v.standalone.as_ref().unwrap();
+            assert_eq!(drawing.doc().unwrap().source(), Some(Path::new("part.json")));
+            assert_eq!(drawing.doc().unwrap().sheets().len(), 1);
+            assert!(!drawing.is_modified());
+        }
+        let features = v.docs[0].model.as_ref().unwrap().inspect["features"].as_array().unwrap();
+        assert!(features.iter().all(|feature| feature["op"] != "drawing_sheet"));
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(!sent.iter().any(|request| matches!(request, Request::Command("save" | "add", _))));
+        drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drawing_tab_shows_focuses_and_closes() {
+        use crate::dock::{Pane, is_open};
+        let dir = std::env::temp_dir().join(format!("datum-view-drawing-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("standalone.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        std::fs::copy(fixture, &path).unwrap();
+        let model_path = reference_model("symmetric_plate.json");
+        let (mut v, inbox) = viewer("symmetric_plate.json");
+        v.docs[0].path = Some(model_path.clone());
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path.clone());
+        assert!(v.drawing_active());
+        assert_eq!(v.docs.len(), 1);
+        assert_eq!(v.title_path(), Some(path.as_path()));
+        assert!(v.available(Act::Save.action()));
+        assert!(!v.available(Act::Undo.action()));
+        assert!(!v.available(Act::Redo.action()));
+        assert!(v.available(Act::Close.action()));
+        assert!(inbox.try_iter().next().is_none());
+        let mut h = egui_kittest::Harness::builder().with_size([500.0, 60.0]).build_ui_state(|ui, v: &mut Viewer| v.tab_bar(ui), v);
+        h.run();
+        h.get_by_label("symmetric_plate").click();
+        h.run();
+        assert!(!h.state().drawing_active());
+        assert!(h.state().standalone.is_some(), "switching to the model keeps the drawing");
+        assert_eq!(h.state().title_path(), Some(model_path.as_path()));
+        h.get_by_label("standalone.drawing.json").click();
+        h.run();
+        assert!(h.state().drawing_active());
+        assert_eq!(h.state().title_path(), Some(path.as_path()));
+        h.state_mut().standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        h.run();
+        h.get_by_label("• standalone.drawing.json");
+        h.state_mut().standalone.as_mut().unwrap().save().unwrap();
+        h.run();
+        let close = h.get_all_by_label("×").last().unwrap();
+        close.click();
+        h.run();
+        assert!(h.state().standalone.is_none());
+        assert!(!h.state().drawing_active());
+        assert!(!is_open(&h.state().dock, Pane::Drawing));
+
+        inbox.try_iter().for_each(drop);
+        let ui_ctx = egui::Context::default();
+        let run_action = |v: &mut Viewer, act: Act| {
+            let mut output = ui_ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, act));
+            output.textures_delta.clear();
+        };
+        h.state_mut().open_path(&ctx, path.clone());
+        assert!(h.state().drawing_active());
+        h.state_mut().standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        assert!(h.state().available(Act::Undo.action()));
+        run_action(h.state_mut(), Act::Undo);
+        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 2);
+        assert!(h.state().available(Act::Redo.action()));
+        assert!(inbox.try_iter().next().is_none(), "drawing undo is not a model command");
+        run_action(h.state_mut(), Act::Redo);
+        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 3);
+        run_action(h.state_mut(), Act::Save);
+        assert!(!h.state().standalone.as_ref().unwrap().is_modified());
+        assert!(inbox.try_iter().next().is_none(), "drawing save is not a model command");
+
+        h.state_mut().activate(0);
+        assert!(!h.state().drawing_active());
+        assert!(h.state().standalone.is_some(), "the drawing stays open beside the model");
+        run_action(h.state_mut(), Act::Save);
+        assert!(inbox.try_iter().any(|request| matches!(request, Request::Command("save", _))), "the model saves");
+        h.state_mut().standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        let before = h.state().standalone.as_ref().unwrap().doc().unwrap().sheets().to_vec();
+        run_action(h.state_mut(), Act::Undo);
+        assert!(inbox.try_iter().any(|request| matches!(request, Request::Command("undo", _))), "the model undoes");
+        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets(), before.as_slice(), "the drawing was not undone");
+
+        h.state_mut().drawing_focus = true;
+        run_action(h.state_mut(), Act::Undo);
+        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 3);
+        assert!(!h.state().standalone.as_ref().unwrap().is_modified());
+        assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command("undo", _))));
+        run_action(h.state_mut(), Act::Close);
+        assert!(h.state().standalone.is_none());
+        assert!(!h.state().drawing_active());
+        assert!(!inbox.try_iter().any(|request| matches!(request, Request::Close)));
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closing_a_changed_drawing_panel_saves_discards_or_reopens() {
+        use crate::dock::{Pane, close, is_open};
+        let dir = std::env::temp_dir().join(format!("datum-view-drawing-panel-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("standalone.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        std::fs::copy(fixture, &path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path.clone());
+        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+
+        close(&mut v.dock, Pane::Drawing);
+        assert!(!is_open(&v.dock, Pane::Drawing));
+        assert!(!v.apply_drawing_close(DrawingClose::Cancel));
+        assert!(v.standalone.is_some(), "cancel keeps the drawing");
+        assert!(is_open(&v.dock, Pane::Drawing), "cancel reopens the drawing pane");
+        assert_eq!(std::fs::read(&path).unwrap(), original, "cancel writes nothing");
+
+        close(&mut v.dock, Pane::Drawing);
+        assert!(v.apply_drawing_close(DrawingClose::Discard));
+        assert!(v.standalone.is_none());
+        assert!(!is_open(&v.dock, Pane::Drawing));
+        assert_eq!(std::fs::read(&path).unwrap(), original, "discard writes nothing");
+
+        v.open_path(&ctx, path.clone());
+        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        close(&mut v.dock, Pane::Drawing);
+        assert!(v.apply_drawing_close(DrawingClose::Save));
+        assert!(v.standalone.is_none());
+        let saved: Json = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["sheets"].as_array().unwrap().len(), 2);
+
+        v.open_path(&ctx, path.clone());
+        assert!(is_open(&v.dock, Pane::Drawing));
+        close(&mut v.dock, Pane::Drawing);
+        let mut h = egui_kittest::Harness::builder().with_size([800.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.step();
+        assert!(h.state().standalone.is_none(), "an unmodified drawing closes with its pane");
+        assert!(!is_open(&h.state().dock, Pane::Drawing));
+        h.step();
+        assert!(h.state().standalone.is_none());
+        assert!(!is_open(&h.state().dock, Pane::Drawing), "the closed pane stays closed");
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn changed_drawing_keeps_window_open_and_save_all_saves_it_or_stays_on_error() {
+        let dir = std::env::temp_dir().join(format!("datum-view-drawing-quit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("standalone.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        std::fs::copy(fixture, &path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path.clone());
+        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        assert!(v.unsaved_names().contains(&"standalone.drawing.json".to_string()));
+
+        let mut h = egui_kittest::Harness::builder().with_size([800.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        let root = egui::ViewportId::ROOT;
+        h.input_mut().viewports.get_mut(&root).unwrap().events.push(egui::ViewportEvent::Close);
+        h.step();
+        assert!(h.state().quitting_dialog, "the changed drawing asks first");
+        assert!(h.output().viewport_output[&root].commands.contains(&egui::ViewportCommand::CancelClose));
+
+        h.input_mut().viewports.get_mut(&root).unwrap().events.clear();
+        h.state_mut().quit(Quit::SaveAll);
+        assert_eq!(h.state().quitting, Some(true));
+        assert!(!h.state().standalone.as_ref().unwrap().is_modified());
+        let saved: Json = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["sheets"].as_array().unwrap().len(), 2);
+        h.step();
+        assert!(h.output().viewport_output[&root].commands.contains(&egui::ViewportCommand::Close));
+
+        h.state_mut().standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        assert!(h.state().standalone.as_ref().unwrap().is_modified());
+        h.state_mut().quitting = None;
+        h.state_mut().quitting_dialog = true;
+        std::fs::remove_dir_all(&dir).unwrap();
+        h.state_mut().quit(Quit::SaveAll);
+        assert_eq!(h.state().quitting, None, "a save error cancels leaving");
+        assert!(h.state().standalone.as_ref().unwrap().is_modified());
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discarding_closes_a_changed_drawing_without_writing() {
+        let dir = std::env::temp_dir().join(format!("datum-view-drawing-discard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("standalone.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        std::fs::copy(fixture, &path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path.clone());
+        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        v.quitting_dialog = true;
+        v.quit(Quit::Discard);
+        assert_eq!(v.quitting, Some(false));
+        assert_eq!(std::fs::read(&path).unwrap(), original, "discard writes nothing");
+        assert!(v.standalone.as_ref().unwrap().is_modified());
+        drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn replacing_a_changed_drawing_checks_close_choice_before_opening_or_creating() {
+        let dir = std::env::temp_dir().join(format!("datum-view-drawing-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let a_path = dir.join("a.drawing.json");
+        let b_path = dir.join("b.drawing.json");
+        std::fs::copy(&fixture, &a_path).unwrap();
+        std::fs::copy(&fixture, &b_path).unwrap();
+        let a_original = std::fs::read(&a_path).unwrap();
+        let b_original = std::fs::read(&b_path).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+
+        assert!(v.open_drawing_with(&ctx, a_path.clone(), DrawingClose::Discard));
+        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+
+        assert!(!v.open_drawing_with(&ctx, b_path.clone(), DrawingClose::Cancel));
+        assert_eq!(v.standalone.as_ref().unwrap().path(), a_path.as_path());
+        assert!(v.standalone.as_ref().unwrap().is_modified());
+        assert_eq!(std::fs::read(&a_path).unwrap(), a_original);
+        assert_eq!(std::fs::read(&b_path).unwrap(), b_original);
+
+        let temp = a_path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        assert!(!v.open_drawing_with(&ctx, b_path.clone(), DrawingClose::Save));
+        assert_eq!(v.standalone.as_ref().unwrap().path(), a_path.as_path());
+        assert!(v.standalone.as_ref().unwrap().is_modified());
+        assert_eq!(std::fs::read(&a_path).unwrap(), a_original);
+        assert_eq!(std::fs::read(&b_path).unwrap(), b_original);
+        std::fs::remove_dir_all(&temp).unwrap();
+
+        assert!(v.open_drawing_with(&ctx, b_path.clone(), DrawingClose::Save));
+        assert_eq!(v.standalone.as_ref().unwrap().path(), b_path.as_path());
+        assert!(!v.standalone.as_ref().unwrap().is_modified());
+        let saved_a: Json = serde_json::from_slice(&std::fs::read(&a_path).unwrap()).unwrap();
+        assert_eq!(saved_a["sheets"].as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read(&b_path).unwrap(), b_original);
+
+        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        let c_path = dir.join("c.drawing.json");
+        assert!(!v.create_drawing_with(&ctx, c_path.clone(), None, DrawingClose::Cancel).unwrap());
+        assert!(!c_path.exists());
+        assert_eq!(v.standalone.as_ref().unwrap().path(), b_path.as_path());
+        assert!(v.standalone.as_ref().unwrap().is_modified());
+        assert_eq!(std::fs::read(&b_path).unwrap(), b_original);
+
+        assert!(v.create_drawing_with(&ctx, c_path.clone(), None, DrawingClose::Discard).unwrap());
+        assert!(c_path.exists());
+        assert_eq!(v.standalone.as_ref().unwrap().path(), c_path.as_path());
+        assert_eq!(std::fs::read(&b_path).unwrap(), b_original, "discard does not write the replaced drawing");
+
+        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        let d_path = dir.join("d.drawing.json");
+        assert!(v.create_drawing_with(&ctx, d_path.clone(), None, DrawingClose::Save).unwrap());
+        assert_eq!(v.standalone.as_ref().unwrap().path(), d_path.as_path());
+        let saved_c: Json = serde_json::from_slice(&std::fs::read(&c_path).unwrap()).unwrap();
+        assert_eq!(saved_c["sheets"].as_array().unwrap().len(), 2);
+        assert!(d_path.exists());
+        drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_drawing_paths_are_normalized_and_overwrite_is_confirmed() {
+        assert_eq!(normalize_drawing_path(PathBuf::from("/tmp/plan.json")), PathBuf::from("/tmp/plan.drawing.json"));
+        assert_eq!(normalize_drawing_path(PathBuf::from("/tmp/plan")), PathBuf::from("/tmp/plan.drawing.json"));
+        assert_eq!(normalize_drawing_path(PathBuf::from("/tmp/plan.drawing.json")), PathBuf::from("/tmp/plan.drawing.json"));
+        let dir = std::env::temp_dir().join(format!("datum-view-drawing-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("plan.drawing.json");
+        std::fs::write(&existing, b"old").unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        assert_eq!(v.new_drawing_path(dir.join("plan.json"), |_| false), None);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+        assert_eq!(v.new_drawing_path(dir.join("plan.json"), |_| true), Some(existing.clone()));
+
+        let sub = dir.join("fresh");
+        std::fs::create_dir_all(&sub).unwrap();
+        let chosen = sub.join("plan.json");
+        let ctx = egui::Context::default();
+        v.create_drawing(&ctx, chosen.clone(), None).unwrap();
+        assert!(!chosen.exists());
+        let normalized = sub.join("plan.drawing.json");
+        assert!(normalized.exists());
+        assert_eq!(v.standalone.as_ref().unwrap().path(), normalized.as_path());
+        let (mut reopened, _second) = viewer("symmetric_plate.json");
+        reopened.open_path(&ctx, normalized.clone());
+        assert!(reopened.standalone.is_some() && reopened.drawing_active());
+        assert_eq!(reopened.standalone.as_ref().unwrap().path(), normalized.as_path());
+        drop(v);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drawing_action_cancels_without_closing_and_export_pdf_stays_model_only() {
+        use crate::dock::{Pane, close, is_open};
+        let dir = std::env::temp_dir().join(format!("datum-view-drawing-action-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("standalone.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        std::fs::copy(fixture, &path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let (mut v, inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path.clone());
+        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+
+        close(&mut v.dock, Pane::Drawing);
+        assert!(!v.toggle_drawing_with(DrawingClose::Cancel));
+        assert!(v.standalone.is_some());
+        assert!(is_open(&v.dock, Pane::Drawing));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        close(&mut v.dock, Pane::Drawing);
+        assert!(!v.toggle_drawing_with(DrawingClose::Save));
+        assert!(v.standalone.is_some());
+        assert!(is_open(&v.dock, Pane::Drawing));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir_all(&temp).unwrap();
+
+        assert!(v.drawing_active());
+        assert!(!v.available(Act::ExportPdf.action()));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::ExportPdf));
+        output.textures_delta.clear();
+        assert!(v.docs[v.active].pdf_export.is_none());
+        v.docs[v.active].pdf_export = Some(Default::default());
+        v.pdf_dialog(&ctx);
+        assert!(v.docs[v.active].pdf_export.is_none());
+        assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))));
+
+        v.drawing_focus = false;
+        assert!(v.available(Act::ExportPdf.action()));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::ExportPdf));
+        output.textures_delta.clear();
+        assert!(v.docs[v.active].pdf_export.is_some());
+        drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn opening_a_model_does_not_create_a_drawing_or_read_its_files() {
+        let dir = std::env::temp_dir().join(format!("datum-view-model-no-drawing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model_path = dir.join("part.json");
+        std::fs::copy(reference_model("flange.json"), &model_path).unwrap();
+        std::fs::write(dir.join("part.drawing.json"), "not a drawing").unwrap();
+        let (mut v, inbox) = viewer("symmetric_plate.json");
+        make_pristine(&mut v);
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, model_path.clone());
+        assert!(v.standalone.is_none());
+        assert!(!v.drawing_active());
+        assert_eq!(v.title_path(), Some(model_path.as_path()));
+        assert!(!crate::dock::is_open(&v.dock, crate::dock::Pane::Drawing));
+        assert!(inbox.try_iter().any(|request| matches!(request, Request::Open { .. })));
+        drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn drawing_visibility_follows_the_file_between_tabs_and_reopens() {
         use crate::dock::{Pane, close, is_open};
         let (mut v, first_inbox) = viewer("symmetric_plate.json");
@@ -19914,6 +20666,31 @@ mod tests {
         assert_eq!(v.active, 0, "round");
         v.cycle_tab(-1);
         assert_eq!(v.active, 1, "back round");
+    }
+
+    #[test]
+    fn the_tabs_go_round_through_the_drawing_tab() {
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.docs.push(document("parametric.json").0);
+        v.active = 0;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        v.open_path(&egui::Context::default(), path);
+        assert!(v.drawing_active());
+        v.cycle_tab(1);
+        assert!(!v.drawing_active());
+        assert_eq!(v.active, 0);
+        v.cycle_tab(1);
+        assert_eq!(v.active, 1);
+        assert!(!v.drawing_active());
+        v.cycle_tab(1);
+        assert!(v.drawing_active());
+        v.cycle_tab(-1);
+        assert!(!v.drawing_active());
+        assert_eq!(v.active, 1);
+        v.cycle_tab(-1);
+        assert_eq!(v.active, 0);
+        v.cycle_tab(-1);
+        assert!(v.drawing_active());
     }
 
     #[test]

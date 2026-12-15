@@ -1,6 +1,6 @@
 //! Paper preview of the same laid-out drawing exported to PDF.
 
-use datum_model::drawing::{DrawingDocument, DrawingPreview};
+use datum_model::drawing::{DrawingDocument, DrawingPreview, DrawingSession, VIEWS_KEY};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use datum_drawing::pdf::Geometry;
 use datum_model::drawing::dimensions::{DrawingAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
 use datum_model::drawing::{DimensionOverlay, DrawingPage, STANDARD_KEY, TABLE_KEY};
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
+use serde_json::Value;
 
 use crate::app::OpenModels;
 use crate::canvas::Canvas;
@@ -20,7 +21,7 @@ mod placement;
 use dimensions::DimensionTool;
 pub(crate) use placement::{Control, DirectionPick};
 
-use datum_drawing::sheet::LayerAssignments;
+use datum_drawing::sheet::{LayerAssignments, Orientation};
 pub(crate) const SELECTED: Color32 = Color32::from_rgb(225, 106, 32);
 
 pub type PreviewResult = Arc<Result<Preview, String>>;
@@ -106,12 +107,29 @@ pub struct Preview {
 /// Independent of the active model tab and its editing tools.
 pub(crate) struct Standalone {
     path: std::path::PathBuf,
-    pending: std::sync::mpsc::Receiver<Result<LoadedDrawing, String>>,
+    session: Option<DrawingSession>,
+    pending: Option<std::sync::mpsc::Receiver<Result<LoadedDrawing, String>>>,
     loaded: Option<Result<LoadedDrawing, String>>,
     checking: Option<std::sync::mpsc::Receiver<Result<Replacement, String>>>,
     replacement: Option<Replacement>,
     error: Option<String>,
     view: DrawingView,
+    selected_sheet: usize,
+    rename: Option<(usize, String)>,
+    render_needed: bool,
+    project_root: Option<PathBuf>,
+    tree: Option<Vec<SheetRow>>,
+    tree_lang: String,
+    standards: Option<Vec<String>>,
+    formats: Option<Vec<String>>,
+    standards_popup_open: bool,
+    formats_popup_open: bool,
+    #[cfg(test)]
+    tree_builds: usize,
+    #[cfg(test)]
+    standards_loads: usize,
+    #[cfg(test)]
+    formats_loads: usize,
     pub(crate) isolation: Option<crate::app::Isolation>,
 }
 
@@ -127,13 +145,111 @@ struct Replacement {
     description: String,
 }
 
+#[derive(Clone, Debug)]
+struct SheetRow {
+    name: String,
+    standard: String,
+    format: String,
+    orientation: String,
+    views: Vec<String>,
+    dimensions: Vec<String>,
+}
+
+fn sheet_rows(doc: &DrawingDocument, lang: &crate::i18n::I18n) -> Vec<SheetRow> {
+    doc.sheets()
+        .iter()
+        .enumerate()
+        .map(|(index, sheet)| {
+            let metadata = sheet.get("metadata");
+            let views = metadata
+                .and_then(|m| m.get(VIEWS_KEY))
+                .and_then(Value::as_array)
+                .map(|views| {
+                    views
+                        .iter()
+                        .map(|view| {
+                            let direction = view.get("direction").and_then(Value::as_str).unwrap_or("?");
+                            let mut label = match view.get("id").and_then(Value::as_u64) {
+                                Some(id) => format!("{direction} #{id}"),
+                                None => direction.to_string(),
+                            };
+                            let detail = if let Some(parent) = view.get("parent").filter(|parent| !parent.is_null()) {
+                                let text = match parent {
+                                    Value::String(text) => text.clone(),
+                                    Value::Object(map) if map.len() == 1 => map
+                                        .iter()
+                                        .map(|(key, value)| match value.as_u64() {
+                                            Some(number) => format!("{key}: {number}"),
+                                            None => format!("{key}: {value}"),
+                                        })
+                                        .next()
+                                        .unwrap_or_default(),
+                                    _ => parent.to_string(),
+                                };
+                                format!("{} {text}", lang.t("drawing-view-parent", "parent"))
+                            } else if let Some(source) = view.get("source").and_then(Value::as_object) {
+                                let document = source.get("document").and_then(Value::as_str).unwrap_or_default();
+                                let level = source.get("level").and_then(Value::as_str);
+                                let output = source.get("output").and_then(Value::as_str).unwrap_or_default();
+                                let text = match (document.is_empty(), level) {
+                                    (false, Some(level)) => format!("{document} [{level}]"),
+                                    (false, None) => document.to_string(),
+                                    (true, _) => output.to_string(),
+                                };
+                                if text.is_empty() { String::new() } else { format!("{} {text}", lang.t("drawing-view-source", "source")) }
+                            } else {
+                                String::new()
+                            };
+                            if !detail.is_empty() {
+                                label.push_str(&format!(" · {detail}"));
+                            }
+                            label
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let dimensions = metadata
+                .and_then(|m| m.get(METADATA_KEY))
+                .and_then(Value::as_array)
+                .map(|dimensions| {
+                    dimensions
+                        .iter()
+                        .enumerate()
+                        .map(|(index, dimension)| {
+                            let direction = dimension.get("direction").and_then(Value::as_str).unwrap_or("?");
+                            let view = match dimension.get("view") {
+                                Some(Value::String(view)) => view.clone(),
+                                Some(view) => view.to_string(),
+                                None => "flat".into(),
+                            };
+                            format!("{}: {direction} ({view})", index + 1)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let orientation = match doc.sheet_orientation(index) {
+                Ok(Orientation::Landscape) => "landscape",
+                Ok(Orientation::Portrait) | Err(_) => "portrait",
+            };
+            SheetRow {
+                name: sheet.get("name").and_then(Value::as_str).unwrap_or("?").to_string(),
+                standard: sheet.get("standard").and_then(Value::as_str).unwrap_or_default().to_string(),
+                format: sheet.get("format").and_then(Value::as_str).unwrap_or_default().to_string(),
+                orientation: orientation.to_string(),
+                views,
+                dimensions,
+            }
+        })
+        .collect()
+}
+
 impl Replacement {
-    fn prepare(path: &Path, old: &Path, selected: &Path, sources: &OpenModels) -> Result<Self, String> {
+    fn prepare(path: &Path, base: &DrawingDocument, old: &Path, selected: &Path, sources: &OpenModels) -> Result<Self, String> {
         let original = std::fs::read(path).map_err(|e| e.to_string())?;
-        let mut doc = DrawingDocument::open(path)?;
-        let base = path.canonicalize().map_err(|e| e.to_string())?;
+        let mut doc = base.clone();
+        let base_path = path.canonicalize().map_err(|e| e.to_string())?;
         let file = selected.canonicalize().map_err(|e| e.to_string())?;
-        let dir = base.parent().ok_or("missing drawing directory")?;
+        let dir = base_path.parent().ok_or("missing drawing directory")?;
         let (depth, tail) = dir
             .ancestors()
             .enumerate()
@@ -149,11 +265,16 @@ impl Replacement {
         Ok(Self { original, doc, drawing, description: format!("{} → {}", old.display(), new.display()) })
     }
 
-    fn save(&self, path: &Path, changed: &str) -> Result<(), String> {
+    fn save(&self, path: &Path, session: &mut DrawingSession, changed: &str) -> Result<(), String> {
         if std::fs::read(path).map_err(|e| e.to_string())? != self.original {
             return Err(changed.into());
         }
-        self.doc.save()
+        let doc = self.doc.clone();
+        session.edit(|target| {
+            *target = doc;
+            Ok(())
+        })?;
+        session.save()
     }
 }
 
@@ -171,19 +292,251 @@ impl LoadedDrawing {
 
 impl Standalone {
     pub(crate) fn open(path: std::path::PathBuf, ctx: egui::Context, sources: OpenModels) -> Self {
-        let (tx, pending) = std::sync::mpsc::channel();
-        let input = path.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(Self::load(&input, &sources));
-            ctx.request_repaint();
-        });
-        Self { path, pending, loaded: None, checking: None, replacement: None, error: None, view: Default::default(), isolation: None }
+        let project_root = datum_model::workspace::project_root(&path);
+        let mut standalone = Self {
+            path,
+            session: None,
+            pending: None,
+            loaded: None,
+            checking: None,
+            replacement: None,
+            error: None,
+            view: Default::default(),
+            selected_sheet: 0,
+            rename: None,
+            render_needed: false,
+            project_root,
+            tree: None,
+            tree_lang: String::new(),
+            standards: None,
+            formats: None,
+            standards_popup_open: false,
+            formats_popup_open: false,
+            #[cfg(test)]
+            tree_builds: 0,
+            #[cfg(test)]
+            standards_loads: 0,
+            #[cfg(test)]
+            formats_loads: 0,
+            isolation: None,
+        };
+        match DrawingSession::open(&standalone.path) {
+            Ok(session) => {
+                standalone.session = Some(session);
+                standalone.start_render(ctx, sources);
+            }
+            Err(error) => standalone.loaded = Some(Err(error)),
+        }
+        standalone
     }
 
+    fn render_doc(doc: &DrawingDocument, sources: &OpenModels) -> Result<LoadedDrawing, String> {
+        let result = DrawingPreview::default().render_with(doc, &|path| sources.lookup(path))?;
+        LoadedDrawing::from_result(doc, result)
+    }
+
+    #[cfg(test)]
     fn load(path: &std::path::Path, sources: &OpenModels) -> Result<LoadedDrawing, String> {
         let doc = DrawingDocument::open(path)?;
-        let result = DrawingPreview::default().render_with(&doc, &|path| sources.lookup(path))?;
-        LoadedDrawing::from_result(&doc, result)
+        Self::render_doc(&doc, sources)
+    }
+
+    fn start_render(&mut self, ctx: egui::Context, sources: OpenModels) {
+        let Some(session) = &self.session else { return };
+        let doc = session.doc().clone();
+        let (tx, pending) = std::sync::mpsc::channel();
+        self.pending = Some(pending);
+        self.render_needed = false;
+        std::thread::spawn(move || {
+            let _ = tx.send(Self::render_doc(&doc, &sources));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_preview(&mut self) {
+        let outcome = self.pending.as_ref().and_then(|receiver| match receiver.try_recv() {
+            Ok(result) => Some(Ok(result)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(error) => Some(Err(error)),
+        });
+        if let Some(outcome) = outcome {
+            self.pending = None;
+            self.loaded = Some(match outcome {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            });
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn session(&self) -> Option<&DrawingSession> {
+        self.session.as_ref()
+    }
+
+    pub(crate) fn doc(&self) -> Option<&DrawingDocument> {
+        self.session.as_ref().map(DrawingSession::doc)
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub(crate) fn error_text(&self) -> Option<String> {
+        match &self.loaded {
+            Some(Err(error)) => Some(error.clone()),
+            _ => self.error.clone(),
+        }
+    }
+
+    pub(crate) fn report_error(&mut self, error: String) {
+        self.error = Some(error);
+    }
+
+    pub(crate) fn is_modified(&self) -> bool {
+        self.session.as_ref().is_some_and(DrawingSession::is_modified)
+    }
+
+    pub(crate) fn can_undo(&self) -> bool {
+        self.session.as_ref().is_some_and(DrawingSession::can_undo)
+    }
+
+    pub(crate) fn can_redo(&self) -> bool {
+        self.session.as_ref().is_some_and(DrawingSession::can_redo)
+    }
+
+    pub(crate) fn save(&mut self) -> Result<(), String> {
+        let result = match self.session.as_mut() {
+            Some(session) => session.save(),
+            None => Err("the drawing is not open".into()),
+        };
+        match &result {
+            Ok(()) => self.error = None,
+            Err(error) => self.error = Some(error.clone()),
+        }
+        result
+    }
+
+    pub(crate) fn undo(&mut self) -> Result<(), String> {
+        let result = match self.session.as_mut() {
+            Some(session) => session.undo(),
+            None => Err("the drawing is not open".into()),
+        };
+        match &result {
+            Ok(()) => {
+                self.render_needed = true;
+                self.error = None;
+                self.invalidate_document_cache();
+            }
+            Err(error) => self.error = Some(error.clone()),
+        }
+        result
+    }
+
+    pub(crate) fn redo(&mut self) -> Result<(), String> {
+        let result = match self.session.as_mut() {
+            Some(session) => session.redo(),
+            None => Err("the drawing is not open".into()),
+        };
+        match &result {
+            Ok(()) => {
+                self.render_needed = true;
+                self.error = None;
+                self.invalidate_document_cache();
+            }
+            Err(error) => self.error = Some(error.clone()),
+        }
+        result
+    }
+
+    fn session_edit<R>(&mut self, edit: impl FnOnce(&mut DrawingSession) -> Result<R, String>) -> Result<R, String> {
+        let result = match self.session.as_mut() {
+            Some(session) => edit(session),
+            None => Err("the drawing is not open".into()),
+        };
+        match &result {
+            Ok(_) => {
+                self.render_needed = true;
+                self.error = None;
+                self.invalidate_document_cache();
+            }
+            Err(error) => self.error = Some(error.clone()),
+        }
+        result
+    }
+
+    fn invalidate_document_cache(&mut self) {
+        self.tree = None;
+        self.standards = None;
+        self.formats = None;
+    }
+
+    fn reload_standards(&self) -> Vec<String> {
+        datum_model::library::load("drawing", self.project_root.as_deref()).entries.iter().map(|entry| entry.name().to_string()).collect()
+    }
+
+    fn ensure_tree(&mut self, lang: &crate::i18n::I18n) {
+        if self.tree.is_none() || self.tree_lang != lang.code() {
+            let rows = self.doc().map(|doc| sheet_rows(doc, lang)).unwrap_or_default();
+            self.tree = Some(rows);
+            self.tree_lang = lang.code().to_string();
+            #[cfg(test)]
+            {
+                self.tree_builds += 1;
+            }
+        }
+    }
+
+    fn ensure_standards(&mut self) {
+        if self.standards.is_none() {
+            self.standards = Some(self.reload_standards());
+            #[cfg(test)]
+            {
+                self.standards_loads += 1;
+            }
+        }
+    }
+
+    fn ensure_formats(&mut self, index: usize) {
+        if self.formats.is_none() {
+            let formats = self.doc().and_then(|doc| doc.sheet_formats(index).ok()).unwrap_or_default();
+            self.formats = Some(formats);
+            #[cfg(test)]
+            {
+                self.formats_loads += 1;
+            }
+        }
+    }
+
+    pub(crate) fn add_sheet(&mut self, standard: &str, format: &str) -> Result<usize, String> {
+        let result = self.session_edit(|session| session.add_sheet(standard, format));
+        if let Ok(index) = result {
+            self.selected_sheet = index;
+        }
+        result
+    }
+
+    pub(crate) fn remove_sheet(&mut self, index: usize) -> Result<(), String> {
+        let result = self.session_edit(|session| session.remove_sheet(index));
+        if result.is_ok() {
+            let len = self.doc().map_or(0, |doc| doc.sheets().len());
+            self.selected_sheet = self.selected_sheet.min(len.saturating_sub(1));
+        }
+        result
+    }
+
+    pub(crate) fn rename_sheet(&mut self, index: usize, name: &str) -> Result<(), String> {
+        self.session_edit(|session| session.rename_sheet(index, name))
+    }
+
+    pub(crate) fn update_sheet_format(&mut self, index: usize, format: &str, orientation: Option<&str>) -> Result<(), String> {
+        self.session_edit(|session| session.update_sheet_format(index, format, orientation))
+    }
+
+    pub(crate) fn update_sheet_standard(&mut self, index: usize, standard: &str) -> Result<(), String> {
+        self.session_edit(|session| session.update_sheet_standard(index, standard))
     }
 
     pub(crate) fn clear_selection(&mut self) {
@@ -209,13 +562,174 @@ impl Standalone {
         self.replacement.as_ref().map(|r| &r.drawing).or_else(|| self.loaded.as_ref()?.as_ref().ok())
     }
 
+    fn show_tree(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
+        if self.session.is_none() {
+            return;
+        }
+        self.ensure_tree(lang);
+        let len = self.tree.as_ref().map_or(0, Vec::len);
+        if len == 0 {
+            return;
+        }
+        self.selected_sheet = self.selected_sheet.min(len - 1);
+        let selected = self.selected_sheet;
+        let mut select = None;
+        let mut add = false;
+        let mut remove = false;
+        let mut rename_buf = self.rename.take();
+        {
+            let Some(rows) = self.tree.as_ref() else { return };
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(lang.t("drawing-sheet-add", "Add sheet")).clicked() {
+                    add = true;
+                }
+                if ui.add_enabled(rows.len() > 1, egui::Button::new(lang.t("drawing-sheet-remove", "Remove sheet"))).clicked() {
+                    remove = true;
+                }
+            });
+            egui::ScrollArea::vertical().max_height(170.0).id_salt("drawing-document-tree").show(ui, |ui| {
+                for (index, row) in rows.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let text = format!("{} — {} {}", row.name, row.standard, row.format);
+                        if ui.selectable_label(selected == index, text).clicked() {
+                            select = Some(index);
+                        }
+                    });
+                    if !row.views.is_empty() || !row.dimensions.is_empty() {
+                        ui.indent(("drawing-sheet-details", index), |ui| {
+                            if !row.views.is_empty() {
+                                ui.label(lang.t("drawing-views", "Views"));
+                                for view in &row.views {
+                                    ui.weak(view);
+                                }
+                            }
+                            if !row.dimensions.is_empty() {
+                                ui.label(format!("{}: {}", lang.t("drawing-dimensions", "Dimensions"), row.dimensions.len()));
+                                for dimension in &row.dimensions {
+                                    ui.weak(dimension);
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        }
+        if let Some(index) = select {
+            self.selected_sheet = index;
+            rename_buf = None;
+            self.formats = None;
+        }
+        let selected_now = self.selected_sheet.min(len - 1);
+        let controls = ui.make_persistent_id("child");
+        let standard_popup = controls.with("drawing-sheet-standard").with("popup");
+        let format_popup = controls.with("drawing-sheet-format").with("popup");
+        let standard_open = egui::Popup::is_id_open(ui.ctx(), standard_popup);
+        if standard_open && !self.standards_popup_open {
+            self.standards = None;
+        }
+        self.standards_popup_open = standard_open;
+        let format_open = egui::Popup::is_id_open(ui.ctx(), format_popup);
+        if format_open && !self.formats_popup_open {
+            self.formats = None;
+        }
+        self.formats_popup_open = format_open;
+        self.ensure_standards();
+        self.ensure_formats(selected_now);
+        let (add_format, current_format) = {
+            let Some(rows) = self.tree.as_ref() else { return };
+            let row = &rows[selected_now];
+            (if row.standard == "ESKD" { row.format.clone() } else { "A4".into() }, row.format.clone())
+        };
+        let mut start_rename = None;
+        let mut commit_rename = None;
+        let mut standard_change = None;
+        let mut format_change = None;
+        let mut orientation_change = None;
+        {
+            let Some(rows) = self.tree.as_ref() else { return };
+            let row = &rows[selected_now];
+            let Some(standards) = self.standards.as_ref() else { return };
+            let Some(formats) = self.formats.as_ref() else { return };
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if let Some((index, text)) = &mut rename_buf {
+                    if *index == selected_now {
+                        ui.label(lang.t("drawing-sheet-name", "Name"));
+                        let response = ui.add(egui::TextEdit::singleline(text).id_salt("drawing-sheet-rename").desired_width(140.0));
+                        if ui.button(lang.t("drawing-sheet-rename", "Rename")).clicked()
+                            || response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        {
+                            commit_rename = Some((*index, text.clone()));
+                        }
+                    }
+                } else if ui.button(lang.t("drawing-sheet-rename", "Rename")).clicked() {
+                    start_rename = Some((selected_now, row.name.clone()));
+                }
+                ui.label(lang.t("drawing-sheet-standard", "Standard"));
+                egui::ComboBox::from_id_salt("drawing-sheet-standard").selected_text(&row.standard).show_ui(ui, |ui| {
+                    for name in standards {
+                        if ui.selectable_label(*name == row.standard, name).clicked() && *name != row.standard {
+                            standard_change = Some(name.clone());
+                            ui.close();
+                        }
+                    }
+                });
+                if !formats.is_empty() {
+                    ui.label(lang.t("drawing-sheet-format", "Format"));
+                    egui::ComboBox::from_id_salt("drawing-sheet-format").selected_text(&row.format).show_ui(ui, |ui| {
+                        for name in formats {
+                            if ui.selectable_label(*name == row.format, name).clicked() && *name != row.format {
+                                format_change = Some(name.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                ui.label(lang.t("drawing-sheet-orientation", "Orientation"));
+                let orientation = row.orientation.as_str();
+                for (value, label) in [
+                    ("portrait", lang.t("drawing-orientation-portrait", "Portrait")),
+                    ("landscape", lang.t("drawing-orientation-landscape", "Landscape")),
+                ] {
+                    if ui.selectable_label(orientation == value, label).clicked() && orientation != value {
+                        orientation_change = Some(value);
+                    }
+                }
+            });
+        }
+        if let Some((index, text)) = start_rename {
+            rename_buf = Some((index, text));
+        }
+        if let Some((index, text)) = commit_rename
+            && self.rename_sheet(index, &text).is_ok()
+        {
+            rename_buf = None;
+        }
+        self.rename = rename_buf;
+        if add {
+            let _ = self.add_sheet("ESKD", &add_format);
+        }
+        if remove {
+            let _ = self.remove_sheet(selected_now);
+        }
+        if let Some(name) = standard_change {
+            let _ = self.update_sheet_standard(selected_now, &name);
+        }
+        if let Some(name) = format_change {
+            let _ = self.update_sheet_format(selected_now, &name, None);
+        }
+        if let Some(orientation) = orientation_change {
+            let _ = self.update_sheet_format(selected_now, &current_format, Some(orientation));
+        }
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
         colors: &BTreeMap<String, [u8; 3]>,
         lang: &crate::i18n::I18n,
         pick: impl FnOnce(Option<PathBuf>) -> Option<PathBuf>,
-        sources: impl FnOnce() -> OpenModels,
+        mut sources: impl FnMut() -> OpenModels,
     ) {
         if let Some(rx) = &self.checking {
             match rx.try_recv() {
@@ -232,37 +746,91 @@ impl Standalone {
             }
             self.checking = None;
         }
+        self.poll_preview();
         if let Some(candidate) = self.replacement.take() {
             ui.label(&candidate.description);
+            let mut save_clicked = false;
+            let mut cancel = false;
             ui.horizontal(|ui| {
                 if ui.button(lang.t("drawing-relink-save", "Save replacement on all sheets")).clicked() {
-                    let changed = lang.t("drawing-relink-changed", "Drawing changed on disk. Cancel and refresh.");
-                    match candidate.save(&self.path, changed) {
-                        Ok(()) => {
-                            self.loaded = Some(Ok(candidate.drawing));
-                            self.error = None;
-                        }
-                        Err(error) => {
-                            self.error = Some(error);
-                            self.replacement = Some(candidate);
-                        }
-                    }
+                    save_clicked = true;
                 } else if ui.button(lang.t("cancel", "Cancel")).clicked() {
-                    self.clear_selection();
-                    self.error = None;
-                } else {
-                    self.replacement = Some(candidate);
+                    cancel = true;
                 }
             });
-        } else {
-            let reload = ui
-                .horizontal(|ui| {
-                    let clicked = ui.button(lang.t("drawing-reload", "Refresh drawing")).clicked();
-                    ui.label(self.path.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(self.path.display().to_string());
-                    clicked
-                })
-                .inner;
-            if reload {
+            if save_clicked {
+                let changed = lang.t("drawing-relink-changed", "Drawing changed on disk. Cancel and refresh.");
+                let result = match self.session.as_mut() {
+                    Some(session) => candidate.save(&self.path, session, changed),
+                    None => Err("the drawing is not open".into()),
+                };
+                match result {
+                    Ok(()) => {
+                        self.loaded = Some(Ok(candidate.drawing));
+                        self.pending = None;
+                        self.render_needed = false;
+                        self.error = None;
+                        self.invalidate_document_cache();
+                    }
+                    Err(error) => {
+                        self.error = Some(error);
+                        self.replacement = Some(candidate);
+                    }
+                }
+            } else if cancel {
+                self.clear_selection();
+                self.error = None;
+            } else {
+                self.replacement = Some(candidate);
+            }
+            if let Some(error) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if let Some(candidate) = &self.replacement {
+                candidate.drawing.preview.show(ui, &mut self.view, colors, |_, _| false);
+                return;
+            }
+        }
+        let mut save_clicked = false;
+        let mut undo_clicked = false;
+        let mut redo_clicked = false;
+        let mut reload = false;
+        ui.horizontal_wrapped(|ui| {
+            let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+            let label = if self.is_modified() { format!("• {name}") } else { name.into_owned() };
+            ui.strong(label).on_hover_text(self.path.display().to_string());
+            let has_session = self.session.is_some();
+            if ui.add_enabled(has_session, egui::Button::new(lang.t("drawing-save", "Save"))).clicked() {
+                save_clicked = true;
+            }
+            if ui.add_enabled(self.can_undo(), egui::Button::new(lang.t("drawing-undo", "Undo"))).clicked() {
+                undo_clicked = true;
+            }
+            if ui.add_enabled(self.can_redo(), egui::Button::new(lang.t("drawing-redo", "Redo"))).clicked() {
+                redo_clicked = true;
+            }
+            if ui.button(lang.t("drawing-reload", "Refresh drawing")).clicked() {
+                reload = true;
+            }
+        });
+        if save_clicked {
+            let _ = self.save();
+        }
+        if undo_clicked {
+            let _ = self.undo();
+        }
+        if redo_clicked {
+            let _ = self.redo();
+        }
+        if reload {
+            let cancel = self.is_modified()
+                && rfd::MessageDialog::new()
+                    .set_title("Datum")
+                    .set_description(lang.t("drawing-reload-unsaved", "The drawing has unsaved changes. Reload and discard them?"))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    != rfd::MessageDialogResult::Yes;
+            if !cancel {
                 let mut next = Self::open(self.path.clone(), ui.ctx().clone(), sources());
                 self.clear_selection();
                 next.view = std::mem::take(&mut self.view);
@@ -270,30 +838,14 @@ impl Standalone {
                 return;
             }
         }
+        self.show_tree(ui, lang);
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        if self.loaded.is_none() {
-            match self.pending.try_recv() {
-                Ok(result) => self.loaded = Some(result),
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ui.spinner();
-                    return;
-                }
-                Err(error) => self.loaded = Some(Err(error.to_string())),
-            }
-        }
-        let drawing = match &self.loaded {
-            None => return,
-            Some(Ok(data)) => data,
-            Some(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                return;
-            }
-        };
-        let drawing = self.replacement.as_ref().map_or(drawing, |r| &r.drawing);
         let mut chosen = None;
-        if !drawing.warnings.is_empty() {
+        if let Some(drawing) = self.current()
+            && !drawing.warnings.is_empty()
+        {
             egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                 for (old, reasons) in &drawing.warnings {
                     ui.push_id(old, |ui| {
@@ -310,6 +862,7 @@ impl Standalone {
         }
         if let Some(old) = chosen
             && let Some(file) = pick(self.path.parent().map(Path::to_path_buf))
+            && let Some(base) = self.doc().cloned()
         {
             let (tx, rx) = std::sync::mpsc::channel();
             self.checking = Some(rx);
@@ -318,11 +871,24 @@ impl Standalone {
             let ctx = ui.ctx().clone();
             let models = sources();
             std::thread::spawn(move || {
-                let _ = tx.send(Replacement::prepare(&path, &old, &file, &models));
+                let _ = tx.send(Replacement::prepare(&path, &base, &old, &file, &models));
                 ctx.request_repaint();
             });
         }
-        drawing.preview.show(ui, &mut self.view, colors, |_, _| false);
+        match &self.loaded {
+            Some(Ok(drawing)) => {
+                drawing.preview.show(ui, &mut self.view, colors, |_, _| false);
+            }
+            Some(Err(error)) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            None => {
+                ui.spinner();
+            }
+        }
+        if self.render_needed && self.session.is_some() {
+            self.start_render(ui.ctx().clone(), sources());
+        }
     }
 }
 
@@ -665,22 +1231,188 @@ mod tests {
         fs::copy(fixtures.join("a.json"), &moved).unwrap();
         fs::copy(fixtures.join("b.json"), &wrong).unwrap();
         let original = fs::read(&path).unwrap();
+        let mut session = DrawingSession::open(&path).unwrap();
+        let base = session.doc().clone();
         let sources = OpenModels::default();
         let old = Path::new("a.json");
         let partial = Standalone::load(&path, &sources).unwrap();
         assert_eq!(partial.warnings.len(), 1);
         assert!(partial.warnings[old].len() >= 3);
-        assert!(Replacement::prepare(&path, old, &wrong, &sources).is_err());
-        let candidate = Replacement::prepare(&path, old, &moved, &sources).unwrap();
+        assert!(Replacement::prepare(&path, &base, old, &wrong, &sources).is_err());
+        let candidate = Replacement::prepare(&path, &base, old, &moved, &sources).unwrap();
         assert!(candidate.drawing.warnings.is_empty());
         assert_eq!(candidate.drawing.preview.pages.len(), 2);
         assert_eq!(fs::read(&path).unwrap(), original);
         fs::write(&path, b"external edit").unwrap();
-        assert_eq!(candidate.save(&path, "changed").unwrap_err(), "changed");
+        assert_eq!(candidate.save(&path, &mut session, "changed").unwrap_err(), "changed");
         assert_eq!(fs::read(&path).unwrap(), b"external edit");
+        assert!(!session.is_modified() && !session.can_undo());
         fs::write(&path, original).unwrap();
-        candidate.save(&path, "changed").unwrap();
+        candidate.save(&path, &mut session, "changed").unwrap();
+        assert!(!session.is_modified() && session.can_undo());
         assert!(Standalone::load(&path, &sources).unwrap().warnings.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn wait_for_preview(drawing: &mut Standalone) {
+        for _ in 0..500 {
+            drawing.poll_preview();
+            if drawing.pending.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("preview did not finish");
+    }
+
+    fn run_show_with_popup(drawing: &mut Standalone, ctx: &egui::Context, popup: Option<&str>) {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            if let Some(salt) = popup {
+                let id = ui.make_persistent_id("child").with(salt).with("popup");
+                egui::Popup::open_id(ui.ctx(), id);
+            } else {
+                egui::Popup::close_all(ui.ctx());
+            }
+            drawing.show(ui, &Default::default(), &crate::i18n::I18n::of("en"), |_| None, OpenModels::default);
+        });
+        output.textures_delta.clear();
+    }
+
+    fn run_show(drawing: &mut Standalone, ctx: &egui::Context) {
+        run_show_with_popup(drawing, ctx, None);
+    }
+
+    #[test]
+    fn standalone_session_edits_refresh_preview_save_undo_and_redo() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("datum-ui-standalone-session-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("standalone.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        fs::copy(fixture, &path).unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(drawing.session().is_some());
+        assert_eq!(drawing.doc().unwrap().sheets().len(), 1);
+        assert!(!drawing.is_modified());
+        assert_eq!(drawing.loaded.as_ref().unwrap().as_ref().unwrap().preview.pages.len(), 1);
+
+        assert_eq!(drawing.add_sheet("ESKD", "A3").unwrap(), 1);
+        assert!(drawing.is_modified() && drawing.can_undo() && !drawing.can_redo());
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.loaded.as_ref().unwrap().as_ref().unwrap().preview.pages.len(), 2);
+
+        drawing.rename_sheet(0, "main").unwrap();
+        drawing.update_sheet_format(0, "A3", Some("landscape")).unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        let page = &drawing.loaded.as_ref().unwrap().as_ref().unwrap().preview.pages[0];
+        assert_eq!(page.name, "main");
+        assert_eq!(page.sheet.format, "A3");
+        assert!(page.sheet.size_mm[0] > page.sheet.size_mm[1]);
+
+        let before = drawing.doc().unwrap().sheets().to_vec();
+        assert!(drawing.update_sheet_format(0, "B5", None).is_err());
+        assert!(drawing.rename_sheet(0, "sheet2").is_err());
+        assert_eq!(drawing.doc().unwrap().sheets(), before.as_slice());
+        assert!(drawing.error.as_deref().is_some_and(|error| error.contains("already exists")));
+
+        drawing.save().unwrap();
+        assert!(!drawing.is_modified());
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["sheets"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["sheets"][0]["name"], "main");
+
+        drawing.undo().unwrap();
+        assert!(drawing.is_modified() && drawing.can_redo());
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.loaded.as_ref().unwrap().as_ref().unwrap().preview.pages[0].sheet.format, "A4");
+        drawing.redo().unwrap();
+        assert!(!drawing.is_modified());
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        let page = &drawing.loaded.as_ref().unwrap().as_ref().unwrap().preview.pages[0];
+        assert_eq!(page.name, "main");
+        assert_eq!(page.sheet.format, "A3");
+
+        drawing.remove_sheet(1).unwrap();
+        let only = drawing.doc().unwrap().sheets().to_vec();
+        assert!(drawing.remove_sheet(0).is_err());
+        assert_eq!(drawing.doc().unwrap().sheets(), only.as_slice());
+        assert_eq!(only.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn standalone_tree_caches_rows_and_effective_orientation() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("datum-ui-standalone-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("standalone.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        fs::copy(fixture, &path).unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert_eq!((drawing.tree_builds, drawing.standards_loads, drawing.formats_loads), (1, 1, 1));
+        let row = &drawing.tree.as_ref().unwrap()[0];
+        assert_eq!((row.format.as_str(), row.orientation.as_str()), ("A4", "portrait"));
+        assert!(drawing.formats.as_ref().unwrap().contains(&"A3".to_string()));
+        assert!(drawing.standards.as_ref().unwrap().contains(&"ESKD".to_string()));
+
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert_eq!((drawing.tree_builds, drawing.standards_loads, drawing.formats_loads), (1, 1, 1), "a quiet frame uses the cache");
+        assert_eq!(drawing.tree.as_ref().unwrap()[0].name, "sheet");
+
+        run_show_with_popup(&mut drawing, &ctx, Some("drawing-sheet-standard"));
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.standards_loads, 2, "opening the standard popup refreshes the list once");
+        run_show_with_popup(&mut drawing, &ctx, Some("drawing-sheet-standard"));
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.standards_loads, 2, "the open popup does not reload every frame");
+        assert_eq!(drawing.formats_loads, 1);
+        run_show_with_popup(&mut drawing, &ctx, Some("drawing-sheet-format"));
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.formats_loads, 2, "opening the format popup refreshes the list once");
+        run_show_with_popup(&mut drawing, &ctx, Some("drawing-sheet-format"));
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.formats_loads, 2, "the open popup does not reload every frame");
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert!(!drawing.formats_popup_open);
+        run_show_with_popup(&mut drawing, &ctx, Some("drawing-sheet-format"));
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.formats_loads, 3, "a reopened popup refreshes again");
+
+        drawing.update_sheet_format(0, "A3", None).unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.tree_builds, 2);
+        assert_eq!(drawing.formats_loads, 4);
+        let row = &drawing.tree.as_ref().unwrap()[0];
+        assert_eq!((row.format.as_str(), row.orientation.as_str()), ("A3", "landscape"));
+        assert!(drawing.formats.as_ref().unwrap().contains(&"A3".to_string()));
+
+        drawing.update_sheet_format(0, "A3", Some("portrait")).unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.tree_builds, 3);
+        assert_eq!(drawing.tree.as_ref().unwrap()[0].orientation, "portrait");
+
+        drawing.add_sheet("ESKD", "A4").unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert_eq!(drawing.tree_builds, 4);
+        assert_eq!(drawing.tree.as_ref().unwrap().len(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -693,6 +1425,13 @@ mod tests {
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].sheet.origin_x_mm, 0.0);
         assert_eq!(pages[1].sheet.origin_x_mm, pages[0].sheet.size_mm[0]);
+        let doc = DrawingDocument::open(&path).unwrap();
+        let rows = sheet_rows(&doc, &crate::i18n::I18n::of("en"));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].views.len(), 5);
+        assert_eq!(rows[1].dimensions.len(), 3);
+        assert!(rows[1].views[0].contains("front") && rows[1].views[0].contains("a.json"));
+        assert!(rows[0].views[1].contains("parent"));
     }
 
     #[test]

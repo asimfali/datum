@@ -73,7 +73,7 @@ pub struct Checkpoint {
 pub type Part = (String, Option<String>, Result<Vec<(String, datum_graph::ValueRef)>, String>);
 
 /// Changes `undo` goes back through.
-const UNDO_DEPTH: usize = 100;
+pub(crate) const UNDO_DEPTH: usize = 100;
 
 impl Default for Session {
     fn default() -> Self {
