@@ -196,10 +196,10 @@ impl DrawingDocument {
     /// Resolve only models. A drawing cannot be another drawing's source.
     pub fn pdf_graph(&self, level: Option<&str>) -> Result<Graph, String> {
         self.validate()?;
-        self.resolve(level)
+        self.resolve(level, &|_| None)
     }
 
-    fn resolve(&self, level: Option<&str>) -> Result<Graph, String> {
+    fn resolve(&self, level: Option<&str>, lookup: &Lookup<'_>) -> Result<Graph, String> {
         let mut sheets = self.file.sheets.clone();
         let mut selected = self.source().map(|p| (p.to_owned(), level.map(str::to_owned)));
         let mut outputs = BTreeMap::new();
@@ -215,7 +215,7 @@ impl DrawingDocument {
         }
         let graph = if let Some((source, level)) = selected {
             let path = self.path.with_file_name(source);
-            model_graph(&path, level.as_deref())?
+            model_graph(&path, level.as_deref(), lookup)?
         } else {
             Graph::default()
         };
@@ -247,7 +247,12 @@ impl Models {
     }
 }
 
-fn model_graph(path: &Path, level: Option<&str>) -> Result<Graph, String> {
+type Lookup<'a> = dyn Fn(&Path) -> Option<&'a crate::levels::Doc> + 'a;
+
+fn model_graph(path: &Path, level: Option<&str>, lookup: &Lookup<'_>) -> Result<Graph, String> {
+    if let Some(doc) = lookup(path) {
+        return crate::build_doc(path, level, doc);
+    }
     let text = read(path)?;
     build_graph(path, level, &text).map_err(|error| {
         if serde_json::from_str::<DrawingFile>(&text).is_ok() {
@@ -333,11 +338,16 @@ impl DrawingPreview {
     }
 
     pub fn render(&mut self, doc: &DrawingDocument) -> Result<PreviewResult, String> {
+        self.render_with(doc, &|_| None)
+    }
+
+    /// Use an open document for each matching source, falling back to disk.
+    pub fn render_with(&mut self, doc: &DrawingDocument, lookup: &Lookup<'_>) -> Result<PreviewResult, String> {
         doc.validate()?;
         let project = crate::workspace::project_root(&doc.path);
         let fonts = super::FontStore::load_dirs(&crate::workspace::font_dirs(project.as_deref())?).map_err(|e| e.to_string())?;
         let mut unavailable = BTreeMap::new();
-        let (graph, models) = doc.clone().prepare_row(None, &self.evaluator, Some(&mut unavailable))?;
+        let (graph, models) = doc.clone().prepare_row(None, &self.evaluator, Some(&mut unavailable), lookup)?;
         let evaluation = self.evaluator.evaluate(&graph);
         self.cache.computed = 0;
         self.cache.reused = 0;
@@ -347,11 +357,11 @@ impl DrawingPreview {
 }
 
 impl Models {
-    fn resolve_output(&mut self, model: &ModelKey, id: datum_brep::TopoId, evaluator: &Evaluator) -> Result<u32, String> {
+    fn resolve_output(&mut self, model: &ModelKey, id: datum_brep::TopoId, evaluator: &Evaluator, lookup: &Lookup<'_>) -> Result<u32, String> {
         let (graph, evaluation) = match self.loaded.entry(model.clone()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let graph = model_graph(&model.0, model.1.as_deref())?;
+                let graph = model_graph(&model.0, model.1.as_deref(), lookup)?;
                 let evaluation = evaluator.evaluate(&graph);
                 entry.insert((graph, evaluation))
             }
@@ -373,7 +383,7 @@ impl Models {
 
 impl DrawingDocument {
     fn into_row(self, level: Option<&str>, evaluator: &Evaluator) -> Result<(Graph, Models), String> {
-        self.prepare_row(level, evaluator, None)
+        self.prepare_row(level, evaluator, None, &|_| None)
     }
 
     fn prepare_row(
@@ -381,11 +391,12 @@ impl DrawingDocument {
         level: Option<&str>,
         evaluator: &Evaluator,
         mut issues: Option<&mut BTreeMap<(String, DimensionView), String>>,
+        lookup: &Lookup<'_>,
     ) -> Result<(Graph, Models), String> {
         let mut models = Models::default();
         if let Some(path) = self.source() {
             models.legacy = Some((self.path.with_file_name(path), level.map(str::to_owned)));
-            return Ok((self.resolve(level)?, models));
+            return Ok((self.resolve(level, lookup)?, models));
         }
         for (index, sheet) in self.file.sheets.iter_mut().enumerate() {
             let sources = take_sources(sheet, &self.path)?;
@@ -397,7 +408,7 @@ impl DrawingDocument {
             let mut outputs = BTreeMap::new();
             for (root, source) in &sources.roots {
                 let key = (self.path.with_file_name(&source.document), source.level.clone());
-                let resolved = source.check_pdf(level).and_then(|()| models.resolve_output(&key, source.output.0, evaluator));
+                let resolved = source.check_pdf(level).and_then(|()| models.resolve_output(&key, source.output.0, evaluator, lookup));
                 outputs.insert(*root, resolved.map(|ix| (key, ix)));
             }
             let data = sheet.get_mut("metadata").and_then(|m| m.get_mut(VIEWS_KEY)).and_then(Value::as_array_mut).ok_or("missing views")?;
@@ -433,7 +444,7 @@ enum Row {
 pub fn load_pdf_graph(path: &Path, level: Option<&str>) -> Result<Graph, String> {
     match parse_row(path, level)? {
         Row::Model(graph) => Ok(graph),
-        Row::Drawing(doc) => doc.resolve(level).map_err(|e| format!("{}: {e}", path.display())),
+        Row::Drawing(doc) => doc.resolve(level, &|_| None).map_err(|e| format!("{}: {e}", path.display())),
     }
 }
 
@@ -560,9 +571,15 @@ mod tests {
         let model = dir.join("a.json");
         let mut data: Value = serde_json::from_str(&read(&model).unwrap()).unwrap();
         data["levels"]["01"]["parameters"]["height"] = json!(18);
+        let open = crate::parse_doc(&data.to_string()).unwrap();
+        let live = preview.render_with(&doc, &|path| (path == model).then_some(&open)).unwrap();
+        labels(&live, ["18", "30"]);
+        assert_eq!((live.computed_projections, live.reused_projections), (2, 5));
+        labels(&preview.render(&doc).unwrap(), ["15", "30"]);
         fs::write(&model, data.to_string()).unwrap();
         let changed = preview.render(&doc).unwrap();
-        assert_eq!((changed.computed_projections, changed.reused_projections), (2, 5));
+        // Saving the same geometry reuses the projections from the open model.
+        assert_eq!((changed.computed_projections, changed.reused_projections), (0, 7));
         labels(&changed, ["18", "30"]);
         fs::rename(&model, dir.join("moved.json")).unwrap();
         let offline = preview.render(&doc).unwrap();

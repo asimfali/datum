@@ -10,6 +10,7 @@ use datum_model::drawing::dimensions::{DrawingAnnotation, METADATA_KEY, TECHNICA
 use datum_model::drawing::{DimensionOverlay, DrawingPage, STANDARD_KEY, TABLE_KEY};
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
+use crate::app::OpenModels;
 use crate::canvas::Canvas;
 
 mod dimensions;
@@ -79,6 +80,7 @@ impl Cache {
 #[derive(Default)]
 pub(crate) struct DrawingView {
     canvas: Canvas,
+    selected_edge: Option<TopoId>,
     selected_view: Option<(usize, datum_model::drawing::dimensions::DimensionView)>,
     cap_texture: Option<egui::TextureHandle>,
     dimension: Option<DimensionTool>,
@@ -114,26 +116,27 @@ struct LoadedDrawing {
 }
 
 impl Standalone {
-    pub(crate) fn open(path: std::path::PathBuf, ctx: egui::Context) -> Self {
+    pub(crate) fn open(path: std::path::PathBuf, ctx: egui::Context, sources: OpenModels) -> Self {
         let (tx, pending) = std::sync::mpsc::channel();
         let input = path.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Self::load(&input));
+            let _ = tx.send(Self::load(&input, &sources));
             ctx.request_repaint();
         });
         Self { path, pending, loaded: None, view: Default::default(), isolation: None }
     }
 
-    fn load(path: &std::path::Path) -> Result<LoadedDrawing, String> {
+    fn load(path: &std::path::Path, sources: &OpenModels) -> Result<LoadedDrawing, String> {
         use datum_model::drawing::{DrawingDocument, DrawingPreview};
         let doc = DrawingDocument::open(path)?;
-        let result = DrawingPreview::default().render(&doc)?;
+        let result = DrawingPreview::default().render_with(&doc, &|path| sources.lookup(path))?;
         let warnings = result.unavailable.into_iter().map(|((sheet, view), error)| format!("{sheet} · {view:?} — {error}")).collect();
         Ok(LoadedDrawing { preview: Preview { pages: result.pages, fonts: result.fonts }, warnings })
     }
 
     pub(crate) fn clear_selection(&mut self) {
         self.view.selected_view = None;
+        self.view.selected_edge = None;
         self.isolation = None;
     }
 
@@ -141,15 +144,26 @@ impl Standalone {
         self.view.selected_view
     }
 
+    pub(crate) fn selected_edge(&self) -> Option<TopoId> {
+        self.view.selected_edge
+    }
+
     pub(crate) fn target(&self) -> Option<&datum_model::drawing::ViewTarget> {
         let (index, key) = self.selection()?;
         self.loaded.as_ref()?.as_ref().ok()?.preview.pages.get(index)?.targets.get(&key)
     }
 
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui, colors: &BTreeMap<String, [u8; 3]>, title: &str, reload: &str) {
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        colors: &BTreeMap<String, [u8; 3]>,
+        title: &str,
+        reload: &str,
+        sources: impl FnOnce() -> OpenModels,
+    ) {
         ui.horizontal(|ui| {
             if ui.button(reload).clicked() {
-                let mut next = Self::open(self.path.clone(), ui.ctx().clone());
+                let mut next = Self::open(self.path.clone(), ui.ctx().clone(), sources());
                 self.clear_selection();
                 next.view = std::mem::take(&mut self.view);
                 *self = next;
@@ -212,6 +226,7 @@ impl Preview {
             (response.clicked() && (view.dimension.is_some() || !response.double_clicked())).then(|| response.interact_pointer_pos()).flatten();
         if response.clicked() {
             view.selected_view = None;
+            view.selected_edge = None;
             ui.ctx().request_repaint();
         }
         let hover = response.hover_pos();
@@ -271,12 +286,18 @@ impl Preview {
                     }
                 }
             }
+            let contour =
+                view.selected_view.filter(|(sheet, _)| *sheet == index).and_then(|(_, key)| page.targets.get(&key)).map(|target| &target.contour);
             if let Some(id) =
-                self.paint_page(page, screen_colors, overlay.as_ref(), &painter, &mut view.cap_texture, point, scale, select_pointer, |id| {
-                    selected(page, id)
+                self.paint_page(page, screen_colors, overlay.as_ref(), &painter, &mut view.cap_texture, point, scale, select_pointer, contour, |id| {
+                    selected(page, id) || contour.is_some() && view.selected_edge == Some(id)
                 })
             {
-                pick = Some(DrawingAction::Select(page, id));
+                if contour.is_some() {
+                    view.selected_edge = Some(id);
+                } else {
+                    pick = Some(DrawingAction::Select(page, id));
+                }
             }
             if let Some(tool) = &mut view.placement {
                 let local = |at| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
@@ -304,6 +325,7 @@ impl Preview {
         point: impl Fn([f64; 2]) -> Pos2,
         scale: f32,
         pointer: Option<Pos2>,
+        contour: Option<&std::ops::Range<usize>>,
         selected: impl Fn(TopoId) -> bool,
     ) -> Option<TopoId> {
         let pixels_per_point = painter.ctx().pixels_per_point();
@@ -327,7 +349,10 @@ impl Preview {
         let mut cap_points = HashSet::new();
         // epaint uses its font atlas up to this physical radius.
         let small_cap_radius = 8.0 / libm::powf(2.0, 0.25) / pixels_per_point;
-        let placed = page.strokes.iter().copied().zip(&page.sources).map(|(stroke, &source)| (stroke, source, false));
+        let placed = page.strokes.iter().copied().zip(&page.sources).enumerate().map(|(index, (stroke, &source))| {
+            let source = if page.unfold.is_some() || contour.is_some_and(|range| range.contains(&index)) { source } else { None };
+            (stroke, source, false)
+        });
         let strokes = preview.into_iter().flat_map(|preview| page.preview_strokes(preview)).chain(placed.filter(|_| preview.is_none()));
         for (stroke, source, active) in strokes {
             let width = stroke.width_mm as f32 * scale;
@@ -499,7 +524,7 @@ mod tests {
     #[test]
     fn standalone_keeps_all_sheets_on_one_canvas() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
-        let drawing = Standalone::load(&path).unwrap();
+        let drawing = Standalone::load(&path, &OpenModels::default()).unwrap();
         assert!(drawing.warnings.is_empty());
         let pages = &drawing.preview.pages;
         assert_eq!(pages.len(), 2);
@@ -511,7 +536,7 @@ mod tests {
     fn clicking_a_view_on_the_second_sheet_and_then_blank_paper() {
         use datum_model::drawing::dimensions::DimensionView;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
-        let loaded = Standalone::load(&path).unwrap();
+        let loaded = Standalone::load(&path, &OpenModels::default()).unwrap();
         let ctx = egui::Context::default();
         let mut view = DrawingView::default();
         let mut frame = |click: Option<[f64; 2]>| {
@@ -532,11 +557,23 @@ mod tests {
                 loaded.preview.show(ui, &mut view, &Default::default(), |_, _| false);
             });
             output.textures_delta.clear();
-            view.selected_view
+            (view.selected_view, view.selected_edge)
         };
-        assert_eq!(frame(None), None);
-        assert_eq!(frame(Some([210. + 135., 225.])), Some((1, DimensionView::Instance(2))));
-        assert_eq!(frame(Some([210. + 25., 135.])), None);
+        let key = DimensionView::Instance(2);
+        let page = &loaded.preview.pages[1];
+        let (at, edge) = page.targets[&key]
+            .contour
+            .clone()
+            .find_map(|i| {
+                let Geometry::Line { from, to } = page.strokes[i].geometry else { return None };
+                ((from[0] - to[0]).abs() > 20.)
+                    .then(|| ([page.sheet.origin_x_mm + f64::midpoint(from[0], to[0]), f64::midpoint(from[1], to[1])], page.sources[i].unwrap()))
+            })
+            .unwrap();
+        assert_eq!(frame(None), (None, None));
+        assert_eq!(frame(Some(at)), (Some((1, key)), Some(edge)));
+        assert_eq!(frame(Some([210. + 135., 225.])), (Some((1, key)), None));
+        assert_eq!(frame(Some([210. + 25., 135.])), (None, None));
     }
 
     #[test]
