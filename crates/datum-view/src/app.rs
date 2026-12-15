@@ -12807,13 +12807,7 @@ impl Viewer {
     fn drawing_pane(&mut self, ui: &mut egui::Ui) {
         if let Some(drawing) = &mut self.standalone {
             let before = drawing.selection();
-            drawing.show(
-                ui,
-                &self.screen_colors,
-                self.i18n.t("drawing-read-only", "Read only"),
-                self.i18n.t("drawing-reload", "Refresh drawing"),
-                || OpenModels::capture(&self.docs),
-            );
+            drawing.show(ui, &self.screen_colors, &self.i18n, |folder| Self::models_in(folder).pick_file(), || OpenModels::capture(&self.docs));
             if before != drawing.selection() {
                 drawing.isolation = drawing.target().and_then(|target| Isolation::for_document(target, &self.docs[self.active]));
                 self.drawn = None;

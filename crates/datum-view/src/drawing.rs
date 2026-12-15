@@ -1,6 +1,8 @@
 //! Paper preview of the same laid-out drawing exported to PDF.
 
+use datum_model::drawing::{DrawingDocument, DrawingPreview};
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use datum_brep::TopoId;
@@ -106,13 +108,65 @@ pub(crate) struct Standalone {
     path: std::path::PathBuf,
     pending: std::sync::mpsc::Receiver<Result<LoadedDrawing, String>>,
     loaded: Option<Result<LoadedDrawing, String>>,
+    checking: Option<std::sync::mpsc::Receiver<Result<Replacement, String>>>,
+    replacement: Option<Replacement>,
+    error: Option<String>,
     view: DrawingView,
     pub(crate) isolation: Option<crate::app::Isolation>,
 }
 
 struct LoadedDrawing {
     preview: Preview,
-    warnings: Vec<String>,
+    warnings: BTreeMap<PathBuf, Vec<String>>,
+}
+
+struct Replacement {
+    original: Vec<u8>,
+    doc: DrawingDocument,
+    drawing: LoadedDrawing,
+    description: String,
+}
+
+impl Replacement {
+    fn prepare(path: &Path, old: &Path, selected: &Path, sources: &OpenModels) -> Result<Self, String> {
+        let original = std::fs::read(path).map_err(|e| e.to_string())?;
+        let mut doc = DrawingDocument::open(path)?;
+        let base = path.canonicalize().map_err(|e| e.to_string())?;
+        let file = selected.canonicalize().map_err(|e| e.to_string())?;
+        let dir = base.parent().ok_or("missing drawing directory")?;
+        let (depth, tail) = dir
+            .ancestors()
+            .enumerate()
+            .find_map(|(n, root)| file.strip_prefix(root).ok().map(|p| (n, p)))
+            .ok_or("expected a model on the same drive as the drawing")?;
+        let mut new = PathBuf::new();
+        for _ in 0..depth {
+            new.push("..");
+        }
+        new.push(tail);
+        let result = DrawingPreview::default().relink_with(&mut doc, old, &new, &|p| sources.lookup(p))?;
+        let drawing = LoadedDrawing::from_result(&doc, result)?;
+        Ok(Self { original, doc, drawing, description: format!("{} → {}", old.display(), new.display()) })
+    }
+
+    fn save(&self, path: &Path, changed: &str) -> Result<(), String> {
+        if std::fs::read(path).map_err(|e| e.to_string())? != self.original {
+            return Err(changed.into());
+        }
+        self.doc.save()
+    }
+}
+
+impl LoadedDrawing {
+    fn from_result(doc: &DrawingDocument, result: datum_model::drawing::PreviewResult) -> Result<Self, String> {
+        let mut warnings = BTreeMap::<PathBuf, Vec<String>>::new();
+        for ((sheet, view), error) in result.unavailable {
+            let index = doc.sheets().iter().position(|s| s["name"] == sheet).ok_or("unknown sheet")?;
+            let source = doc.view_source(index, view)?.ok_or("missing source")?;
+            warnings.entry(source.document).or_default().push(format!("{sheet} · {view:?} — {error}"));
+        }
+        Ok(Self { preview: Preview { pages: result.pages, fonts: result.fonts }, warnings })
+    }
 }
 
 impl Standalone {
@@ -123,15 +177,13 @@ impl Standalone {
             let _ = tx.send(Self::load(&input, &sources));
             ctx.request_repaint();
         });
-        Self { path, pending, loaded: None, view: Default::default(), isolation: None }
+        Self { path, pending, loaded: None, checking: None, replacement: None, error: None, view: Default::default(), isolation: None }
     }
 
     fn load(path: &std::path::Path, sources: &OpenModels) -> Result<LoadedDrawing, String> {
-        use datum_model::drawing::{DrawingDocument, DrawingPreview};
         let doc = DrawingDocument::open(path)?;
         let result = DrawingPreview::default().render_with(&doc, &|path| sources.lookup(path))?;
-        let warnings = result.unavailable.into_iter().map(|((sheet, view), error)| format!("{sheet} · {view:?} — {error}")).collect();
-        Ok(LoadedDrawing { preview: Preview { pages: result.pages, fonts: result.fonts }, warnings })
+        LoadedDrawing::from_result(&doc, result)
     }
 
     pub(crate) fn clear_selection(&mut self) {
@@ -150,27 +202,77 @@ impl Standalone {
 
     pub(crate) fn target(&self) -> Option<&datum_model::drawing::ViewTarget> {
         let (index, key) = self.selection()?;
-        self.loaded.as_ref()?.as_ref().ok()?.preview.pages.get(index)?.targets.get(&key)
+        self.current()?.preview.pages.get(index)?.targets.get(&key)
+    }
+
+    fn current(&self) -> Option<&LoadedDrawing> {
+        self.replacement.as_ref().map(|r| &r.drawing).or_else(|| self.loaded.as_ref()?.as_ref().ok())
     }
 
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
         colors: &BTreeMap<String, [u8; 3]>,
-        title: &str,
-        reload: &str,
+        lang: &crate::i18n::I18n,
+        pick: impl FnOnce(Option<PathBuf>) -> Option<PathBuf>,
         sources: impl FnOnce() -> OpenModels,
     ) {
-        ui.horizontal(|ui| {
-            if ui.button(reload).clicked() {
+        if let Some(rx) = &self.checking {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.spinner();
+                    return;
+                }
+                Ok(Ok(candidate)) => {
+                    self.clear_selection();
+                    self.replacement = Some(candidate);
+                }
+                Ok(Err(error)) => self.error = Some(error),
+                Err(error) => self.error = Some(error.to_string()),
+            }
+            self.checking = None;
+        }
+        if let Some(candidate) = self.replacement.take() {
+            ui.label(&candidate.description);
+            ui.horizontal(|ui| {
+                if ui.button(lang.t("drawing-relink-save", "Save replacement on all sheets")).clicked() {
+                    let changed = lang.t("drawing-relink-changed", "Drawing changed on disk. Cancel and refresh.");
+                    match candidate.save(&self.path, changed) {
+                        Ok(()) => {
+                            self.loaded = Some(Ok(candidate.drawing));
+                            self.error = None;
+                        }
+                        Err(error) => {
+                            self.error = Some(error);
+                            self.replacement = Some(candidate);
+                        }
+                    }
+                } else if ui.button(lang.t("cancel", "Cancel")).clicked() {
+                    self.clear_selection();
+                    self.error = None;
+                } else {
+                    self.replacement = Some(candidate);
+                }
+            });
+        } else {
+            let reload = ui
+                .horizontal(|ui| {
+                    let clicked = ui.button(lang.t("drawing-reload", "Refresh drawing")).clicked();
+                    ui.label(self.path.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(self.path.display().to_string());
+                    clicked
+                })
+                .inner;
+            if reload {
                 let mut next = Self::open(self.path.clone(), ui.ctx().clone(), sources());
                 self.clear_selection();
                 next.view = std::mem::take(&mut self.view);
                 *self = next;
+                return;
             }
-            ui.label(format!("{title} · {}", self.path.file_name().unwrap_or_default().to_string_lossy()))
-                .on_hover_text(self.path.display().to_string());
-        });
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
         if self.loaded.is_none() {
             match self.pending.try_recv() {
                 Ok(result) => self.loaded = Some(result),
@@ -189,8 +291,36 @@ impl Standalone {
                 return;
             }
         };
+        let drawing = self.replacement.as_ref().map_or(drawing, |r| &r.drawing);
+        let mut chosen = None;
         if !drawing.warnings.is_empty() {
-            ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {}", drawing.warnings.len())).on_hover_text(drawing.warnings.join("\n"));
+            egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                for (old, reasons) in &drawing.warnings {
+                    ui.push_id(old, |ui| {
+                        ui.horizontal(|ui| {
+                            if self.replacement.is_none() && ui.button(lang.t("drawing-relink", "Locate file…")).clicked() {
+                                chosen = Some(old.clone());
+                            }
+                            ui.colored_label(ui.visuals().warn_fg_color, old.display().to_string());
+                        });
+                        ui.label(&reasons[0]).on_hover_text(reasons.join("\n"));
+                    });
+                }
+            });
+        }
+        if let Some(old) = chosen
+            && let Some(file) = pick(self.path.parent().map(Path::to_path_buf))
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.checking = Some(rx);
+            self.error = None;
+            let path = self.path.clone();
+            let ctx = ui.ctx().clone();
+            let models = sources();
+            std::thread::spawn(move || {
+                let _ = tx.send(Replacement::prepare(&path, &old, &file, &models));
+                ctx.request_repaint();
+            });
         }
         drawing.preview.show(ui, &mut self.view, colors, |_, _| false);
     }
@@ -520,6 +650,39 @@ pub(crate) fn path_distance_sq(at: Pos2, path: &[Pos2]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_relink_previews_all_sheets_before_saving() {
+        use std::fs;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants");
+        let dir = std::env::temp_dir().join(format!("datum-ui-relink-{}", std::process::id()));
+        let sheets = dir.join("sheets");
+        fs::create_dir_all(&sheets).unwrap();
+        let path = sheets.join("example.drawing.json");
+        let moved = dir.join("moved.json");
+        let wrong = sheets.join("b.json");
+        fs::copy(fixtures.join("example.drawing.json"), &path).unwrap();
+        fs::copy(fixtures.join("a.json"), &moved).unwrap();
+        fs::copy(fixtures.join("b.json"), &wrong).unwrap();
+        let original = fs::read(&path).unwrap();
+        let sources = OpenModels::default();
+        let old = Path::new("a.json");
+        let partial = Standalone::load(&path, &sources).unwrap();
+        assert_eq!(partial.warnings.len(), 1);
+        assert!(partial.warnings[old].len() >= 3);
+        assert!(Replacement::prepare(&path, old, &wrong, &sources).is_err());
+        let candidate = Replacement::prepare(&path, old, &moved, &sources).unwrap();
+        assert!(candidate.drawing.warnings.is_empty());
+        assert_eq!(candidate.drawing.preview.pages.len(), 2);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::write(&path, b"external edit").unwrap();
+        assert_eq!(candidate.save(&path, "changed").unwrap_err(), "changed");
+        assert_eq!(fs::read(&path).unwrap(), b"external edit");
+        fs::write(&path, original).unwrap();
+        candidate.save(&path, "changed").unwrap();
+        assert!(Standalone::load(&path, &sources).unwrap().warnings.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn standalone_keeps_all_sheets_on_one_canvas() {
