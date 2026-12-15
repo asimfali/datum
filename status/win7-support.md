@@ -4,6 +4,20 @@
 или при ближайшем удобном окне. Целевой парк конструкторов: `i7-2600` (Sandy
 Bridge, AVX без AVX2), Windows 7 x64, GTX 730 / GT 710 (Kepler).
 
+## Решения по выпуску (2026-12-15)
+
+- Один код и один тег, отдельный артефакт: `datum-<версия>-windows7-x64.zip` в
+  том же релизе; основная Windows-сборка (stable) не меняется, ветки Win7 нет.
+- Win7 собирается только в релизном `release.yml` (отдельный архив); в
+  обычных PR и CI джобы Win7 нет — решение автора (2026-12-15).
+- Запуск на реальной Win7 проверяет сотрудник с доступом к машине; сборка —
+  на Windows-машине разработчика.
+- На Win7 нет `combase.dll` (Windows 8+): `windows-sys 0.61`/`windows-core 0.62`
+  импортируют оттуда `CoTaskMemFree`. Вендоренный `vendor/windows-link`
+  перенаправляет этот импорт в `ole32.dll` только при `target_vendor = "win7"`;
+  патч подключается `--config` в `win-build.sh --win7`, обычные сборки и
+  `Cargo.lock` не меняются.
+
 Факты оценки (2026-12):
 
 - Таргет `x86_64-win7-windows-msvc` — Tier 3: std полностью поддерживается,
@@ -23,19 +37,27 @@ Bridge, AVX без AVX2), Windows 7 x64, GTX 730 / GT 710 (Kepler).
 
 ## 1. Спайк: сборка под win7-таргет
 
-- [ ] Установить nightly с компонентами `rust-src`; добавить таргет
-  `x86_64-win7-windows-msvc`. Собрать `datum-cli` (MCP/CLI, без GUI) через
-  `-Z build-std=std,panic_abort`; проверить, что `-C target-feature=+crt-static`
-  из `.cargo/config.toml` не конфликтует с таргетом.
-- [ ] Определить линковку MSVC для таргета: на Windows-машине `cl.exe` из
-  Build Tools; для справки — cross из WSL через `clang-cl` + `xwin`
-  (инструкция в platform-support/win7-windows-msvc).
-- [ ] Проверить запуск собранного `datum-cli` на реальной Win7 (x64):
-  MCP-сессия, построение эталонной модели, DXF/STEP экспорт.
+- [x] Установить на Windows-машину `nightly-2026-12-15` с `rust-src`
+  (`rustup toolchain install nightly-2026-12-15 --profile minimal --component rust-src`).
+  Собрать `datum.exe` (CLI + viewer) через `scripts/win-build.sh --win7`:
+  `-Z build-std=std,panic_abort`, таргет `x86_64-win7-windows-msvc`,
+  `crt-static` из `.cargo/config.toml`. Проверить, что линковка MSVC (Build
+  Tools) проходит. Собрано на Windows-хосте; `determinism-check tests/models`
+  зелёный (2026-12-15).
+- [x] Проверить импорты `datum.exe` (`dumpbin /imports` или Dependencies):
+  только Win7-набор DLL (`kernel32`, `user32`, `ole32`, `dxgi`, `dwmapi`,
+  `opengl32` и т. п.), без `combase`/`ucrtbase`/`vcruntime140`; базовую линию
+  WinAPI задаёт сам таргет.
+- [x] Проверить запуск собранного `datum.exe` на реальной Win7 (x64):
+  подтверждено автором/сотрудником (2026-12-15). Полная приёмка сценария —
+  в этапе 4.
 
 ## 2. Спайк: viewer на Win7
 
-- [ ] Собрать viewer под win7-таргет тем же способом.
+Первая сборка (2026-12-15) шла на Win7 через запасной GL (бэкенды `DX12 | GL`);
+сборка с `VULKAN | GL` проверена автором/сотрудником — работает.
+
+- [x] Собрать viewer под win7-таргет тем же способом (общий `datum.exe`).
 - [ ] На Win7 c GT 730: запуск окна, Vulkan-бэкенд; проверить затенённый вид,
   выделение, развёртку, перестроение при правке.
 - [ ] Принудительно проверить GL-бэкенд `wgpu` как запасной путь на той же
@@ -46,13 +68,18 @@ Bridge, AVX без AVX2), Windows 7 x64, GTX 730 / GT 710 (Kepler).
 
 ## 3. Решения в коде (после приёмки спайка)
 
-- [ ] Выбор бэкенда по версии ОС: Win7 → `VULKAN` (запасной `GL`), Win10+ →
-  DX12 как сейчас. Место — конфигурация `eframe`/`WgpuConfiguration`.
-- [ ] Понятное сообщение при отсутствии подходящего адаптера (в том числе
-  случай монитора в iGPU).
-- [ ] Скрипт сборки win7-таргета рядом с `scripts/win-build.sh`; CI-джоба
-  «win7-сборка компилируется» — любой апгрейд `wgpu`/`winit` может незаметно
-  сломать Win7.
+- [x] Выбор бэкенда по таргету сборки: `target_vendor = "win7"` → `VULKAN | GL`
+  (Vulkan основной, GL запасной), Win10+ → `DX12 | GL`; `render::backends()`,
+  `WGPU_BACKEND` по-прежнему сильнее. Отдельная Win7-сборка идёт под своим
+  таргетом, поэтому версию ОС в рантайме определять не нужно.
+- [x] Понятное сообщение при отсутствии подходящего адаптера
+  (`explain_adapter_error`/`adapter_hint` в `render.rs`, окно и снимки), в том
+  числе случай монитора в iGPU и драйвера 474.89.
+- [x] Win7-сборка живёт только в `release.yml`, не в PR-CI (решение автора);
+  апгрейды `wgpu`/`winit` проверяются при выпуске.
+- [x] В `release.yml` — вторая Windows-сборка под win7-таргет и отдельный
+  архив `datum-<версия>-windows7-x64.zip` в том же релизе; в `TESTERS.md` —
+  какой архив брать на Win7.
 - [ ] Дисциплина апгрейдов: при обновлении `wgpu`/`winit`/`eframe` сверять
   минимальные версии Vulkan и Windows с драйвером 474.89 (Kepler).
 

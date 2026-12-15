@@ -13,13 +13,35 @@ use crate::scene::{CONTOUR_VERTEX, Geometry, LINE_VERTEX, Part, TRIANGLE_VERTEX}
 /// The GPU interfaces the window and headless pictures open, `WGPU_BACKEND` still choosing. On
 /// Windows, DirectX 12 with OpenGL for GPUs without it, not Vulkan: a laptop's Vulkan driver
 /// killed the window with an access violation no log could catch, and broke headless pictures
-/// at the device's teardown (D103).
+/// at the device's teardown (D103). On Windows 7 there is no DirectX 12, so Vulkan with OpenGL
+/// as the fallback (D374).
 pub fn backends() -> wgpu::Backends {
     match wgpu::Backends::from_env() {
         Some(chosen) => chosen,
+        None if cfg!(all(windows, target_vendor = "win7")) => wgpu::Backends::VULKAN | wgpu::Backends::GL,
         None if cfg!(windows) => wgpu::Backends::DX12 | wgpu::Backends::GL,
         None => wgpu::Backends::all(),
     }
+}
+
+/// What to check when wgpu finds no adapter at all: the driver, the backends and the GPU the
+/// monitor is connected to.
+fn adapter_hint() -> &'static str {
+    if cfg!(all(windows, target_vendor = "win7")) {
+        "On Windows 7 Datum needs a driver with Vulkan 1.1 or OpenGL 3.3 (NVIDIA 474.89 for \
+         Kepler), and the monitor must be connected to the NVIDIA card: the built-in Intel HD 2000 \
+         has neither."
+    } else if cfg!(windows) {
+        "Update the graphics driver and check that the monitor is connected to the discrete \
+         graphics card; WGPU_BACKEND can choose a backend."
+    } else {
+        "Update the graphics driver."
+    }
+}
+
+/// Adds a hint to wgpu's missing-adapter error; any other error is returned as it is.
+pub(crate) fn explain_adapter_error(message: String) -> String {
+    if message.contains("No suitable graphics adapter") { format!("{message}\n{}", adapter_hint()) } else { message }
 }
 
 const SHADER: &str = r"
@@ -510,6 +532,15 @@ mod tests {
         assert_eq!(split(&p, 4, 1 << 20), [(0..150, 0..50)]);
         // 30 indices are 120 bytes: two chunks a block, the last alone.
         assert_eq!(split(&p, 4, 240), [(0..60, 0..20), (60..120, 20..40), (120..150, 40..50)]);
+    }
+
+    #[test]
+    fn missing_adapter_gets_a_hint() {
+        let explained = explain_adapter_error("No suitable graphics adapter found".to_string());
+        assert!(explained.starts_with("No suitable graphics adapter found\n"));
+        assert!(explained.ends_with(adapter_hint()));
+        let other = "the GPU device could not be opened".to_string();
+        assert_eq!(explain_adapter_error(other.clone()), other);
     }
 
     #[test]

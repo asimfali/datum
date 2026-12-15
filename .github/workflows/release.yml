@@ -21,23 +21,37 @@ jobs:
         include:
           - os: windows-latest
             archive: datum-${{ github.ref_name }}-windows-x64.zip
+          - os: windows-latest
+            archive: datum-${{ github.ref_name }}-windows7-x64.zip
+            win7: true
           - os: ubuntu-latest
             archive: datum-${{ github.ref_name }}-linux-x64.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - if: ${{ !matrix.win7 }}
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - if: matrix.win7
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-15
+          components: rust-src
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ hashFiles('Cargo.toml') }}
+          key: ${{ matrix.win7 && 'win7-' || '' }}${{ hashFiles('Cargo.toml') }}
       # check.sh reads STEP back with OpenCASCADE on Linux, as in CI (D146).
       - if: runner.os == 'Linux'
         run: pip install --user cadquery-ocp
-      - run: scripts/check.sh
+      - if: ${{ !matrix.win7 }}
+        run: scripts/check.sh
         shell: bash
-      - run: cargo build --release -p datum-cli
+      - if: ${{ !matrix.win7 }}
+        run: cargo build --release -p datum-cli
+      - if: matrix.win7
+        shell: bash
+        run: cargo build --release -p datum-cli --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort --config "patch.crates-io.windows-link.path='vendor/windows-link'"
       - name: Package
         shell: bash
         run: |
@@ -53,7 +67,9 @@ jobs:
           cp -r fonts "$dir"/
           cp README.md README.ru.md TESTERS.md LICENSE-MIT LICENSE-APACHE "$dir"/
           if [ "${{ runner.os }}" = Windows ]; then
-            cp target/release/datum.exe "$dir"/
+            exe=target/release/datum.exe
+            [ "${{ matrix.win7 }}" != true ] || exe=target/x86_64-win7-windows-msvc/release/datum.exe
+            cp "$exe" "$dir"/
             7z a "${{ matrix.archive }}" "$dir" > /dev/null
           else
             cp target/release/datum "$dir"/

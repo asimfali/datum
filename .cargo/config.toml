@@ -2,3 +2,8 @@
 # vcruntime140.dll, which a clean machine may lack.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Windows 7 (D374) needs the same self-contained C runtime: the Win7 target
+# has no dynamic CRT package to rely on.
+[target.x86_64-win7-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

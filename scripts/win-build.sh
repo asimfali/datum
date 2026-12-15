@@ -6,16 +6,21 @@
 #     with --release.
 #   simfali (home): git checkout C:\develop\datum, detached at the built commit,
 #     built with --debug.
-# Usage: win-build.sh [branch] [--test]   (--test also runs the pinned-hash check
-# there, C4; branch defaults to the current one).
+# Usage: win-build.sh [branch] [--test] [--win7]   (--test also runs the pinned-hash
+# check there, C4; --win7 builds for x86_64-win7-windows-msvc with the pinned
+# nightly-2026-12-15 toolchain + rust-src; branch defaults to the current one).
+# On Windows install the Win7 toolchain first:
+#   rustup toolchain install nightly-2026-12-15 --profile minimal --component rust-src
 set -euo pipefail
 
 WSL=$(git rev-parse --show-toplevel)
 branch=""
 test=0
+win7=0
 for arg in "$@"; do
   case "$arg" in
     --test) test=1 ;;
+    --win7) win7=1 ;;
     *) branch=$arg ;;
   esac
 done
@@ -74,6 +79,10 @@ else
   profile="cargo build -q -p datum-cli"
 fi
 
+if [ "$win7" = 1 ]; then
+  profile="cargo +nightly-2026-12-15 build -q -p datum-cli --release --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort --config patch.crates-io.windows-link.path='vendor/windows-link'"
+fi
+
 log=$(mktemp)
 if ! ( cd "$WIN" && /mnt/c/Windows/System32/cmd.exe /C "$profile" ) >"$log" 2>&1; then
   tail -n 40 "$log" >&2
@@ -81,11 +90,21 @@ if ! ( cd "$WIN" && /mnt/c/Windows/System32/cmd.exe /C "$profile" ) >"$log" 2>&1
 fi
 
 if [ "$test" = 1 ]; then
-  if ! ( cd "$WIN" && /mnt/c/Windows/System32/cmd.exe /C "cargo run -q -p datum-cli -- determinism-check tests\models" ) >"$log" 2>&1; then
+  if [ "$win7" = 1 ]; then
+    test_cmd='target\x86_64-win7-windows-msvc\release\datum.exe determinism-check tests\models'
+  else
+    test_cmd='cargo run -q -p datum-cli -- determinism-check tests\models'
+  fi
+  if ! ( cd "$WIN" && /mnt/c/Windows/System32/cmd.exe /C "$test_cmd" ) >"$log" 2>&1; then
     tail -n 40 "$log" >&2
     echo "the pinned hashes differ on Windows (C4)" >&2
     exit 1
   fi
 fi
 
-echo "built $sha ($branch, $mode): $WIN_DOS\\target\\$( [ "$mode" = mirror ] && echo release || echo debug )\\datum.exe"
+if [ "$win7" = 1 ]; then
+  exe='target\x86_64-win7-windows-msvc\release\datum.exe'
+else
+  exe="target\\$( [ "$mode" = mirror ] && echo release || echo debug )\\datum.exe"
+fi
+echo "built $sha ($branch, $mode): $WIN_DOS\\$exe"
