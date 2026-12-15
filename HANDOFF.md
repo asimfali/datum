@@ -6,7 +6,7 @@
 
 **[Типовые центры видов](status/ESKD/views.md), D456.** Реализованы схемы А4–А0 в СТП, создание и смена формата с переносом размеров. Ручная доводка сохраняется до смены формата или ориентации. Тесты в drawing/standard.rs, проверка scripts/check.sh. Осталась ручная приёмка в Windows.
 
-**[В1.5](status/drawing-documents.md), D452–D455.** #364 и #365 влиты, D464–D466 в `fix/drawing-links-and-torus`. D455–D460 — `DrawingDocument` в datum-model, пример tests/drawings/variants/example.drawing.json. В datum-view Ctrl+O и перетаскивание *.drawing.json открывают холст рядом с 3D. D461 — временная изоляция тела в исполнении вида, Esc восстанавливает показ модели. ViewTarget в datum-model/src/drawing.rs. D462 — открытие и «Обновить чертёж» учитывают несохранённые правки открытых моделей, после закрытия обновление читает диск. Тест drawing_source_includes_pending_edits. D463 — щелчок по ребру проекции подсвечивает его на виде и в изоляции 3D. D464 — восстановление ссылок видов через «Указать файл…» в datum-view/src/drawing.rs, тест standalone_relink, scripts/check.sh. D465 — канавка втулки, datum-brep/src/orthographic.rs, тесты projects_the_ в datum-model, scripts/check.sh. D466 — 3D-силуэт втулки, tess.rs, scene.rs, render.rs. Тест a_rotating_bush, scripts/check.sh. D464–D466 приняты в Windows. Сборки ждут модели вхождений. MCP использует встроенные листы.
+**[В1.5](status/drawing-documents.md), D452–D455.** #364 и #365 влиты, D464–D466 в `fix/drawing-links-and-torus`. D455–D460 — `DrawingDocument` в datum-model, пример tests/drawings/variants/example.drawing.json. В datum-view Ctrl+O и перетаскивание *.drawing.json открывают холст рядом с 3D. D461 — временная изоляция тела в исполнении вида, Esc восстанавливает показ модели. ViewTarget в datum-model/src/drawing.rs. D462 — открытие и «Обновить чертёж» учитывают несохранённые правки открытых моделей, после закрытия обновление читает диск. Тест drawing_source_includes_pending_edits. D463 — щелчок по ребру проекции подсвечивает его на виде и в изоляции 3D. D464 — восстановление ссылок видов через «Указать файл…» в datum-view/src/drawing.rs, тест standalone_relink, scripts/check.sh. D465 — канавка втулки, datum-brep/src/orthographic.rs, тесты projects_the_ в datum-model. D466 — 3D-силуэт втулки, tess.rs, scene.rs, render.rs. Тест a_rotating_bush. D464–D466 приняты в Windows. Сборки ждут модели вхождений. MCP использует встроенные листы.
 
 **Поля масштаба и формата в общей панели ([план](status/drawing-panel-scale-format.md), D450).** Влито: [PR #362](https://github.com/asimfali/datum/pull/362), `5832a73`, принято автором в Windows. В верхней панели после «Тела»: «Масштаб» (`Авто` + ряд ГОСТ 2.302-68, `DRAWING_SCALES` в `datum-model`) задаёт масштаб новых видов и правит выделенный вид с потомками; «Формат» A4…A0 + ориентация (кнопки, клавиши `v`/`h`) через команду `update_sheet_format`, листы цепочки смещаются; без листов чертежа контролы неактивны. Правка масштаба выделенного вида — при открытом инструменте «Виды». Кратные форматы и произвольные масштабы не входят.
 
@@ -20,7 +20,7 @@
 
 **Штампы (D313–D332).** Семейства, жалюзи, торовый переход, пуклёвки реализованы; далее — ручная приёмка и ревью PR. [План](status/stamp-component.md).
 
-**Windows 7 (D374, пауза).** Tier 3 с `build-std`; Vulkan/GL на Kepler 474.89. [План](status/win7-support.md).
+**Windows 7 (D374).** Работает на Win7 (таргет `x86_64-win7-windows-msvc`, бэкенд `VULKAN|GL`); Win7-сборка и архив — только в `release.yml`. Осталась приёмка GT 710 и релиз. [План](status/win7-support.md).
 
 **Редактор уроков (D333, пауза).** При возобновлении — сбой «Дойти до шага». [План](status/lesson-editor.md).
 
@@ -28,7 +28,7 @@
 
 Пилот v2.3: 3 задачи приняты (`status/journal.jsonl`). [Разбиение архитектуры](status/architecture-split.md). Модели: `C:\develop\datum-test\Детали\`.
 
-**Windows CI.** Скачок #310/#312 — разброс CPU раннера; Linux 5:16 → 3:15, Windows 4:18. [Замеры](status/windows-ci.md).
+**Windows CI.** #310/#312 — разброс CPU раннера; Linux 5:16 → 3:15, Windows 4:18. [Замеры](status/windows-ci.md).
 
 ## Следующий шаг
 
@@ -46,8 +46,8 @@
 
 - В2, D451 — `scripts/check.sh` прошёл после пересборки тестов datum-sketch со старым путём к шрифтам. Сравнение сечений `render/flange-section-b2.svg` совпало на 1/4/16 потоках.
 
-- D450: `CI=true scripts/check.sh` зелёный (27 тест-бинарей, детерминизм, OCP).
-- D396–D415: `CI=true scripts/check.sh` ок; приёмка размеров и осевых в Windows.
+- D374: check.sh зелёный; `--win7` собран, хеши сошлись.
+- D450, D396–D415: `CI=true scripts/check.sh` зелёный; приёмка размеров и осевых в Windows.
 
 ## Не трогать
 

@@ -108,7 +108,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), String> {
             Ok(Box::new(viewer))
         }),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| crate::render::explain_adapter_error(e.to_string()))
 }
 
 /// Whether the window was left maximized: kept apart from the window's size and place, which

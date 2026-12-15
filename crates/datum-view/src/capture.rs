@@ -28,7 +28,8 @@ impl Offscreen {
         descriptor.backends = crate::render::backends();
         let instance = wgpu::Instance::new(descriptor);
         let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() };
-        let adapter = pollster::block_on(instance.request_adapter(&options)).map_err(|e| format!("no GPU adapter, not even a software one: {e}"))?;
+        let adapter = pollster::block_on(instance.request_adapter(&options))
+            .map_err(|e| crate::render::explain_adapter_error(format!("no GPU adapter, not even a software one: {e}")))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("datum_view_headless"),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
