@@ -162,6 +162,7 @@ fn title(project: Option<&std::path::Path>, path: Option<&std::path::Path>) -> S
 
 #[derive(Debug)]
 pub(crate) enum Request {
+    DrawingSource(Sender<datum_model::levels::Doc>),
     Open {
         path: PathBuf,
         project: Option<PathBuf>,
@@ -537,8 +538,7 @@ impl Model {
 
     fn edge_segments(&self, name: &str, id: datum_brep::TopoId) -> Option<&[[datum_math::Vec3; 2]]> {
         let body = self.bodies.iter().position(|body| body == name)?;
-        let mesh = self.scene.bodies.get(body)?;
-        Some(&mesh.edges[mesh.edge_ranges.get(&id)?.clone()])
+        self.scene.bodies.get(body)?.edge_segments(id)
     }
 
     fn cylinder_axis(&self, body: &str, face: datum_brep::TopoId) -> Option<datum_ops::WorkAxis> {
@@ -788,6 +788,8 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
     while let Ok(first) = requests.recv() {
         let mut pending = vec![first];
         pending.extend(requests.try_iter());
+        let mut snapshots = Vec::new();
+        let count = pending.len();
         let mut latest: BTreeMap<String, Json> = BTreeMap::new();
         let (mut error, mut opened, mut closed) = (None, false, false);
         let mut wrote: Option<PathBuf> = None;
@@ -808,10 +810,11 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
             }
         };
         for r in pending {
-            if !matches!(r, Request::Preview(_) | Request::Mark) {
+            if !matches!(r, Request::Preview(_) | Request::Mark | Request::DrawingSource(_)) {
                 edge_base = None;
             }
             match r {
+                Request::DrawingSource(reply) => snapshots.push(reply),
                 Request::Open { path, project } => {
                     latest.clear();
                     previewing = None;
@@ -935,6 +938,13 @@ fn worker(requests: Receiver<Request>, models: Sender<Model>, ctx: egui::Context
                 Ok(reply) => note(&reply),
                 Err(e) => error = Some(e),
             }
+        }
+        let refresh = snapshots.len() != count;
+        for reply in snapshots {
+            let _ = reply.send(session.document().clone());
+        }
+        if !refresh {
+            continue;
         }
         let flats = session.flats();
         if opened || closed || records || wrote.is_some() {
@@ -1436,6 +1446,40 @@ fn stamp_dimensions(ui: &mut egui::Ui, keep: &mut Keep, i18n: &crate::i18n::I18n
 /// Identity of the loaded geometry (its `Arc`'s address), view-projection matrix, eye, and
 /// picture width, height and whether smooth.
 type Drawn = (usize, [f32; 16], [f32; 4], [u32; 3], Option<usize>);
+
+#[derive(Default)]
+pub(crate) struct OpenModels(BTreeMap<PathBuf, SourceTab>);
+
+struct SourceTab {
+    requests: Sender<Request>,
+    snapshot: std::sync::OnceLock<Option<datum_model::levels::Doc>>,
+}
+
+impl OpenModels {
+    fn capture(docs: &[Document]) -> Self {
+        let mut sources = Self::default();
+        for doc in docs {
+            if let Some(path) = doc.path.as_deref().filter(|_| doc.model.is_some()) {
+                sources
+                    .0
+                    .entry(Viewer::drawing_document_key(path))
+                    .or_insert_with(|| SourceTab { requests: doc.requests.clone(), snapshot: Default::default() });
+            }
+        }
+        sources
+    }
+
+    pub(crate) fn lookup(&self, path: &Path) -> Option<&datum_model::levels::Doc> {
+        let tab = self.0.get(&Viewer::drawing_document_key(path))?;
+        tab.snapshot
+            .get_or_init(|| {
+                let (tx, rx) = channel();
+                tab.requests.send(Request::DrawingSource(tx)).ok()?;
+                rx.recv().ok()
+            })
+            .as_ref()
+    }
+}
 
 /// A read-only view of the exact drawing output. Never sent to the model worker.
 pub(crate) struct Isolation {
@@ -3350,7 +3394,7 @@ impl Viewer {
     fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.last_opened = Some(std::path::absolute(&path).unwrap_or_else(|_| path.clone()));
         if path.file_name().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().ends_with(".drawing.json")) {
-            self.standalone = Some(crate::drawing::Standalone::open(path, ctx.clone()));
+            self.standalone = Some(crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs)));
             crate::dock::open(&mut self.dock, crate::dock::Pane::Drawing);
             return;
         }
@@ -7016,6 +7060,7 @@ impl Viewer {
         let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         self.docs[self.active].viewport = rect;
         let aspect = f64::from(rect.width() / rect.height().max(1.0));
+        let selected_edge = self.standalone.as_ref().and_then(|drawing| drawing.selected_edge());
         if let Some(isolated) = self.standalone.as_mut().and_then(|drawing| drawing.isolation.as_mut()) {
             if !isolated.fitted || r.double_clicked() {
                 isolated.camera.fit(isolated.scene.bounds, aspect);
@@ -7025,7 +7070,20 @@ impl Viewer {
             let (view_projection, eye) = isolated.camera.matrices(isolated.scene.anchor(), aspect, sphere(&isolated.scene).1);
             let frame = Frame { geometry: isolated.geometry.clone(), highlight: None, view_projection, eye };
             let label = format!("{} · {} · Esc", self.i18n.t("drawing-isolated", "Isolated view"), isolated.label);
+            let anchor = isolated.scene.anchor();
+            let highlight = selected_edge.zip(isolated.scene.bodies.first()).map(|(id, mesh)| (id, Arc::clone(mesh)));
             self.paint_frame(ui, rs, rect, frame);
+            if let Some((id, mesh)) = highlight
+                && let Some(segments) = mesh.edge_segments(id)
+            {
+                let painter = ui.painter_at(rect);
+                let project = |p| on_screen(&view_projection, p - anchor, rect);
+                for &[a, b] in segments {
+                    if let (Some(a), Some(b)) = (project(a), project(b)) {
+                        painter.line_segment([a, b], egui::Stroke::new(3., crate::drawing::SELECTED));
+                    }
+                }
+            }
             ui.painter().text(
                 rect.left_top() + egui::vec2(10., 10.),
                 egui::Align2::LEFT_TOP,
@@ -12749,7 +12807,13 @@ impl Viewer {
     fn drawing_pane(&mut self, ui: &mut egui::Ui) {
         if let Some(drawing) = &mut self.standalone {
             let before = drawing.selection();
-            drawing.show(ui, &self.screen_colors, self.i18n.t("drawing-read-only", "Read only"), self.i18n.t("drawing-reload", "Reload from disk"));
+            drawing.show(
+                ui,
+                &self.screen_colors,
+                self.i18n.t("drawing-read-only", "Read only"),
+                self.i18n.t("drawing-reload", "Refresh drawing"),
+                || OpenModels::capture(&self.docs),
+            );
             if before != drawing.selection() {
                 drawing.isolation = drawing.target().and_then(|target| Isolation::for_document(target, &self.docs[self.active]));
                 self.drawn = None;
@@ -17134,6 +17198,25 @@ mod tests {
     }
 
     #[test]
+    fn drawing_source_includes_pending_edits_without_triggering_a_rebuild() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/a.json");
+        let (tx, requests) = channel();
+        let (models, rx) = channel();
+        let (reply, snapshot) = channel();
+        tx.send(Request::Open { path, project: None }).unwrap();
+        tx.send(Request::SetParameter("height".into(), json!(19))).unwrap();
+        tx.send(Request::DrawingSource(reply.clone())).unwrap();
+        let thread = std::thread::spawn(move || worker(requests, models, egui::Context::default()));
+        assert_eq!(snapshot.recv().unwrap().root.parameters()["height"], datum_math::expr::Num::Value(19.0));
+        assert!(rx.recv().unwrap().error.is_none());
+        tx.send(Request::DrawingSource(reply)).unwrap();
+        drop(tx);
+        thread.join().unwrap();
+        assert!(snapshot.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn drawing_isolation_uses_the_view_output_and_leaves_the_model_alone() {
         use datum_model::drawing::{DrawingDocument, DrawingPreview, dimensions::DimensionView::Instance};
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants");
@@ -17149,6 +17232,11 @@ mod tests {
             let target = &targets[&Instance(id)];
             let mut isolated = Isolation::for_document(target, doc).unwrap();
             assert_eq!(isolated.scene.bodies.len(), 1);
+            let edges = &preview.pages[1].sources[target.contour.clone()];
+            assert!(!edges.is_empty());
+            for edge in edges {
+                assert!(!isolated.scene.bodies[0].edge_segments(edge.unwrap()).unwrap().is_empty());
+            }
             let (lo, hi) = isolated.scene.bounds.unwrap();
             assert_eq!(hi.z - lo.z, height);
             isolated.camera.orbit(15., 20.);

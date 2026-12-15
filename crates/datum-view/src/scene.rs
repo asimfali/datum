@@ -85,6 +85,10 @@ fn contours(triangles: &[[Vec3; 3]], normals: &[[[f32; 3]; 3]], round: &[usize])
 }
 
 impl BodyMesh {
+    pub(crate) fn edge_segments(&self, id: TopoId) -> Option<&[[Vec3; 2]]> {
+        Some(&self.edges[self.edge_ranges.get(&id)?.clone()])
+    }
+
     /// The mesh of `body`; `formed` is a body that is one tool's surface (a rib, D250), whose
     /// tangent seams are not edges a reader needs.
     pub fn new(body: &Body, formed: bool) -> Self {

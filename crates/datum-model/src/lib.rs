@@ -101,6 +101,10 @@ pub fn load_graph(path: &Path, level: Option<&str>) -> Result<Graph, String> {
 
 fn build_graph(path: &Path, level: Option<&str>, text: &str) -> Result<Graph, String> {
     let doc = parse_doc(text).map_err(|e| format!("{}: {e}", path.display()))?;
+    build_doc(path, level, &doc)
+}
+
+fn build_doc(path: &Path, level: Option<&str>, doc: &levels::Doc) -> Result<Graph, String> {
     let g = doc.graph(level).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(doc.built(&g, level, workspace::project_root(path).as_deref()).into_owned())
 }

@@ -1776,6 +1776,11 @@ fn record_projection_positions(op: &mut Op, placed: &Placed) {
 }
 
 impl Session {
+    /// Current model including all levels, independent of the active one.
+    pub fn document(&self) -> &Doc {
+        &self.doc
+    }
+
     /// All that says which model this is and what can be undone, to come back to with
     /// [`Self::restore`]. What was written to a library stays.
     pub fn checkpoint(&self) -> Checkpoint {

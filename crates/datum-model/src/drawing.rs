@@ -92,6 +92,8 @@ fn flatten_properties(prefix: &str, obj: &serde_json::Map<String, Value>, out: &
 
 /// Exact evaluated output used for a placed projection, including its configuration.
 pub struct ViewTarget {
+    /// Contour strokes on the finished sheet, after dimension arrow clipping.
+    pub contour: std::ops::Range<usize>,
     pub document: std::path::PathBuf,
     pub level: Option<String>,
     pub name: String,
@@ -175,6 +177,7 @@ pub struct DimensionOverlay {
     texts: Vec<PlacedText>,
     contour: Vec<Stroke<'static>>,
     contour_sources: Vec<Option<TopoId>>,
+    view_ranges: Vec<(DimensionView, std::ops::Range<usize>)>,
     masked_lines: Vec<(Stroke<'static>, Option<TopoId>)>,
     pub blocked: Vec<[f64; 2]>,
     /// Paper position to save when the previewed dimension is confirmed.
@@ -578,13 +581,15 @@ impl DrawingPage {
         let arrows = |view| arrow_masks.get(&view).map_or(&[][..], Vec::as_slice);
         let mut spans = Vec::new();
         for (view, range) in &layers.contour_views {
+            let start = overlay.contour.len();
             for index in range.clone() {
                 let (stroke, source) = layers.contours[index];
+                let corner = restored.get(&index);
                 let mut emit = |fragment| {
                     overlay.contour.push(fragment);
-                    overlay.contour_sources.push(source);
+                    overlay.contour_sources.push(if corner.is_some() { None } else { source });
                 };
-                if let Some(&corner) = restored.get(&index)
+                if let Some(&corner) = corner
                     && let Geometry::Line { from, to } = stroke.geometry
                 {
                     for from in [from, to] {
@@ -593,6 +598,9 @@ impl DrawingPage {
                 } else {
                     break_around_arrows(stroke, arrows(*view), &mut spans, emit);
                 }
+            }
+            if self.targets.contains_key(view) {
+                overlay.view_ranges.push((*view, start..overlay.contour.len()));
             }
         }
         let mut placement_items = Vec::with_capacity(numbers.len());
@@ -987,7 +995,14 @@ fn layout_sources(
                     let size = page.projection(view.direction).ok_or("missing view projection")?.view_size(view);
                     page.targets.insert(
                         view.key(),
-                        ViewTarget { document: document.clone(), level: level.clone(), name: source.name.clone(), value: Arc::clone(value), size },
+                        ViewTarget {
+                            contour: 0..0,
+                            document: document.clone(),
+                            level: level.clone(),
+                            name: source.name.clone(),
+                            value: Arc::clone(value),
+                            size,
+                        },
                     );
                 }
             }
@@ -1067,10 +1082,16 @@ fn layout_sources(
         page.sheet.append_texts(req_texts);
         page.dimensions.tech_req_texts = req_start..page.sheet.texts.len();
         page.dimensions.texts_at = page.sheet.texts.len();
-        let DimensionOverlay { strokes, texts, contour, contour_sources, masked_lines, blocked, .. } = page.layout_dimension_layers(None, fonts)?;
+        let DimensionOverlay { strokes, texts, contour, contour_sources, view_ranges, masked_lines, blocked, .. } =
+            page.layout_dimension_layers(None, fonts)?;
         let legend = std::mem::take(&mut page.strokes);
         page.strokes = contour;
         page.sources = contour_sources;
+        for (view, range) in view_ranges {
+            if let Some(target) = page.targets.get_mut(&view) {
+                target.contour = range;
+            }
+        }
         for (stroke, source) in masked_lines {
             page.strokes.push(stroke);
             page.sources.push(source);
@@ -1353,6 +1374,7 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
 // The evaluator returns the same immutable value on a cache hit. Keep the Arc
 // alive while comparing identities, never use addresses for ordering or IDs.
 struct PreparedProjection {
+    line_sources: Vec<Option<TopoId>>,
     owner: datum_graph::ValueRef,
     direction: ProjectionDirection,
     frame: [Vec3; 3],
@@ -1397,6 +1419,7 @@ impl ProjectionCache {
                 symmetric,
                 targets: DimensionGeometry::projection_targets(&mut projection),
                 lines: Arc::new(projection.lines),
+                line_sources: projection.line_sources,
                 holes: projection.hole_faces,
             });
             self.entries.push(Arc::clone(&item));
@@ -1720,7 +1743,7 @@ fn layout_body(
         page.dimensions.masked_lines.extend(circle_centerlines(&geometry, holes, point, scale, symmetry).map(|stroke| (stroke, None)));
         page.dimension_views.insert(view, geometry);
         let start = page.dimensions.contours.len();
-        page.dimensions.contours.extend(page.projections[index].lines.iter().copied().map(|[a, b]| {
+        page.dimensions.contours.extend(projection.lines.iter().zip(&projection.line_sources).map(|(&[a, b], &source)| {
             (
                 Stroke {
                     element: DrawingElement::Contour,
@@ -1730,7 +1753,7 @@ fn layout_body(
                     dash_phase_mm: 0.0,
                     round_caps: contour.dash_mm.is_empty(),
                 },
-                None,
+                source,
             )
         }));
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));

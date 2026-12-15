@@ -61,6 +61,8 @@ pub struct ProjectedCylinder {
 /// Visible linework and its dimensionable model references, in model millimetres.
 pub struct OrthographicProjection {
     pub lines: Vec<[Vec2; 2]>,
+    /// Model edge of each visible fragment, absent for generated outlines.
+    pub line_sources: Vec<Option<TopoId>>,
     pub straight_edges: BTreeMap<TopoId, ProjectedStraightEdge>,
     pub vertices: BTreeMap<TopoId, Vec2>,
     pub arcs: BTreeMap<TopoId, ProjectedArc>,
@@ -733,6 +735,7 @@ fn visible_lines(
     }
 
     OrthographicProjection {
+        line_sources: line_meta.into_iter().map(|(edge, _)| edge).collect(),
         lines,
         straight_edges,
         vertices,
@@ -864,6 +867,21 @@ mod tests {
         let body = extrude(&[region], 0., 1.).unwrap();
         let [front, top, left] = orthographic_projections(&body).unwrap();
         assert!(front.hole_faces.is_empty() && left.hole_faces.is_empty());
+        assert_eq!(top.lines.len(), top.line_sources.len());
+        // Dimension circles merge quarters, but picking keeps the eight original edges.
+        let sources: BTreeSet<_> = top
+            .projected_circles
+            .values()
+            .flat_map(|circle| &circle.visible)
+            .map(|segment| {
+                let index = top.lines.iter().position(|line| line == segment).unwrap();
+                top.line_sources[index].unwrap()
+            })
+            .collect();
+        let upper: BTreeSet<_> =
+            body.edges().iter().filter(|edge| body.edge_arc(edge).is_some_and(|arc| arc.center.z == 1.)).map(|edge| edge.id).collect();
+        assert_eq!(sources, upper);
+        assert_eq!(sources.len(), 8);
         assert_eq!(top.hole_faces.len(), 1);
         let (rim, face) = top.hole_faces.first_key_value().unwrap();
         assert_eq!(*face, caps[1]);
@@ -882,6 +900,10 @@ mod tests {
         assert!(!views[0].vertices.contains_key(&corner(0., 5.)));
         assert_eq!(views[1].vertices[&corner(5., 0.)], Vec2::new(5., 2.));
         assert_eq!(views[0].lines, views[2].lines);
+        assert_eq!(views[0].line_sources, views[2].line_sources);
+        for (line, source) in views[0].lines.iter().zip(&views[0].line_sources) {
+            assert!(views[0].straight_edges[&source.unwrap()].visible.contains(line));
+        }
     }
 
     #[test]
