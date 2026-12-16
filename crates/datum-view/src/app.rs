@@ -3224,7 +3224,7 @@ impl Viewer {
             .as_deref()
             .and_then(Path::file_stem)
             .map_or_else(|| "drawing.drawing.json".to_string(), |stem| format!("{}.drawing.json", stem.to_string_lossy()));
-        let Some(path) = self.where_working().set_title(title).set_file_name(default_name).save_file() else { return };
+        let Some(path) = self.drawings().set_title(title).set_file_name(default_name).save_file() else { return };
         let Some(path) = self.new_drawing_path(path, |path| self.ask_overwrite_drawing(path)) else { return };
         let choice =
             if self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified()) { self.ask_close_drawing() } else { DrawingClose::Discard };
@@ -3357,6 +3357,17 @@ impl Viewer {
     /// beside the program), made if it is not there yet (D115).
     fn parts(&self) -> rfd::FileDialog {
         Self::models_in(kept_in(self.current_project().as_deref(), "part"))
+    }
+
+    /// The workspace folder for standalone drawings (`drawing` or the project's name for it),
+    /// made if it is not there yet.
+    fn drawing_folder(&self) -> Option<PathBuf> {
+        kept_in(self.current_project().as_deref(), "drawing")
+    }
+
+    /// Where a new drawing is saved by dialog: the workspace drawing folder.
+    fn drawings(&self) -> rfd::FileDialog {
+        Self::models_in(self.drawing_folder())
     }
 
     /// The dialog to export as `kind` (`dxf`, …): in that folder of the workspace, named after the
@@ -17725,6 +17736,24 @@ mod tests {
         assert_eq!(v.working_folder(), Some("/work/examples".into()));
         v.set_path(None);
         assert_eq!(v.working_folder(), Some("/work/examples".into()), "closed: where it was");
+    }
+
+    #[test]
+    fn new_drawing_saves_in_the_project_drawing_folder() {
+        let dir = std::env::temp_dir().join(format!("datum-view-drawing-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("datum-project.json"), r#"{"folders":{"drawing":"Чертежи"}}"#).unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.project = None;
+        v.docs[v.active].path = Some(dir.join("Детали").join("part.json"));
+        assert_eq!(v.drawing_folder(), Some(dir.join("Чертежи")));
+        assert!(dir.join("Чертежи").is_dir());
+        v.docs[v.active].path = None;
+        v.project = Some(dir.clone());
+        assert_eq!(v.drawing_folder(), Some(dir.join("Чертежи")));
+        drop(v);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
