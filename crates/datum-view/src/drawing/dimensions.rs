@@ -25,6 +25,42 @@ enum Mode {
     Slope(SlopeFormat),
 }
 
+impl Mode {
+    fn of(dimension: &DrawingAnnotation) -> Self {
+        match dimension {
+            DrawingAnnotation::Linear(d) => Mode::Linear(d.direction),
+            DrawingAnnotation::Angular(_) => Mode::Angular,
+            DrawingAnnotation::ArcLength(_) => Mode::ArcLength,
+            DrawingAnnotation::Radius(d) if d.shared_arcs.is_empty() => Mode::Radius(d.line_style),
+            DrawingAnnotation::Radius(_) => Mode::SharedRadius,
+            DrawingAnnotation::Diameter(d) => Mode::Diameter(d.diameter_style),
+            DrawingAnnotation::Chamfer(_) => Mode::Chamfer,
+            DrawingAnnotation::RectSection(_) => Mode::RectSection,
+            DrawingAnnotation::Slope(d) => Mode::Slope(d.format),
+        }
+    }
+
+    fn label(self, i18n: &crate::i18n::I18n) -> &str {
+        match self {
+            Mode::Linear(LinearDirection::Horizontal) => i18n.t("drawing-dimension-horizontal", "Horizontal dimension"),
+            Mode::Linear(LinearDirection::Vertical) => i18n.t("drawing-dimension-vertical", "Vertical dimension"),
+            Mode::Linear(LinearDirection::Aligned) => i18n.t("drawing-dimension-aligned", "Aligned dimension"),
+            Mode::Angular => i18n.t("drawing-dimension-angular", "Angular dimension"),
+            Mode::ArcLength => i18n.t("drawing-dimension-arc-length", "Arc length"),
+            Mode::Radius(_) | Mode::SharedRadius => i18n.t("drawing-dimension-radius", "Radius"),
+            Mode::Diameter(_) => i18n.t("drawing-dimension-diameter", "Diameter"),
+            Mode::Slope(SlopeFormat::Ratio | SlopeFormat::Percent | SlopeFormat::PerMille) => i18n.t("drawing-slope", "Slope"),
+            Mode::Slope(SlopeFormat::Taper) => i18n.t("drawing-taper", "Taper"),
+            Mode::Chamfer => i18n.t("drawing-chamfer", "Chamfer 45°"),
+            Mode::RectSection => i18n.t("drawing-dimension-rect-section", "Rectangle"),
+        }
+    }
+}
+
+pub(super) fn annotation_label<'a>(lang: &'a crate::i18n::I18n, annotation: &DrawingAnnotation) -> &'a str {
+    Mode::of(annotation).label(lang)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Anchor(TopoId, AnchorKind),
@@ -98,17 +134,7 @@ impl DimensionTool {
     }
 
     fn repair(dimension: &DrawingAnnotation) -> Self {
-        let mut tool = Self::new(match dimension {
-            DrawingAnnotation::Linear(d) => Mode::Linear(d.direction),
-            DrawingAnnotation::Angular(_) => Mode::Angular,
-            DrawingAnnotation::ArcLength(_) => Mode::ArcLength,
-            DrawingAnnotation::Radius(d) if d.shared_arcs.is_empty() => Mode::Radius(d.line_style),
-            DrawingAnnotation::Radius(_) => Mode::SharedRadius,
-            DrawingAnnotation::Diameter(d) => Mode::Diameter(d.diameter_style),
-            DrawingAnnotation::Chamfer(_) => Mode::Chamfer,
-            DrawingAnnotation::RectSection(_) => Mode::RectSection,
-            DrawingAnnotation::Slope(d) => Mode::Slope(d.format),
-        });
+        let mut tool = Self::new(Mode::of(dimension));
         tool.repair_view = Some(dimension.view());
         match dimension {
             DrawingAnnotation::Linear(d) => {
@@ -191,19 +217,20 @@ impl DrawingView {
             self.repair = None;
         }
         ui.horizontal_wrapped(|ui| {
-            for (mode, label) in [
-                (Mode::Linear(LinearDirection::Horizontal), i18n.t("drawing-dimension-horizontal", "Horizontal dimension")),
-                (Mode::Linear(LinearDirection::Vertical), i18n.t("drawing-dimension-vertical", "Vertical dimension")),
-                (Mode::Linear(LinearDirection::Aligned), i18n.t("drawing-dimension-aligned", "Aligned dimension")),
-                (Mode::Angular, i18n.t("drawing-dimension-angular", "Angular dimension")),
-                (Mode::ArcLength, i18n.t("drawing-dimension-arc-length", "Arc length")),
-                (Mode::Radius(RadiusStyle::Short), i18n.t("drawing-dimension-radius", "Radius")),
-                (Mode::Diameter(DiameterStyle::Inside), i18n.t("drawing-dimension-diameter", "Diameter")),
-                (Mode::Slope(SlopeFormat::Ratio), i18n.t("drawing-slope", "Slope")),
-                (Mode::Slope(SlopeFormat::Taper), i18n.t("drawing-taper", "Taper")),
-                (Mode::Chamfer, i18n.t("drawing-chamfer", "Chamfer 45°")),
-                (Mode::RectSection, i18n.t("drawing-dimension-rect-section", "Rectangle")),
+            for mode in [
+                Mode::Linear(LinearDirection::Horizontal),
+                Mode::Linear(LinearDirection::Vertical),
+                Mode::Linear(LinearDirection::Aligned),
+                Mode::Angular,
+                Mode::ArcLength,
+                Mode::Radius(RadiusStyle::Short),
+                Mode::Diameter(DiameterStyle::Inside),
+                Mode::Slope(SlopeFormat::Ratio),
+                Mode::Slope(SlopeFormat::Taper),
+                Mode::Chamfer,
+                Mode::RectSection,
             ] {
+                let label = mode.label(i18n);
                 let active = self.dimension.as_ref().is_some_and(|tool| {
                     tool.mode == mode
                         || matches!((tool.mode, mode), (Mode::Radius(_) | Mode::SharedRadius, Mode::Radius(_)))

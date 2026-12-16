@@ -3232,6 +3232,14 @@ impl Viewer {
 
     fn create_drawing_with(&mut self, ctx: &egui::Context, path: PathBuf, model: Option<&Path>, choice: DrawingClose) -> Result<bool, String> {
         let path = normalize_drawing_path(path);
+        if matches!(choice, DrawingClose::Save)
+            && self
+                .standalone
+                .as_ref()
+                .is_some_and(|drawing| drawing.is_modified() && Self::drawing_document_key(drawing.path()) == Self::drawing_document_key(&path))
+        {
+            return Err(self.i18n.t("drawing-same-path", "Choose a different file to keep the current drawing.").to_owned());
+        }
         if !self.drawing_replace_choice(choice) {
             return Ok(false);
         }
@@ -5437,57 +5445,73 @@ impl Viewer {
                 }
             }
             ui.separator();
-            // Icons, as undo and redo: the name and what it does on hover.
-            for (act, icon) in [
-                (Act::NewSketch, Icon::NewSketch),
-                (Act::Extrude, Icon::Extrude),
-                (Act::Revolve, Icon::Revolve),
-                (Act::Loft, Icon::Loft),
-                (Act::EdgeFinish, Icon::Fillet),
-                (Act::Group, Icon::Group),
-                (Act::MirrorPart, Icon::Mirror),
-                (Act::Pattern, Icon::Pattern),
-                (Act::FlatPane, Icon::Flat),
-                (Act::WorkPlane, Icon::WorkPlane),
-                (Act::WorkAxis, Icon::WorkAxis),
-                (Act::LookAt, Icon::LookAt),
-                (Act::Measure, Icon::Measure),
-            ] {
-                if act == Act::Measure {
-                    ui.separator();
+            if self.drawing_active() {
+                for (act, icon) in
+                    [(Act::DrawingSheetAdd, Icon::SheetAdd), (Act::DrawingSheetRemove, Icon::SheetRemove), (Act::DrawingReload, Icon::Refresh)]
+                {
+                    let hint = format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act));
+                    let r = crate::icons::tile(ui, self.i18n.label(act), &hint, self.checked(act), self.available(act.action()), |p, c, colour| {
+                        crate::icons::paint(p, c, icon, colour)
+                    });
+                    self.spots.insert(act.action().name, r.rect);
+                    if r.clicked() {
+                        self.run(ui, act);
+                    }
                 }
-                if act == Act::Group && self.docs[self.active].sketch.is_some() {
-                    continue;
+                self.drawing_sheet_fields(ui);
+            } else {
+                // Icons, as undo and redo: the name and what it does on hover.
+                for (act, icon) in [
+                    (Act::NewSketch, Icon::NewSketch),
+                    (Act::Extrude, Icon::Extrude),
+                    (Act::Revolve, Icon::Revolve),
+                    (Act::Loft, Icon::Loft),
+                    (Act::EdgeFinish, Icon::Fillet),
+                    (Act::Group, Icon::Group),
+                    (Act::MirrorPart, Icon::Mirror),
+                    (Act::Pattern, Icon::Pattern),
+                    (Act::FlatPane, Icon::Flat),
+                    (Act::WorkPlane, Icon::WorkPlane),
+                    (Act::WorkAxis, Icon::WorkAxis),
+                    (Act::LookAt, Icon::LookAt),
+                    (Act::Measure, Icon::Measure),
+                ] {
+                    if act == Act::Measure {
+                        ui.separator();
+                    }
+                    if act == Act::Group && self.docs[self.active].sketch.is_some() {
+                        continue;
+                    }
+                    let hint = if act == Act::Group {
+                        format!(
+                            "{}\n{}",
+                            self.keys.labelled(ui.ctx(), &self.i18n, act),
+                            self.i18n.t("feature-group-about", "Ctrl-click features or edges in their selection mode, then group them.")
+                        )
+                    } else if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
+                        format!(
+                            "{}\n{}",
+                            self.keys.labelled(ui.ctx(), &self.i18n, act),
+                            self.i18n.t(
+                                "part-pattern-about",
+                                "Select sheet-metal operations to repeat. Set the count and spacing along the flat pattern axes."
+                            ),
+                        )
+                    } else {
+                        format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act))
+                    };
+                    let (on, enabled) = (self.checked(act), self.available(act.action()));
+                    let r = crate::icons::tile(ui, self.i18n.label(act), &hint, on, enabled, |p, c, colour| crate::icons::paint(p, c, icon, colour));
+                    self.spots.insert(act.action().name, r.rect);
+                    if r.clicked() {
+                        self.run(ui, act);
+                    }
                 }
-                let hint = if act == Act::Group {
-                    format!(
-                        "{}\n{}",
-                        self.keys.labelled(ui.ctx(), &self.i18n, act),
-                        self.i18n.t("feature-group-about", "Ctrl-click features or edges in their selection mode, then group them.")
-                    )
-                } else if act == Act::Pattern && self.docs[self.active].sketch.is_none() {
-                    format!(
-                        "{}\n{}",
-                        self.keys.labelled(ui.ctx(), &self.i18n, act),
-                        self.i18n.t(
-                            "part-pattern-about",
-                            "Select sheet-metal operations to repeat. Set the count and spacing along the flat pattern axes."
-                        ),
-                    )
-                } else {
-                    format!("{}\n{}", self.i18n.label(act), self.keys.hint(ui.ctx(), &self.i18n, act))
-                };
-                let (on, enabled) = (self.checked(act), self.available(act.action()));
-                let r = crate::icons::tile(ui, self.i18n.label(act), &hint, on, enabled, |p, c, colour| crate::icons::paint(p, c, icon, colour));
-                self.spots.insert(act.action().name, r.rect);
-                if r.clicked() {
-                    self.run(ui, act);
-                }
+                ui.separator();
+                self.material_and_rule(ui);
+                self.selection_mode_menu(ui);
+                self.drawing_sheet_fields(ui);
             }
-            ui.separator();
-            self.material_and_rule(ui);
-            self.selection_mode_menu(ui);
-            self.drawing_sheet_fields(ui);
         });
         let dropped = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| p.extension().is_some_and(|e| e == "json")));
         if let Some(p) = dropped {
@@ -5657,7 +5681,7 @@ impl Viewer {
             {
                 let landscape = sheet_orientation(page) == datum_ops::DrawingOrientation::Landscape;
                 let (v, h) = ui.input(|input| (input.key_pressed(egui::Key::V), input.key_pressed(egui::Key::H)));
-                if (v && !landscape) || (h && landscape) {
+                if (v && landscape) || (h && !landscape) {
                     let orientation = if v { "portrait" } else { "landscape" };
                     command = Some(("update_sheet_format", json!({"sheet":page.name,"orientation":orientation})));
                 }
@@ -5669,21 +5693,21 @@ impl Viewer {
     }
 
     fn standalone_drawing_sheet_fields(&mut self, ui: &mut egui::Ui) {
-        let Some(drawing) = self.standalone.as_ref() else { return };
+        let Some(drawing) = self.standalone.as_mut() else { return };
         let i18n = &self.i18n;
-        let pages = drawing.pages();
-        let selected = drawing.selected_view();
-        let page = selected.map(|(page, _)| page).or_else(|| pages.first());
-        let selected_view = selected.map(|(_, view)| view);
+        let landscape = matches!(drawing.selected_orientation(), Some(datum_drawing::sheet::Orientation::Landscape));
+        let selected_view = drawing.selected_view().map(|(_, view)| view);
         let scale_current = selected_view.map(|view| view.scale).or_else(|| drawing.view_scale());
-        let sheet_index = page.and_then(|page| {
-            drawing.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Json::as_str) == Some(page.name.as_str())))
-        });
-        let format_current = page.map_or("—", |page| page.sheet.format.as_str()).to_string();
-        let landscape = page.is_some_and(|page| sheet_orientation(page) == datum_ops::DrawingOrientation::Landscape);
+        let sheet_index = drawing.doc().map(|_| drawing.selected_sheet());
+        let format_current = drawing
+            .doc()
+            .and_then(|doc| doc.sheets().get(drawing.selected_sheet()))
+            .and_then(|sheet| sheet.get("format"))
+            .and_then(Json::as_str)
+            .unwrap_or("—");
         let orientation =
             orientation_name(if landscape { datum_ops::DrawingOrientation::Landscape } else { datum_ops::DrawingOrientation::Portrait });
-        let enabled = !pages.is_empty();
+        let enabled = sheet_index.is_some();
         let mut action = None;
         ui.separator();
         ui.add_enabled_ui(enabled, |ui| {
@@ -5703,7 +5727,7 @@ impl Viewer {
                 }
             });
             ui.label(i18n.t("drawing-format", "Format"));
-            egui::ComboBox::from_id_salt("drawing-format").selected_text(&format_current).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("drawing-format").selected_text(format_current).show_ui(ui, |ui| {
                 let Some(index) = sheet_index else { return };
                 match drawing.doc().map(|doc| doc.sheet_formats(index)) {
                     Some(Ok(formats)) => {
@@ -5740,7 +5764,7 @@ impl Viewer {
             && let Some(index) = sheet_index
         {
             let (v, h) = ui.input(|input| (input.key_pressed(egui::Key::V), input.key_pressed(egui::Key::H)));
-            if (v && !landscape) || (h && landscape) {
+            if (v && landscape) || (h && !landscape) {
                 let orientation = if v { "portrait" } else { "landscape" };
                 action = Some(DrawingFieldAction::Orientation { sheet: index, orientation });
             }
@@ -6189,6 +6213,21 @@ impl Viewer {
     /// one under another, each as tall as what it holds; the sketch's only while one is edited.
     fn side(&mut self, ui: &mut egui::Ui) {
         use crate::sidebar::{HEADER, Section, header};
+        if self.drawing_active() {
+            let active = self.active;
+            let before = self.standalone.as_ref().and_then(|drawing| drawing.selection());
+            if let Some(drawing) = self.standalone.as_mut() {
+                drawing.show_tree(ui, &self.i18n);
+            }
+            if let Some(drawing) = self.standalone.as_mut()
+                && before != drawing.selection()
+            {
+                drawing.isolation = drawing.target().and_then(|target| Isolation::for_document(target, &self.docs[active]));
+                self.drawn = None;
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
         self.status(ui);
         ui.separator();
         let list: Vec<Section> =
@@ -12426,7 +12465,27 @@ impl Viewer {
                 Act::NewDrawing => return true,
                 Act::DrawingFromModel => return self.docs[self.active].model.is_some() && self.docs[self.active].path.is_some(),
                 Act::ExportPdf => return false,
-                _ => {}
+                Act::DrawingSheetAdd => return self.standalone.as_ref().is_some_and(|drawing| drawing.session().is_some()),
+                Act::DrawingSheetRemove => {
+                    return self
+                        .standalone
+                        .as_ref()
+                        .is_some_and(|drawing| drawing.session().is_some() && drawing.doc().is_some_and(|doc| doc.sheets().len() > 1));
+                }
+                Act::DrawingReload => return self.standalone.is_some(),
+                Act::New
+                | Act::Open
+                | Act::Exit
+                | Act::NextTab
+                | Act::PreviousTab
+                | Act::Settings
+                | Act::SideBar
+                | Act::SideBarRight
+                | Act::ResetLayout
+                | Act::NewProject
+                | Act::OpenProject => {}
+                Act::CloseProject => return self.project.is_some(),
+                _ => return false,
             }
         }
         let here = match a.context {
@@ -12453,6 +12512,7 @@ impl Viewer {
             | Act::Loft => self.docs[self.active].model.is_some(),
             Act::NewDrawing => true,
             Act::DrawingFromModel => self.docs[self.active].model.is_some() && self.docs[self.active].path.is_some(),
+            Act::DrawingSheetAdd | Act::DrawingSheetRemove | Act::DrawingReload => false,
             Act::EdgeFinish => {
                 self.docs[self.active].edge_finish.is_some()
                     || self.docs[self.active].model.as_ref().is_some_and(|m| m.scene.bodies.iter().any(|b| !b.finish_edges.is_empty()))
@@ -12556,6 +12616,25 @@ impl Viewer {
             Act::Open => self.open_by_dialog(ui.ctx()),
             Act::NewDrawing => self.new_drawing(false, ui.ctx()),
             Act::DrawingFromModel => self.new_drawing(true, ui.ctx()),
+            Act::DrawingSheetAdd => {
+                if let Some(drawing) = &mut self.standalone {
+                    let _ = drawing.add_sheet_copy();
+                    self.drawn = None;
+                }
+            }
+            Act::DrawingSheetRemove => {
+                if let Some(drawing) = &mut self.standalone {
+                    let _ = drawing.remove_selected_sheet();
+                }
+                self.drawn = None;
+            }
+            Act::DrawingReload => {
+                let sources = OpenModels::capture(&self.docs);
+                if let Some(drawing) = &mut self.standalone {
+                    drawing.refresh(ui.ctx(), &self.i18n, sources);
+                }
+                self.drawn = None;
+            }
             Act::Save => {
                 if self.drawing_active() {
                     if let Some(drawing) = &mut self.standalone {
@@ -17945,6 +18024,9 @@ mod tests {
         assert!(v.open_drawing_with(&ctx, a_path.clone(), DrawingClose::Discard));
         v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
 
+        assert!(v.create_drawing_with(&ctx, a_path.clone(), None, DrawingClose::Save).is_err());
+        assert!(v.standalone.as_ref().unwrap().is_modified());
+        assert_eq!(std::fs::read(&a_path).unwrap(), a_original);
         assert!(!v.open_drawing_with(&ctx, b_path.clone(), DrawingClose::Cancel));
         assert_eq!(v.standalone.as_ref().unwrap().path(), a_path.as_path());
         assert!(v.standalone.as_ref().unwrap().is_modified());
@@ -18092,16 +18174,16 @@ mod tests {
         assert!(h.query_by_label("Format").is_some());
         assert!(h.query_by_label("Portrait").is_some());
         assert!(h.query_by_label("Landscape").is_some());
-        assert!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count() >= 5);
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 2, "only the drawing fields remain");
 
-        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(3).unwrap().click();
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
         h.run();
         h.get_by_label("1:1").click();
         h.run();
         assert_eq!(h.state().standalone.as_ref().unwrap().view_scale(), Some(1.0));
         assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command(..))));
 
-        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(4).unwrap().click();
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
         h.run();
         h.get_by_label("A3").click();
         h.run();
@@ -18135,7 +18217,7 @@ mod tests {
         v.standalone.as_mut().unwrap().select_view(0, DimensionView::Front);
         let mut h = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
         h.run();
-        h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(3).unwrap().click();
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
         h.run();
         h.get_by_label("1:1").click();
         h.run();
@@ -21489,5 +21571,229 @@ mod tests {
         assert_eq!(icon.rgba.len(), 128 * 128 * 4);
         assert!(icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
         assert_eq!(icon.rgba[3], 0, "rounded corner should stay transparent");
+    }
+    #[test]
+    fn drawing_tab_switches_side_tree_and_toolbar_commands_and_keeps_model_state() {
+        use crate::sidebar::Section;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        v.side_bar.toggle(Section::Features);
+        let side_bar = v.side_bar.clone();
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path);
+        assert!(v.drawing_active());
+        v.standalone.as_mut().unwrap().wait_preview();
+        assert_eq!(v.side_bar, side_bar, "opening the drawing keeps the model's side bar state");
+
+        let mut top = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
+        top.run();
+        assert!(top.query_by_label("Add sheet").is_some());
+        assert!(top.query_by_label("Remove sheet").is_some());
+        assert!(top.query_by_label("Refresh drawing").is_some());
+        assert!(top.query_by_label("New sketch").is_none());
+        assert!(top.query_by_label("Extrude").is_none());
+        assert!(top.query_by_label("Material").is_none());
+        assert!(top.query_by_label("Scale").is_some());
+        assert!(top.query_by_label("Format").is_some());
+        assert!(top.query_by_label("Portrait").is_some());
+        assert!(top.query_by_label("Landscape").is_some());
+        top.state_mut().activate(0);
+        top.run();
+        assert!(!top.state().drawing_active());
+        assert!(top.query_by_label("New sketch").is_some());
+        assert!(top.query_by_label("Extrude").is_some());
+        assert!(top.query_by_label("Add sheet").is_none());
+        assert!(top.query_by_label("Remove sheet").is_none());
+        assert!(top.query_by_label("Refresh drawing").is_none());
+        assert!(top.query_by_label("Scale").is_some());
+        assert!(top.query_by_label("Format").is_some());
+        assert!(top.query_by_label("Portrait").is_some());
+        assert!(top.query_by_label("Landscape").is_some());
+        let mut v = top.into_state();
+
+        v.drawing_focus = true;
+        let mut side = egui_kittest::Harness::builder().with_size([360.0, 700.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+            },
+            v,
+        );
+        side.run();
+        assert!(side.query_by_label("sheet — ESKD A4").is_some(), "the drawing tree is in the side bar");
+        assert!(side.query_by_label("Add sheet").is_some());
+        assert!(side.query_by_label("Remove sheet").is_some());
+        assert!(side.query_by_label("PARTS").is_none());
+        assert!(side.query_by_label("PARAMETERS").is_none());
+        assert_eq!(side.state().side_bar, side_bar);
+        side.state_mut().activate(0);
+        side.run();
+        assert!(side.query_by_label("sheet — ESKD A4").is_none());
+        assert!(side.query_by_label("PARTS").is_some(), "the model tree is back");
+        assert!(side.query_by_label("Add sheet").is_none());
+        assert_eq!(side.state().side_bar, side_bar, "the model's folded sections are kept");
+        side.state_mut().drawing_focus = true;
+        side.run();
+        assert!(side.query_by_label("sheet — ESKD A4").is_some(), "the drawing tree returns");
+        assert_eq!(side.state().side_bar, side_bar);
+    }
+
+    #[test]
+    fn drawing_tree_edits_do_not_send_model_commands() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let (mut v, inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path);
+        v.standalone.as_mut().unwrap().wait_preview();
+        inbox.try_iter().for_each(drop);
+        let mut h = egui_kittest::Harness::builder().with_size([360.0, 700.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_side").min_size(340.0).show(ui, |ui| v.side(ui));
+            },
+            v,
+        );
+        h.run();
+        h.get_by_label("Add sheet").click();
+        h.run();
+        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 2);
+        assert!(h.state().standalone.as_ref().unwrap().is_modified());
+        h.get_by_label("Remove sheet").click();
+        h.run();
+        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 1);
+        h.get_by_label("Rename").click();
+        h.run();
+        h.get_by_role(egui::accesskit::Role::TextInput).focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.event(egui::Event::Text("main".into()));
+        h.run();
+        h.get_by_label("Rename").click();
+        h.run();
+        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets()[0]["name"], json!("main"));
+        let sent: Vec<Request> = inbox.try_iter().collect();
+        assert!(!sent.iter().any(|request| matches!(request, Request::Command(..))), "{sent:?}");
+    }
+
+    #[test]
+    fn drawing_picked_sheet_drives_format_orientation_and_selected_view_scale() {
+        use datum_model::drawing::dimensions::DimensionView;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path);
+        v.standalone.as_mut().unwrap().wait_preview();
+        let mut side = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_side").min_size(400.0).show(ui, |ui| v.side(ui));
+            },
+            v,
+        );
+        side.run();
+        side.get_by_label("compare — ESKD A4").click();
+        side.run();
+        assert_eq!(side.state().standalone.as_ref().unwrap().selected_sheet(), 1);
+        assert!(side.state().standalone.as_ref().unwrap().selection().is_none());
+        let v = side.into_state();
+        let mut top = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
+        top.run();
+        assert_eq!(top.get_all_by_role(egui::accesskit::Role::ComboBox).count(), 2);
+        top.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
+        top.run();
+        top.get_by_label("A3").click();
+        top.run();
+        let sheets = &top.state().standalone.as_ref().unwrap().doc().unwrap().sheets();
+        assert_eq!(sheets[0]["format"], json!("A4"), "the first sheet stays as it was");
+        assert_eq!(sheets[1]["format"], json!("A3"));
+        top.get_by_label("Landscape").click();
+        top.run();
+        let sheets = &top.state().standalone.as_ref().unwrap().doc().unwrap().sheets();
+        assert_eq!(sheets[0]["format"], json!("A4"));
+        assert_eq!(sheets[0].get("orientation"), None);
+        assert_eq!(sheets[1]["orientation"], json!("landscape"));
+        let v = top.into_state();
+
+        let mut side = egui_kittest::Harness::builder().with_size([420.0, 900.0]).build_ui_state(
+            |ui, v: &mut Viewer| {
+                egui::Panel::left("datum_side").min_size(400.0).show(ui, |ui| v.side(ui));
+            },
+            v,
+        );
+        side.run();
+        side.get_by_label_contains("FRONT #2").click();
+        side.run();
+        assert_eq!(side.state().standalone.as_ref().unwrap().selection(), Some((1, DimensionView::Instance(2))));
+        assert_eq!(side.state().standalone.as_ref().unwrap().selected_sheet(), 1);
+        let v = side.into_state();
+        let mut top = egui_kittest::Harness::builder().with_size([1600.0, 300.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
+        top.run();
+        top.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
+        top.run();
+        top.get_by_label("1:2").click();
+        top.run();
+        let sheets = &top.state().standalone.as_ref().unwrap().doc().unwrap().sheets();
+        let compare = sheets[1]["metadata"]["drawing.views"].as_array().unwrap();
+        assert_eq!(compare[1]["id"], json!(2));
+        assert_eq!(compare[1]["scale"], json!(2.0));
+        assert_eq!(compare[3]["id"], json!(4));
+        assert_eq!(compare[3]["scale"], json!(2.0), "a child view follows its parent");
+        let part = sheets[0]["metadata"]["drawing.views"].as_array().unwrap();
+        assert_eq!(part[0]["scale"], json!(0.5), "the first sheet's views are untouched");
+    }
+
+    #[test]
+    fn drawing_context_availability_switches_commands_by_tab() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let (mut v, inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, path);
+        assert!(v.drawing_active());
+        assert!(v.available(Act::DrawingSheetAdd.action()));
+        assert!(!v.available(Act::DrawingSheetRemove.action()), "one sheet cannot be removed");
+        assert!(v.available(Act::DrawingReload.action()));
+        assert!(!v.available(Act::Drawing.action()), "the menu does not close the drawing tab");
+        assert!(!v.available(Act::NewSketch.action()));
+        assert!(!v.available(Act::Extrude.action()));
+        assert!(!v.available(Act::ExportStep.action()));
+        for act in [
+            Act::New,
+            Act::Open,
+            Act::Exit,
+            Act::NextTab,
+            Act::PreviousTab,
+            Act::Settings,
+            Act::SideBar,
+            Act::SideBarRight,
+            Act::ResetLayout,
+            Act::NewProject,
+            Act::OpenProject,
+        ] {
+            assert!(v.available(act.action()), "{:?}", act);
+        }
+        v.standalone.as_mut().unwrap().wait_preview();
+        inbox.try_iter().for_each(drop);
+        let run_action = |v: &mut Viewer, act: Act| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, act));
+            output.textures_delta.clear();
+        };
+        run_action(&mut v, Act::DrawingReload);
+        v.standalone.as_mut().unwrap().wait_preview();
+        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 1);
+        run_action(&mut v, Act::DrawingSheetAdd);
+        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 2);
+        assert_eq!(v.standalone.as_ref().unwrap().selected_sheet(), 1);
+        assert!(v.available(Act::DrawingSheetRemove.action()));
+        v.standalone.as_mut().unwrap().select_sheet(0);
+        assert_eq!(v.standalone.as_ref().unwrap().selected_sheet(), 0);
+        v.standalone.as_mut().unwrap().select_sheet(1);
+        assert_eq!(v.standalone.as_ref().unwrap().selected_sheet(), 1);
+        run_action(&mut v, Act::DrawingSheetRemove);
+        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 1);
+        assert_eq!(v.standalone.as_ref().unwrap().selected_sheet(), 0);
+        assert!(!v.available(Act::DrawingSheetRemove.action()));
+        assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command(..))), "drawing actions are not model commands");
+        v.activate(0);
+        assert!(!v.drawing_active());
+        assert!(!v.available(Act::DrawingSheetAdd.action()));
+        assert!(!v.available(Act::DrawingSheetRemove.action()));
+        assert!(!v.available(Act::DrawingReload.action()));
     }
 }
