@@ -195,6 +195,7 @@ impl DrawingSettings {
         let valid_margins = state.draft.margins_mm.is_valid();
         let valid_text = state.draft.text.is_valid();
         let valid_chain_gap = state.draft.chain_gap_mm.is_finite() && state.draft.chain_gap_mm >= 0.0;
+        let valid_view_gap = state.draft.view_gap_mm.is_finite() && state.draft.view_gap_mm >= 0.0;
         let valid_layers = valid_layers(&state.draft);
         let can_save_name = !name_trimmed.is_empty()
             && ((name_trimmed == state.library.entries[state.selected].name() && state.library.entries[state.selected].source != Source::BuiltIn)
@@ -207,6 +208,7 @@ impl DrawingSettings {
             && valid_margins
             && valid_text
             && valid_chain_gap
+            && valid_view_gap
             && valid_layers;
 
         ui.horizontal_wrapped(|ui| {
@@ -269,6 +271,9 @@ impl DrawingSettings {
         }
         if !valid_chain_gap {
             ui.colored_label(ui.visuals().error_fg_color, i18n.t("drawing-settings-chain-gap-error", "Chain gap must be non-negative."));
+        }
+        if !valid_view_gap {
+            ui.colored_label(ui.visuals().error_fg_color, i18n.t("drawing-settings-view-gap-error", "View gap must be non-negative."));
         }
         if !valid_layers {
             ui.colored_label(
@@ -430,6 +435,7 @@ impl DrawingSettings {
                 prov.is_overridden(&["margins_mm", "right"], &json!(d.margins_mm.right)),
                 prov.is_overridden(&["margins_mm", "bottom"], &json!(d.margins_mm.bottom)),
                 prov.is_overridden(&["chain_gap_mm"], &json!(d.chain_gap_mm)),
+                prov.is_overridden(&["view_gap_mm"], &json!(d.view_gap_mm)),
             ]
             .into_iter()
             .filter(|v| *v)
@@ -563,6 +569,7 @@ impl DrawingSettings {
         let m_right_origin = self.field_origin(&["margins_mm", "right"], &json!(self.draft.margins_mm.right));
         let m_bottom_origin = self.field_origin(&["margins_mm", "bottom"], &json!(self.draft.margins_mm.bottom));
         let gap_origin = self.field_origin(&["chain_gap_mm"], &json!(self.draft.chain_gap_mm));
+        let view_gap_origin = self.field_origin(&["view_gap_mm"], &json!(self.draft.view_gap_mm));
 
         let formats: Vec<String> = self.draft.formats.keys().cloned().collect();
         let title_blocks: Vec<String> = self.draft.title_blocks.keys().cloned().collect();
@@ -674,6 +681,20 @@ impl DrawingSettings {
             ) && let Some(b) = &base
             {
                 self.draft.chain_gap_mm = b.chain_gap_mm;
+            }
+            if show_param_row(
+                ui,
+                i18n.t("drawing-settings-view-gap", "View gap, mm"),
+                view_gap_origin.as_ref(),
+                self.only_overridden,
+                &mut shown,
+                i18n,
+                |ui| {
+                    ui.add(crate::number::drag(&mut self.draft.view_gap_mm).speed(0.5).range(0.0..=200.0));
+                },
+            ) && let Some(b) = &base
+            {
+                self.draft.view_gap_mm = b.view_gap_mm;
             }
         });
         for name in &formats {
@@ -1779,8 +1800,8 @@ fn draw_sheet_preview(ui: &mut egui::Ui, draft: &StandardTemplate, i18n: &I18n) 
         }
     }
     ui.weak(format!(
-        "{} ({w_mm:.0}×{h_mm:.0} мм), отступы: Л {:.1}, В {:.1}, П {:.1}, Н {:.1} мм",
-        draft.default_format, m.left, m.top, m.right, m.bottom
+        "{} ({w_mm:.0}×{h_mm:.0} мм), отступы: Л {:.1}, В {:.1}, П {:.1}, Н {:.1} мм, зазор видов {:.1} мм",
+        draft.default_format, m.left, m.top, m.right, m.bottom, draft.view_gap_mm
     ));
 }
 
@@ -2010,6 +2031,7 @@ fn placeholder_template() -> StandardTemplate {
         default_format: "A4".to_string(),
         default_title_block: "form1".to_string(),
         chain_gap_mm: 0.0,
+        view_gap_mm: 10.0,
         margins_mm: Margins { left: 20.0, top: 5.0, right: 5.0, bottom: 5.0 },
         strokes_mm: Strokes { thick: 0.7, thin: 0.35 },
         text: DefaultText {
@@ -2121,6 +2143,7 @@ mod tests {
         stp.name = "СТП-UI".into();
         stp.strokes_mm.thick = 0.85;
         stp.margins_mm.left = 25.0;
+        stp.view_gap_mm = 12.0;
         stp.layers.get_mut("Размеры").unwrap().color = "#0000ff".into();
         stp.layer_assignments.dimension_text = "Текст".into();
         stp.dimensions.decimals = 3;
@@ -2136,7 +2159,7 @@ mod tests {
         let stp_idx = settings.library.entries.iter().position(|e| e.name() == "СТП-UI").unwrap();
         settings.select(stp_idx, false);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Layers), 3);
-        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SheetFrame), 1);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SheetFrame), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Dimensions), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Tables), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Pdf), 2);
@@ -2145,6 +2168,7 @@ mod tests {
         assert_eq!(settings.draft.pdf.thin_lines, eskd.pdf.thin_lines);
         assert_eq!(settings.draft.dimensions.text_gap_mm, Some(1.25));
         assert_eq!(settings.draft.table_pagination.max_body_rows, Some(16));
+        assert_eq!(settings.draft.view_gap_mm, 12.0);
 
         let i18n = I18n::default();
         let ctx = egui::Context::default();

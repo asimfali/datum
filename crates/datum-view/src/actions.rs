@@ -478,7 +478,7 @@ pub const ACTIONS: [Action; 76] = [
         Some(KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P)),
         Anywhere,
     ),
-    action(Act::NewDrawing, "file.new_drawing", "New drawing…", "An empty standalone drawing saved to a file", None, Anywhere),
+    action(Act::NewDrawing, "file.new_drawing", "New drawing…", "An empty standalone drawing saved to a file", ctrl(Key::D), Anywhere),
     action(
         Act::DrawingFromModel,
         "file.drawing_from_model",
@@ -630,6 +630,13 @@ mod tests {
         let ctrl_s = Act::Save.action().key;
         assert_eq!(keys.set(Act::Line, ctrl_s), [Act::Save], "Ctrl+S works in a sketch too");
         assert_eq!((keys.get(Act::Save), keys.get(Act::Line)), (None, ctrl_s.as_ref()));
+    }
+
+    #[test]
+    fn new_part_and_new_drawing_have_separate_shortcuts() {
+        let keys = Keys::default();
+        assert_eq!(keys.with(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N)), [Act::New]);
+        assert_eq!(keys.with(&KeyboardShortcut::new(Modifiers::COMMAND, Key::D)), [Act::NewDrawing]);
     }
 
     #[test]

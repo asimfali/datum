@@ -157,6 +157,10 @@ fn default_one() -> f64 {
     1.0
 }
 
+fn default_view_gap_mm() -> f64 {
+    10.0
+}
+
 fn default_min_width_factor() -> f64 {
     0.65
 }
@@ -699,6 +703,8 @@ pub struct StandardTemplate {
     pub default_format: String,
     pub default_title_block: String,
     pub chain_gap_mm: f64,
+    #[serde(default = "default_view_gap_mm")]
+    pub view_gap_mm: f64,
     pub margins_mm: Margins,
     pub strokes_mm: Strokes,
     pub text: DefaultText,
@@ -765,6 +771,9 @@ impl StandardTemplate {
         }
         if !self.chain_gap_mm.is_finite() || self.chain_gap_mm < 0.0 {
             return Err(SheetError::InvalidTemplate("`chain_gap_mm` must be non-negative".into()));
+        }
+        if !self.view_gap_mm.is_finite() || self.view_gap_mm < 0.0 {
+            return Err(SheetError::InvalidTemplate("`view_gap_mm` must be non-negative".into()));
         }
         for (name, fmt) in &self.formats {
             for orientation in [Orientation::Portrait, Orientation::Landscape] {
@@ -1935,6 +1944,21 @@ mod tests {
 
     fn bundled_fonts() -> FontStore {
         FontStore::load_dirs(&[repo_root().join("fonts")]).unwrap()
+    }
+
+    #[test]
+    fn view_gap_defaults_to_ten_and_rejects_negative() {
+        let mut value = crate::standard_files::built_in_eskd().unwrap();
+        assert_eq!(value["view_gap_mm"], 10.0);
+        value.as_object_mut().unwrap().remove("view_gap_mm");
+        let mut template: StandardTemplate = serde_json::from_value(value).unwrap();
+        assert_eq!(template.view_gap_mm, 10.0);
+        template.view_gap_mm = -1.0;
+        assert!(template.validate().unwrap_err().to_string().contains("view_gap_mm"));
+        template.view_gap_mm = f64::NAN;
+        assert!(template.validate().is_err());
+        template.view_gap_mm = 0.0;
+        template.validate().unwrap();
     }
 
     #[test]

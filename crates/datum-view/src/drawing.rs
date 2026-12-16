@@ -82,6 +82,22 @@ impl Cache {
     }
 }
 
+struct ViewMove {
+    page: usize,
+    selected: DimensionView,
+    family: BTreeSet<DimensionView>,
+    start: [f64; 2],
+    delta: [f64; 2],
+    all: bool,
+    axes: BTreeSet<usize>,
+}
+
+impl ViewMove {
+    fn keys(&self) -> BTreeSet<DimensionView> {
+        if self.all { self.family.clone() } else { BTreeSet::from([self.selected]) }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DrawingView {
     canvas: Canvas,
@@ -92,6 +108,7 @@ pub(crate) struct DrawingView {
     creation: Option<creation::Command>,
     linear: Option<datum_drawing::dimension::LinearDirection>,
     placement: Option<placement::Tool>,
+    move_drag: Option<ViewMove>,
     pub(crate) repair: Option<(String, DrawingAnnotation)>,
     /// The scale chosen for new views; `None` lets the sheet's blank pick one.
     pub(crate) scale: Option<f64>,
@@ -100,6 +117,7 @@ pub(crate) struct DrawingView {
 pub(crate) enum DrawingAction<'a> {
     Create(datum_model::drawing::DrawingView),
     Views(&'a DrawingPage, Vec<datum_model::drawing::DrawingView>),
+    Move(&'a DrawingPage, Vec<datum_model::drawing::DrawingView>),
     Select(&'a DrawingPage, TopoId),
     AddDimension(&'a DrawingPage, DrawingAnnotation),
 }
@@ -341,6 +359,115 @@ fn linked_view_keys(page: &DrawingPage, view: DimensionView) -> BTreeSet<Dimensi
         }
     }
     linked
+}
+
+/// Views connected to `view` through `parent`, in either direction, transitively.
+fn linked_family(page: &DrawingPage, view: DimensionView) -> BTreeSet<DimensionView> {
+    let mut family = BTreeSet::from([view]);
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for candidate in &page.views {
+            let key = candidate.key();
+            if family.contains(&key)
+                && let Some(parent) = candidate.parent
+                && family.insert(parent)
+            {
+                grew = true;
+            }
+            if candidate.parent.is_some_and(|parent| family.contains(&parent)) && family.insert(key) {
+                grew = true;
+            }
+        }
+    }
+    family
+}
+
+/// The coordinate axes (0 = X, 1 = Y) shared with the parent or with non-detached
+/// directly aligned children.
+fn linked_axes(page: &DrawingPage, view: &datum_model::drawing::DrawingView) -> BTreeSet<usize> {
+    if let Some(parent) = view.parent.and_then(|key| page.views.iter().find(|candidate| candidate.key() == key)) {
+        return parent.direction.shared_axis(view.direction).into_iter().collect();
+    }
+    page.views
+        .iter()
+        .filter(|child| child.parent == Some(view.key()) && !child.detached)
+        .filter_map(|child| view.direction.shared_axis(child.direction))
+        .collect()
+}
+
+fn constrained_delta(raw: [f64; 2], axes: &BTreeSet<usize>, shift: bool) -> [f64; 2] {
+    let mut delta = raw;
+    if shift {
+        let axis = match axes.len() {
+            0 => None,
+            1 => axes.iter().next().copied(),
+            _ => Some(if raw[0].abs() >= raw[1].abs() { 1 } else { 0 }),
+        };
+        if let Some(axis) = axis {
+            delta[axis] = 0.0;
+        }
+    }
+    delta
+}
+
+fn detached_for_move(page: &DrawingPage, selected: DimensionView, delta: [f64; 2], all: bool) -> BTreeSet<DimensionView> {
+    if all {
+        return BTreeSet::new();
+    }
+    let Some(view) = page.views.iter().find(|view| view.key() == selected) else { return BTreeSet::new() };
+    let mut detached = BTreeSet::new();
+    if view.parent.is_some() {
+        let keeps_alignment = view
+            .parent
+            .and_then(|parent| page.views.iter().find(|candidate| candidate.key() == parent))
+            .and_then(|parent| parent.direction.shared_axis(view.direction))
+            .is_some_and(|axis| delta[axis] == 0.0);
+        if !keeps_alignment {
+            detached.insert(selected);
+        }
+    }
+    for child in page.views.iter().filter(|child| child.parent == Some(selected) && !child.detached) {
+        if view.direction.shared_axis(child.direction).is_none_or(|axis| delta[axis] != 0.0) {
+            detached.insert(child.key());
+        }
+    }
+    detached
+}
+
+fn view_rect(page: &DrawingPage, view: &datum_model::drawing::DrawingView, point: impl Fn([f64; 2]) -> Pos2) -> Option<Rect> {
+    let [x, y] = view.origin;
+    let [w, h] = page.targets.get(&view.key())?.size;
+    Some(Rect::from_two_pos(point([x, y]), point([x + w, y + h])))
+}
+
+fn moved_views(
+    page: &DrawingPage,
+    keys: &BTreeSet<DimensionView>,
+    delta: [f64; 2],
+    detach: &BTreeSet<DimensionView>,
+) -> Vec<datum_model::drawing::DrawingView> {
+    page.views
+        .iter()
+        .map(|view| {
+            let mut moved = *view;
+            if keys.contains(&moved.key()) {
+                moved.origin = [moved.origin[0] + delta[0], moved.origin[1] + delta[1]];
+            }
+            if detach.contains(&moved.key()) {
+                moved.detached = true;
+            }
+            moved
+        })
+        .collect()
+}
+
+fn moved_views_fit(page: &DrawingPage, keys: &BTreeSet<DimensionView>, delta: [f64; 2]) -> bool {
+    page.views.iter().filter(|view| keys.contains(&view.key())).all(|view| {
+        let mut moved = *view;
+        moved.origin = [moved.origin[0] + delta[0], moved.origin[1] + delta[1]];
+        page.view_projection(moved).is_some_and(|projection| projection.fits_sheet(page, moved))
+    })
 }
 
 /// `view` and every view linked to it through `parent`, transitively, all at `scale`. Origins stay
@@ -638,6 +765,7 @@ impl Standalone {
     pub(crate) fn cancel_command(&mut self) {
         self.view.creation = None;
         self.view.dimension = None;
+        self.view.move_drag = None;
     }
 
     fn preview_ready(&self) -> bool {
@@ -683,6 +811,67 @@ impl Standalone {
             self.cancel_command();
         }
         Ok(())
+    }
+
+    fn move_views(
+        &mut self,
+        name: &str,
+        old: &[datum_model::drawing::DrawingView],
+        views: Vec<datum_model::drawing::DrawingView>,
+    ) -> Result<(), String> {
+        let old_by: BTreeMap<DimensionView, &datum_model::drawing::DrawingView> = old.iter().map(|view| (view.key(), view)).collect();
+        let changed: BTreeMap<DimensionView, datum_model::drawing::DrawingView> = views
+            .iter()
+            .filter_map(|new| {
+                let old = old_by.get(&new.key())?;
+                (new.origin != old.origin || new.detached != old.detached).then(|| (new.key(), *new))
+            })
+            .collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let shifts: BTreeMap<DimensionView, [f64; 2]> = changed
+            .iter()
+            .filter_map(|(key, new)| {
+                let old = old_by.get(key)?;
+                (new.origin != old.origin).then(|| (*key, [new.origin[0] - old.origin[0], new.origin[1] - old.origin[1]]))
+            })
+            .collect();
+        self.session_edit(|session| {
+            session.edit(|doc| {
+                let index = doc
+                    .sheets()
+                    .iter()
+                    .position(|sheet| sheet.get("name").and_then(Value::as_str) == Some(name))
+                    .ok_or_else(|| format!("unknown drawing sheet `{name}`"))?;
+                let metadata = doc.sheets_mut()[index].get_mut("metadata").and_then(Value::as_object_mut).ok_or("missing sheet metadata")?;
+                let entries = metadata.get_mut(VIEWS_KEY).and_then(Value::as_array_mut).ok_or("missing drawing views")?;
+                for entry in entries {
+                    if let Some(key) = metadata_view_key(entry)
+                        && let Some(new) = changed.get(&key)
+                        && let Some(object) = entry.as_object_mut()
+                    {
+                        object.insert("origin".into(), serde_json::json!(new.origin));
+                        if new.detached {
+                            object.insert("detached".into(), serde_json::json!(true));
+                        } else {
+                            object.remove("detached");
+                        }
+                    }
+                }
+                if let Some(dimensions) = metadata.get_mut(METADATA_KEY).and_then(Value::as_array_mut) {
+                    for value in dimensions {
+                        let Ok(mut annotation) = serde_json::from_value::<DrawingAnnotation>(value.clone()) else { continue };
+                        if let Some([dx, dy]) = shifts.get(&annotation.view()) {
+                            let [x, y] = annotation.placement();
+                            annotation.set_placement([x + dx, y + dy]);
+                            *value = serde_json::to_value(annotation).map_err(|error| error.to_string())?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+        })
     }
 
     pub(crate) fn scale_selected_view(&mut self, scale: f64) -> Result<(), String> {
@@ -1030,6 +1219,7 @@ impl Standalone {
                 return;
             }
         }
+        self.arrow_projection(ui);
         let mut pick = Some(pick);
         self.creation_panel(ui, lang, |dir| pick.take()?(dir), &mut sources);
         self.view.dimension_panel(ui, lang);
@@ -1095,6 +1285,12 @@ impl Standalone {
                         self.cancel_command();
                         self.error = Some(error);
                     }
+                } else if let Some(DrawingAction::Move(page, views)) = action {
+                    let name = page.name.clone();
+                    let old = page.views.clone();
+                    if let Err(error) = self.move_views(&name, &old, views) {
+                        self.error = Some(error);
+                    }
                 }
             }
             Some(Err(error)) => {
@@ -1140,7 +1336,9 @@ impl Preview {
         let pointer = (response.clicked() && (view.dimension.is_some() || view.creation.is_some() || !response.double_clicked()))
             .then(|| response.interact_pointer_pos())
             .flatten();
-        let placing = view.creation.as_ref().is_some_and(creation::Command::placing);
+        let initial_selection = view.selected_view;
+        let selected_parent = initial_selection.and_then(|(sheet, key)| self.pages.get(sheet)?.views.iter().find(|view| view.key() == key).copied());
+        let placing = view.creation.as_ref().is_some_and(|cmd| cmd.placing(selected_parent));
         if response.clicked() && !placing {
             view.selected_view = None;
             view.selected_edge = None;
@@ -1148,6 +1346,78 @@ impl Preview {
         }
         let hover = response.hover_pos();
         let mut pick = None;
+        let drag_enabled = view.creation.is_none() && view.dimension.is_none() && view.placement.is_none();
+        let press_origin = ui.input(|input| input.pointer.press_origin());
+        let latest_pointer = ui.input(|input| input.pointer.latest_pos());
+        let (ctrl, shift) = ui.input(|input| (input.modifiers.ctrl, input.modifiers.shift));
+        if drag_enabled
+            && response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(origin) = press_origin
+        {
+            for (index, page) in self.pages.iter().enumerate() {
+                let point = |[x, y]: [f64; 2]| view.canvas.screen(rect, [x + page.sheet.origin_x_mm, y]);
+                let paper = Rect::from_two_pos(point([0.0, 0.0]), point(page.sheet.size_mm));
+                if !paper.contains(origin) {
+                    continue;
+                }
+                let under = |v: &datum_model::drawing::DrawingView| view_rect(page, v, point).is_some_and(|rect| rect.expand(3.).contains(origin));
+                let selected = initial_selection
+                    .filter(|(sheet, _)| *sheet == index)
+                    .map(|(_, key)| key)
+                    .filter(|key| page.views.iter().any(|v| v.key() == *key && under(v)));
+                let key = selected.or_else(|| {
+                    let mut hits = page.views.iter().filter(|v| under(v));
+                    match (hits.next(), hits.next()) {
+                        (Some(v), None) => Some(v.key()),
+                        _ => None,
+                    }
+                });
+                if let Some(key) = key {
+                    let axes = page.views.iter().find(|candidate| candidate.key() == key).map_or_else(BTreeSet::new, |view| linked_axes(page, view));
+                    view.selected_view = Some((index, key));
+                    view.selected_edge = None;
+                    view.move_drag = Some(ViewMove {
+                        page: index,
+                        selected: key,
+                        family: linked_family(page, key),
+                        start: view.canvas.local(rect, origin, [page.sheet.origin_x_mm, 0.0]),
+                        delta: [0.0, 0.0],
+                        all: ctrl,
+                        axes,
+                    });
+                }
+                break;
+            }
+        }
+        if view.move_drag.is_some() && response.dragged_by(egui::PointerButton::Primary) {
+            let page_index = view.move_drag.as_ref().map(|drag| drag.page);
+            if let (Some(at), Some(page_index)) = (latest_pointer, page_index) {
+                let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
+                if let (Some(local), Some(drag)) = (local, &mut view.move_drag) {
+                    let raw = [local[0] - drag.start[0], local[1] - drag.start[1]];
+                    drag.delta = constrained_delta(raw, &drag.axes, shift);
+                    drag.all = ctrl;
+                }
+            }
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(mut drag) = view.move_drag.take()
+        {
+            if let (Some(at), Some(page)) = (latest_pointer, self.pages.get(drag.page)) {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
+            }
+            drag.delta = constrained_delta(drag.delta, &drag.axes, shift);
+            drag.all = ctrl;
+            let keys = drag.keys();
+            if drag.delta != [0.0, 0.0]
+                && let Some(page) = self.pages.get(drag.page)
+                && moved_views_fit(page, &keys, drag.delta)
+            {
+                let detach = detached_for_move(page, drag.selected, drag.delta, drag.all);
+                pick = Some(DrawingAction::Move(page, moved_views(page, &keys, drag.delta, &detach)));
+            }
+        }
         for (index, page) in self.pages.iter().enumerate() {
             let point = |[x, y]: [f64; 2]| view.canvas.screen(rect, [x + page.sheet.origin_x_mm, y]);
             let paper = Rect::from_two_pos(point([0.0, 0.0]), point(page.sheet.size_mm));
@@ -1161,11 +1431,7 @@ impl Preview {
             let scale = view.canvas.scale as f32;
             let select_pointer = pointer.filter(|_| view.dimension.is_none() && view.placement.is_none() && !placing);
             if !page.targets.is_empty() {
-                let bounds = |v: &datum_model::drawing::DrawingView| {
-                    let [x, y] = v.origin;
-                    let [w, h] = page.targets.get(&v.key())?.size;
-                    Some(Rect::from_two_pos(point([x, y]), point([x + w, y + h])))
-                };
+                let bounds = |v: &datum_model::drawing::DrawingView| view_rect(page, v, point);
                 if let Some(at) = select_pointer {
                     let mut hits = page.views.iter().filter(|v| bounds(v).is_some_and(|rect| rect.expand(3.).contains(at)));
                     if let Some(v) = hits.next()
@@ -1216,12 +1482,30 @@ impl Preview {
                     pick = Some(DrawingAction::Select(page, id));
                 }
             }
-            if let Some(cmd) = &view.creation
+            if let Some(drag) = view.move_drag.as_ref().filter(|drag| drag.page == index && drag.delta != [0.0, 0.0]) {
+                let keys = drag.keys();
+                let stroke = placement::preview_stroke(moved_views_fit(page, &keys, drag.delta));
+                let detach = detached_for_move(page, drag.selected, drag.delta, drag.all);
+                for moved in moved_views(page, &keys, drag.delta, &detach).into_iter().filter(|moved| keys.contains(&moved.key())) {
+                    if let Some(projection) = page.view_projection(moved) {
+                        for line in projection.view_lines(moved) {
+                            painter.line_segment(line.map(&point), stroke);
+                        }
+                    }
+                }
+            }
+            if let Some(cmd) = &mut view.creation
                 && let Some(at) = pointer.or(hover).filter(|&p| paper.contains(p))
-                && let Some(candidate) = cmd.show(page, &painter, point, view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.]))
-                && pointer.is_some()
             {
-                pick = Some(DrawingAction::Create(candidate));
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.]);
+                let parent = initial_selection
+                    .filter(|(sheet, _)| *sheet == index)
+                    .and_then(|(_, key)| page.views.iter().find(|view| view.key() == key).copied());
+                if let Some(candidate) = cmd.preview(page, parent, view.scale, &painter, point, local)
+                    && pointer.is_some()
+                {
+                    pick = Some(DrawingAction::Create(candidate));
+                }
             }
             if let Some(tool) = &mut view.placement {
                 let local = |at| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
