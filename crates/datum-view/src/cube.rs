@@ -140,6 +140,12 @@ fn place(view: Rect) -> (Rect, Rect) {
     (area, Rect::from_center_size(pos2(area.left() + 8.0, view.top() + MARGIN + 8.0), vec2(18.0, 18.0)))
 }
 
+/// Whether `pos` lies on the cube or its home button.
+pub(crate) fn over(view: Rect, pos: Pos2) -> bool {
+    let (area, home) = place(view);
+    area.contains(pos) || home.contains(pos)
+}
+
 /// Where a point of the cube (half side 1) shows in `area`, as `camera` turns it: seen straight,
 /// without perspective, so that its faces read as in a drawing.
 fn projector(camera: &Camera, area: Rect) -> impl Fn(Vec3) -> Pos2 {

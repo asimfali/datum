@@ -11,11 +11,36 @@ pub(crate) enum Control {
 use datum_model::drawing::{DrawingPage, DrawingView as View, ProjectionDirection, dimensions::DimensionView, resolve_view_links};
 use egui::{Pos2, Rect, Stroke};
 
+#[derive(Clone, Debug)]
 pub(crate) enum DirectionPick {
     Cube([i8; 3]),
     Origin(datum_ops::OriginPlane),
     Work(String),
     Face { body: String, face: datum_brep::TopoId, point: Vec3 },
+}
+
+/// The compact origin and work plane menu, with the planes named by `work_planes`.
+pub(super) fn plane_menu<'a>(ui: &mut egui::Ui, i18n: &crate::i18n::I18n, work_planes: impl IntoIterator<Item = &'a str>) -> Option<DirectionPick> {
+    let mut picked = None;
+    ui.menu_button(i18n.t("drawing-view-planes", "Planes"), |ui| {
+        for base in datum_ops::OriginPlane::ALL {
+            if ui.button(base.name()).clicked() {
+                picked = Some(DirectionPick::Origin(base));
+                ui.close();
+            }
+        }
+        let mut planes = work_planes.into_iter().peekable();
+        if planes.peek().is_some() {
+            ui.separator();
+        }
+        for name in planes {
+            if ui.button(name).clicked() {
+                picked = Some(DirectionPick::Work(name.to_owned()));
+                ui.close();
+            }
+        }
+    });
+    picked
 }
 
 struct Root {
@@ -166,22 +191,10 @@ impl DrawingView {
                     ui.strong(format!("{sheet} · {body}"));
                 }
                 ui.label(i18n.t("drawing-view-pick", "Pick on the cube, a plane or a planar face · Esc to cancel"));
-                ui.menu_button(i18n.t("drawing-view-planes", "Planes"), |ui| {
-                    for base in datum_ops::OriginPlane::ALL {
-                        if ui.button(base.name()).clicked() {
-                            command = Some(Control::Plane(DirectionPick::Origin(base)));
-                            ui.close();
-                        }
-                    }
-                    if let Some(page) = pages.iter().find(|p| p.name == *sheet) {
-                        for name in page.work_planes.keys() {
-                            if ui.button(name).clicked() {
-                                command = Some(Control::Plane(DirectionPick::Work(name.clone())));
-                                ui.close();
-                            }
-                        }
-                    }
-                });
+                let names = pages.iter().find(|p| p.name == *sheet).map(|page| page.work_planes.keys().map(String::as_str)).into_iter().flatten();
+                if let Some(pick) = plane_menu(ui, i18n, names) {
+                    command = Some(Control::Plane(pick));
+                }
                 if let Some(error) = tool.error {
                     ui.colored_label(ui.visuals().error_fg_color, support_error(i18n, error));
                 }
@@ -243,7 +256,7 @@ impl DrawingView {
     }
 }
 
-fn support_error(i18n: &crate::i18n::I18n, reason: SupportError) -> &str {
+pub(super) fn support_error(i18n: &crate::i18n::I18n, reason: SupportError) -> &str {
     match reason {
         SupportError::WrongBody => i18n.t("drawing-view-body", "Pick a face of the sheet's source body."),
         SupportError::MissingPlane => i18n.t("drawing-view-no-plane", "Work plane missing. Choose a new support."),

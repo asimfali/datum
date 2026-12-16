@@ -30,7 +30,7 @@ use crate::{library, workspace};
 pub mod deletion;
 pub mod dimensions;
 mod document;
-pub use document::{DrawingDocument, DrawingPreview, DrawingSession, PreviewResult, ViewSource, load_pdf_graph};
+pub use document::{DrawingDocument, DrawingPreview, DrawingSession, PreviewResult, ViewChoicePlane, ViewChoices, ViewSource, load_pdf_graph};
 mod linked;
 mod standard;
 pub use datum_drawing::pdf::PdfOverrides;
