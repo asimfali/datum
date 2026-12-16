@@ -718,7 +718,7 @@ mod tests {
         [f64::from((at.x - paper.left()) / paper.width()) * size[0], f64::from((paper.bottom() - at.y) / paper.height()) * size[1]]
     }
 
-    fn preview_segments(h: &egui_kittest::Harness<'_, Standalone>) -> Vec<[egui::Pos2; 2]> {
+    fn preview_segments_of(h: &egui_kittest::Harness<'_, Standalone>, valid: bool) -> Vec<[egui::Pos2; 2]> {
         fn collect(shape: &egui::Shape, color: egui::Color32, out: &mut Vec<[egui::Pos2; 2]>) {
             match shape {
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, color, out)),
@@ -726,12 +726,16 @@ mod tests {
                 _ => {}
             }
         }
-        let color = placement::preview_stroke(true).color;
+        let color = placement::preview_stroke(valid).color;
         let mut out = Vec::new();
         for clipped in &h.output().shapes {
             collect(&clipped.shape, color, &mut out);
         }
         out
+    }
+
+    fn preview_segments(h: &egui_kittest::Harness<'_, Standalone>) -> Vec<[egui::Pos2; 2]> {
+        preview_segments_of(h, true)
     }
 
     fn preview_local_bounds(h: &egui_kittest::Harness<'_, Standalone>, index: usize, size: [f64; 2]) -> ([f64; 2], [f64; 2]) {
@@ -796,6 +800,28 @@ mod tests {
 
     fn source_output() -> serde_json::Value {
         serde_json::json!({"document":"a.json","level":"02","output":"33ee5a75aed04872254146205ba50f0c"})
+    }
+
+    fn narrow_drawing(name: &str, views: serde_json::Value) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("datum-views-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("narrow.json"),
+            r#"{"format":"datum/1","features":[{"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30}]}"#,
+        )
+        .unwrap();
+        let path = dir.join(format!("{name}.drawing.json"));
+        let drawing = serde_json::json!({
+            "format":"datum-drawing/1",
+            "source":"narrow.json",
+            "sheets":[{
+                "name":"sheet","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4",
+                "metadata":{VIEWS_KEY:views}
+            }]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+        path
     }
 
     #[test]
@@ -1821,27 +1847,13 @@ mod tests {
 
     #[test]
     fn standalone_views_arrow_projection_rejects_label_overlap_without_history() {
-        let dir = std::env::temp_dir().join(format!("datum-views-label-overlap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("narrow.json"),
-            r#"{"format":"datum/1","features":[{"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30}]}"#,
-        )
-        .unwrap();
-        let path = dir.join("label.drawing.json");
-        let drawing = serde_json::json!({
-            "format":"datum-drawing/1",
-            "source":"narrow.json",
-            "sheets":[{
-                "name":"sheet","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4",
-                "metadata":{VIEWS_KEY:[
-                    {"direction":"front","id":1,"origin":[80,150],"scale":1},
-                    {"direction":"front","id":2,"origin":[84,110],"scale":1}
-                ]}
-            }]
-        });
-        std::fs::write(&path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+        let path = narrow_drawing(
+            "label-overlap",
+            serde_json::json!([
+                {"direction":"front","id":1,"origin":[80,150],"scale":1},
+                {"direction":"front","id":2,"origin":[84,110],"scale":1}
+            ]),
+        );
         let ctx = egui::Context::default();
         let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
         drawing.wait_preview();
@@ -1865,6 +1877,122 @@ mod tests {
         assert!(!h.state().is_modified());
         assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY], before);
         assert_eq!(h.state().pages()[0].views.len(), 2);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_drag_keeps_narrow_scale_label_inside_sheet() {
+        let path = narrow_drawing("drag-label-edge", serde_json::json!([{"direction":"front","id":1,"origin":[80,150],"scale":1}]));
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let before = h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].clone();
+        let sheet_size = h.state().pages()[0].sheet.size_mm;
+        let paper = paper_rect(&h, 0);
+        let start = [82., 165.];
+        for (name, end) in [("right", [207.98, 165.]), ("left", [2.02, 165.])] {
+            let from = sheet_screen(paper, sheet_size, start);
+            let to = sheet_screen(paper, sheet_size, end);
+            drag_between_observed(&mut h, from, to, egui::Modifiers::NONE, |h| {
+                assert!(preview_segments(h).is_empty(), "{name} edge drew a valid preview");
+                assert!(!preview_segments_of(h, false).is_empty(), "{name} edge preview must be red");
+            });
+            assert!(!h.state().can_undo(), "{name} edge move was saved");
+            assert!(!h.state().is_modified());
+            assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY], before);
+            assert_eq!(h.state().pages()[0].views[0].origin, [80., 150.]);
+        }
+
+        let from = sheet_screen(paper, sheet_size, start);
+        let to = sheet_screen(paper, sheet_size, [207.5, 165.]);
+        drag_between_observed(&mut h, from, to, egui::Modifiers::NONE, |h| {
+            assert!(!preview_segments(h).is_empty(), "an inside position must show the preview");
+            assert!(preview_segments_of(h, false).is_empty(), "an inside position must be valid");
+        });
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        let moved = h.state().pages()[0].views[0];
+        assert!((moved.origin[0] - 205.5).abs() < 0.5, "unexpected edge origin: {:?}", moved.origin);
+        let preview = h.state().pages()[0].projection(datum_model::drawing::ProjectionDirection::Front).unwrap();
+        let label = preview.label_bounds(moved).unwrap();
+        assert!(moved.origin[0] + preview.view_size(moved)[0] <= sheet_size[0]);
+        assert!(label[2] <= sheet_size[0], "label must stay inside the sheet: {label:?}");
+        assert!(h.state().can_undo());
+        assert!(h.state().is_modified());
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert!(!h.state().can_undo());
+        assert!(!h.state().is_modified());
+        assert_eq!(h.state().pages()[0].views[0].origin, [80., 150.]);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_drag_ctrl_checks_every_moved_view_label() {
+        let path = narrow_drawing(
+            "drag-label-ctrl",
+            serde_json::json!([
+                {"direction":"front","id":1,"origin":[80,150],"scale":1},
+                {"direction":"top","parent":{"instance":1},"detached":true,"id":2,"origin":[204,110],"scale":1}
+            ]),
+        );
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let before = h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].clone();
+        let sheet_size = h.state().pages()[0].sheet.size_mm;
+        let paper = paper_rect(&h, 0);
+        let start = [82., 165.];
+        let from = sheet_screen(paper, sheet_size, start);
+        let to = sheet_screen(paper, sheet_size, [83.98, 165.]);
+        drag_between_observed(&mut h, from, to, egui::Modifiers::CTRL, |h| {
+            assert!(preview_segments(h).is_empty(), "a child label outside the sheet was accepted");
+            assert!(!preview_segments_of(h, false).is_empty(), "invalid Ctrl preview must be red");
+        });
+        assert!(!h.state().can_undo());
+        assert!(!h.state().is_modified());
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY], before);
+        assert_eq!(h.state().pages()[0].views[0].origin, [80., 150.]);
+        assert_eq!(h.state().pages()[0].views[1].origin, [204., 110.]);
+
+        let from = sheet_screen(paper, sheet_size, start);
+        let to = sheet_screen(paper, sheet_size, [62., 165.]);
+        drag_between_observed(&mut h, from, to, egui::Modifiers::CTRL, |h| {
+            assert!(!preview_segments(h).is_empty());
+            assert!(preview_segments_of(h, false).is_empty());
+        });
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        let page = &h.state().pages()[0];
+        assert!((page.views[0].origin[0] - 60.).abs() < 0.5, "{:?}", page.views[0].origin);
+        assert!((page.views[1].origin[0] - 184.).abs() < 0.5, "{:?}", page.views[1].origin);
+        assert!(h.state().can_undo());
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert!(!h.state().can_undo());
+        assert!(!h.state().is_modified());
+        assert_eq!(h.state().pages()[0].views[0].origin, [80., 150.]);
+        assert_eq!(h.state().pages()[0].views[1].origin, [204., 110.]);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

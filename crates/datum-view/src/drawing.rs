@@ -466,7 +466,7 @@ fn moved_views_fit(page: &DrawingPage, keys: &BTreeSet<DimensionView>, delta: [f
     page.views.iter().filter(|view| keys.contains(&view.key())).all(|view| {
         let mut moved = *view;
         moved.origin = [moved.origin[0] + delta[0], moved.origin[1] + delta[1]];
-        page.view_projection(moved).is_some_and(|projection| projection.fits(page, moved))
+        page.view_projection(moved).is_some_and(|projection| projection.fits_sheet(page, moved))
     })
 }
 

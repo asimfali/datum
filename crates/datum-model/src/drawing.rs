@@ -1658,21 +1658,25 @@ impl ProjectionPreview {
         x >= 0. && y >= 0. && x + w <= page.sheet.size_mm[0] && y + h + self.label_margin <= page.sheet.size_mm[1]
     }
 
+    /// The contour and its actual scale label fit within the sheet, without checking neighbours.
+    pub fn fits_sheet(&self, page: &DrawingPage, view: DrawingView) -> bool {
+        if !self.fits(page, view) {
+            return false;
+        }
+        let Some(label) = self.label_bounds(view) else { return true };
+        let [width, height] = page.sheet.size_mm;
+        label[0] >= 0.0 && label[1] >= 0.0 && label[2] <= width && label[3] <= height
+    }
+
     /// Fits the sheet and does not overlap any already placed view or its label.
     pub fn fits_placement(&self, page: &DrawingPage, view: DrawingView) -> bool {
-        if !self.fits(page, view) {
+        if !self.fits_sheet(page, view) {
             return false;
         }
         let [w, h] = self.view_size(view);
         let [x, y] = view.origin;
         let new_contour = [x, y, x + w, y + h];
         let new_label = self.label_bounds(view);
-        let [sheet_width, sheet_height] = page.sheet.size_mm;
-        if let Some(label) = new_label
-            && (label[0] < 0.0 || label[1] < 0.0 || label[2] > sheet_width || label[3] > sheet_height)
-        {
-            return false;
-        }
         page.views.iter().all(|other| {
             let projection = page.view_projection(*other);
             let size = page.targets.get(&other.key()).map(|target| target.size).or_else(|| projection.map(|projection| projection.view_size(*other)));
@@ -5619,6 +5623,15 @@ mod tests {
         assert!(!overlap(existing_contour, adjacent_contour), "contours must not overlap");
         assert!(overlap(existing_label, adjacent_label), "labels must overlap: {existing_label:?} {adjacent_label:?}");
         assert!(!preview.fits_placement(&page, adjacent), "two narrow views with overlapping labels must not fit");
+
+        // An old sheet that already loaded with a label over the edge stays loadable:
+        // `fits` accepts the contour, while the new sheet check rejects only new placements/moves.
+        let legacy = page_with(json!([{"direction":"front","id":1,"origin":[206,150],"scale":1}]));
+        let legacy_view = legacy.views.iter().copied().find(|view| view.key() == DimensionView::Instance(1)).unwrap();
+        let legacy_preview = legacy.projection(ProjectionDirection::Front).unwrap();
+        assert!(legacy_preview.fits(&legacy, legacy_view));
+        assert!(legacy_preview.label_bounds(legacy_view).unwrap()[2] > legacy.sheet.size_mm[0]);
+        assert!(!legacy_preview.fits_sheet(&legacy, legacy_view));
 
         // (b) the narrow view's label crosses a tall neighbouring contour while the contours do not overlap.
         let tall_page = page_with(json!([{"direction":"top","id":1,"origin":[24,100],"scale":1}]));
