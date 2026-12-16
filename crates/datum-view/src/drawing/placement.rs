@@ -254,8 +254,16 @@ fn support_error(i18n: &crate::i18n::I18n, reason: SupportError) -> &str {
     }
 }
 
+pub(super) fn preview_stroke(valid: bool) -> Stroke {
+    Stroke::new(1.5, if valid { egui::Color32::from_rgb(0, 125, 190) } else { egui::Color32::RED })
+}
+
 fn next_id(views: &[View]) -> Option<u32> {
-    views.iter().filter_map(|v| v.id).max().unwrap_or(0).checked_add(1)
+    next_instance(views.iter().filter_map(|v| v.id))
+}
+
+pub(super) fn next_instance(ids: impl Iterator<Item = u32>) -> Option<u32> {
+    ids.max().unwrap_or(0).checked_add(1)
 }
 
 impl Tool {
@@ -330,7 +338,7 @@ impl Tool {
         };
         let projection = |v: View| page.projection(v.direction).or_else(|| self.root.as_ref().map(|root| &root.projection));
         let valid = views.iter().all(|&v| projection(v).is_some_and(|p| p.fits(page, v)));
-        let stroke = Stroke::new(1.5, if valid { egui::Color32::from_rgb(0, 125, 190) } else { egui::Color32::RED });
+        let stroke = preview_stroke(valid);
         for (i, &v) in views.iter().enumerate() {
             if page.views.get(i) == Some(&v) {
                 continue;

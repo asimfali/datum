@@ -1496,11 +1496,14 @@ impl Isolation {
         if doc.model.is_none() || doc.sketch.is_some() || Viewer::drawing_document_key(path) != Viewer::drawing_document_key(&target.document) {
             return None;
         }
-        let camera = doc.camera;
-        let scene = Scene::new(&[target.value.as_ref()], &mut MeshCache::default());
+        Some(Self::from_output(&target.value, &target.name, target.level.as_deref(), doc.camera))
+    }
+
+    pub(crate) fn from_output(value: &datum_graph::ValueRef, name: &str, level: Option<&str>, camera: Camera) -> Self {
+        let scene = Scene::new(&[value.as_ref()], &mut MeshCache::default());
         let geometry = Arc::new(Geometry::new(&scene, scene.anchor()));
-        let label = target.level.as_ref().map_or_else(|| target.name.clone(), |level| format!("{} · {level}", target.name));
-        Some(Self { scene, geometry, camera, fitted: false, label })
+        let label = level.map_or_else(|| name.to_owned(), |level| format!("{name} · {level}"));
+        Self { scene, geometry, camera, fitted: false, label }
     }
 }
 
@@ -3040,7 +3043,7 @@ impl Viewer {
     }
 
     fn open(&mut self, path: PathBuf) {
-        self.drawing_focus = false;
+        self.focus_model();
         self.leave();
         self.set_path(Some(path.clone()));
         self.docs[self.active].file_state = None;
@@ -3053,6 +3056,13 @@ impl Viewer {
             drawing.clear_selection();
             self.drawn = None;
         }
+    }
+
+    fn focus_model(&mut self) {
+        if let Some(drawing) = &mut self.standalone {
+            drawing.cancel_command();
+        }
+        self.drawing_focus = false;
     }
 
     fn drawing_active(&self) -> bool {
@@ -3188,7 +3198,7 @@ impl Viewer {
         }
         self.clear_drawing_selection();
         self.standalone = None;
-        self.drawing_focus = false;
+        self.focus_model();
         self.drawn = None;
         self.restore_drawing_dock();
         true
@@ -3584,7 +3594,7 @@ impl Viewer {
     /// Shows tab `i`: the window's picture is drawn again, the title follows its file. A lesson
     /// plays on the tab it started in: another tab ends it.
     fn activate(&mut self, i: usize) {
-        self.drawing_focus = false;
+        self.focus_model();
         if i != self.active {
             self.cancel_stamp_placement();
             self.playing = None;
@@ -3895,7 +3905,7 @@ impl Viewer {
 
     /// An empty model (New, Ctrl+N): the active tab while it is intact, else a new one (D134).
     fn new_model(&mut self, ctx: &egui::Context) {
-        self.drawing_focus = false;
+        self.focus_model();
         if self.pristine(self.active) {
             self.leave();
             self.set_path(None);
@@ -5598,6 +5608,9 @@ impl Viewer {
     fn drawing_sheet_fields(&mut self, ui: &mut egui::Ui) {
         if self.drawing_active() {
             self.standalone_drawing_sheet_fields(ui);
+            if let Some(drawing) = &mut self.standalone {
+                drawing.toolbar(ui, &self.i18n);
+            }
             return;
         }
         let mut command = None;
@@ -7493,7 +7506,8 @@ impl Viewer {
         self.docs[self.active].viewport = rect;
         let aspect = f64::from(rect.width() / rect.height().max(1.0));
         let selected_edge = self.standalone.as_ref().and_then(|drawing| drawing.selected_edge());
-        if let Some(isolated) = self.standalone.as_mut().and_then(|drawing| drawing.isolation.as_mut()) {
+        let picking = self.standalone.as_ref().is_some_and(|drawing| drawing.picking_direction());
+        if let Some(isolated) = self.standalone.as_mut().and_then(|drawing| drawing.visible_output()) {
             if !isolated.fitted || r.double_clicked() {
                 isolated.camera.fit(isolated.scene.bounds, aspect);
                 isolated.fitted = true;
@@ -7501,10 +7515,36 @@ impl Viewer {
             Self::navigate_camera(&mut isolated.camera, ui, rect, &r, self.touchpad);
             let (view_projection, eye) = isolated.camera.matrices(isolated.scene.anchor(), aspect, sphere(&isolated.scene).1);
             let frame = Frame { geometry: isolated.geometry.clone(), highlight: None, view_projection, eye };
-            let label = format!("{} · {} · Esc", self.i18n.t("drawing-isolated", "Isolated view"), isolated.label);
+            let hint = if picking {
+                self.i18n.t("drawing-pick-cube", "Select a direction on the cube")
+            } else {
+                self.i18n.t("drawing-isolated", "Isolated view")
+            };
+            let label = format!("{hint} · {} · Esc", isolated.label);
             let anchor = isolated.scene.anchor();
             let highlight = selected_edge.zip(isolated.scene.bodies.first()).map(|(id, mesh)| (id, Arc::clone(mesh)));
             self.paint_frame(ui, rs, rect, frame);
+            if picking
+                && let Some(drawing) = &mut self.standalone
+                && let Some(isolated) = drawing.visible_output()
+            {
+                match crate::cube::show(ui, rect, &isolated.camera, &self.i18n) {
+                    Some(crate::cube::Ask::Look(d)) => {
+                        drawing.cube_direction(d);
+                        ui.ctx().request_repaint();
+                    }
+                    Some(crate::cube::Ask::Home) => {
+                        isolated.camera = Camera::default();
+                        isolated.fitted = false;
+                    }
+                    Some(crate::cube::Ask::Orbit(dx, dy)) => isolated.camera.orbit(dx, dy),
+                    Some(crate::cube::Ask::Roll(q)) => {
+                        let [right, up] = isolated.camera.rolled(q);
+                        isolated.camera.set(right, up);
+                    }
+                    None => {}
+                }
+            }
             if let Some((id, mesh)) = highlight
                 && let Some(segments) = mesh.edge_segments(id)
             {
@@ -13446,6 +13486,7 @@ impl Viewer {
                 self.select_model_object(element, false);
                 self.docs[self.active].drawing_pick = Some(id);
             }
+            Some(crate::drawing::DrawingAction::Create(_)) => unreachable!("standalone view in embedded drawing"),
             Some(crate::drawing::DrawingAction::Views(page, views)) => {
                 let params = json!({"sheet": page.name, "views": views});
                 self.send(Request::Command("set_drawing_views", params));
@@ -13701,6 +13742,11 @@ impl Viewer {
         self.docs[self.active].edge_hover = None;
         // The panes, docked where the engineer put them (D161).
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            // A temporary viewport leaves the user's dock and active tabs intact.
+            if self.standalone.as_ref().is_some_and(|drawing| drawing.picking_direction()) {
+                self.viewport(ui, frame.and_then(eframe::Frame::wgpu_render_state));
+                return;
+            }
             let mut dock = std::mem::replace(&mut self.dock, egui_dock::DockState::new(Vec::new()));
             let style = egui_dock::Style::from_egui(ui.style());
             let rs = frame.and_then(eframe::Frame::wgpu_render_state);
@@ -21572,6 +21618,32 @@ mod tests {
         assert!(icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
         assert_eq!(icon.rgba[3], 0, "rounded corner should stay transparent");
     }
+    #[test]
+    fn standalone_commands_esc_and_tab_change_leave_history_empty() {
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        v.open_path(&egui::Context::default(), path);
+        v.standalone.as_mut().unwrap().wait_preview();
+        let mut h = egui_kittest::Harness::builder().with_size([1800., 300.]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
+        h.run();
+        for label in ["Create view", "Projected view", "Linear dimension", "Angular dimension", "Radius", "Diameter"] {
+            h.get_by_label(label).click();
+            h.run();
+            assert!(h.state().standalone.as_ref().unwrap().command_active());
+        }
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!h.state().standalone.as_ref().unwrap().command_active());
+        h.get_by_label("Create view").click();
+        h.run();
+        assert!(h.state().standalone.as_ref().unwrap().command_active());
+        h.state_mut().activate(0);
+        let drawing = h.state().standalone.as_ref().unwrap();
+        assert!(!drawing.command_active());
+        assert!(!drawing.can_undo());
+        assert!(!drawing.is_modified());
+    }
+
     #[test]
     fn drawing_tab_switches_side_tree_and_toolbar_commands_and_keeps_model_state() {
         use crate::sidebar::Section;
