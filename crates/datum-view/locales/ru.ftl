@@ -1237,6 +1237,7 @@ drawing-orientation-hint = V — портрет, H — альбом
 drawing-views = Виды
 drawing-view-create = Создать вид
 drawing-view-projected = Проекционный вид
+drawing-source-open = Открытые модели
 drawing-source-file = Выбрать модель…
 drawing-source-base = Базовая модель
 drawing-direction-3d = Направление из 3D

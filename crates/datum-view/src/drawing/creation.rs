@@ -1,5 +1,6 @@
 //! Placement on independent drawings. Each preview belongs to one evaluated output.
 use super::*;
+use crate::app::OpenModel;
 use crate::i18n::I18n;
 use datum_brep::STANDARD_FRAMES;
 use datum_math::Vec3;
@@ -14,16 +15,39 @@ struct Outputs {
     selected: usize,
 }
 
+struct Load {
+    path: PathBuf,
+    level: Option<String>,
+    part: Option<String>,
+    output: Option<String>,
+    models: Option<OpenModels>,
+}
+
+impl Load {
+    fn new(path: PathBuf) -> Self {
+        Self { path, level: None, part: None, output: None, models: None }
+    }
+
+    fn from_model(path: PathBuf, model: &OpenModel) -> Self {
+        Self { path, level: model.level.clone(), part: model.part.clone(), output: model.output.clone(), models: None }
+    }
+}
+
 #[derive(Default)]
 struct Source {
     outputs: Option<Outputs>,
     pending: Option<Receiver<Result<Outputs, String>>>,
     initial: Option<PathBuf>,
+    current: Option<PathBuf>,
     isolation: Option<Box<crate::app::Isolation>>,
+    started: bool,
+    open: Vec<OpenModel>,
 }
 
 impl Source {
-    fn load(&mut self, ctx: egui::Context, drawing: PathBuf, path: PathBuf, level: Option<String>, models: OpenModels) {
+    fn load(&mut self, ctx: egui::Context, drawing: PathBuf, load: Load, models: OpenModels) {
+        let Load { path, level, part, output, .. } = load;
+        self.current = Some(path.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending = Some(rx);
         self.outputs = None;
@@ -36,9 +60,20 @@ impl Source {
                     disk = datum_model::parse_doc(&std::fs::read_to_string(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
                     &disk
                 };
-                let levels = doc.levels.keys().cloned().collect();
+                let levels: Vec<String> = doc.levels.keys().cloned().collect();
+                let level = level.filter(|name| levels.contains(name));
                 let choices = ViewSource::choices(&drawing, &path, doc, level.as_deref())?;
-                Ok(Outputs { path, levels, level, choices, selected: 0 })
+                let selected = output
+                    .and_then(|name| choices.iter().position(|(choice, _, _)| choice == &name))
+                    .or_else(|| {
+                        let part = part.as_deref()?;
+                        let graph = doc.graph(level.as_deref()).ok()?;
+                        let bodies: Vec<String> =
+                            datum_model::levels::bodies(&graph).into_iter().filter(|(begun, _)| begun == part).map(|(_, last)| last).collect();
+                        choices.iter().position(|(choice, _, _)| bodies.contains(choice))
+                    })
+                    .unwrap_or(0);
+                Ok(Outputs { path, levels, level, choices, selected })
             })();
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -68,20 +103,54 @@ impl Source {
                 }
             }
         }
-        let mut load = self.initial.take().map(|path| (path, None));
+        let mut load: Option<Load> = None;
+        if !self.started {
+            self.started = true;
+            let captured = models();
+            let selection = match self.initial.take() {
+                Some(path) => match captured.find_open(&path) {
+                    Some(model) => Some(Load::from_model(path, model)),
+                    None => Some(Load::new(path)),
+                },
+                None => captured.default_model().map(|model| Load::from_model(model.path.clone(), model)),
+            };
+            self.open = captured.open_models().to_vec();
+            if let Some(mut selection) = selection {
+                selection.models = Some(captured);
+                load = Some(selection);
+            }
+        }
         if ui.button(lang.t("drawing-source-file", "Choose model…")).clicked()
             && let Some(path) = pick(drawing.parent().map(Path::to_owned))
         {
-            load = Some((path, None));
+            load = Some(Load::new(path));
+        }
+        if !self.open.is_empty() {
+            let current = self.current.as_ref().or_else(|| self.outputs.as_ref().map(|out| &out.path));
+            ui.label(lang.t("drawing-source-open", "Open models"));
+            egui::ComboBox::from_id_salt("open-model")
+                .selected_text(current.and_then(|path| path.file_name()).unwrap_or_default().to_string_lossy())
+                .show_ui(ui, |ui| {
+                    for model in &self.open {
+                        let name = model.path.file_name().unwrap_or_default().to_string_lossy();
+                        let selected = current.is_some_and(|path| model.matches(path));
+                        if ui.selectable_label(selected, name).on_hover_text(model.path.display().to_string()).clicked() {
+                            load = Some(Load::from_model(model.path.clone(), model));
+                            ui.close();
+                        }
+                    }
+                });
         }
         if let Some(out) = &mut self.outputs {
-            ui.label(out.path.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(out.path.display().to_string());
+            if self.open.is_empty() {
+                ui.label(out.path.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(out.path.display().to_string());
+            }
             if !out.levels.is_empty() {
                 let root = lang.t("drawing-source-base", "Base model");
                 egui::ComboBox::from_id_salt("level").selected_text(out.level.as_deref().unwrap_or(root)).show_ui(ui, |ui| {
                     for name in std::iter::once(None).chain(out.levels.iter().map(Some)) {
                         if ui.selectable_label(out.level.as_ref() == name, name.map_or(root, String::as_str)).clicked() {
-                            load = Some((out.path.clone(), name.cloned()));
+                            load = Some(Load { path: out.path.clone(), level: name.cloned(), part: None, output: None, models: None });
                             ui.close();
                         }
                     }
@@ -102,8 +171,12 @@ impl Source {
                 ui.label(lang.t("drawing-no-body", "No bodies in this configuration."));
             }
         }
-        if let Some((path, level)) = load {
-            self.load(ui.ctx().clone(), drawing.to_owned(), path, level, models());
+        if let Some(mut load) = load {
+            let sources = match load.models.take() {
+                Some(models) => models,
+                None => models(),
+            };
+            self.load(ui.ctx().clone(), drawing.to_owned(), load, sources);
         }
         Ok(())
     }
@@ -1994,5 +2067,260 @@ mod tests {
         assert_eq!(h.state().pages()[0].views[0].origin, [80., 150.]);
         assert_eq!(h.state().pages()[0].views[1].origin, [204., 110.]);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    fn open_model_entry(path: &Path, level: Option<&str>, part: Option<&str>, output: Option<&str>) -> crate::app::OpenModelFixture {
+        let doc = datum_model::parse_doc(&std::fs::read_to_string(path).unwrap()).unwrap();
+        crate::app::OpenModelFixture {
+            path: path.to_path_buf(),
+            level: level.map(str::to_owned),
+            part: part.map(str::to_owned),
+            output: output.map(str::to_owned),
+            doc: Some(doc),
+        }
+    }
+
+    struct ViewHarness<'a> {
+        h: egui_kittest::Harness<'a, Standalone>,
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    fn view_harness(drawing: Standalone, models: OpenModels) -> ViewHarness<'static> {
+        let supplied = std::rc::Rc::new(std::cell::RefCell::new(Some(models)));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let source = std::rc::Rc::clone(&supplied);
+        let counted = std::rc::Rc::clone(&calls);
+        let lang = I18n::of("en");
+        let h = egui_kittest::Harness::builder().with_size([1400., 500.]).build_ui_state(
+            move |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(
+                    ui,
+                    &BTreeMap::new(),
+                    &lang,
+                    |_| panic!("file dialog must not open"),
+                    || {
+                        counted.set(counted.get() + 1);
+                        source.borrow_mut().take().unwrap_or_default()
+                    },
+                );
+            },
+            drawing,
+        );
+        ViewHarness { h, calls }
+    }
+
+    impl ViewHarness<'_> {
+        fn start_create(&mut self) {
+            self.h.run();
+            self.h.get_by_label("Create view").click();
+        }
+
+        fn create_view(&mut self) {
+            self.start_create();
+            self.wait_for("source did not load", |drawing| {
+                drawing.view.creation.as_ref().and_then(|cmd| cmd.source.as_ref()).and_then(|source| source.outputs.as_ref()).is_some()
+            });
+        }
+
+        fn wait_for(&mut self, what: &str, done: impl Fn(&Standalone) -> bool) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                self.h.step();
+                if done(self.h.state()) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "{what}: {:?}", self.h.state().error_text());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            self.h.run();
+        }
+
+        fn choose_open_model(&mut self, name: &str) {
+            self.h.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
+            self.h.run();
+            self.h.get_by_label(name).click();
+        }
+    }
+
+    #[test]
+    fn standalone_views_default_to_open_model_active_body_without_dialog() {
+        let dir = std::env::temp_dir().join(format!("datum-views-default-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("part.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/a.json"), &model).unwrap();
+        let path = dir.join("empty.drawing.json");
+        DrawingSession::new_empty(&path).unwrap().save().unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx, OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let models = OpenModels::for_test(vec![open_model_entry(&model, None, Some("part1"), Some("part1"))], Some(0));
+        let mut v = view_harness(drawing, models);
+        v.create_view();
+        assert!(v.h.state().error_text().is_none(), "{:?}", v.h.state().error_text());
+        assert_eq!(v.calls.get(), 1, "open models are captured once, not every frame");
+        {
+            let cmd = v.h.state().view.creation.as_ref().unwrap();
+            let source = cmd.source.as_ref().unwrap();
+            assert_eq!(source.open.len(), 1);
+            let out = source.outputs.as_ref().unwrap();
+            assert_eq!(out.path, model);
+            assert_eq!(out.level, None);
+            assert_eq!(out.selected, 2, "active body part1 is not the default first choice");
+            assert_eq!(out.choices[out.selected].0, "part1");
+            assert_eq!(out.choices[out.selected].1.level, None);
+            let draft = cmd.draft.as_ref().expect("projection preview from default source");
+            assert_eq!(draft.source.as_ref(), Some(&out.choices[out.selected].1));
+        }
+
+        v.h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
+        v.h.run();
+        v.h.get_by_label("02").click();
+        v.wait_for("level change did not load", |drawing| {
+            drawing
+                .view
+                .creation
+                .as_ref()
+                .and_then(|cmd| cmd.source.as_ref())
+                .and_then(|source| source.outputs.as_ref())
+                .is_some_and(|out| out.level.as_deref() == Some("02"))
+        });
+        assert_eq!(v.calls.get(), 2, "manual level change refreshes the source snapshot once");
+        let cmd = v.h.state().view.creation.as_ref().unwrap();
+        let out = cmd.source.as_ref().unwrap().outputs.as_ref().unwrap();
+        assert_eq!(out.level.as_deref(), Some("02"));
+        assert_eq!(out.choices[out.selected].0, "part3");
+        drop(v);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_default_to_open_model_active_level() {
+        let dir = std::env::temp_dir().join(format!("datum-views-default-level-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("part.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/a.json"), &model).unwrap();
+        let path = dir.join("empty.drawing.json");
+        DrawingSession::new_empty(&path).unwrap().save().unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx, OpenModels::default());
+        drawing.wait_preview();
+        let models = OpenModels::for_test(vec![open_model_entry(&model, Some("02"), Some("part3"), Some("part3"))], Some(0));
+        let mut v = view_harness(drawing, models);
+        v.create_view();
+        let cmd = v.h.state().view.creation.as_ref().unwrap();
+        let out = cmd.source.as_ref().unwrap().outputs.as_ref().unwrap();
+        assert_eq!(out.level.as_deref(), Some("02"));
+        assert_eq!(out.choices[out.selected].0, "part3");
+        assert_eq!(out.choices[out.selected].1.level.as_deref(), Some("02"));
+        let draft = cmd.draft.as_ref().expect("projection preview from active level");
+        assert_eq!(draft.source.as_ref().unwrap().level.as_deref(), Some("02"));
+        drop(v);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_linked_drawing_keeps_its_source_over_open_models() {
+        let dir = std::env::temp_dir().join(format!("datum-views-linked-default-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let linked = dir.join("linked.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/b.json"), &linked).unwrap();
+        let other = dir.join("other.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/a.json"), &other).unwrap();
+        let path = dir.join("sheet.drawing.json");
+        DrawingSession::new_from_model(&path, &linked).unwrap().save().unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx, OpenModels::default());
+        drawing.wait_preview();
+        let models = OpenModels::for_test(vec![open_model_entry(&other, None, None, None)], Some(0));
+        let mut v = view_harness(drawing, models);
+        v.create_view();
+        assert!(v.h.state().error_text().is_none(), "{:?}", v.h.state().error_text());
+        assert!(v.h.query_by_label("Open models").is_some(), "a linked drawing still offers the open models list");
+        {
+            let cmd = v.h.state().view.creation.as_ref().unwrap();
+            let source = cmd.source.as_ref().unwrap();
+            assert_eq!(source.open.len(), 1);
+            let out = source.outputs.as_ref().unwrap();
+            assert_eq!(out.path, linked);
+            assert_eq!(out.level, None);
+            let draft = cmd.draft.as_ref().expect("projection preview from linked source");
+            assert_eq!(draft.source.as_ref().unwrap().document, Path::new("linked.json"));
+        }
+
+        v.choose_open_model("other.json");
+        let expected = other.clone();
+        v.wait_for("open model switch did not load", move |drawing| {
+            drawing
+                .view
+                .creation
+                .as_ref()
+                .and_then(|cmd| cmd.source.as_ref())
+                .and_then(|source| source.outputs.as_ref())
+                .is_some_and(|out| out.path == expected)
+        });
+        assert!(v.h.state().error_text().is_none(), "{:?}", v.h.state().error_text());
+        let cmd = v.h.state().view.creation.as_ref().unwrap();
+        let out = cmd.source.as_ref().unwrap().outputs.as_ref().unwrap();
+        assert_eq!(out.path, other);
+        let draft = cmd.draft.as_ref().expect("preview after switching open model from the list");
+        assert_eq!(draft.source.as_ref().unwrap().document, Path::new("other.json"));
+        drop(v);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_open_models_list_remains_after_first_source_error() {
+        let dir = std::env::temp_dir().join(format!("datum-views-source-error-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.json");
+        let other = dir.join("other.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/b.json"), &other).unwrap();
+        let path = dir.join("empty.drawing.json");
+        DrawingSession::new_empty(&path).unwrap().save().unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx, OpenModels::default());
+        drawing.wait_preview();
+        let models = OpenModels::for_test(
+            vec![
+                crate::app::OpenModelFixture { path: missing, level: None, part: None, output: None, doc: None },
+                open_model_entry(&other, None, None, None),
+            ],
+            Some(0),
+        );
+        let mut v = view_harness(drawing, models);
+        v.start_create();
+        v.wait_for("missing source error did not arrive", |drawing| drawing.view.creation.as_ref().is_some_and(|cmd| cmd.error.is_some()));
+        {
+            let cmd = v.h.state().view.creation.as_ref().unwrap();
+            assert!(cmd.source.as_ref().unwrap().outputs.is_none());
+            assert!(cmd.source.as_ref().unwrap().pending.is_none());
+        }
+        assert!(v.h.query_by_label("Open models").is_some(), "the open models list stays available after an error");
+        v.choose_open_model("other.json");
+        let expected = other.clone();
+        v.wait_for("replacement open model did not load", move |drawing| {
+            drawing
+                .view
+                .creation
+                .as_ref()
+                .and_then(|cmd| cmd.source.as_ref())
+                .and_then(|source| source.outputs.as_ref())
+                .is_some_and(|out| out.path == expected)
+        });
+        assert!(v.h.state().error_text().is_none(), "{:?}", v.h.state().error_text());
+        let cmd = v.h.state().view.creation.as_ref().unwrap();
+        assert!(cmd.error.is_none());
+        let out = cmd.source.as_ref().unwrap().outputs.as_ref().unwrap();
+        assert_eq!(out.path, other);
+        let draft = cmd.draft.as_ref().expect("preview from replacement open model");
+        assert_eq!(draft.source.as_ref().unwrap().document, Path::new("other.json"));
+        drop(v);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

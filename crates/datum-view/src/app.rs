@@ -1447,8 +1447,36 @@ fn stamp_dimensions(ui: &mut egui::Ui, keep: &mut Keep, i18n: &crate::i18n::I18n
 /// picture width, height and whether smooth.
 type Drawn = (usize, [f32; 16], [f32; 4], [u32; 3], Option<usize>);
 
+#[derive(Clone, Debug)]
+pub(crate) struct OpenModel {
+    pub(crate) path: PathBuf,
+    key: PathBuf,
+    pub(crate) level: Option<String>,
+    pub(crate) part: Option<String>,
+    pub(crate) output: Option<String>,
+}
+
+impl OpenModel {
+    pub(crate) fn matches(&self, path: &Path) -> bool {
+        self.key == Viewer::drawing_document_key(path)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct OpenModelFixture {
+    pub(crate) path: PathBuf,
+    pub(crate) level: Option<String>,
+    pub(crate) part: Option<String>,
+    pub(crate) output: Option<String>,
+    pub(crate) doc: Option<datum_model::levels::Doc>,
+}
+
 #[derive(Default)]
-pub(crate) struct OpenModels(BTreeMap<PathBuf, SourceTab>);
+pub(crate) struct OpenModels {
+    tabs: BTreeMap<PathBuf, SourceTab>,
+    open: Vec<OpenModel>,
+    default: Option<usize>,
+}
 
 struct SourceTab {
     requests: Sender<Request>,
@@ -1456,21 +1484,72 @@ struct SourceTab {
 }
 
 impl OpenModels {
-    fn capture(docs: &[Document]) -> Self {
+    fn capture(docs: &[Document], active: usize) -> Self {
         let mut sources = Self::default();
-        for doc in docs {
-            if let Some(path) = doc.path.as_deref().filter(|_| doc.model.is_some()) {
-                sources
-                    .0
-                    .entry(Viewer::drawing_document_key(path))
-                    .or_insert_with(|| SourceTab { requests: doc.requests.clone(), snapshot: Default::default() });
+        for (index, doc) in docs.iter().enumerate() {
+            let Some(path) = doc.path.as_deref().filter(|path| !path.as_os_str().is_empty()) else { continue };
+            let Some(model) = doc.model.as_ref().filter(|model| !model.closed) else { continue };
+            let key = Viewer::drawing_document_key(path);
+            if sources.tabs.contains_key(&key) {
+                continue;
             }
+            let level = model.inspect["level"].as_str().map(str::to_owned);
+            let part = match level.as_deref() {
+                Some(name) => model.inspect["levels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|row| row["name"].as_str() == Some(name))
+                    .and_then(|row| row["part"].as_str())
+                    .map(str::to_owned),
+                None => doc.part.clone(),
+            };
+            let output = part.as_deref().and_then(|part| {
+                let at = model.begun.iter().position(|begun| begun == part)?;
+                model.bodies.get(at).cloned()
+            });
+            sources.tabs.insert(key.clone(), SourceTab { requests: doc.requests.clone(), snapshot: Default::default() });
+            sources.open.push(OpenModel { path: path.to_path_buf(), key, level, part, output });
+            if index == active {
+                sources.default = Some(sources.open.len() - 1);
+            }
+        }
+        if sources.default.is_none() && !sources.open.is_empty() {
+            sources.default = Some(sources.open.len() - 1);
         }
         sources
     }
 
+    pub(crate) fn open_models(&self) -> &[OpenModel] {
+        &self.open
+    }
+
+    pub(crate) fn default_model(&self) -> Option<&OpenModel> {
+        self.default.and_then(|index| self.open.get(index))
+    }
+
+    pub(crate) fn find_open(&self, path: &Path) -> Option<&OpenModel> {
+        let key = Viewer::drawing_document_key(path);
+        self.open.iter().find(|model| model.key == key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(open: Vec<OpenModelFixture>, default: Option<usize>) -> Self {
+        let mut sources = Self::default();
+        for fixture in open {
+            let key = Viewer::drawing_document_key(&fixture.path);
+            let (requests, _unused) = channel();
+            let snapshot = std::sync::OnceLock::new();
+            let _ = snapshot.set(fixture.doc);
+            sources.tabs.insert(key.clone(), SourceTab { requests, snapshot });
+            sources.open.push(OpenModel { path: fixture.path, key, level: fixture.level, part: fixture.part, output: fixture.output });
+        }
+        sources.default = default.or_else(|| (!sources.open.is_empty()).then_some(sources.open.len() - 1));
+        sources
+    }
+
     pub(crate) fn lookup(&self, path: &Path) -> Option<&datum_model::levels::Doc> {
-        let tab = self.0.get(&Viewer::drawing_document_key(path))?;
+        let tab = self.tabs.get(&Viewer::drawing_document_key(path))?;
         tab.snapshot
             .get_or_init(|| {
                 let (tx, rx) = channel();
@@ -3097,7 +3176,7 @@ impl Viewer {
         if !self.drawing_replace_choice(choice) {
             return false;
         }
-        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs));
+        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             let error = drawing.error_text().unwrap_or_else(|| "cannot open the drawing".into());
             if let Some(current) = &mut self.standalone {
@@ -3258,7 +3337,7 @@ impl Viewer {
             None => datum_model::drawing::DrawingSession::new_empty(&path)?,
         };
         session.save()?;
-        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs));
+        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             return Err(drawing.error_text().unwrap_or_else(|| "cannot open the new drawing".into()));
         }
@@ -12680,7 +12759,7 @@ impl Viewer {
                 self.drawn = None;
             }
             Act::DrawingReload => {
-                let sources = OpenModels::capture(&self.docs);
+                let sources = OpenModels::capture(&self.docs, self.active);
                 if let Some(drawing) = &mut self.standalone {
                     drawing.refresh(ui.ctx(), &self.i18n, sources);
                 }
@@ -13346,7 +13425,13 @@ impl Viewer {
     fn drawing_pane(&mut self, ui: &mut egui::Ui) {
         if let Some(drawing) = &mut self.standalone {
             let before = drawing.selection();
-            drawing.show(ui, &self.screen_colors, &self.i18n, |folder| Self::models_in(folder).pick_file(), || OpenModels::capture(&self.docs));
+            drawing.show(
+                ui,
+                &self.screen_colors,
+                &self.i18n,
+                |folder| Self::models_in(folder).pick_file(),
+                || OpenModels::capture(&self.docs, self.active),
+            );
             if before != drawing.selection() {
                 drawing.isolation = drawing.target().and_then(|target| Isolation::for_document(target, &self.docs[self.active]));
                 self.drawn = None;
@@ -21896,5 +21981,39 @@ mod tests {
         assert!(!v.available(Act::DrawingSheetAdd.action()));
         assert!(!v.available(Act::DrawingSheetRemove.action()));
         assert!(!v.available(Act::DrawingReload.action()));
+    }
+
+    #[test]
+    fn open_models_capture_lists_named_tabs_and_defaults_to_active_available() {
+        let a_path = reference_model("symmetric_plate.json");
+        let b_path = reference_model("parametric.json");
+        let (mut a, inbox_a) = document("wall_variants.json");
+        let (mut b, _inbox_b) = document("symmetric_plate.json");
+        let (mut c, _inbox_c) = document("parametric.json");
+        a.path = Some(a_path.clone());
+        b.path = Some(b_path.clone());
+        c.path = Some(PathBuf::new());
+        {
+            let model = a.model.as_mut().unwrap();
+            model.inspect["level"] = json!("2 м");
+            model.begun = vec!["wall".into()];
+            model.bodies = vec!["wall".into()];
+        }
+        let docs = [a, b, c];
+
+        let active_b = OpenModels::capture(&docs, 1);
+        assert_eq!(active_b.open_models().len(), 2, "tabs without a path are not fake sources");
+        assert!(active_b.open_models().iter().all(|model| !model.path.as_os_str().is_empty()));
+        assert_eq!(active_b.default_model().unwrap().path, b_path);
+        let first = active_b.find_open(&a_path).unwrap();
+        assert_eq!(first.level.as_deref(), Some("2 м"));
+        assert_eq!(first.part.as_deref(), Some("wall"));
+        assert_eq!(first.output.as_deref(), Some("wall"));
+        assert!(inbox_a.try_iter().next().is_none(), "capture does not copy models or query snapshots");
+
+        let active_a = OpenModels::capture(&docs, 0);
+        assert_eq!(active_a.default_model().unwrap().path, a_path);
+        let pathless_active = OpenModels::capture(&docs, 2);
+        assert_eq!(pathless_active.default_model().unwrap().path, b_path, "fall back to the last available open model");
     }
 }
