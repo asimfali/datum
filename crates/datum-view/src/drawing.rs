@@ -89,8 +89,7 @@ struct ViewMove {
     start: [f64; 2],
     delta: [f64; 2],
     all: bool,
-    link: Option<usize>,
-    constrained: bool,
+    axes: BTreeSet<usize>,
 }
 
 impl ViewMove {
@@ -384,28 +383,52 @@ fn linked_family(page: &DrawingPage, view: DimensionView) -> BTreeSet<DimensionV
     family
 }
 
-/// The coordinate axis (0 = X, 1 = Y) shared with the parent or with all aligned children.
-fn linked_axis(page: &DrawingPage, view: &datum_model::drawing::DrawingView) -> Option<usize> {
+/// The coordinate axes (0 = X, 1 = Y) shared with the parent or with non-detached
+/// directly aligned children.
+fn linked_axes(page: &DrawingPage, view: &datum_model::drawing::DrawingView) -> BTreeSet<usize> {
     if let Some(parent) = view.parent.and_then(|key| page.views.iter().find(|candidate| candidate.key() == key)) {
-        return parent.direction.shared_axis(view.direction);
+        return parent.direction.shared_axis(view.direction).into_iter().collect();
     }
-    let axes: BTreeSet<usize> = page
-        .views
+    page.views
         .iter()
         .filter(|child| child.parent == Some(view.key()) && !child.detached)
         .filter_map(|child| view.direction.shared_axis(child.direction))
-        .collect();
-    if axes.len() == 1 { axes.into_iter().next() } else { None }
+        .collect()
 }
 
-fn detached_for_move(page: &DrawingPage, selected: DimensionView, constrained: bool, link: Option<usize>) -> BTreeSet<DimensionView> {
+fn constrained_delta(raw: [f64; 2], axes: &BTreeSet<usize>, shift: bool) -> [f64; 2] {
+    let mut delta = raw;
+    if shift {
+        let axis = match axes.len() {
+            0 => None,
+            1 => axes.iter().next().copied(),
+            _ => Some(if raw[0].abs() >= raw[1].abs() { 1 } else { 0 }),
+        };
+        if let Some(axis) = axis {
+            delta[axis] = 0.0;
+        }
+    }
+    delta
+}
+
+fn detached_for_move(page: &DrawingPage, selected: DimensionView, delta: [f64; 2], all: bool) -> BTreeSet<DimensionView> {
+    if all {
+        return BTreeSet::new();
+    }
     let Some(view) = page.views.iter().find(|view| view.key() == selected) else { return BTreeSet::new() };
     let mut detached = BTreeSet::new();
-    if !constrained && view.parent.is_some() {
-        detached.insert(selected);
+    if view.parent.is_some() {
+        let keeps_alignment = view
+            .parent
+            .and_then(|parent| page.views.iter().find(|candidate| candidate.key() == parent))
+            .and_then(|parent| parent.direction.shared_axis(view.direction))
+            .is_some_and(|axis| delta[axis] == 0.0);
+        if !keeps_alignment {
+            detached.insert(selected);
+        }
     }
-    for child in page.views.iter().filter(|child| child.parent == Some(selected)) {
-        if !constrained || view.direction.shared_axis(child.direction) != link {
+    for child in page.views.iter().filter(|child| child.parent == Some(selected) && !child.detached) {
+        if view.direction.shared_axis(child.direction).is_none_or(|axis| delta[axis] != 0.0) {
             detached.insert(child.key());
         }
     }
@@ -443,7 +466,7 @@ fn moved_views_fit(page: &DrawingPage, keys: &BTreeSet<DimensionView>, delta: [f
     page.views.iter().filter(|view| keys.contains(&view.key())).all(|view| {
         let mut moved = *view;
         moved.origin = [moved.origin[0] + delta[0], moved.origin[1] + delta[1]];
-        page.projection(moved.direction).is_some_and(|projection| projection.fits(page, moved))
+        page.view_projection(moved).is_some_and(|projection| projection.fits(page, moved))
     })
 }
 
@@ -1350,7 +1373,7 @@ impl Preview {
                     }
                 });
                 if let Some(key) = key {
-                    let link = page.views.iter().find(|candidate| candidate.key() == key).and_then(|view| linked_axis(page, view));
+                    let axes = page.views.iter().find(|candidate| candidate.key() == key).map_or_else(BTreeSet::new, |view| linked_axes(page, view));
                     view.selected_view = Some((index, key));
                     view.selected_edge = None;
                     view.move_drag = Some(ViewMove {
@@ -1360,8 +1383,7 @@ impl Preview {
                         start: view.canvas.local(rect, origin, [page.sheet.origin_x_mm, 0.0]),
                         delta: [0.0, 0.0],
                         all: ctrl,
-                        link,
-                        constrained: shift && link.is_some(),
+                        axes,
                     });
                 }
                 break;
@@ -1372,14 +1394,8 @@ impl Preview {
             if let (Some(at), Some(page_index)) = (latest_pointer, page_index) {
                 let local = self.pages.get(page_index).map(|page| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]));
                 if let (Some(local), Some(drag)) = (local, &mut view.move_drag) {
-                    let mut delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
-                    drag.constrained = shift && drag.link.is_some();
-                    if drag.constrained
-                        && let Some(axis) = drag.link
-                    {
-                        delta[axis] = 0.0;
-                    }
-                    drag.delta = delta;
+                    let raw = [local[0] - drag.start[0], local[1] - drag.start[1]];
+                    drag.delta = constrained_delta(raw, &drag.axes, shift);
                     drag.all = ctrl;
                 }
             }
@@ -1389,28 +1405,16 @@ impl Preview {
         {
             if let (Some(at), Some(page)) = (latest_pointer, self.pages.get(drag.page)) {
                 let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
-                let mut delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
-                drag.constrained = shift && drag.link.is_some();
-                if drag.constrained
-                    && let Some(axis) = drag.link
-                {
-                    delta[axis] = 0.0;
-                }
-                drag.delta = delta;
+                drag.delta = [local[0] - drag.start[0], local[1] - drag.start[1]];
             }
-            drag.constrained = shift && drag.link.is_some();
-            if drag.constrained
-                && let Some(axis) = drag.link
-            {
-                drag.delta[axis] = 0.0;
-            }
+            drag.delta = constrained_delta(drag.delta, &drag.axes, shift);
             drag.all = ctrl;
             let keys = drag.keys();
             if drag.delta != [0.0, 0.0]
                 && let Some(page) = self.pages.get(drag.page)
                 && moved_views_fit(page, &keys, drag.delta)
             {
-                let detach = if drag.all { BTreeSet::new() } else { detached_for_move(page, drag.selected, drag.constrained, drag.link) };
+                let detach = detached_for_move(page, drag.selected, drag.delta, drag.all);
                 pick = Some(DrawingAction::Move(page, moved_views(page, &keys, drag.delta, &detach)));
             }
         }
@@ -1481,9 +1485,9 @@ impl Preview {
             if let Some(drag) = view.move_drag.as_ref().filter(|drag| drag.page == index && drag.delta != [0.0, 0.0]) {
                 let keys = drag.keys();
                 let stroke = placement::preview_stroke(moved_views_fit(page, &keys, drag.delta));
-                let detach = if drag.all { BTreeSet::new() } else { detached_for_move(page, drag.selected, drag.constrained, drag.link) };
+                let detach = detached_for_move(page, drag.selected, drag.delta, drag.all);
                 for moved in moved_views(page, &keys, drag.delta, &detach).into_iter().filter(|moved| keys.contains(&moved.key())) {
-                    if let Some(projection) = page.projection(moved.direction) {
+                    if let Some(projection) = page.view_projection(moved) {
                         for line in projection.view_lines(moved) {
                             painter.line_segment(line.map(&point), stroke);
                         }

@@ -1170,6 +1170,34 @@ mod tests {
         h.run();
     }
 
+    fn drag_between_observed(
+        h: &mut egui_kittest::Harness<'_, Standalone>,
+        from: egui::Pos2,
+        to: egui::Pos2,
+        modifiers: egui::Modifiers,
+        during: impl FnOnce(&egui_kittest::Harness<'_, Standalone>),
+    ) {
+        h.event(egui::Event::ModifiersChanged(modifiers));
+        h.step();
+        h.hover_at(from);
+        h.step();
+        h.run();
+        h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers });
+        h.step();
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            h.event(egui::Event::PointerMoved(from + (to - from) * t));
+            h.step();
+        }
+        h.run();
+        during(h);
+        h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers });
+        h.step();
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.step();
+        h.run();
+    }
+
     fn metadata_view_origin(drawing: &Standalone, direction: &str) -> [f64; 2] {
         let views = drawing.doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].as_array().unwrap();
         let view = views.iter().find(|view| view["direction"] == direction).unwrap();
@@ -1509,5 +1537,334 @@ mod tests {
         assert_eq!(doc.view_source(1, placed.key()).unwrap().unwrap().level.as_deref(), Some("02"));
         assert_eq!(placed.origin[1], view.origin[1]);
         assert_eq!(drawing.pages()[1].targets[&placed.key()].level.as_deref(), Some("02"));
+    }
+
+    #[test]
+    fn standalone_views_drag_mixed_sources_uses_each_group_projection_and_history() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        drawing.select_sheet(1);
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let sheet = 1;
+        let key1 = DimensionView::Instance(1);
+        let key2 = DimensionView::Instance(2);
+        let key3 = DimensionView::Instance(3);
+        let key4 = DimensionView::Instance(4);
+        let (sheet_size, view1, view2, top3, top4, level1, level2) = {
+            let page = &h.state().pages()[sheet];
+            let view1 = page.views.iter().copied().find(|view| view.key() == key1).unwrap();
+            let view2 = page.views.iter().copied().find(|view| view.key() == key2).unwrap();
+            let top3 = page.views.iter().copied().find(|view| view.key() == key3).unwrap();
+            let top4 = page.views.iter().copied().find(|view| view.key() == key4).unwrap();
+            assert_eq!(page.targets[&key1].size, [60., 15.]);
+            assert_eq!(page.targets[&key2].size, [60., 30.]);
+            assert_eq!(page.targets[&key1].level.as_deref(), Some("01"));
+            assert_eq!(page.targets[&key2].level.as_deref(), Some("02"));
+            assert_eq!(view1.origin, [42., 218.]);
+            assert_eq!(view2.origin, [123., 218.]);
+            assert_eq!(top3.origin, [42., 170.]);
+            assert_eq!(top4.origin, [123., 170.]);
+            (page.sheet.size_mm, view1, view2, top3, top4, page.targets[&key1].level.clone(), page.targets[&key2].level.clone())
+        };
+        let original_metadata = h.state().doc().unwrap().sheets()[sheet]["metadata"].clone();
+        let center = [view1.origin[0] + 30., view1.origin[1] + 7.5];
+        let paper = paper_rect(&h, sheet);
+        drag_between(&mut h, sheet_screen(paper, sheet_size, center), sheet_screen(paper, sheet_size, [center[0], center[1] + 120.]));
+        h.run();
+        assert!(!h.state().can_undo(), "out-of-sheet drag must not create history");
+        assert!(!h.state().is_modified());
+        assert_eq!(h.state().doc().unwrap().sheets()[sheet]["metadata"], original_metadata);
+
+        let delta = [10., 10.];
+        let from = sheet_screen(paper, sheet_size, center);
+        let to = sheet_screen(paper, sheet_size, [center[0] + delta[0], center[1] + delta[1]]);
+        drag_between_observed(&mut h, from, to, egui::Modifiers::NONE, |h| {
+            let (min, max) = preview_local_bounds(h, sheet, sheet_size);
+            let expected_min = [view1.origin[0] + delta[0], view1.origin[1] + delta[1]];
+            let expected_max = [expected_min[0] + 60., expected_min[1] + 15.];
+            assert!(
+                (min[0] - expected_min[0]).abs() < 0.5 && (min[1] - expected_min[1]).abs() < 0.5,
+                "preview min {min:?}, expected {expected_min:?}"
+            );
+            assert!(
+                (max[0] - expected_max[0]).abs() < 0.5 && (max[1] - expected_max[1]).abs() < 0.5,
+                "preview max {max:?}, expected {expected_max:?}"
+            );
+            assert!((max[1] - min[1] - 15.).abs() < 0.5, "preview used another execution: {min:?}..{max:?}");
+        });
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        assert!(h.state().can_undo());
+        let actual = {
+            let page = &h.state().pages()[sheet];
+            let moved1 = page.views.iter().copied().find(|view| view.key() == key1).unwrap();
+            let moved2 = page.views.iter().copied().find(|view| view.key() == key2).unwrap();
+            let moved3 = page.views.iter().copied().find(|view| view.key() == key3).unwrap();
+            let moved4 = page.views.iter().copied().find(|view| view.key() == key4).unwrap();
+            let actual = [moved1.origin[0] - view1.origin[0], moved1.origin[1] - view1.origin[1]];
+            assert!((actual[0] - delta[0]).abs() < 0.5 && (actual[1] - delta[1]).abs() < 0.5, "Instance(1) moved by {actual:?}");
+            assert_eq!(moved2.origin, view2.origin, "another Front instance moved");
+            assert_eq!(moved3.origin, top3.origin, "child Top must stay in place");
+            assert!(moved3.detached, "misaligned child Top must detach");
+            assert_eq!(moved4.origin, top4.origin, "another group's Top moved");
+            assert!(!moved2.detached && !moved4.detached);
+            assert_eq!(page.targets[&key1].size, [60., 15.]);
+            assert_eq!(page.targets[&key2].size, [60., 30.]);
+            assert_eq!(page.targets[&key1].level, level1);
+            assert_eq!(page.targets[&key2].level, level2);
+            actual
+        };
+        let doc = h.state().doc().unwrap();
+        let dimensions = doc.sheets()[sheet]["metadata"][METADATA_KEY].as_array().unwrap();
+        let placement = |index: usize| {
+            let values = dimensions[index]["placement"].as_array().unwrap();
+            [values[0].as_f64().unwrap(), values[1].as_f64().unwrap()]
+        };
+        let first = placement(0);
+        assert!(
+            (first[0] - (32. + actual[0])).abs() < 1e-6 && (first[1] - (225. + actual[1])).abs() < 1e-6,
+            "Instance(1) dimension did not move: {first:?}"
+        );
+        assert_eq!(placement(1), [194., 225.]);
+        assert_eq!(placement(2), [145., 122.]);
+
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert!(!h.state().can_undo());
+        assert!(!h.state().is_modified());
+        assert_eq!(h.state().doc().unwrap().sheets()[sheet]["metadata"], original_metadata);
+        {
+            let page = &h.state().pages()[sheet];
+            assert_eq!(page.views.iter().copied().find(|view| view.key() == key1).unwrap().origin, view1.origin);
+            assert!(!page.views.iter().copied().find(|view| view.key() == key3).unwrap().detached);
+        }
+        h.state_mut().redo().unwrap();
+        wait_ready(&mut h);
+        {
+            let page = &h.state().pages()[sheet];
+            let moved1 = page.views.iter().copied().find(|view| view.key() == key1).unwrap();
+            assert!((moved1.origin[0] - (view1.origin[0] + actual[0])).abs() < 1e-6);
+            assert!((moved1.origin[1] - (view1.origin[1] + actual[1])).abs() < 1e-6);
+            assert!(page.views.iter().copied().find(|view| view.key() == key3).unwrap().detached);
+        }
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().doc().unwrap().sheets()[sheet]["metadata"], original_metadata);
+
+        let paper = paper_rect(&h, sheet);
+        let ctrl_delta = [8., 8.];
+        let from = sheet_screen(paper, sheet_size, center);
+        let to = sheet_screen(paper, sheet_size, [center[0] + ctrl_delta[0], center[1] + ctrl_delta[1]]);
+        drag_between_with(&mut h, from, to, egui::Modifiers::CTRL);
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        let actual_ctrl = {
+            let page = &h.state().pages()[sheet];
+            let moved1 = page.views.iter().copied().find(|view| view.key() == key1).unwrap();
+            let moved2 = page.views.iter().copied().find(|view| view.key() == key2).unwrap();
+            let moved3 = page.views.iter().copied().find(|view| view.key() == key3).unwrap();
+            let moved4 = page.views.iter().copied().find(|view| view.key() == key4).unwrap();
+            let actual = [moved1.origin[0] - view1.origin[0], moved1.origin[1] - view1.origin[1]];
+            assert!((actual[0] - ctrl_delta[0]).abs() < 0.5 && (actual[1] - ctrl_delta[1]).abs() < 0.5, "Ctrl group moved by {actual:?}");
+            assert!(!moved3.detached, "Ctrl must keep the linked family together");
+            assert!(
+                (moved3.origin[0] - (top3.origin[0] + actual[0])).abs() < 1e-6 && (moved3.origin[1] - (top3.origin[1] + actual[1])).abs() < 1e-6,
+                "child Top did not follow the Ctrl group: {:?}",
+                moved3.origin
+            );
+            assert_eq!(moved2.origin, view2.origin);
+            assert_eq!(moved4.origin, top4.origin);
+            assert_eq!(page.targets[&key1].size, [60., 15.]);
+            assert_eq!(page.targets[&key2].size, [60., 30.]);
+            actual
+        };
+        let doc = h.state().doc().unwrap();
+        let dimensions = doc.sheets()[sheet]["metadata"][METADATA_KEY].as_array().unwrap();
+        let placement = |index: usize| {
+            let values = dimensions[index]["placement"].as_array().unwrap();
+            [values[0].as_f64().unwrap(), values[1].as_f64().unwrap()]
+        };
+        let first = placement(0);
+        assert!(
+            (first[0] - (32. + actual_ctrl[0])).abs() < 1e-6 && (first[1] - (225. + actual_ctrl[1])).abs() < 1e-6,
+            "Ctrl group dimension did not move: {first:?}"
+        );
+        assert_eq!(placement(1), [194., 225.]);
+        assert_eq!(placement(2), [145., 122.]);
+    }
+
+    #[test]
+    fn standalone_views_drag_shift_chooses_axis_when_two_axes_are_linked() {
+        let path = temp_drawing(
+            "drag-shift-two-axes",
+            serde_json::json!([
+                {"direction":"front","origin":[30,180],"scale":1,"source":source_output()},
+                {"direction":"top","parent":"front","origin":[30,120],"scale":1},
+                {"direction":"left","parent":"front","origin":[110,180],"scale":1}
+            ]),
+        );
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let (sheet_size, front, top, left, front_size) = {
+            let page = &h.state().pages()[0];
+            let front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
+            let top = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+            let left = page.views.iter().copied().find(|view| view.key() == DimensionView::Left).unwrap();
+            assert_eq!(page.targets[&DimensionView::Front].size, [60., 30.]);
+            assert_eq!(page.targets[&DimensionView::Left].size, [30., 30.]);
+            assert_eq!(top.origin, [30., 120.]);
+            assert_eq!(left.origin, [110., 180.]);
+            (page.sheet.size_mm, front, top, left, page.targets[&DimensionView::Front].size)
+        };
+        let original_metadata = h.state().doc().unwrap().sheets()[0]["metadata"].clone();
+        let start = [front.origin[0] + front_size[0] / 2., front.origin[1] + front_size[1] / 2.];
+        let paper = paper_rect(&h, 0);
+        let horizontal = [20., 10.];
+        let from = sheet_screen(paper, sheet_size, start);
+        let to = sheet_screen(paper, sheet_size, [start[0] + horizontal[0], start[1] + horizontal[1]]);
+        drag_between_observed(&mut h, from, to, egui::Modifiers::SHIFT, |h| {
+            let (min, max) = preview_local_bounds(h, 0, sheet_size);
+            let expected_min = [front.origin[0] + horizontal[0], front.origin[1]];
+            let expected_max = [expected_min[0] + front_size[0], expected_min[1] + front_size[1]];
+            assert!((min[0] - expected_min[0]).abs() < 0.5, "Shift preview x: {min:?} expected {expected_min:?}");
+            assert!((min[1] - expected_min[1]).abs() < 0.5, "Shift preview locked the wrong axis: {min:?}");
+            assert!((max[0] - expected_max[0]).abs() < 0.5 && (max[1] - expected_max[1]).abs() < 0.5);
+        });
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        {
+            let page = &h.state().pages()[0];
+            let moved_front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
+            let moved_top = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+            let moved_left = page.views.iter().copied().find(|view| view.key() == DimensionView::Left).unwrap();
+            assert!((moved_front.origin[0] - (front.origin[0] + horizontal[0])).abs() < 0.5, "{:?}", moved_front.origin);
+            assert!((moved_front.origin[1] - front.origin[1]).abs() < 1e-6, "horizontal Shift moved Y: {:?}", moved_front.origin);
+            assert_eq!(moved_top.origin, top.origin, "Top must stay on a horizontal Shift move");
+            assert!(moved_top.detached, "Top alignment in X was broken and must detach");
+            assert_eq!(moved_left.origin, left.origin, "Left must stay on a horizontal Shift move");
+            assert!(!moved_left.detached, "Left alignment in Y is intact and must stay linked");
+        }
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert!(!h.state().can_undo());
+        assert!(!h.state().is_modified());
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"], original_metadata);
+        {
+            let page = &h.state().pages()[0];
+            assert_eq!(page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap().origin, front.origin);
+            let mtop = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+            let mleft = page.views.iter().copied().find(|view| view.key() == DimensionView::Left).unwrap();
+            assert!(!mtop.detached && !mleft.detached);
+        }
+
+        let paper = paper_rect(&h, 0);
+        let vertical = [10., 20.];
+        let from = sheet_screen(paper, sheet_size, start);
+        let to = sheet_screen(paper, sheet_size, [start[0] + vertical[0], start[1] + vertical[1]]);
+        drag_between_observed(&mut h, from, to, egui::Modifiers::SHIFT, |h| {
+            let (min, max) = preview_local_bounds(h, 0, sheet_size);
+            let expected_min = [front.origin[0], front.origin[1] + vertical[1]];
+            let expected_max = [expected_min[0] + front_size[0], expected_min[1] + front_size[1]];
+            assert!((min[0] - expected_min[0]).abs() < 0.5, "vertical Shift preview moved X: {min:?}");
+            assert!((min[1] - expected_min[1]).abs() < 0.5, "{min:?} expected {expected_min:?}");
+            assert!((max[0] - expected_max[0]).abs() < 0.5 && (max[1] - expected_max[1]).abs() < 0.5);
+        });
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        {
+            let page = &h.state().pages()[0];
+            let moved_front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
+            let moved_top = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+            let moved_left = page.views.iter().copied().find(|view| view.key() == DimensionView::Left).unwrap();
+            assert!((moved_front.origin[0] - front.origin[0]).abs() < 1e-6, "vertical Shift moved X: {:?}", moved_front.origin);
+            assert!((moved_front.origin[1] - (front.origin[1] + vertical[1])).abs() < 0.5, "{:?}", moved_front.origin);
+            assert_eq!(moved_top.origin, top.origin, "Top must stay on a vertical Shift move");
+            assert!(!moved_top.detached, "Top alignment in X is intact and must stay linked");
+            assert_eq!(moved_left.origin, left.origin, "Left must stay on a vertical Shift move");
+            assert!(moved_left.detached, "Left alignment in Y was broken and must detach");
+        }
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert!(!h.state().can_undo());
+        assert!(!h.state().is_modified());
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"], original_metadata);
+        {
+            let page = &h.state().pages()[0];
+            let mtop = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+            let mleft = page.views.iter().copied().find(|view| view.key() == DimensionView::Left).unwrap();
+            assert!(!mtop.detached && !mleft.detached);
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_arrow_projection_rejects_label_overlap_without_history() {
+        let dir = std::env::temp_dir().join(format!("datum-views-label-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("narrow.json"),
+            r#"{"format":"datum/1","features":[{"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30}]}"#,
+        )
+        .unwrap();
+        let path = dir.join("label.drawing.json");
+        let drawing = serde_json::json!({
+            "format":"datum-drawing/1",
+            "source":"narrow.json",
+            "sheets":[{
+                "name":"sheet","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4",
+                "metadata":{VIEWS_KEY:[
+                    {"direction":"front","id":1,"origin":[80,150],"scale":1},
+                    {"direction":"front","id":2,"origin":[84,110],"scale":1}
+                ]}
+            }]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        drawing.select_view(0, DimensionView::Instance(1));
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let before = h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].clone();
+        assert_eq!(h.state().selection(), Some((0, DimensionView::Instance(1))));
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+        assert!(h.state().error_text().is_some(), "arrow projection overlapping a label must be rejected");
+        assert!(!h.state().can_undo());
+        assert!(!h.state().is_modified());
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY], before);
+        assert_eq!(h.state().pages()[0].views.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

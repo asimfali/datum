@@ -13,7 +13,7 @@ use datum_drawing::dimension::{
     RadiusLine, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, break_around_arrows, break_centerline, stroke_inside_rect,
     stroke_intersects_rect, text_clearances,
 };
-use datum_drawing::font::{FontStore, TextStyle};
+use datum_drawing::font::{FontFace, FontStore, TextStyle};
 use datum_drawing::pdf::{Geometry, Stroke};
 use datum_drawing::sheet::{
     Align, DrawingElement, Orientation, PlacedText, ResolvedLayer, SheetLayout, SheetRect, SheetSpec, StandardTemplate, ViewCenters, layout_sheet,
@@ -99,6 +99,7 @@ pub struct ViewTarget {
     pub name: String,
     pub value: datum_graph::ValueRef,
     pub size: [f64; 2],
+    pub projection: Arc<ProjectionPreview>,
 }
 
 /// A sheet and the vector primitives of its optional drawing views.
@@ -111,6 +112,8 @@ pub struct DrawingPage {
     view_area: SheetRect,
     projections: Vec<Arc<ProjectionPreview>>,
     label_margin: f64,
+    label_style: TextStyle,
+    label_face: Option<FontFace>,
     source_body: Option<datum_graph::ValueRef>,
     pub work_planes: BTreeMap<String, (ViewReference, ProjectionDirection)>,
     pub can_fill_table: bool,
@@ -917,6 +920,9 @@ fn layout_sources(
             .transpose()?
             .unwrap_or_default();
         let (linked_table, table_rows) = source.map_or_else(|| (None, Vec::new()), |(linked, rows)| (Some(linked), rows));
+        let label_style = view_text_style(template);
+        let label_margin = 2. * label_style.height_mm;
+        let label_face = fonts.resolve_style(&label_style).ok().cloned();
         let mut page = DrawingPage {
             targets: BTreeMap::new(),
             view_area: view_area(template, &spec, laid.frame),
@@ -925,7 +931,9 @@ fn layout_sources(
             lost_supports: BTreeMap::new(),
             views: Vec::new(),
             projections: Vec::new(),
-            label_margin: 2. * view_text_style(template).height_mm,
+            label_margin,
+            label_style,
+            label_face,
             source_body: None,
             work_planes: BTreeMap::new(),
             can_fill_table,
@@ -988,13 +996,14 @@ fn layout_sources(
                     let body =
                         feature.body().ok_or_else(|| format!("sheet `{}`: input `{}` must be a body or enabled unfold", node.name, source.name))?;
                     page.body_name = Some(source.name.clone());
-                    layout_body(body, template, fonts, &mut page, views, cache, drawing_source.is_some())
+                    layout_body(body, template, &mut page, views, cache, drawing_source.is_some())
                 }
             };
             result.map_err(|e| format!("sheet `{}`: {e}", node.name))?;
             if let Some((document, level)) = model {
                 for &view in &page.views {
-                    let size = page.projection(view.direction).ok_or("missing view projection")?.view_size(view);
+                    let projection = page.projection(view.direction).ok_or("missing view projection")?.clone();
+                    let size = projection.view_size(view);
                     page.targets.insert(
                         view.key(),
                         ViewTarget {
@@ -1004,6 +1013,7 @@ fn layout_sources(
                             name: source.name.clone(),
                             value: Arc::clone(value),
                             size,
+                            projection,
                         },
                     );
                 }
@@ -1438,6 +1448,8 @@ pub struct ProjectionPreview {
     minimum: [f64; 2],
     size: [f64; 2],
     label_margin: f64,
+    label_style: TextStyle,
+    label_face: Option<FontFace>,
 }
 
 impl DrawingPage {
@@ -1543,6 +1555,12 @@ impl DrawingPage {
         self.projections.iter().find(|p| p.direction == direction)
     }
 
+    /// The exact projection of a placed view, falling back to the sheet-wide direction
+    /// for legacy drawings without per-view targets.
+    pub fn view_projection(&self, view: DrawingView) -> Option<&Arc<ProjectionPreview>> {
+        self.targets.get(&view.key()).map(|target| &target.projection).or_else(|| self.projection(view.direction))
+    }
+
     pub fn prepare_projection(&self, direction: ProjectionDirection) -> Result<Arc<ProjectionPreview>, String> {
         if let Some(p) = self.projection(direction) {
             return Ok(Arc::clone(p));
@@ -1555,12 +1573,28 @@ impl DrawingPage {
     pub fn project_body(&self, body: &datum_brep::Body, direction: ProjectionDirection) -> Result<Arc<ProjectionPreview>, String> {
         let frame = direction.frame()?;
         let projection = projections_in_frames(body, &[frame]).map_err(|e| e.to_string())?.pop().ok_or("missing projection")?;
-        Ok(Arc::new(ProjectionPreview::new(direction, frame, body, Arc::new(projection.lines), self.label_margin)))
+        Ok(Arc::new(ProjectionPreview::new(
+            direction,
+            frame,
+            body,
+            Arc::new(projection.lines),
+            self.label_margin,
+            self.label_style.clone(),
+            self.label_face.clone(),
+        )))
     }
 }
 
 impl ProjectionPreview {
-    fn new(direction: ProjectionDirection, frame: [Vec3; 3], body: &Body, lines: Arc<Vec<[Vec2; 2]>>, label_margin: f64) -> Self {
+    fn new(
+        direction: ProjectionDirection,
+        frame: [Vec3; 3],
+        body: &Body,
+        lines: Arc<Vec<[Vec2; 2]>>,
+        label_margin: f64,
+        label_style: TextStyle,
+        label_face: Option<FontFace>,
+    ) -> Self {
         let (lo, hi) = body.bounds();
         let [x, y, _] = frame;
         let (minimum, size) = if matches!(direction, ProjectionDirection::Inclined { .. }) {
@@ -1576,7 +1610,25 @@ impl ProjectionPreview {
         } else {
             ([x.dot(lo).min(x.dot(hi)), y.dot(lo).min(y.dot(hi))], [x.dot(hi - lo).abs(), y.dot(hi - lo).abs()])
         };
-        Self { direction, frame, lines, minimum, size, label_margin }
+        Self { direction, frame, lines, minimum, size, label_margin, label_style, label_face }
+    }
+
+    /// Scale inscription text, its baseline anchor and measured width in sheet millimetres.
+    pub fn scale_label_text(&self, view: DrawingView) -> Option<(String, [f64; 2], f64)> {
+        let face = self.label_face.as_ref()?;
+        let text = scale_label(view.scale);
+        let width_mm = face.measure_width_mm(&text, self.label_style.height_mm, self.label_style.width_factor);
+        let [w, h] = self.view_size(view);
+        let [x, y] = view.origin;
+        let anchor = [x + (w - width_mm) / 2.0, y + h + self.label_style.height_mm];
+        Some((text, anchor, width_mm))
+    }
+
+    /// Scale label bounds as `[left, baseline, right, top]` in sheet millimetres.
+    pub fn label_bounds(&self, view: DrawingView) -> Option<[f64; 4]> {
+        let (_, anchor, width_mm) = self.scale_label_text(view)?;
+        let height = self.label_style.height_mm;
+        Some([anchor[0], anchor[1], anchor[0] + width_mm, anchor[1] + height])
     }
 
     pub fn center_on(&self, view: &mut DrawingView, center: [f64; 2]) {
@@ -1613,17 +1665,31 @@ impl ProjectionPreview {
         }
         let [w, h] = self.view_size(view);
         let [x, y] = view.origin;
-        let right = x + w;
-        let upper = y + h + self.label_margin;
+        let new_contour = [x, y, x + w, y + h];
+        let new_label = self.label_bounds(view);
+        let [sheet_width, sheet_height] = page.sheet.size_mm;
+        if let Some(label) = new_label
+            && (label[0] < 0.0 || label[1] < 0.0 || label[2] > sheet_width || label[3] > sheet_height)
+        {
+            return false;
+        }
         page.views.iter().all(|other| {
-            let size = page
-                .targets
-                .get(&other.key())
-                .map(|target| target.size)
-                .or_else(|| page.projection(other.direction).map(|projection| projection.view_size(*other)));
+            let projection = page.view_projection(*other);
+            let size = page.targets.get(&other.key()).map(|target| target.size).or_else(|| projection.map(|projection| projection.view_size(*other)));
             let Some([width, height]) = size else { return true };
             let [a, b] = other.origin;
-            right <= a || upper <= b || a + width <= x || b + height + self.label_margin <= y
+            let existing_contour = [a, b, a + width, b + height];
+            let existing_label = projection.and_then(|projection| projection.label_bounds(*other));
+            let (Some(new_label), Some(existing_label)) = (new_label, existing_label) else {
+                // Without label metrics both views keep the outline plus label margin.
+                let right = x + w;
+                let upper = y + h + self.label_margin;
+                return right <= a || upper <= b || a + width <= x || b + height + self.label_margin <= y;
+            };
+            !rects_overlap(new_contour, existing_contour)
+                && !rects_overlap(new_contour, existing_label)
+                && !rects_overlap(new_label, existing_contour)
+                && !rects_overlap(new_label, existing_label)
         })
     }
 
@@ -1644,6 +1710,10 @@ impl ProjectionPreview {
         let transform = self.transform(view);
         self.lines.iter().map(move |line| line.map(|p| transform.paper(p.into())))
     }
+}
+
+fn rects_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
 fn automatic_views(size: datum_math::Vec3, area: SheetRect, style: &TextStyle) -> Result<([DrawingView; 3], f64), String> {
@@ -1683,7 +1753,6 @@ fn automatic_views(size: datum_math::Vec3, area: SheetRect, style: &TextStyle) -
 fn layout_body(
     body: &Body,
     template: &StandardTemplate,
-    fonts: &FontStore,
     page: &mut DrawingPage,
     data: Option<&Value>,
     cache: &mut ProjectionCache,
@@ -1732,9 +1801,22 @@ fn layout_body(
         }
     }
     let views = cache.prepare(page.source_body.as_ref().ok_or("missing drawing body")?, body, &directions)?;
-    let face = fonts.resolve_style(&style).map_err(|e| e.to_string())?;
-    page.projections =
-        views.iter().map(|p| Arc::new(ProjectionPreview::new(p.direction, p.frame, body, Arc::clone(&p.lines), page.label_margin))).collect();
+    let label_style = page.label_style.clone();
+    let label_face = page.label_face.clone();
+    page.projections = views
+        .iter()
+        .map(|p| {
+            Arc::new(ProjectionPreview::new(
+                p.direction,
+                p.frame,
+                body,
+                Arc::clone(&p.lines),
+                page.label_margin,
+                label_style.clone(),
+                label_face.clone(),
+            ))
+        })
+        .collect();
     page.views = placements;
     for &placement in &page.views {
         let view = placement.key();
@@ -1746,11 +1828,8 @@ fn layout_body(
                 }
             }
         }
-        let DrawingView { origin, direction, scale, .. } = placement;
+        let DrawingView { direction, scale, .. } = placement;
         let index = directions.iter().position(|&d| d == direction).ok_or("missing drawing direction")?;
-        let [width, height] = page.projections[index].size;
-        // Leave one text height between the outline and the individual scale.
-        let scale_y = origin[1] + height / scale + style.height_mm;
         if data.is_some() && !page.projections[index].fits(page, placement) {
             return Err(format!("view {view:?} lies outside the sheet"));
         }
@@ -1785,13 +1864,15 @@ fn layout_body(
         }));
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
         if data.is_some() || view == DimensionView::Left {
-            let text = scale_label(scale);
-            let width_mm = face.measure_width_mm(&text, style.height_mm, style.width_factor);
-            let y = automatic_y.unwrap_or(scale_y);
+            let (text, mut anchor, width_mm) =
+                page.projections[index].scale_label_text(placement).ok_or_else(|| format!("missing scale label font for {view:?}"))?;
+            if let Some(y) = automatic_y {
+                anchor[1] = y;
+            }
             page.sheet.texts.push(PlacedText {
                 element: DrawingElement::Text,
                 text,
-                anchor: [origin[0] + (width / scale - width_mm) / 2.0, y],
+                anchor,
                 width_mm,
                 style: style.clone(),
                 align: Align::Center,
@@ -5467,5 +5548,106 @@ mod tests {
         )
         .unwrap();
         std::fs::write(std::env::temp_dir().join("datum-eskd-axis-zero.pdf"), &pdf_bytes).unwrap();
+    }
+
+    #[test]
+    fn narrow_view_labels_participate_in_sheet_fit_and_placement() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let source = r#"{
+            "format":"datum/1",
+            "features":[
+                {"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30},
+                {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"portrait"}
+            ]
+        }"#;
+        let page_with = |views: Value| {
+            let mut graph = crate::parse(source).unwrap();
+            graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(VIEWS_KEY.to_owned(), views)]));
+            let evaluation = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let view = |id, direction, origin| DrawingView {
+            support: None,
+            plane: None,
+            parent: None,
+            detached: false,
+            id: Some(id),
+            direction,
+            origin,
+            scale: 1.0,
+        };
+        let overlap = |a: [f64; 4], b: [f64; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+        let label_rect = |preview: &ProjectionPreview, view: DrawingView, width_mm: f64, height_mm: f64| {
+            let [w, h] = preview.view_size(view);
+            let [x, y] = view.origin;
+            let left = x + (w - width_mm) / 2.0;
+            let baseline = y + h + height_mm;
+            [left, baseline, left + width_mm, baseline + height_mm]
+        };
+
+        let page = page_with(json!([{"direction":"front","id":1,"origin":[20,150],"scale":1}]));
+        let existing = page.views.iter().copied().find(|view| view.key() == DimensionView::Instance(1)).unwrap();
+        let preview = page.projection(ProjectionDirection::Front).unwrap();
+        let label = page.sheet.texts.iter().find(|text| text.text == "1:1").expect("scale label");
+        let (label_width, label_height) = (label.width_mm, label.style.height_mm);
+        let contour_width = preview.view_size(existing)[0];
+        assert_eq!(contour_width, 4.0);
+        assert!(label_width > contour_width, "the scale label must be wider than the narrow view: {label_width}");
+        let contour = |preview: &ProjectionPreview, view: DrawingView| {
+            let [w, h] = preview.view_size(view);
+            let [x, y] = view.origin;
+            [x, y, x + w, y + h]
+        };
+        let existing_bounds = preview.label_bounds(existing).expect("existing label bounds");
+        let existing_expected = label_rect(preview, existing, label_width, label_height);
+        assert!(
+            existing_bounds.iter().zip(existing_expected).all(|(a, b)| (a - b).abs() < 1e-9),
+            "label bounds {existing_bounds:?} differ from layout {existing_expected:?}"
+        );
+        assert_eq!(label.anchor, [existing_bounds[0], existing_bounds[1]]);
+        assert!((label.width_mm - (existing_bounds[2] - existing_bounds[0])).abs() < 1e-9);
+
+        // (a) touching narrow contours, but their scale labels overlap.
+        let adjacent = view(2, ProjectionDirection::Front, [24., 150.]);
+        let adjacent_contour = contour(preview, adjacent);
+        let existing_contour = contour(preview, existing);
+        let adjacent_label = preview.label_bounds(adjacent).expect("adjacent label bounds");
+        let existing_label = existing_bounds;
+        assert!(adjacent_label.iter().zip(label_rect(preview, adjacent, label_width, label_height)).all(|(a, b)| (a - b).abs() < 1e-9));
+        assert!(!overlap(existing_contour, adjacent_contour), "contours must not overlap");
+        assert!(overlap(existing_label, adjacent_label), "labels must overlap: {existing_label:?} {adjacent_label:?}");
+        assert!(!preview.fits_placement(&page, adjacent), "two narrow views with overlapping labels must not fit");
+
+        // (b) the narrow view's label crosses a tall neighbouring contour while the contours do not overlap.
+        let tall_page = page_with(json!([{"direction":"top","id":1,"origin":[24,100],"scale":1}]));
+        let tall = tall_page.views.iter().copied().find(|view| view.key() == DimensionView::Instance(1)).unwrap();
+        let tall_preview = tall_page.projection(ProjectionDirection::Top).unwrap();
+        assert_eq!(tall_preview.view_size(tall), [4., 60.]);
+        let narrow_front = tall_page.prepare_projection(ProjectionDirection::Front).unwrap();
+        let narrow = view(2, ProjectionDirection::Front, [20., 100.]);
+        let narrow_contour = contour(&narrow_front, narrow);
+        let tall_contour = contour(tall_preview, tall);
+        let narrow_label = narrow_front.label_bounds(narrow).expect("narrow label bounds");
+        assert!(narrow_label.iter().zip(label_rect(&narrow_front, narrow, label_width, label_height)).all(|(a, b)| (a - b).abs() < 1e-9));
+        assert!(!overlap(narrow_contour, tall_contour), "narrow and tall contours must not overlap");
+        assert!(overlap(narrow_label, tall_contour), "narrow label must cross the tall contour: {narrow_label:?} {tall_contour:?}");
+        assert!(!narrow_front.fits_placement(&tall_page, narrow), "a label crossing a neighbour contour must not fit");
+
+        // (c) neighbouring position with free space for contours and labels.
+        let separate = view(3, ProjectionDirection::Front, [26., 150.]);
+        let separate_label = label_rect(preview, separate, label_width, label_height);
+        assert!(!overlap(existing_contour, contour(preview, separate)));
+        assert!(!overlap(existing_label, separate_label));
+        assert!(preview.fits_placement(&page, separate), "a free neighbouring position must fit");
+
+        // The label itself must stay inside the sheet even when the contour does.
+        let edge = view(4, ProjectionDirection::Front, [206., 150.]);
+        let edge_contour = contour(preview, edge);
+        let edge_label = label_rect(preview, edge, label_width, label_height);
+        assert!(edge_contour[2] <= page.sheet.size_mm[0]);
+        assert!(edge_label[2] > page.sheet.size_mm[0], "label must stick out: {edge_label:?}");
+        assert!(!preview.fits_placement(&page, edge), "a label outside the sheet must not fit");
     }
 }
