@@ -811,9 +811,6 @@ impl Standalone {
         })?;
         self.selected_sheet = sheet;
         self.view.selected_view = Some((page, key));
-        if !self.view.continuing_series() {
-            self.cancel_command();
-        }
         Ok(())
     }
 

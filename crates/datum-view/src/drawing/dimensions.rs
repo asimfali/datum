@@ -323,10 +323,6 @@ impl DrawingView {
         }
     }
 
-    pub(super) fn continuing_series(&self) -> bool {
-        self.dimension.as_ref().is_some_and(|tool| matches!(tool.step, Step::Second { .. }))
-    }
-
     fn dimension_parameters(&mut self, ui: &mut egui::Ui, i18n: &crate::i18n::I18n) {
         if let Some(tool) = &mut self.dimension {
             if let Mode::Slope(format) = tool.mode {
@@ -1626,6 +1622,12 @@ mod tests {
         h.run();
     }
 
+    fn settle_preview(h: &mut egui_kittest::Harness<'_, Standalone>) {
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+    }
+
     fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2, Color32)>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_texts(shape, out)),
@@ -1718,7 +1720,10 @@ mod tests {
 
         let moved_pos = screen_on(&h, moved);
         click_at(&mut h, moved_pos);
-        assert!(h.state().view.dimension.is_none(), "single dimension finishes the command: {:?}", h.state().error_text());
+        settle_preview(&mut h);
+        let tool = h.state().view.dimension.as_ref().expect("the same dimension stays armed for the next one");
+        assert!(matches!(tool.mode, Mode::Linear(LinearDirection::Horizontal)));
+        assert!(matches!(tool.step, Step::First));
         assert!(h.state().can_undo(), "error: {:?}", h.state().error_text());
         assert!(h.state().is_modified());
         assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "6"));
@@ -1791,7 +1796,9 @@ mod tests {
         assert!(!h.state().can_undo());
         let placement_pos = screen_on(&h, placement);
         click_at(&mut h, placement_pos);
-        assert!(h.state().view.dimension.is_none(), "error: {:?}", h.state().error_text());
+        settle_preview(&mut h);
+        let tool = h.state().view.dimension.as_ref().expect("diameter stays armed");
+        assert!(matches!(tool.mode, Mode::Diameter(_)) && matches!(tool.step, Step::First));
         assert!(h.state().can_undo(), "error: {:?}", h.state().error_text());
         assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "⌀30"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -1848,7 +1855,9 @@ mod tests {
         assert!(!h.state().can_undo());
         let placement_pos = screen_on(&h, placement);
         click_at(&mut h, placement_pos);
-        assert!(h.state().view.dimension.is_none());
+        settle_preview(&mut h);
+        let tool = h.state().view.dimension.as_ref().expect("linear stays armed");
+        assert!(matches!(tool.mode, Mode::Linear(LinearDirection::Horizontal)) && matches!(tool.step, Step::First));
         assert!(h.state().can_undo());
         assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "30"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -1899,7 +1908,9 @@ mod tests {
         assert!(!h.state().can_undo());
         let placement_pos = screen_on(&h, placement);
         click_at(&mut h, placement_pos);
-        assert!(h.state().view.dimension.is_none());
+        settle_preview(&mut h);
+        let tool = h.state().view.dimension.as_ref().expect("angular stays armed");
+        assert!(matches!(tool.mode, Mode::Angular) && matches!(tool.step, Step::First));
         assert!(h.state().can_undo());
         assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "45°"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -1972,8 +1983,71 @@ mod tests {
         assert!(preview_texts(&h).iter().any(|(text, _)| text == "R15"), "{:?}", preview_texts(&h));
         let placement_pos = screen_on(&h, placement);
         click_at(&mut h, placement_pos);
+        settle_preview(&mut h);
+        let tool = h.state().view.dimension.as_ref().expect("radius stays armed");
+        assert!(matches!(tool.mode, Mode::Radius(_)) && matches!(tool.step, Step::First));
         assert!(h.state().can_undo(), "{:?}", h.state().error_text());
         assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "R15"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_two_dimensions_without_repeating_the_button_then_esc_and_independent_undo() {
+        let (dir, path) = bushing_fixture("sequence");
+        let mut h = bushing_window(path);
+        h.run();
+        h.get_by_label("Linear dimension").click();
+        h.run();
+        let edges = front_edges(&h);
+        let mut horizontal: Vec<_> = edges.iter().filter(|(_, [a, b])| (a[1] - b[1]).abs() < 1e-9 && (a[0] - b[0]).abs() > 5.0).collect();
+        horizontal.sort_by(|a, b| a.1[0][1].total_cmp(&b.1[0][1]));
+        let bottom = *horizontal.first().unwrap();
+        let top = *horizontal.last().unwrap();
+        let body_point = |[a, b]: [[f64; 2]; 2]| [a[0] + (b[0] - a[0]) * 0.3, a[1] + (b[1] - a[1]) * 0.3];
+
+        for (edge, placement) in [(top, [105.0, 238.0]), (bottom, [105.0, 172.0])] {
+            let edge_pos = screen_on(&h, body_point(edge.1));
+            click_at(&mut h, edge_pos);
+            assert!(
+                matches!(h.state().view.dimension.as_ref().unwrap().step, Step::Second { first: Target::Edge(id), .. } if id == edge.0),
+                "the next dimension of the same type starts without pressing its button"
+            );
+            h.hover_at(screen_on(&h, placement));
+            h.run();
+            assert!(preview_texts(&h).iter().any(|(text, _)| text == "6"), "edge preview: {:?}", preview_texts(&h));
+            let placement_pos = screen_on(&h, placement);
+            click_at(&mut h, placement_pos);
+            settle_preview(&mut h);
+            let tool = h.state().view.dimension.as_ref().expect("the tool remains armed after each placement");
+            assert!(matches!(tool.mode, Mode::Linear(LinearDirection::Horizontal)) && matches!(tool.step, Step::First));
+        }
+        let count = |h: &egui_kittest::Harness<'_, Standalone>, value: &str| {
+            h.state().pages()[0].sheet.texts.iter().filter(|text| text.text == value).count()
+        };
+        assert_eq!(count(&h, "6"), 2, "two consecutive dimensions without pressing the button again");
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][datum_model::drawing::dimensions::METADATA_KEY].as_array().unwrap().len(), 2);
+        assert!(h.state().can_undo());
+
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().view.dimension.is_none(), "Esc leaves the dimension tool");
+        assert_eq!(count(&h, "6"), 2, "Esc keeps placed dimensions");
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][datum_model::drawing::dimensions::METADATA_KEY].as_array().unwrap().len(), 2);
+        assert!(h.state().can_undo());
+
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(count(&h, "6"), 1, "undo removes only the last dimension");
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][datum_model::drawing::dimensions::METADATA_KEY].as_array().unwrap().len(), 1);
+        assert!(h.state().is_modified());
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(count(&h, "6"), 0);
+        assert!(!h.state().is_modified());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
