@@ -1,6 +1,8 @@
 //! Placement on independent drawings. Each preview belongs to one evaluated output.
 use super::*;
 use crate::i18n::I18n;
+use datum_brep::STANDARD_FRAMES;
+use datum_math::Vec3;
 use datum_model::drawing::{DrawingView as View, ProjectionPreview, ViewSource};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -120,6 +122,7 @@ pub(super) struct Command {
     direction: Option<ProjectionDirection>,
     draft: Option<Draft>,
     error: Option<String>,
+    instance: Option<u32>,
 }
 
 impl Command {
@@ -129,18 +132,55 @@ impl Command {
             direction: (!derived).then_some(ProjectionDirection::Front),
             draft: None,
             error: None,
+            instance: None,
         }
     }
 
-    pub(super) fn placing(&self) -> bool {
-        self.source.is_some() || self.draft.is_some()
+    pub(super) fn placing(&self, parent: Option<View>) -> bool {
+        self.source.is_some()
+            || self.draft.is_some()
+            || (self.source.is_none()
+                && parent.is_some_and(|parent| ProjectionDirection::STANDARD.iter().any(|&d| parent.direction.shared_axis(d).is_some())))
     }
 
     fn prepare(&mut self, page: &DrawingPage, parent: Option<View>, id: u32, scale: Option<f64>) -> Result<(), String> {
         let Some(direction) = self.direction else {
+            if self.source.is_some() {
+                self.draft = None;
+            }
+            return Ok(());
+        };
+        self.prepare_direction(page, parent, id, scale, direction)
+    }
+
+    /// Derive the projection side from the pointer while the direction is automatic.
+    fn auto_prepare(&mut self, page: &DrawingPage, parent: Option<View>, id: u32, scale: Option<f64>, at: [f64; 2]) -> Result<(), String> {
+        if self.source.is_some() || self.direction.is_some() {
+            return Ok(());
+        }
+        let Some(parent) = parent else {
             self.draft = None;
             return Ok(());
         };
+        let Some(size) = page.targets.get(&parent.key()).map(|target| target.size) else {
+            self.draft = None;
+            return Ok(());
+        };
+        let Some(direction) = cursor_direction(parent, size, at) else {
+            self.draft = None;
+            return Ok(());
+        };
+        self.prepare_direction(page, Some(parent), id, scale, direction)
+    }
+
+    fn prepare_direction(
+        &mut self,
+        page: &DrawingPage,
+        parent: Option<View>,
+        id: u32,
+        scale: Option<f64>,
+        direction: ProjectionDirection,
+    ) -> Result<(), String> {
         let (output, source, parent) = if let Some(source) = &self.source {
             let Some((_, source, value)) = source.outputs.as_ref().and_then(|out| out.choices.get(out.selected)) else {
                 self.draft = None;
@@ -163,6 +203,7 @@ impl Command {
             && draft.view.parent == parent.map(View::key)
             && draft.source.as_ref() == source
         {
+            draft.view.id = Some(id);
             draft.view.scale = scale_for(&draft.projection);
             return Ok(());
         }
@@ -174,6 +215,30 @@ impl Command {
         Ok(())
     }
 
+    pub(super) fn preview(
+        &mut self,
+        page: &DrawingPage,
+        parent: Option<View>,
+        scale: Option<f64>,
+        painter: &egui::Painter,
+        point: impl Fn([f64; 2]) -> Pos2,
+        at: [f64; 2],
+    ) -> Option<View> {
+        let result = self.instance.map_or(Ok(()), |id| self.auto_prepare(page, parent, id, scale, at));
+        match result {
+            Ok(()) => {
+                if self.draft.is_some() {
+                    self.error = None;
+                }
+            }
+            Err(error) => {
+                self.draft = None;
+                self.error = Some(error);
+            }
+        }
+        self.show(page, painter, point, at)
+    }
+
     pub(super) fn show(&self, page: &DrawingPage, painter: &egui::Painter, point: impl Fn([f64; 2]) -> Pos2, at: [f64; 2]) -> Option<View> {
         let draft = self.draft.as_ref().filter(|d| d.sheet == page.name)?;
         let mut view = draft.view;
@@ -183,13 +248,85 @@ impl Command {
             let axis = parent.direction.shared_axis(view.direction)?;
             view.origin[axis] = parent.origin[axis];
         }
-        let valid = draft.projection.fits(page, view);
+        let valid = draft.projection.fits_placement(page, view);
         let stroke = placement::preview_stroke(valid);
         for line in draft.projection.view_lines(view) {
             painter.line_segment(line.map(&point), stroke);
         }
         valid.then_some(view)
     }
+}
+
+fn standard_frame(direction: ProjectionDirection) -> Option<[Vec3; 3]> {
+    ProjectionDirection::STANDARD.iter().position(|&d| d == direction).map(|index| STANDARD_FRAMES[index])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Above,
+    Below,
+    Left,
+    Right,
+}
+
+/// The side of the parent bounds the pointer is on, independent of allowed projection links.
+fn cursor_side(origin: [f64; 2], size: [f64; 2], at: [f64; 2]) -> Option<Side> {
+    let [left, bottom] = origin;
+    let right = left + size[0];
+    let top = bottom + size[1];
+    let dx = if at[0] > right {
+        at[0] - right
+    } else if at[0] < left {
+        at[0] - left
+    } else {
+        0.
+    };
+    let dy = if at[1] > top {
+        at[1] - top
+    } else if at[1] < bottom {
+        at[1] - bottom
+    } else {
+        0.
+    };
+    if dx == 0. && dy == 0. {
+        return None;
+    }
+    if dx.abs() >= dy.abs() { Some(if dx > 0. { Side::Right } else { Side::Left }) } else { Some(if dy > 0. { Side::Above } else { Side::Below }) }
+}
+
+/// First-angle placement: the view seen from the child normal sits opposite that normal on paper.
+fn side_direction(parent: ProjectionDirection, side: Side) -> Option<ProjectionDirection> {
+    let [right, up, _] = standard_frame(parent)?;
+    for direction in ProjectionDirection::STANDARD {
+        let Some(axis) = parent.shared_axis(direction) else { continue };
+        let [_, _, normal] = standard_frame(direction)?;
+        let candidate = match axis {
+            0 if -normal.dot(up) > 0. => Side::Above,
+            0 => Side::Below,
+            1 if -normal.dot(right) > 0. => Side::Right,
+            1 => Side::Left,
+            _ => continue,
+        };
+        if candidate == side {
+            return Some(direction);
+        }
+    }
+    None
+}
+
+fn cursor_direction(parent: View, size: [f64; 2], at: [f64; 2]) -> Option<ProjectionDirection> {
+    side_direction(parent.direction, cursor_side(parent.origin, size, at)?)
+}
+
+fn next_view_id(sheet: &serde_json::Map<String, Value>) -> Option<u32> {
+    let ids =
+        sheet.get("metadata").and_then(|m| m.get(VIEWS_KEY)).and_then(Value::as_array).into_iter().flatten().filter_map(
+            |v| match metadata_view_key(v) {
+                Some(DimensionView::Instance(id)) => Some(id),
+                _ => None,
+            },
+        );
+    placement::next_instance(ids)
 }
 
 fn title(lang: &I18n, derived: bool) -> &str {
@@ -295,15 +432,19 @@ impl Standalone {
                 }
             });
         });
-        let ids = sheet.get("metadata").and_then(|m| m.get(VIEWS_KEY)).and_then(Value::as_array).into_iter().flatten().filter_map(|v| {
-            match metadata_view_key(v) {
-                Some(DimensionView::Instance(id)) => Some(id),
-                _ => None,
-            }
-        });
         let result = result.and_then(|_| {
-            let id = placement::next_instance(ids).ok_or("view IDs exhausted")?;
-            cmd.prepare(page, parent, id, self.view.scale)
+            let id = next_view_id(sheet).ok_or("view IDs exhausted")?;
+            cmd.instance = Some(id);
+            if derived && cmd.direction.is_none() {
+                let compatible =
+                    parent.is_some_and(|parent| ProjectionDirection::STANDARD.iter().any(|&d| parent.direction.shared_axis(d).is_some()));
+                if !compatible || cmd.draft.as_ref().is_some_and(|draft| draft.sheet != page.name || draft.view.parent != parent.map(View::key)) {
+                    cmd.draft = None;
+                }
+                Ok(())
+            } else {
+                cmd.prepare(page, parent, id, self.view.scale)
+            }
         });
         if let Err(error) = result {
             cmd.draft = None;
@@ -317,14 +458,90 @@ impl Standalone {
         self.view.creation = Some(cmd);
     }
 
+    pub(super) fn arrow_projection(&mut self, ui: &mut egui::Ui) {
+        if !self.preview_ready()
+            || self.view.dimension.is_some()
+            || self.view.placement.is_some()
+            || self.rename.is_some()
+            || ui.ctx().text_edit_focused()
+            || self.selection().is_none()
+        {
+            return;
+        }
+        let side = [
+            (egui::Key::ArrowUp, Side::Above),
+            (egui::Key::ArrowDown, Side::Below),
+            (egui::Key::ArrowLeft, Side::Left),
+            (egui::Key::ArrowRight, Side::Right),
+        ]
+        .into_iter()
+        .find_map(|(key, side)| ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key)).then_some(side));
+        let Some(side) = side else { return };
+        match self.place_arrow_projection(side) {
+            Ok(true) => self.cancel_command(),
+            Ok(false) => {}
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn place_arrow_projection(&mut self, side: Side) -> Result<bool, String> {
+        let Some((page_index, key)) = self.selection() else { return Ok(false) };
+        let page = self.pages().get(page_index).ok_or("missing drawing page")?;
+        let parent = page.views.iter().find(|view| view.key() == key).copied().ok_or("missing drawing view")?;
+        let Some(direction) = side_direction(parent.direction, side) else { return Ok(false) };
+        let sheet_name = page.name.clone();
+        let target = page.targets.get(&parent.key()).ok_or("missing parent output")?;
+        let parent_size = target.size;
+        let projection = page.project_body(target.value.body().ok_or("missing body")?, direction)?;
+        let sheet_index = self
+            .doc()
+            .and_then(|doc| doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Value::as_str) == Some(sheet_name.as_str())))
+            .ok_or("missing drawing sheet")?;
+        let id = self.doc().and_then(|doc| doc.sheets().get(sheet_index)).and_then(next_view_id).ok_or("view IDs exhausted")?;
+        let gap = self.doc().ok_or("the drawing is not open")?.sheet_standard(sheet_index)?.view_gap_mm;
+        let mut view = View {
+            id: Some(id),
+            direction,
+            scale: parent.scale,
+            parent: Some(parent.key()),
+            origin: parent.origin,
+            support: None,
+            plane: None,
+            detached: false,
+        };
+        let child = projection.view_size(view);
+        let axis = parent.direction.shared_axis(direction).ok_or("incompatible projection")?;
+        view.origin[axis] = parent.origin[axis];
+        match side {
+            Side::Above => view.origin[1] = parent.origin[1] + parent_size[1] + gap,
+            Side::Below => view.origin[1] = parent.origin[1] - gap - child[1],
+            Side::Right => view.origin[0] = parent.origin[0] + parent_size[0] + gap,
+            Side::Left => view.origin[0] = parent.origin[0] - gap - child[0],
+        }
+        if !projection.fits_placement(page, view) {
+            return Err("projected view does not fit on the sheet".into());
+        }
+        self.session_edit(|session| session.add_view(sheet_index, view, None))?;
+        Ok(true)
+    }
+
     pub(super) fn commit_view(&mut self, view: View) -> Result<(), String> {
-        let cmd = self.view.creation.take().ok_or("missing command")?;
-        let draft = cmd.draft.ok_or("missing preview")?;
-        let index = self.doc().and_then(|doc| doc.sheets().iter().position(|s| s["name"] == draft.sheet)).ok_or("missing sheet")?;
-        let page = self.pages().iter().position(|p| p.name == draft.sheet).ok_or("missing sheet")?;
-        self.session_edit(|session| session.add_view(index, view, draft.source.as_ref()))?;
-        self.view.selected_view = Some((page, view.key()));
+        let Some(cmd) = self.view.creation.as_ref() else { return Err("missing command".into()) };
+        let derived = cmd.source.is_none();
+        let Draft { sheet, source, .. } = cmd.draft.as_ref().ok_or("missing preview")?;
+        let (sheet, source) = (sheet.clone(), source.clone());
+        let index = self.doc().and_then(|doc| doc.sheets().iter().position(|s| s["name"] == sheet)).ok_or("missing sheet")?;
+        let page = self.pages().iter().position(|p| p.name == sheet).ok_or("missing sheet")?;
+        self.session_edit(|session| session.add_view(index, view, source.as_ref()))?;
         self.view.selected_edge = None;
+        if derived {
+            if let Some(parent) = view.parent {
+                self.view.selected_view = Some((page, parent));
+            }
+        } else {
+            self.view.creation = None;
+            self.view.selected_view = Some((page, view.key()));
+        }
         Ok(())
     }
 }
@@ -471,6 +688,808 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn paper_rect(h: &egui_kittest::Harness<'_, Standalone>, index: usize) -> Rect {
+        let mut papers: Vec<Rect> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == egui::Color32::WHITE && rect.stroke.color == egui::Color32::from_gray(128) && rect.rect.width() > 100. =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        papers.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        papers.get(index).copied().unwrap_or_else(|| panic!("sheet paper {index} was not drawn"))
+    }
+
+    fn sheet_screen(paper: Rect, size: [f64; 2], [x, y]: [f64; 2]) -> egui::Pos2 {
+        egui::pos2(paper.left() + (x / size[0]) as f32 * paper.width(), paper.bottom() - (y / size[1]) as f32 * paper.height())
+    }
+
+    fn screen_on(h: &egui_kittest::Harness<'_, Standalone>, index: usize, size: [f64; 2], local: [f64; 2]) -> egui::Pos2 {
+        sheet_screen(paper_rect(h, index), size, local)
+    }
+
+    fn sheet_local(paper: Rect, size: [f64; 2], at: egui::Pos2) -> [f64; 2] {
+        [f64::from((at.x - paper.left()) / paper.width()) * size[0], f64::from((paper.bottom() - at.y) / paper.height()) * size[1]]
+    }
+
+    fn preview_segments(h: &egui_kittest::Harness<'_, Standalone>) -> Vec<[egui::Pos2; 2]> {
+        fn collect(shape: &egui::Shape, color: egui::Color32, out: &mut Vec<[egui::Pos2; 2]>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, color, out)),
+                egui::Shape::LineSegment { points, stroke } if stroke.color == color => out.push(*points),
+                _ => {}
+            }
+        }
+        let color = placement::preview_stroke(true).color;
+        let mut out = Vec::new();
+        for clipped in &h.output().shapes {
+            collect(&clipped.shape, color, &mut out);
+        }
+        out
+    }
+
+    fn preview_local_bounds(h: &egui_kittest::Harness<'_, Standalone>, index: usize, size: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+        let segments = preview_segments(h);
+        assert!(!segments.is_empty(), "no visible preview lines");
+        let paper = paper_rect(h, index);
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for [from, to] in segments {
+            for point in [from, to] {
+                let local = sheet_local(paper, size, point);
+                for (i, value) in local.into_iter().enumerate() {
+                    min[i] = min[i].min(value);
+                    max[i] = max[i].max(value);
+                }
+            }
+        }
+        (min, max)
+    }
+
+    fn click_at(h: &mut egui_kittest::Harness<'_, Standalone>, pos: egui::Pos2) {
+        h.hover_at(pos);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        h.run();
+    }
+
+    fn hover_at(h: &mut egui_kittest::Harness<'_, Standalone>, pos: egui::Pos2) {
+        h.hover_at(pos);
+        h.run();
+    }
+
+    fn wait_ready(h: &mut egui_kittest::Harness<'_, Standalone>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            h.step();
+            if h.state().preview_ready() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "preview did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+    }
+
+    fn temp_drawing(name: &str, views: serde_json::Value) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("datum-views-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings");
+        std::fs::copy(root.join("variants/a.json"), dir.join("a.json")).unwrap();
+        let mut doc: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/drawings/variants/example.drawing.json")).unwrap();
+        doc["sheets"].as_array_mut().unwrap().truncate(1);
+        doc["sheets"][0]["metadata"][VIEWS_KEY] = views;
+        let path = dir.join(format!("{name}.drawing.json"));
+        std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        path
+    }
+
+    fn source_output() -> serde_json::Value {
+        serde_json::json!({"document":"a.json","level":"02","output":"33ee5a75aed04872254146205ba50f0c"})
+    }
+
+    #[test]
+    fn standalone_views_projection_follows_cursor_places_two_and_cancels() {
+        let path = temp_drawing(
+            "follows-cursor",
+            serde_json::json!([
+                {"direction":"front","origin":[30,180],"scale":1,"source":source_output()}
+            ]),
+        );
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        h.get_by_label("Projected view").click();
+        h.run();
+        assert!(h.state().view.creation.is_some());
+        assert!(!h.state().can_undo());
+
+        let page = &h.state().pages()[0];
+        let parent_key = DimensionView::Front;
+        let parent = page.views.iter().find(|view| view.key() == parent_key).copied().unwrap();
+        let parent_size = page.targets[&parent_key].size;
+        let sheet_size = page.sheet.size_mm;
+        let parent_rect = [parent.origin[0], parent.origin[1], parent.origin[0] + parent_size[0], parent.origin[1] + parent_size[1]];
+        let paper = paper_rect(&h, 0);
+        let parent_center =
+            sheet_screen(paper, sheet_size, [f64::midpoint(parent_rect[0], parent_rect[2]), f64::midpoint(parent_rect[1], parent_rect[3])]);
+        click_at(&mut h, parent_center);
+        assert_eq!(h.state().selection(), Some((0, parent_key)));
+        assert!(!h.state().can_undo());
+        assert!(h.state().view.creation.is_some());
+
+        let right = [parent_rect[2] + 35., f64::midpoint(parent_rect[1], parent_rect[3])];
+        let pos = screen_on(&h, 0, sheet_size, right);
+        hover_at(&mut h, pos);
+        let draft = h.state().view.creation.as_ref().unwrap().draft.as_ref().expect("projection preview after parent pick");
+        assert_eq!(draft.view.direction, ProjectionDirection::Left);
+        assert_eq!(draft.view.parent, Some(parent_key));
+        assert_eq!(draft.view.id, Some(1));
+        assert_eq!(draft.view.scale, parent.scale);
+        let projection = Arc::clone(&draft.projection);
+        let (min, max) = preview_local_bounds(&h, 0, sheet_size);
+        assert!(max[0] > parent_rect[2], "left view preview is not to the right of the main view: {min:?}..{max:?}");
+        assert!((f64::midpoint(min[1], max[1]) - f64::midpoint(parent_rect[1], parent_rect[3])).abs() < 0.5, "left view is not aligned vertically");
+        assert!(!h.state().can_undo());
+
+        let pos = screen_on(&h, 0, sheet_size, [right[0], parent_rect[3] - 25.]);
+        hover_at(&mut h, pos);
+        let draft = h.state().view.creation.as_ref().unwrap().draft.as_ref().unwrap();
+        assert_eq!(draft.view.direction, ProjectionDirection::Left);
+        assert!(Arc::ptr_eq(&projection, &draft.projection), "projection was recomputed inside one direction");
+
+        let down = [f64::midpoint(parent_rect[0], parent_rect[2]), parent_rect[1] - 35.];
+        let pos = screen_on(&h, 0, sheet_size, down);
+        hover_at(&mut h, pos);
+        let draft = h.state().view.creation.as_ref().unwrap().draft.as_ref().unwrap();
+        assert_eq!(draft.view.direction, ProjectionDirection::Top);
+        assert_eq!(draft.view.parent, Some(parent_key));
+        assert_eq!(draft.view.id, Some(1));
+        assert_eq!(draft.view.scale, parent.scale);
+        let (min, max) = preview_local_bounds(&h, 0, sheet_size);
+        assert!(max[1] < parent_rect[1], "top view preview is not below the main view: {min:?}..{max:?}");
+        assert!((f64::midpoint(min[0], max[0]) - f64::midpoint(parent_rect[0], parent_rect[2])).abs() < 0.5, "top view is not aligned horizontally");
+        assert!(!h.state().can_undo());
+
+        let pos = screen_on(&h, 0, sheet_size, down);
+        click_at(&mut h, pos);
+        wait_ready(&mut h);
+        assert_eq!(h.state().selection(), Some((0, parent_key)));
+        let placed = h.state().pages()[0].views.iter().copied().find(|view| view.key() == DimensionView::Instance(1)).expect("first placed view");
+        assert_eq!(placed.direction, ProjectionDirection::Top);
+        assert_eq!(placed.parent, Some(parent_key));
+        assert_eq!(placed.origin[0], parent.origin[0]);
+        assert_eq!(placed.scale, parent.scale);
+        assert!(h.state().view.creation.is_some(), "projected view command ended after placing");
+
+        let pos = screen_on(&h, 0, sheet_size, right);
+        hover_at(&mut h, pos);
+        let draft = h.state().view.creation.as_ref().unwrap().draft.as_ref().unwrap();
+        assert_eq!(draft.view.direction, ProjectionDirection::Left);
+        assert_eq!(draft.view.parent, Some(parent_key));
+        assert_eq!(draft.view.id, Some(2));
+        assert_eq!(draft.view.scale, parent.scale);
+        let (min, max) = preview_local_bounds(&h, 0, sheet_size);
+        assert!(max[0] > parent_rect[2], "second preview is not to the right: {min:?}..{max:?}");
+
+        let pos = screen_on(&h, 0, sheet_size, right);
+        click_at(&mut h, pos);
+        wait_ready(&mut h);
+        assert_eq!(h.state().selection(), Some((0, parent_key)));
+        let placed = h.state().pages()[0].views.iter().copied().find(|view| view.key() == DimensionView::Instance(2)).expect("second placed view");
+        assert_eq!(placed.direction, ProjectionDirection::Left);
+        assert_eq!(placed.parent, Some(parent_key));
+        assert_eq!(placed.origin[1], parent.origin[1]);
+        assert_eq!(placed.scale, parent.scale);
+        assert!(h.state().view.creation.is_some(), "projected view command ended after the second placement");
+
+        let pos = screen_on(&h, 0, sheet_size, down);
+        hover_at(&mut h, pos);
+        let draft = h.state().view.creation.as_ref().unwrap().draft.as_ref().unwrap();
+        assert_eq!(draft.view.id, Some(3));
+        assert_eq!(draft.view.parent, Some(parent_key));
+        h.get_by_label("TOP").click();
+        h.run();
+        let pos = screen_on(&h, 0, sheet_size, right);
+        hover_at(&mut h, pos);
+        let draft = h.state().view.creation.as_ref().unwrap().draft.as_ref().unwrap();
+        assert_eq!(draft.view.direction, ProjectionDirection::Top, "manual direction changed with the pointer");
+        assert_eq!(draft.view.id, Some(3));
+
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().view.creation.is_none());
+        assert_eq!(h.state().pages()[0].views.len(), 3);
+        assert!(h.state().can_undo());
+
+        let mut drawing = h.into_state();
+        drawing.undo().unwrap();
+        assert_eq!(drawing.doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].as_array().unwrap().len(), 2);
+        drawing.undo().unwrap();
+        assert_eq!(drawing.doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].as_array().unwrap().len(), 1);
+        assert!(!drawing.is_modified());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_projection_rejects_unsupported_side_of_top() {
+        let path = temp_drawing(
+            "unsupported-top",
+            serde_json::json!([
+                {"direction":"front","origin":[30,180],"scale":1,"source":source_output()},
+                {"direction":"top","parent":"front","origin":[30,120],"scale":1}
+            ]),
+        );
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        h.get_by_label("Projected view").click();
+        h.run();
+        assert!(h.state().view.creation.is_some());
+
+        let page = &h.state().pages()[0];
+        let parent_key = DimensionView::Top;
+        let parent = page.views.iter().find(|view| view.key() == parent_key).copied().unwrap();
+        let parent_size = page.targets[&parent_key].size;
+        let sheet_size = page.sheet.size_mm;
+        let parent_rect = [parent.origin[0], parent.origin[1], parent.origin[0] + parent_size[0], parent.origin[1] + parent_size[1]];
+        let center_x = f64::midpoint(parent_rect[0], parent_rect[2]);
+        let paper = paper_rect(&h, 0);
+        let parent_center = sheet_screen(paper, sheet_size, [center_x, f64::midpoint(parent_rect[1], parent_rect[3])]);
+        click_at(&mut h, parent_center);
+        assert_eq!(h.state().selection(), Some((0, parent_key)));
+        assert!(!h.state().can_undo());
+
+        let blocked = [center_x, parent_rect[3] + 35.];
+        let free = [center_x, 240.];
+        let below = [center_x, parent_rect[1] - 35.];
+        let pos = screen_on(&h, 0, sheet_size, below);
+        hover_at(&mut h, pos);
+        assert!(h.state().view.creation.as_ref().unwrap().draft.is_none(), "unsupported side kept a preview");
+        assert!(preview_segments(&h).is_empty(), "unsupported side still draws preview lines");
+        assert!(!h.state().can_undo());
+        let before = h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].clone();
+        click_at(&mut h, pos);
+        assert_eq!(h.state().selection(), Some((0, parent_key)));
+        assert!(h.state().view.creation.is_some(), "command ended on a rejected click");
+        assert!(!h.state().can_undo());
+        assert_eq!(h.state().pages()[0].views.len(), 2);
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY], before);
+        assert!(preview_segments(&h).is_empty());
+
+        let pos = screen_on(&h, 0, sheet_size, blocked);
+        hover_at(&mut h, pos);
+        let draft = h.state().view.creation.as_ref().unwrap().draft.as_ref().expect("Front preview above Top");
+        assert_eq!(draft.view.direction, ProjectionDirection::Front);
+        assert_eq!(draft.view.parent, Some(parent_key));
+        assert_eq!(draft.view.id, Some(1));
+        assert_eq!(draft.view.scale, parent.scale);
+        assert!(preview_segments(&h).is_empty(), "overlapping preview is still valid");
+        click_at(&mut h, pos);
+        assert_eq!(h.state().selection(), Some((0, parent_key)));
+        assert!(h.state().view.creation.is_some(), "overlapping click ended the command");
+        assert!(!h.state().can_undo());
+        assert_eq!(h.state().pages()[0].views.len(), 2);
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY], before);
+
+        let pos = screen_on(&h, 0, sheet_size, free);
+        hover_at(&mut h, pos);
+        let draft = h.state().view.creation.as_ref().unwrap().draft.as_ref().expect("Front preview did not return");
+        assert_eq!(draft.view.direction, ProjectionDirection::Front);
+        assert_eq!(draft.view.parent, Some(parent_key));
+        assert_eq!(draft.view.id, Some(1));
+        assert_eq!(draft.view.scale, parent.scale);
+        let (min, max) = preview_local_bounds(&h, 0, sheet_size);
+        assert!(min[1] > parent_rect[3], "Front preview must be above Top, not below: {min:?}..{max:?}");
+
+        click_at(&mut h, pos);
+        wait_ready(&mut h);
+        assert_eq!(h.state().selection(), Some((0, parent_key)));
+        let placed =
+            h.state().pages()[0].views.iter().copied().find(|view| view.key() == DimensionView::Instance(1)).expect("placed Front above Top");
+        assert_eq!(placed.direction, ProjectionDirection::Front);
+        assert_eq!(placed.parent, Some(parent_key));
+        assert_eq!(placed.origin[0], parent.origin[0]);
+        assert!(placed.origin[1] > parent.origin[1], "Front was placed below Top");
+        assert_eq!(placed.scale, parent.scale);
+        assert!(h.state().view.creation.is_some());
+        assert!(h.state().can_undo());
+
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().view.creation.is_none());
+        let mut drawing = h.into_state();
+        drawing.undo().unwrap();
+        assert_eq!(drawing.doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].as_array().unwrap().len(), 2);
+        assert!(!drawing.is_modified());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_projection_arrows_create_views_at_gap() {
+        let path = temp_drawing(
+            "arrow-gap",
+            serde_json::json!([
+                {"direction":"front","origin":[80,150],"scale":1,"source":source_output()}
+            ]),
+        );
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let page = &h.state().pages()[0];
+        let parent_key = DimensionView::Front;
+        let parent = page.views.iter().find(|view| view.key() == parent_key).copied().unwrap();
+        let parent_size = page.targets[&parent_key].size;
+        let sheet_size = page.sheet.size_mm;
+        let parent_rect = [parent.origin[0], parent.origin[1], parent.origin[0] + parent_size[0], parent.origin[1] + parent_size[1]];
+        let paper = paper_rect(&h, 0);
+        let center = sheet_screen(paper, sheet_size, [f64::midpoint(parent_rect[0], parent_rect[2]), f64::midpoint(parent_rect[1], parent_rect[3])]);
+        click_at(&mut h, center);
+        assert_eq!(h.state().selection(), Some((0, parent_key)));
+        assert!(!h.state().can_undo());
+        let before = h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].clone();
+
+        h.get_by_label("Projected view").click();
+        h.run();
+        assert!(h.state().view.creation.is_some());
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        assert!(h.state().view.creation.is_none(), "arrow projection must finish the open view command");
+        let page = &h.state().pages()[0];
+        let top = page.views.iter().copied().find(|view| view.key() == DimensionView::Instance(1)).expect("Top from ArrowDown");
+        let top_size = page.targets[&top.key()].size;
+        assert_eq!(top.direction, ProjectionDirection::Top);
+        assert_eq!(top.parent, Some(parent_key));
+        assert_eq!(top.scale, parent.scale);
+        assert_eq!(top.origin[0], parent.origin[0]);
+        assert_eq!(top.origin[1], parent.origin[1] - 10. - top_size[1]);
+        assert_eq!(h.state().selection(), Some((0, parent_key)));
+        assert!(h.state().can_undo());
+
+        h.key_press(egui::Key::ArrowLeft);
+        h.run();
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        let page = &h.state().pages()[0];
+        let right = page.views.iter().copied().find(|view| view.key() == DimensionView::Instance(2)).expect("Right from ArrowLeft");
+        let right_size = page.targets[&right.key()].size;
+        assert_eq!(right.direction, ProjectionDirection::Right);
+        assert_eq!(right.parent, Some(parent_key));
+        assert_eq!(right.scale, parent.scale);
+        assert_eq!(right.origin[1], parent.origin[1]);
+        assert_eq!(right.origin[0], parent.origin[0] - 10. - right_size[0]);
+        assert_eq!(page.views.len(), 3);
+        assert_eq!(h.state().selection(), Some((0, parent_key)));
+
+        let two_views = h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].clone();
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_some(), "overlapping arrow projection must be rejected");
+        assert_eq!(h.state().pages()[0].views.len(), 3);
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY], two_views);
+
+        let mut drawing = h.into_state();
+        drawing.undo().unwrap();
+        assert_eq!(drawing.doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].as_array().unwrap().len(), 2);
+        drawing.undo().unwrap();
+        assert_eq!(drawing.doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY], before);
+        assert!(!drawing.can_undo());
+        assert!(!drawing.is_modified());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_projection_sides_follow_eskd_for_all_standard_parents() {
+        use ProjectionDirection::*;
+        let origin = [20., 30.];
+        let size = [40., 30.];
+        let right = [65., 45.];
+        let left = [15., 45.];
+        let above = [40., 80.];
+        let below = [40., 25.];
+        let cases = [
+            (Front, [("right", right, Some(Left)), ("left", left, Some(Right)), ("above", above, Some(Bottom)), ("below", below, Some(Top))]),
+            (Top, [("right", right, None), ("left", left, None), ("above", above, Some(Front)), ("below", below, None)]),
+            (Left, [("right", right, Some(Back)), ("left", left, Some(Front)), ("above", above, None), ("below", below, None)]),
+            (Back, [("right", right, Some(Right)), ("left", left, Some(Left)), ("above", above, None), ("below", below, None)]),
+            (Bottom, [("right", right, None), ("left", left, None), ("above", above, None), ("below", below, Some(Front))]),
+            (Right, [("right", right, Some(Front)), ("left", left, Some(Back)), ("above", above, None), ("below", below, None)]),
+        ];
+        for (parent, sides) in cases {
+            let view = View { support: None, plane: None, parent: None, detached: false, id: None, direction: parent, origin, scale: 1. };
+            for (side, at, expected) in sides {
+                assert_eq!(cursor_direction(view, size, at), expected, "parent {parent:?} side {side}");
+            }
+        }
+    }
+
+    fn drag_between(h: &mut egui_kittest::Harness<'_, Standalone>, from: egui::Pos2, to: egui::Pos2) {
+        drag_between_with(h, from, to, egui::Modifiers::NONE);
+    }
+
+    fn drag_between_with(h: &mut egui_kittest::Harness<'_, Standalone>, from: egui::Pos2, to: egui::Pos2, modifiers: egui::Modifiers) {
+        h.event(egui::Event::ModifiersChanged(modifiers));
+        h.step();
+        h.hover_at(from);
+        h.step();
+        h.run();
+        h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers });
+        h.step();
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            h.event(egui::Event::PointerMoved(from + (to - from) * t));
+            h.step();
+        }
+        h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers });
+        h.step();
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.step();
+        h.run();
+    }
+
+    fn metadata_view_origin(drawing: &Standalone, direction: &str) -> [f64; 2] {
+        let views = drawing.doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].as_array().unwrap();
+        let view = views.iter().find(|view| view["direction"] == direction).unwrap();
+        let origin = view["origin"].as_array().unwrap();
+        [origin[0].as_f64().unwrap(), origin[1].as_f64().unwrap()]
+    }
+
+    fn linked_views_drawing(name: &str) -> PathBuf {
+        temp_drawing(
+            name,
+            serde_json::json!([
+                {"direction":"front","origin":[30,180],"scale":1,"source":source_output()},
+                {"direction":"top","parent":"front","origin":[30,120],"scale":1}
+            ]),
+        )
+    }
+
+    #[test]
+    fn standalone_views_drag_moves_linked_family_one_undo_step() {
+        let path = linked_views_drawing("drag-family");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let paper = paper_rect(&h, 0);
+        let sheet_size = h.state().pages()[0].sheet.size_mm;
+        let page = &h.state().pages()[0];
+        let front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
+        let size = page.targets[&DimensionView::Front].size;
+        let center = [front.origin[0] + size[0] / 2.0, front.origin[1] + size[1] / 2.0];
+        click_at(&mut h, sheet_screen(paper, sheet_size, center));
+        assert_eq!(h.state().selection(), Some((0, DimensionView::Front)));
+        assert!(!h.state().can_undo());
+
+        let start_mm = [front.origin[0] + 10.0, front.origin[1] + 8.0];
+        let delta = [20.0, 15.0];
+        let end_mm = [start_mm[0] + delta[0], start_mm[1] + delta[1]];
+        drag_between_with(&mut h, sheet_screen(paper, sheet_size, start_mm), sheet_screen(paper, sheet_size, end_mm), egui::Modifiers::CTRL);
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+
+        let page = &h.state().pages()[0];
+        let moved_front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
+        let moved_top = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+        assert!((moved_front.origin[0] - (front.origin[0] + delta[0])).abs() < 0.5, "front x: {:?}", moved_front.origin);
+        assert!((moved_front.origin[1] - (front.origin[1] + delta[1])).abs() < 0.5, "front y: {:?}", moved_front.origin);
+        assert!((moved_top.origin[0] - (30.0 + delta[0])).abs() < 0.5, "top x: {:?}", moved_top.origin);
+        assert!((moved_top.origin[1] - (120.0 + delta[1])).abs() < 0.5, "top y: {:?}", moved_top.origin);
+        assert!((moved_front.origin[0] - moved_top.origin[0]).abs() < 1e-6, "linked x alignment changed");
+        assert_eq!(moved_top.parent, Some(DimensionView::Front));
+        assert!(!moved_top.detached);
+        assert_eq!(moved_top.scale, 1.0);
+        assert_eq!(moved_front.scale, 1.0);
+        assert_eq!(h.state().selection(), Some((0, DimensionView::Front)));
+
+        let mut drawing = h.into_state();
+        let moved_origin = metadata_view_origin(&drawing, "front");
+        assert!((moved_origin[0] - (30.0 + delta[0])).abs() < 0.5, "metadata front: {moved_origin:?}");
+        assert!((moved_origin[1] - (180.0 + delta[1])).abs() < 0.5, "metadata front: {moved_origin:?}");
+        assert!(drawing.can_undo());
+        drawing.undo().unwrap();
+        assert!(!drawing.can_undo(), "move must be one undo step");
+        assert!(!drawing.is_modified());
+        assert_eq!(metadata_view_origin(&drawing, "front"), [30.0, 180.0]);
+        assert_eq!(metadata_view_origin(&drawing, "top"), [30.0, 120.0]);
+        drawing.redo().unwrap();
+        let front_after = metadata_view_origin(&drawing, "front");
+        let top_after = metadata_view_origin(&drawing, "top");
+        assert!((front_after[0] - (30.0 + delta[0])).abs() < 0.5);
+        assert!((front_after[1] - (180.0 + delta[1])).abs() < 0.5);
+        assert!((top_after[0] - (30.0 + delta[0])).abs() < 0.5);
+        assert!((top_after[1] - (120.0 + delta[1])).abs() < 0.5);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_drag_child_moves_whole_family() {
+        let path = linked_views_drawing("drag-child");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let paper = paper_rect(&h, 0);
+        let sheet_size = h.state().pages()[0].sheet.size_mm;
+        let page = &h.state().pages()[0];
+        let top = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+        let size = page.targets[&DimensionView::Top].size;
+        let center = [top.origin[0] + size[0] / 2.0, top.origin[1] + size[1] / 2.0];
+        let start_mm = [center[0] - 10.0, center[1] - 5.0];
+        let delta = [12.0, 9.0];
+        let end_mm = [start_mm[0] + delta[0], start_mm[1] + delta[1]];
+        drag_between_with(&mut h, sheet_screen(paper, sheet_size, start_mm), sheet_screen(paper, sheet_size, end_mm), egui::Modifiers::CTRL);
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+
+        assert_eq!(h.state().selection(), Some((0, DimensionView::Top)));
+        let page = &h.state().pages()[0];
+        let front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
+        let top = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+        assert!((front.origin[0] - (30.0 + delta[0])).abs() < 0.5, "front x: {:?}", front.origin);
+        assert!((front.origin[1] - (180.0 + delta[1])).abs() < 0.5, "front y: {:?}", front.origin);
+        assert!((top.origin[0] - (30.0 + delta[0])).abs() < 0.5, "top x: {:?}", top.origin);
+        assert!((top.origin[1] - (120.0 + delta[1])).abs() < 0.5, "top y: {:?}", top.origin);
+        assert_eq!(top.parent, Some(DimensionView::Front));
+        assert!(!top.detached);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_drag_without_ctrl_moves_only_current_view() {
+        let path = linked_views_drawing("drag-single");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let paper = paper_rect(&h, 0);
+        let sheet_size = h.state().pages()[0].sheet.size_mm;
+        let page = &h.state().pages()[0];
+        let front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
+        let size = page.targets[&DimensionView::Front].size;
+        let start_mm = [front.origin[0] + size[0] / 2.0, front.origin[1] + size[1] / 2.0];
+        let delta = [16.0, 12.0];
+        let end_mm = [start_mm[0] + delta[0], start_mm[1] + delta[1]];
+        drag_between(&mut h, sheet_screen(paper, sheet_size, start_mm), sheet_screen(paper, sheet_size, end_mm));
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+
+        let page = &h.state().pages()[0];
+        let moved_front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
+        let top = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+        assert!((moved_front.origin[0] - (30.0 + delta[0])).abs() < 0.5, "front x: {:?}", moved_front.origin);
+        assert!((moved_front.origin[1] - (180.0 + delta[1])).abs() < 0.5, "front y: {:?}", moved_front.origin);
+        assert_eq!(top.origin, [30.0, 120.0], "linked view moved without Ctrl");
+        assert!(top.detached, "direct child must detach to stay in place");
+        assert_eq!(h.state().selection(), Some((0, DimensionView::Front)));
+
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert!(!h.state().can_undo());
+        let paper = paper_rect(&h, 0);
+        let page = &h.state().pages()[0];
+        let top = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+        let size = page.targets[&DimensionView::Top].size;
+        let start_mm = [top.origin[0] + size[0] / 2.0, top.origin[1] + size[1] / 2.0];
+        let delta = [10.0, -14.0];
+        let end_mm = [start_mm[0] + delta[0], start_mm[1] + delta[1]];
+        drag_between(&mut h, sheet_screen(paper, sheet_size, start_mm), sheet_screen(paper, sheet_size, end_mm));
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        let page = &h.state().pages()[0];
+        let front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
+        let moved_top = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+        assert_eq!(front.origin, [30.0, 180.0], "parent moved when dragging child without Ctrl");
+        assert!((moved_top.origin[0] - (30.0 + delta[0])).abs() < 0.5, "top x: {:?}", moved_top.origin);
+        assert!((moved_top.origin[1] - (120.0 + delta[1])).abs() < 0.5, "top y: {:?}", moved_top.origin);
+        assert!(moved_top.detached);
+        assert_eq!(moved_top.parent, Some(DimensionView::Front));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_drag_shift_moves_along_linked_axis() {
+        let path = linked_views_drawing("drag-shift");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let paper = paper_rect(&h, 0);
+        let sheet_size = h.state().pages()[0].sheet.size_mm;
+        let page = &h.state().pages()[0];
+        let top = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+        let size = page.targets[&DimensionView::Top].size;
+        let start_mm = [top.origin[0] + size[0] / 2.0, top.origin[1] + size[1] / 2.0];
+        let delta = [20.0, 15.0];
+        let end_mm = [start_mm[0] + delta[0], start_mm[1] + delta[1]];
+        drag_between_with(&mut h, sheet_screen(paper, sheet_size, start_mm), sheet_screen(paper, sheet_size, end_mm), egui::Modifiers::SHIFT);
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+
+        let page = &h.state().pages()[0];
+        let front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
+        let moved_top = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+        assert_eq!(front.origin, [30.0, 180.0]);
+        assert!((moved_top.origin[0] - 30.0).abs() < 1e-6, "Shift moved Top off the linked vertical axis: {:?}", moved_top.origin);
+        assert!((moved_top.origin[1] - (120.0 + delta[1])).abs() < 0.5, "top y: {:?}", moved_top.origin);
+        assert!(!moved_top.detached, "Shift must keep the link alignment");
+        assert_eq!(moved_top.parent, Some(DimensionView::Front));
+
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        let paper = paper_rect(&h, 0);
+        let page = &h.state().pages()[0];
+        let front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
+        let size = page.targets[&DimensionView::Front].size;
+        let start_mm = [front.origin[0] + size[0] / 2.0, front.origin[1] + size[1] / 2.0];
+        let end_mm = [start_mm[0] + delta[0], start_mm[1] + delta[1]];
+        drag_between_with(&mut h, sheet_screen(paper, sheet_size, start_mm), sheet_screen(paper, sheet_size, end_mm), egui::Modifiers::SHIFT);
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        let page = &h.state().pages()[0];
+        let moved_front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
+        let top = page.views.iter().copied().find(|view| view.key() == DimensionView::Top).unwrap();
+        assert!((moved_front.origin[0] - 30.0).abs() < 1e-6, "Shift moved Front off the linked axis: {:?}", moved_front.origin);
+        assert!((moved_front.origin[1] - (180.0 + delta[1])).abs() < 0.5, "front y: {:?}", moved_front.origin);
+        assert_eq!(top.origin, [30.0, 120.0]);
+        assert!(!top.detached);
+        assert_eq!(top.parent, Some(DimensionView::Front));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_drag_outside_sheet_keeps_document_and_history() {
+        let path = linked_views_drawing("drag-invalid");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        let before = h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].clone();
+        let paper = paper_rect(&h, 0);
+        let sheet_size = h.state().pages()[0].sheet.size_mm;
+        let page = &h.state().pages()[0];
+        let front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
+        let size = page.targets[&DimensionView::Front].size;
+        let start_mm = [front.origin[0] + size[0] / 2.0, front.origin[1] + size[1] / 2.0];
+        let end_mm = [start_mm[0], start_mm[1] + 120.0];
+        drag_between(&mut h, sheet_screen(paper, sheet_size, start_mm), sheet_screen(paper, sheet_size, end_mm));
+        h.run();
+        assert!(!h.state().can_undo(), "an out-of-sheet move must not create history");
+        assert!(!h.state().is_modified());
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY], before);
+        assert_eq!(h.state().pages()[0].views.iter().copied().find(|v| v.key() == DimensionView::Front).unwrap().origin, [30.0, 180.0]);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_move_shifts_dimensions_in_one_step() {
+        let path = linked_views_drawing("move-dimensions");
+        let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let anchor = |id: &str| serde_json::json!({"id": id, "kind": "vertex"});
+        doc["sheets"][0]["metadata"][METADATA_KEY] = serde_json::json!([
+            {"view":"front","direction":"vertical","placement":[40,200],"anchors":[anchor("a"),anchor("b")]},
+            {"view":"left","direction":"vertical","placement":[100,200],"anchors":[anchor("a"),anchor("b")]}
+        ]);
+        std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx, OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let page = &drawing.pages()[0];
+        let name = page.name.clone();
+        let old = page.views.clone();
+        let delta = [10.0, 20.0];
+        let moved: Vec<_> = old
+            .iter()
+            .map(|view| {
+                let mut moved = *view;
+                if matches!(moved.key(), DimensionView::Front | DimensionView::Top) {
+                    moved.origin = [moved.origin[0] + delta[0], moved.origin[1] + delta[1]];
+                }
+                moved
+            })
+            .collect();
+        drawing.move_views(&name, &old, moved).unwrap();
+        let dimensions = drawing.doc().unwrap().sheets()[0]["metadata"][METADATA_KEY].as_array().unwrap();
+        assert_eq!(dimensions[0]["placement"], serde_json::json!([50.0, 220.0]));
+        assert_eq!(dimensions[1]["placement"], serde_json::json!([100, 200]));
+        assert_eq!(metadata_view_origin(&drawing, "front"), [40.0, 200.0]);
+        assert_eq!(metadata_view_origin(&drawing, "top"), [40.0, 140.0]);
+        assert!(drawing.can_undo());
+        drawing.undo().unwrap();
+        assert!(!drawing.can_undo());
+        assert_eq!(drawing.doc().unwrap().sheets()[0]["metadata"][METADATA_KEY][0]["placement"], serde_json::json!([40, 200]));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn standalone_views_projection_uses_exact_parent_on_mixed_sheet() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
@@ -485,7 +1504,7 @@ mod tests {
         cmd.prepare(page, Some(view), 6, None).unwrap();
         assert!(Arc::ptr_eq(&cmd.draft.as_ref().unwrap().output, &page.targets[&parent].value));
         drawing.view.creation = Some(cmd);
-        let placed = place(&mut drawing, &ctx, [90., 150.]);
+        let placed = place(&mut drawing, &ctx, [20., 150.]);
         let doc = drawing.doc().unwrap();
         assert_eq!(doc.view_source(1, placed.key()).unwrap().unwrap().level.as_deref(), Some("02"));
         assert_eq!(placed.origin[1], view.origin[1]);

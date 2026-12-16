@@ -13487,7 +13487,7 @@ impl Viewer {
                 self.docs[self.active].drawing_pick = Some(id);
             }
             Some(crate::drawing::DrawingAction::Create(_)) => unreachable!("standalone view in embedded drawing"),
-            Some(crate::drawing::DrawingAction::Views(page, views)) => {
+            Some(crate::drawing::DrawingAction::Views(page, views) | crate::drawing::DrawingAction::Move(page, views)) => {
                 let params = json!({"sheet": page.name, "views": views});
                 self.send(Request::Command("set_drawing_views", params));
             }

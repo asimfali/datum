@@ -1606,6 +1606,27 @@ impl ProjectionPreview {
         x >= 0. && y >= 0. && x + w <= page.sheet.size_mm[0] && y + h + self.label_margin <= page.sheet.size_mm[1]
     }
 
+    /// Fits the sheet and does not overlap any already placed view or its label.
+    pub fn fits_placement(&self, page: &DrawingPage, view: DrawingView) -> bool {
+        if !self.fits(page, view) {
+            return false;
+        }
+        let [w, h] = self.view_size(view);
+        let [x, y] = view.origin;
+        let right = x + w;
+        let upper = y + h + self.label_margin;
+        page.views.iter().all(|other| {
+            let size = page
+                .targets
+                .get(&other.key())
+                .map(|target| target.size)
+                .or_else(|| page.projection(other.direction).map(|projection| projection.view_size(*other)));
+            let Some([width, height]) = size else { return true };
+            let [a, b] = other.origin;
+            right <= a || upper <= b || a + width <= x || b + height + self.label_margin <= y
+        })
+    }
+
     fn transform(&self, view: DrawingView) -> ViewTransform {
         ViewTransform { origin: view.origin, minimum: self.minimum, scale: view.scale }
     }
