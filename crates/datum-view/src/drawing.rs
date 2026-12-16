@@ -11,6 +11,7 @@ use datum_drawing::pdf::Geometry;
 use datum_model::drawing::dimensions::{DimensionView, DrawingAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
 use datum_model::drawing::{DimensionOverlay, DrawingPage, STANDARD_KEY, TABLE_KEY};
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::app::OpenModels;
@@ -117,6 +118,8 @@ pub(crate) struct Standalone {
     selected_sheet: usize,
     rename: Option<(usize, String)>,
     standards: Option<Vec<String>>,
+    tree: Option<(String, Vec<SheetRow>)>,
+    orientation: Option<(usize, Option<datum_drawing::sheet::Orientation>)>,
     render_needed: bool,
     pub(crate) isolation: Option<crate::app::Isolation>,
 }
@@ -192,47 +195,31 @@ fn metadata_view_key(view: &Value) -> Option<DimensionView> {
     }
 }
 
-fn metadata_parent_key(view: &Value) -> Option<DimensionView> {
-    let parent = view.get("parent").filter(|parent| !parent.is_null())?;
-    match parent {
-        Value::String(name) => match name.as_str() {
-            "front" => Some(DimensionView::Front),
-            "top" => Some(DimensionView::Top),
-            "left" => Some(DimensionView::Left),
-            _ => None,
-        },
-        Value::Object(map) => map.get("instance").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).map(DimensionView::Instance),
-        _ => None,
+fn view_entry(lang: &crate::i18n::I18n, key: DimensionView, parent: Option<DimensionView>, direction: ProjectionDirection) -> ViewEntry {
+    let mut label = match direction {
+        ProjectionDirection::Front => lang.t("cube-front", "FRONT"),
+        ProjectionDirection::Top => lang.t("cube-top", "TOP"),
+        ProjectionDirection::Left => lang.t("cube-left", "LEFT"),
+        ProjectionDirection::Back => lang.t("cube-back", "BACK"),
+        ProjectionDirection::Bottom => lang.t("cube-bottom", "BOTTOM"),
+        ProjectionDirection::Right => lang.t("cube-right", "RIGHT"),
+        ProjectionDirection::Inclined { .. } => lang.t("drawing-tree-inclined", "Inclined"),
     }
-}
-
-fn dimension_view_name(key: DimensionView) -> String {
-    match key {
-        DimensionView::Flat => "flat".into(),
-        DimensionView::Front => "front".into(),
-        DimensionView::Top => "top".into(),
-        DimensionView::Left => "left".into(),
-        DimensionView::Instance(id) => format!("instance: {id}"),
+    .to_owned();
+    if let DimensionView::Instance(id) = key {
+        label.push_str(&format!(" #{id}"));
     }
-}
-
-fn preview_direction_name(direction: ProjectionDirection) -> &'static str {
-    match direction {
-        ProjectionDirection::Front => "front",
-        ProjectionDirection::Top => "top",
-        ProjectionDirection::Left => "left",
-        ProjectionDirection::Back => "back",
-        ProjectionDirection::Bottom => "bottom",
-        ProjectionDirection::Right => "right",
-        ProjectionDirection::Inclined { .. } => "inclined",
+    if let Some(parent) = parent {
+        label.push_str(&format!(" · {} {}", lang.t("drawing-view-parent", "parent"), dimensions::view_label(lang, parent)));
     }
+    ViewEntry { key, parent, label }
 }
 
 struct SheetRow {
     name: String,
     standard: String,
     format: String,
-    page_index: usize,
+    page_index: Option<usize>,
     views: Vec<ViewRow>,
     dimensions: Option<Vec<String>>,
     requirements: Option<Vec<String>>,
@@ -284,28 +271,12 @@ fn metadata_layout(entries: &[Value], lang: &crate::i18n::I18n) -> Vec<ViewEntry
         .iter()
         .filter_map(|view| {
             let key = metadata_view_key(view)?;
-            let direction = view.get("direction").and_then(Value::as_str).unwrap_or("?");
-            let mut label = match view.get("id").and_then(Value::as_u64) {
-                Some(id) => format!("{direction} #{id}"),
-                None => direction.to_string(),
-            };
-            if let Some(parent) = view.get("parent").filter(|parent| !parent.is_null()) {
-                let text = match parent {
-                    Value::String(text) => text.clone(),
-                    Value::Object(map) if map.len() == 1 => map
-                        .iter()
-                        .map(|(key, value)| match value.as_u64() {
-                            Some(number) => format!("{key}: {number}"),
-                            None => format!("{key}: {value}"),
-                        })
-                        .next()
-                        .unwrap_or_default(),
-                    _ => parent.to_string(),
-                };
-                if !text.is_empty() {
-                    label.push_str(&format!(" · {} {text}", lang.t("drawing-view-parent", "parent")));
-                }
-            } else if let Some(source) = view.get("source").and_then(Value::as_object) {
+            let direction = ProjectionDirection::deserialize(view.get("direction")?).ok()?;
+            let parent = view.get("parent").and_then(|value| DimensionView::deserialize(value).ok());
+            let mut entry = view_entry(lang, key, parent, direction);
+            if parent.is_none()
+                && let Some(source) = view.get("source").and_then(Value::as_object)
+            {
                 let document = source.get("document").and_then(Value::as_str).unwrap_or_default();
                 let level = source.get("level").and_then(Value::as_str);
                 let output = source.get("output").and_then(Value::as_str).unwrap_or_default();
@@ -315,44 +286,27 @@ fn metadata_layout(entries: &[Value], lang: &crate::i18n::I18n) -> Vec<ViewEntry
                     (true, _) => output.to_string(),
                 };
                 if !text.is_empty() {
-                    label.push_str(&format!(" · {} {text}", lang.t("drawing-view-source", "source")));
+                    entry.label.push_str(&format!(" · {} {text}", lang.t("drawing-view-source", "source")));
                 }
             }
-            Some(ViewEntry { key, parent: metadata_parent_key(view), label })
+            Some(entry)
         })
         .collect()
 }
 
 fn preview_layout(page: &DrawingPage, lang: &crate::i18n::I18n) -> Vec<ViewEntry> {
-    page.views
-        .iter()
-        .map(|view| {
-            let direction = preview_direction_name(view.direction);
-            let mut label = match view.id {
-                Some(id) => format!("{direction} #{id}"),
-                None => direction.to_string(),
-            };
-            if let Some(parent) = view.parent {
-                label.push_str(&format!(" · {} {}", lang.t("drawing-view-parent", "parent"), dimension_view_name(parent)));
-            }
-            ViewEntry { key: view.key(), parent: view.parent, label }
-        })
-        .collect()
+    page.views.iter().map(|view| view_entry(lang, view.key(), view.parent, view.direction)).collect()
 }
 
-fn dimension_lines(metadata: Option<&Value>) -> Option<Vec<String>> {
+fn dimension_lines(metadata: Option<&Value>, lang: &crate::i18n::I18n) -> Option<Vec<String>> {
     metadata.and_then(|metadata| metadata.get(METADATA_KEY)).and_then(Value::as_array).map(|dimensions| {
         dimensions
             .iter()
             .enumerate()
-            .map(|(index, dimension)| {
-                let direction = dimension.get("direction").and_then(Value::as_str).unwrap_or("?");
-                let view = match dimension.get("view") {
-                    Some(Value::String(view)) => view.clone(),
-                    Some(view) => view.to_string(),
-                    None => "flat".into(),
-                };
-                format!("{}: {direction} ({view})", index + 1)
+            .map(|(index, value)| {
+                let Ok(annotation) = DrawingAnnotation::deserialize(value) else { return format!("{}: ?", index + 1) };
+                let label = dimensions::annotation_label(lang, &annotation);
+                format!("{}: {label} ({})", index + 1, dimensions::view_label(lang, annotation.view()))
             })
             .collect()
     })
@@ -409,6 +363,8 @@ impl Standalone {
             selected_sheet: 0,
             rename: None,
             standards: None,
+            tree: None,
+            orientation: None,
             render_needed: false,
             isolation: None,
         };
@@ -453,6 +409,7 @@ impl Standalone {
         });
         if let Some(outcome) = outcome {
             self.pending = None;
+            self.tree = None;
             self.loaded = Some(match outcome {
                 Ok(result) => result,
                 Err(error) => Err(error.to_string()),
@@ -523,37 +480,19 @@ impl Standalone {
     }
 
     pub(crate) fn undo(&mut self) -> Result<(), String> {
-        let result = match self.session.as_mut() {
-            Some(session) => session.undo(),
-            None => Err("the drawing is not open".into()),
-        };
-        match &result {
-            Ok(()) => {
-                self.render_needed = true;
-                self.error = None;
-                self.rename = None;
-                self.clamp_selected_sheet();
-            }
-            Err(error) => self.error = Some(error.clone()),
-        }
-        result
+        self.restore_history(DrawingSession::undo)
     }
 
     pub(crate) fn redo(&mut self) -> Result<(), String> {
-        let result = match self.session.as_mut() {
-            Some(session) => session.redo(),
-            None => Err("the drawing is not open".into()),
-        };
-        match &result {
-            Ok(()) => {
-                self.render_needed = true;
-                self.error = None;
-                self.rename = None;
-                self.clamp_selected_sheet();
-            }
-            Err(error) => self.error = Some(error.clone()),
-        }
-        result
+        self.restore_history(DrawingSession::redo)
+    }
+
+    fn restore_history(&mut self, step: fn(&mut DrawingSession) -> Result<(), String>) -> Result<(), String> {
+        self.session_edit(step)?;
+        self.clear_selection();
+        self.rename = None;
+        self.clamp_selected_sheet();
+        Ok(())
     }
 
     fn session_edit<R>(&mut self, edit: impl FnOnce(&mut DrawingSession) -> Result<R, String>) -> Result<R, String> {
@@ -563,6 +502,13 @@ impl Standalone {
         };
         match &result {
             Ok(_) => {
+                // A relink preview is a snapshot of the document before this edit.
+                self.checking = None;
+                if self.replacement.take().is_some() {
+                    self.clear_selection();
+                }
+                self.tree = None;
+                self.orientation = None;
                 self.render_needed = true;
                 self.error = None;
             }
@@ -574,9 +520,7 @@ impl Standalone {
     pub(crate) fn add_sheet(&mut self, standard: &str, format: &str) -> Result<usize, String> {
         let result = self.session_edit(|session| session.add_sheet(standard, format));
         if let Ok(index) = result {
-            self.selected_sheet = index;
-            self.rename = None;
-            self.clamp_selected_sheet();
+            self.select_sheet(index);
         }
         result
     }
@@ -635,6 +579,18 @@ impl Standalone {
     pub(crate) fn selected_sheet(&self) -> usize {
         let len = self.doc().map_or(0, |doc| doc.sheets().len());
         if len == 0 { 0 } else { self.selected_sheet.min(len - 1) }
+    }
+
+    pub(crate) fn selected_orientation(&mut self) -> Option<datum_drawing::sheet::Orientation> {
+        let index = self.selected_sheet();
+        if let Some((cached, orientation)) = self.orientation
+            && cached == index
+        {
+            return orientation;
+        }
+        let orientation = self.doc()?.sheet_orientation(index).ok();
+        self.orientation = Some((index, orientation));
+        orientation
     }
 
     fn ensure_standards(&mut self) {
@@ -701,8 +657,8 @@ impl Standalone {
         self.clamp_selected_sheet();
     }
 
-    #[cfg(test)]
     pub(crate) fn select_sheet(&mut self, index: usize) {
+        self.clear_selection();
         self.selected_sheet = index;
         self.rename = None;
         self.clamp_selected_sheet();
@@ -719,8 +675,7 @@ impl Standalone {
         let pages = self.pages();
         doc.sheets()
             .iter()
-            .enumerate()
-            .map(|(sheet_index, sheet)| {
+            .map(|sheet| {
                 let name = sheet.get("name").and_then(Value::as_str).unwrap_or("?").to_string();
                 let metadata = sheet.get("metadata");
                 let views = metadata.and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).filter(|views| !views.is_empty());
@@ -728,14 +683,14 @@ impl Standalone {
                     Some(views) => nested_views(metadata_layout(views, lang)),
                     None => pages.iter().find(|page| page.name == name).map_or_else(Vec::new, |page| nested_views(preview_layout(page, lang))),
                 };
-                let page_index = pages.iter().position(|page| page.name == name).unwrap_or(sheet_index);
+                let page_index = pages.iter().position(|page| page.name == name);
                 SheetRow {
                     standard: sheet.get("standard").and_then(Value::as_str).unwrap_or_default().to_string(),
                     format: sheet.get("format").and_then(Value::as_str).unwrap_or_default().to_string(),
                     name,
                     page_index,
                     views,
-                    dimensions: dimension_lines(metadata),
+                    dimensions: dimension_lines(metadata, lang),
                     requirements: requirement_lines(metadata),
                 }
             })
@@ -760,14 +715,15 @@ impl Standalone {
             }
             return;
         }
-        let rows = self.sheet_tree(lang);
-        if rows.is_empty() {
-            return;
-        }
         self.clamp_selected_sheet();
         let selected = self.selected_sheet();
         self.ensure_standards();
-        let standards = self.standards.clone().unwrap_or_default();
+        if self.tree.as_ref().is_none_or(|(code, _)| code != lang.code()) {
+            self.tree = Some((lang.code().to_owned(), self.sheet_tree(lang)));
+        }
+        let Some((_, rows)) = &self.tree else { return };
+        let Some(row) = rows.get(selected) else { return };
+        let standards = self.standards.as_deref().unwrap_or_default();
         let selected_view = self.view.selected_view;
         let mut rename = self.rename.take();
         let mut sheet_click = None;
@@ -794,7 +750,7 @@ impl Standalone {
                             if view.depth > 0 {
                                 ui.add_space(view.depth as f32 * 16.0);
                             }
-                            let on = selected_view == Some((row.page_index, view.key));
+                            let on = row.page_index.is_some_and(|page| selected_view == Some((page, view.key)));
                             if ui.selectable_label(on, view.label.as_str()).clicked() {
                                 view_click = Some((index, row.page_index, view.key));
                             }
@@ -824,7 +780,6 @@ impl Standalone {
                 remove = true;
             }
         });
-        let row = &rows[selected];
         ui.horizontal_wrapped(|ui| {
             if let Some((index, text)) = &mut rename {
                 if *index == selected {
@@ -844,7 +799,7 @@ impl Standalone {
             }
             ui.label(lang.t("drawing-sheet-standard", "Standard"));
             egui::ComboBox::from_id_salt("drawing-sheet-standard").selected_text(&row.standard).show_ui(ui, |ui| {
-                for name in &standards {
+                for name in standards {
                     if ui.selectable_label(*name == row.standard, name).clicked() && *name != row.standard {
                         standard_change = Some(name.clone());
                         ui.close();
@@ -866,14 +821,12 @@ impl Standalone {
             }
         }
         if let Some(index) = sheet_click {
-            self.selected_sheet = index;
-            self.clear_selection();
+            self.select_sheet(index);
             rename = None;
         }
         if let Some((sheet, page_index, key)) = view_click {
-            self.selected_sheet = sheet;
-            self.view.selected_view = Some((page_index, key));
-            self.view.selected_edge = None;
+            self.select_sheet(sheet);
+            self.view.selected_view = page_index.map(|page| (page, key));
             rename = None;
         }
         if add {
@@ -956,6 +909,7 @@ impl Standalone {
                 Err(error) => self.error = Some(error.to_string()),
             }
             self.checking = None;
+            self.tree = None;
         }
         self.poll_preview();
         if let Some(candidate) = self.replacement.take() {
@@ -998,6 +952,9 @@ impl Standalone {
             }
             if let Some(candidate) = &self.replacement {
                 candidate.drawing.preview.show(ui, &mut self.view, colors, |_, _| false);
+            }
+            if self.replacement.is_none() {
+                self.tree = None;
             }
             self.sync_selected_sheet();
             if self.replacement.is_some() {
@@ -1416,6 +1373,15 @@ mod tests {
         assert_eq!(partial.warnings.len(), 1);
         assert!(partial.warnings[old].len() >= 3);
         assert!(Replacement::prepare(&path, &base, old, &wrong, &sources).is_err());
+        let mut drawing = Standalone::open(path.clone(), egui::Context::default(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        drawing.replacement = Some(Replacement::prepare(&path, &base, old, &moved, &sources).unwrap());
+        drawing.rename_sheet(0, "renamed").unwrap();
+        assert!(drawing.replacement.is_none(), "a stale preview must not overwrite the rename");
+        let (_tx, rx) = std::sync::mpsc::channel();
+        drawing.checking = Some(rx);
+        drawing.undo().unwrap();
+        assert!(drawing.checking.is_none(), "undo invalidates an in-flight replacement");
         let candidate = Replacement::prepare(&path, &base, old, &moved, &sources).unwrap();
         assert!(candidate.drawing.warnings.is_empty());
         assert_eq!(candidate.drawing.preview.pages.len(), 2);
@@ -1539,6 +1505,23 @@ mod tests {
         for absent in ["Add sheet", "Remove sheet", "Rename", "Standard", "Format", "Orientation", "Save", "Undo", "Redo", "Views", "Dimensions"] {
             assert!(h.query_by_label(absent).is_none(), "{absent}");
         }
+    }
+
+    #[test]
+    fn adding_a_sheet_after_picking_a_view_keeps_the_new_sheet_selected() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        drawing.select_view(0, DimensionView::Front);
+        let added = drawing.add_sheet_copy().unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        run_show(&mut drawing, &ctx);
+        assert_eq!(drawing.selection(), None);
+        assert_eq!(drawing.selected_sheet(), added);
+        drawing.remove_selected_sheet().unwrap();
+        assert_eq!(drawing.doc().unwrap().sheets()[0]["name"], "part");
     }
 
     #[test]
@@ -1798,6 +1781,20 @@ mod tests {
         assert!((views.width() - unfold.width()).abs() < 0.001);
     }
     #[test]
+    fn tree_translates_non_linear_dimensions_and_inclined_views() {
+        let lang = crate::i18n::I18n::of("ru");
+        let metadata = serde_json::json!({(METADATA_KEY): [{
+            "view": {"instance": 2}, "diameter_target": "circle", "fraction": 0.5, "placement": [10,20]
+        }]});
+        assert_eq!(dimension_lines(Some(&metadata), &lang).unwrap(), ["1: Диаметр (#2)"]);
+        let view = serde_json::json!({"id": 2, "parent": "front",
+            "direction":{"inclined":{"x_axis":[1,0,0],"normal":[0,0,1]}}});
+        let entries = metadata_layout(&[view], &lang);
+        assert!(entries[0].label.starts_with("Наклонный вид #2"));
+        assert!(entries[0].label.ends_with("СПЕРЕДИ"));
+    }
+
+    #[test]
     fn standalone_tree_lists_sheets_views_and_layout_and_selects_sheet_and_view() {
         use datum_model::drawing::dimensions::DimensionView;
         use egui_kittest::kittest::Queryable;
@@ -1813,27 +1810,27 @@ mod tests {
         for label in [
             "part — ESKD A4",
             "compare — ESKD A4",
-            "front · source a.json [02]",
-            "top · parent front",
-            "front #1 · source a.json [01]",
-            "front #2 · source a.json [02]",
-            "top #3 · parent instance: 1",
-            "top #4 · parent instance: 2",
-            "top #5 · source b.json",
+            "FRONT · source a.json [02]",
+            "TOP · parent FRONT",
+            "FRONT #1 · source a.json [01]",
+            "FRONT #2 · source a.json [02]",
+            "TOP #3 · parent #1",
+            "TOP #4 · parent #2",
+            "TOP #5 · source b.json",
             "Dimensions: 3",
             "Technical requirements: 2",
         ] {
             assert!(h.query_by_label(label).is_some(), "{label}");
         }
-        assert!(h.query_by_label_contains("1: vertical").is_some());
+        assert!(h.query_by_label_contains("1: Vertical dimension").is_some());
         assert!(h.query_by_label("Слева — А.003-01, справа — А.003-02.").is_some());
         let sheet = h.get_by_label("part — ESKD A4").rect();
-        let front = h.get_by_label("front · source a.json [02]").rect();
-        let top = h.get_by_label("top · parent front").rect();
+        let front = h.get_by_label("FRONT · source a.json [02]").rect();
+        let top = h.get_by_label("TOP · parent FRONT").rect();
         assert!(front.left() > sheet.left(), "views are indented under the sheet");
         assert!(top.left() > front.left(), "a child view is indented under its parent");
 
-        h.get_by_label_contains("front #2").click();
+        h.get_by_label_contains("FRONT #2").click();
         h.run();
         assert_eq!(h.state().selection(), Some((1, DimensionView::Instance(2))));
         assert_eq!(h.state().selected_sheet(), 1);
@@ -1841,7 +1838,7 @@ mod tests {
         h.run();
         assert_eq!(h.state().selection(), None);
         assert_eq!(h.state().selected_sheet(), 0);
-        h.get_by_label_contains("top #3").click();
+        h.get_by_label_contains("TOP #3").click();
         h.run();
         assert_eq!(h.state().selection(), Some((1, DimensionView::Instance(3))));
         assert_eq!(h.state().selected_sheet(), 1);

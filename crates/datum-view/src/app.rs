@@ -3232,6 +3232,14 @@ impl Viewer {
 
     fn create_drawing_with(&mut self, ctx: &egui::Context, path: PathBuf, model: Option<&Path>, choice: DrawingClose) -> Result<bool, String> {
         let path = normalize_drawing_path(path);
+        if matches!(choice, DrawingClose::Save)
+            && self
+                .standalone
+                .as_ref()
+                .is_some_and(|drawing| drawing.is_modified() && Self::drawing_document_key(drawing.path()) == Self::drawing_document_key(&path))
+        {
+            return Err(self.i18n.t("drawing-same-path", "Choose a different file to keep the current drawing.").to_owned());
+        }
         if !self.drawing_replace_choice(choice) {
             return Ok(false);
         }
@@ -5685,39 +5693,18 @@ impl Viewer {
     }
 
     fn standalone_drawing_sheet_fields(&mut self, ui: &mut egui::Ui) {
-        let Some(drawing) = self.standalone.as_ref() else { return };
+        let Some(drawing) = self.standalone.as_mut() else { return };
         let i18n = &self.i18n;
-        let pages = drawing.pages();
-        let selected = drawing.selected_view();
-        let selected_view = selected.map(|(_, view)| view);
-        let selected_page_name = selected.map(|(page, _)| page.name.clone());
-        let selected_sheet = drawing.selected_sheet();
-        let sheet_count = drawing.doc().map_or(0, |doc| doc.sheets().len());
-        let sheet_index = selected_page_name
-            .and_then(|name| {
-                drawing.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Json::as_str) == Some(name.as_str())))
-            })
-            .or_else(|| (selected_sheet < sheet_count).then_some(selected_sheet))
-            .or_else(|| (sheet_count > 0).then_some(0));
-        let sheet_name = sheet_index.and_then(|index| {
-            drawing.doc().and_then(|doc| doc.sheets().get(index)).and_then(|sheet| sheet.get("name")).and_then(Json::as_str).map(str::to_owned)
-        });
-        let page = selected
-            .map(|(page, _)| page)
-            .or_else(|| sheet_name.as_deref().and_then(|name| pages.iter().find(|page| page.name == name)))
-            .or_else(|| pages.get(selected_sheet))
-            .or_else(|| pages.first());
+        let landscape = matches!(drawing.selected_orientation(), Some(datum_drawing::sheet::Orientation::Landscape));
+        let selected_view = drawing.selected_view().map(|(_, view)| view);
         let scale_current = selected_view.map(|view| view.scale).or_else(|| drawing.view_scale());
-        let format_current = sheet_index
-            .and_then(|index| drawing.doc().and_then(|doc| doc.sheets().get(index)).and_then(|sheet| sheet.get("format")).and_then(Json::as_str))
-            .or_else(|| page.map(|page| page.sheet.format.as_str()))
-            .unwrap_or("—")
-            .to_string();
-        let landscape = sheet_index
-            .and_then(|index| drawing.doc().and_then(|doc| doc.sheet_orientation(index).ok()))
-            .map(|orientation| matches!(orientation, datum_drawing::sheet::Orientation::Landscape))
-            .or_else(|| page.map(|page| sheet_orientation(page) == datum_ops::DrawingOrientation::Landscape))
-            .unwrap_or(false);
+        let sheet_index = drawing.doc().map(|_| drawing.selected_sheet());
+        let format_current = drawing
+            .doc()
+            .and_then(|doc| doc.sheets().get(drawing.selected_sheet()))
+            .and_then(|sheet| sheet.get("format"))
+            .and_then(Json::as_str)
+            .unwrap_or("—");
         let orientation =
             orientation_name(if landscape { datum_ops::DrawingOrientation::Landscape } else { datum_ops::DrawingOrientation::Portrait });
         let enabled = sheet_index.is_some();
@@ -5740,7 +5727,7 @@ impl Viewer {
                 }
             });
             ui.label(i18n.t("drawing-format", "Format"));
-            egui::ComboBox::from_id_salt("drawing-format").selected_text(&format_current).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("drawing-format").selected_text(format_current).show_ui(ui, |ui| {
                 let Some(index) = sheet_index else { return };
                 match drawing.doc().map(|doc| doc.sheet_formats(index)) {
                     Some(Ok(formats)) => {
@@ -12632,6 +12619,7 @@ impl Viewer {
             Act::DrawingSheetAdd => {
                 if let Some(drawing) = &mut self.standalone {
                     let _ = drawing.add_sheet_copy();
+                    self.drawn = None;
                 }
             }
             Act::DrawingSheetRemove => {
@@ -18036,6 +18024,9 @@ mod tests {
         assert!(v.open_drawing_with(&ctx, a_path.clone(), DrawingClose::Discard));
         v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
 
+        assert!(v.create_drawing_with(&ctx, a_path.clone(), None, DrawingClose::Save).is_err());
+        assert!(v.standalone.as_ref().unwrap().is_modified());
+        assert_eq!(std::fs::read(&a_path).unwrap(), a_original);
         assert!(!v.open_drawing_with(&ctx, b_path.clone(), DrawingClose::Cancel));
         assert_eq!(v.standalone.as_ref().unwrap().path(), a_path.as_path());
         assert!(v.standalone.as_ref().unwrap().is_modified());
@@ -21727,7 +21718,7 @@ mod tests {
             v,
         );
         side.run();
-        side.get_by_label_contains("front #2").click();
+        side.get_by_label_contains("FRONT #2").click();
         side.run();
         assert_eq!(side.state().standalone.as_ref().unwrap().selection(), Some((1, DimensionView::Instance(2))));
         assert_eq!(side.state().standalone.as_ref().unwrap().selected_sheet(), 1);
