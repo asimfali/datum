@@ -25,6 +25,20 @@ enum Mode {
     Slope(SlopeFormat),
 }
 
+const MODES: [Mode; 11] = [
+    Mode::Linear(LinearDirection::Horizontal),
+    Mode::Linear(LinearDirection::Vertical),
+    Mode::Linear(LinearDirection::Aligned),
+    Mode::Angular,
+    Mode::ArcLength,
+    Mode::Radius(RadiusStyle::Short),
+    Mode::Diameter(DiameterStyle::Inside),
+    Mode::Slope(SlopeFormat::Ratio),
+    Mode::Slope(SlopeFormat::Taper),
+    Mode::Chamfer,
+    Mode::RectSection,
+];
+
 impl Mode {
     fn of(dimension: &DrawingAnnotation) -> Self {
         match dimension {
@@ -217,32 +231,103 @@ impl DrawingView {
             self.repair = None;
         }
         ui.horizontal_wrapped(|ui| {
-            for mode in [
-                Mode::Linear(LinearDirection::Horizontal),
-                Mode::Linear(LinearDirection::Vertical),
-                Mode::Linear(LinearDirection::Aligned),
-                Mode::Angular,
-                Mode::ArcLength,
-                Mode::Radius(RadiusStyle::Short),
-                Mode::Diameter(DiameterStyle::Inside),
-                Mode::Slope(SlopeFormat::Ratio),
-                Mode::Slope(SlopeFormat::Taper),
-                Mode::Chamfer,
-                Mode::RectSection,
-            ] {
+            for mode in MODES {
                 let label = mode.label(i18n);
-                let active = self.dimension.as_ref().is_some_and(|tool| {
-                    tool.mode == mode
-                        || matches!((tool.mode, mode), (Mode::Radius(_) | Mode::SharedRadius, Mode::Radius(_)))
-                        || matches!((tool.mode, mode), (Mode::Slope(SlopeFormat::Percent | SlopeFormat::PerMille), Mode::Slope(SlopeFormat::Ratio)))
-                        || matches!((tool.mode, mode), (Mode::Diameter(_), Mode::Diameter(_)))
-                });
+                let active = self.dimension_active(mode);
                 if ui.selectable_label(active, label).clicked() {
                     self.repair = None;
                     self.dimension = (!active).then(|| DimensionTool::new(mode));
                 }
             }
         });
+        self.dimension_parameters(ui, i18n);
+    }
+
+    fn dimension_active(&self, mode: Mode) -> bool {
+        self.dimension.as_ref().is_some_and(|tool| {
+            tool.mode == mode
+                || matches!((tool.mode, mode), (Mode::Radius(_) | Mode::SharedRadius, Mode::Radius(_)))
+                || matches!((tool.mode, mode), (Mode::Slope(SlopeFormat::Percent | SlopeFormat::PerMille), Mode::Slope(SlopeFormat::Ratio)))
+                || matches!((tool.mode, mode), (Mode::Diameter(_), Mode::Diameter(_)))
+        })
+    }
+
+    pub(super) fn dimension_toolbar(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
+        use crate::icons::{self, Icon};
+        ui.separator();
+        ui.label(lang.t("drawing-dimensions", "Dimensions"));
+        let linear = Mode::Linear(self.linear.unwrap_or(LinearDirection::Horizontal));
+        let mut chosen = None;
+        for mode in [linear, Mode::Angular, Mode::Radius(RadiusStyle::Short), Mode::Diameter(DiameterStyle::Inside)] {
+            let label = mode.label(lang);
+            let active = self.dimension_active(mode);
+            let name = if mode == linear { lang.t("drawing-dimension-linear", "Linear dimension") } else { label };
+            if icons::tile(ui, name, label, active, ui.is_enabled(), |p, c, color| {
+                let line = egui::Stroke::new(1.5, color);
+                let at = |x, y| c + egui::vec2(x, y);
+                match mode {
+                    Mode::Angular => {
+                        p.line_segment([at(-6., 5.), at(6., 5.)], line);
+                        p.line_segment([at(-6., 5.), at(3., -6.)], line);
+                        p.line_segment([at(-1., -1.), at(1., 2.)], line);
+                        p.line_segment([at(1., 2.), at(2., 5.)], line);
+                    }
+                    Mode::Diameter(_) | Mode::Radius(_) => {
+                        p.circle_stroke(c, 5.5, line);
+                        let start = if matches!(mode, Mode::Radius(_)) { c } else { at(-6., 6.) };
+                        p.line_segment([start, at(6., -6.)], line);
+                    }
+                    _ => icons::paint(p, c, Icon::Dimension, color),
+                }
+            })
+            .clicked()
+            {
+                chosen = Some(mode);
+            }
+            if mode == linear {
+                ui.menu_button("▾", |ui| {
+                    for variant in MODES.into_iter().filter(|m| matches!(m, Mode::Linear(_))) {
+                        if ui.selectable_label(variant == linear, variant.label(lang)).clicked() {
+                            chosen = Some(variant);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        }
+        ui.menu_button("▾", |ui| {
+            for mode in MODES {
+                if matches!(mode, Mode::Linear(_) | Mode::Angular | Mode::Radius(_) | Mode::Diameter(_)) {
+                    continue;
+                }
+                if ui.selectable_label(self.dimension_active(mode), mode.label(lang)).clicked() {
+                    chosen = Some(mode);
+                    ui.close();
+                }
+            }
+        });
+        if let Some(mode) = chosen {
+            if let Mode::Linear(direction) = mode {
+                self.linear = Some(direction);
+            }
+            self.dimension = (!self.dimension_active(mode)).then(|| DimensionTool::new(mode));
+        }
+    }
+
+    pub(super) fn dimension_panel(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
+        if let Some(tool) = &self.dimension {
+            egui::CollapsingHeader::new(tool.mode.label(lang))
+                .id_salt("dimension-settings")
+                .default_open(true)
+                .show(ui, |ui| self.dimension_parameters(ui, lang));
+        }
+    }
+
+    pub(super) fn continuing_series(&self) -> bool {
+        self.dimension.as_ref().is_some_and(|tool| matches!(tool.step, Step::Second { .. }))
+    }
+
+    fn dimension_parameters(&mut self, ui: &mut egui::Ui, i18n: &crate::i18n::I18n) {
         if let Some(tool) = &mut self.dimension {
             if let Mode::Slope(format) = tool.mode {
                 ui.horizontal_wrapped(|ui| {

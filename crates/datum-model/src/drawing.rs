@@ -110,6 +110,7 @@ pub struct DrawingPage {
     pub centers: Option<ViewCenters>,
     view_area: SheetRect,
     projections: Vec<Arc<ProjectionPreview>>,
+    label_margin: f64,
     source_body: Option<datum_graph::ValueRef>,
     pub work_planes: BTreeMap<String, (ViewReference, ProjectionDirection)>,
     pub can_fill_table: bool,
@@ -924,6 +925,7 @@ fn layout_sources(
             lost_supports: BTreeMap::new(),
             views: Vec::new(),
             projections: Vec::new(),
+            label_margin: 2. * view_text_style(template).height_mm,
             source_body: None,
             work_planes: BTreeMap::new(),
             can_fill_table,
@@ -1287,7 +1289,7 @@ impl DrawingView {
 }
 
 impl ProjectionDirection {
-    const STANDARD: [Self; 6] = [Self::Front, Self::Top, Self::Left, Self::Back, Self::Bottom, Self::Right];
+    pub const STANDARD: [Self; 6] = [Self::Front, Self::Top, Self::Left, Self::Back, Self::Bottom, Self::Right];
 
     fn standard(normal: Vec3) -> Option<Self> {
         STANDARD_FRAMES.iter().position(|[x, y, n]| normal.dot(*x) == 0. && normal.dot(*y) == 0. && normal.dot(*n) > 0.).map(|i| Self::STANDARD[i])
@@ -1546,10 +1548,14 @@ impl DrawingPage {
             return Ok(Arc::clone(p));
         }
         let body = self.source_body.as_ref().and_then(|v| v.body()).ok_or("missing drawing body")?;
-        let margin = self.projections.first().ok_or("missing drawing style")?.label_margin;
+        self.project_body(body, direction)
+    }
+
+    /// Preview a single output even on an empty or mixed-source sheet.
+    pub fn project_body(&self, body: &datum_brep::Body, direction: ProjectionDirection) -> Result<Arc<ProjectionPreview>, String> {
         let frame = direction.frame()?;
         let projection = projections_in_frames(body, &[frame]).map_err(|e| e.to_string())?.pop().ok_or("missing projection")?;
-        Ok(Arc::new(ProjectionPreview::new(direction, frame, body, Arc::new(projection.lines), margin)))
+        Ok(Arc::new(ProjectionPreview::new(direction, frame, body, Arc::new(projection.lines), self.label_margin)))
     }
 }
 
@@ -1707,7 +1713,7 @@ fn layout_body(
     let views = cache.prepare(page.source_body.as_ref().ok_or("missing drawing body")?, body, &directions)?;
     let face = fonts.resolve_style(&style).map_err(|e| e.to_string())?;
     page.projections =
-        views.iter().map(|p| Arc::new(ProjectionPreview::new(p.direction, p.frame, body, Arc::clone(&p.lines), 2. * style.height_mm))).collect();
+        views.iter().map(|p| Arc::new(ProjectionPreview::new(p.direction, p.frame, body, Arc::clone(&p.lines), page.label_margin))).collect();
     page.views = placements;
     for &placement in &page.views {
         let view = placement.key();

@@ -174,6 +174,37 @@ impl DrawingDocument {
         Ok(doc)
     }
 
+    /// A document-wide source on an empty drawing is a default for the first view.
+    /// Existing legacy model inputs must not be silently discarded.
+    fn append_view(&mut self, index: usize, view: DrawingView, source: Option<&ViewSource>) -> Result<(), String> {
+        if view.parent.is_some() == source.is_some() {
+            return Err("only a root view requires a source".into());
+        }
+        let mut entry = serde_json::to_value(view).map_err(|e| e.to_string())?;
+        if let Some(source) = source {
+            if self.source().is_some() {
+                let mut earlier = BTreeSet::new();
+                for sheet in self.sheets() {
+                    if sheet
+                        .get("inputs")
+                        .and_then(Value::as_array)
+                        .is_some_and(|inputs| inputs.iter().any(|v| !earlier.contains(v.as_str().unwrap_or_default())))
+                        || sheet.get("metadata").and_then(|m| m.get(VIEWS_KEY)).and_then(Value::as_array).is_some_and(|v| !v.is_empty())
+                    {
+                        return Err("existing document-wide model inputs require migration".into());
+                    }
+                    earlier.insert(sheet["name"].as_str().ok_or("missing sheet name")?);
+                }
+                self.file.source = None;
+            }
+            entry["source"] = serde_json::to_value(source).map_err(|e| e.to_string())?;
+        }
+        let sheet = self.sheets_mut().get_mut(index).ok_or("unknown sheet")?;
+        let metadata = sheet.entry("metadata").or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid sheet metadata")?;
+        metadata.entry(VIEWS_KEY).or_insert_with(|| Value::Array(Vec::new())).as_array_mut().ok_or("invalid drawing views")?.push(entry);
+        Ok(())
+    }
+
     /// Explicit view source, following projection links without loading the model.
     /// Legacy drawings use the document-wide source instead.
     pub fn view_source(&self, sheet: usize, view: DimensionView) -> Result<Option<ViewSource>, String> {
@@ -425,6 +456,10 @@ impl DrawingSession {
         Ok(())
     }
 
+    pub fn add_view(&mut self, index: usize, view: DrawingView, source: Option<&ViewSource>) -> Result<(), String> {
+        self.edit(|doc| doc.append_view(index, view, source))
+    }
+
     pub fn add_sheet(&mut self, standard: &str, format: &str) -> Result<usize, String> {
         self.edit(|doc| {
             let template = standard_template(doc, standard, None)?;
@@ -579,6 +614,32 @@ fn model_graph(path: &Path, level: Option<&str>, lookup: &Lookup<'_>) -> Result<
 }
 
 impl ViewSource {
+    /// Evaluate one configuration and offer body outputs in reverse construction order.
+    pub fn choices(
+        drawing: &Path,
+        model: &Path,
+        doc: &crate::levels::Doc,
+        level: Option<&str>,
+    ) -> Result<Vec<(String, Self, datum_graph::ValueRef)>, String> {
+        let document = relative_path(drawing, model)?;
+        check_path(drawing, &document)?;
+        let graph = crate::build_doc(model, level, doc)?;
+        let evaluation = Evaluator::default().evaluate(&graph);
+        Ok(graph
+            .nodes()
+            .iter()
+            .zip(evaluation.results)
+            .rev()
+            .filter_map(|(node, result)| {
+                let value = result.ok()?;
+                value.body()?;
+                let source =
+                    Self { document: document.clone(), level: level.map(str::to_owned), output: ViewReference(node.id), occurrences: Vec::new() };
+                Some((node.name.clone(), source, value))
+            })
+            .collect())
+    }
+
     fn check_pdf(&self, level: Option<&str>) -> Result<(), String> {
         if !self.occurrences.is_empty() {
             return Err("occurrence paths are unsupported for PDF".into());

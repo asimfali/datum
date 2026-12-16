@@ -17,6 +17,7 @@ use serde_json::Value;
 use crate::app::OpenModels;
 use crate::canvas::Canvas;
 
+mod creation;
 mod dimensions;
 mod placement;
 use dimensions::DimensionTool;
@@ -88,6 +89,8 @@ pub(crate) struct DrawingView {
     selected_view: Option<(usize, datum_model::drawing::dimensions::DimensionView)>,
     cap_texture: Option<egui::TextureHandle>,
     dimension: Option<DimensionTool>,
+    creation: Option<creation::Command>,
+    linear: Option<datum_drawing::dimension::LinearDirection>,
     placement: Option<placement::Tool>,
     pub(crate) repair: Option<(String, DrawingAnnotation)>,
     /// The scale chosen for new views; `None` lets the sheet's blank pick one.
@@ -95,6 +98,7 @@ pub(crate) struct DrawingView {
 }
 
 pub(crate) enum DrawingAction<'a> {
+    Create(datum_model::drawing::DrawingView),
     Views(&'a DrawingPage, Vec<datum_model::drawing::DrawingView>),
     Select(&'a DrawingPage, TopoId),
     AddDimension(&'a DrawingPage, DrawingAnnotation),
@@ -195,8 +199,8 @@ fn metadata_view_key(view: &Value) -> Option<DimensionView> {
     }
 }
 
-fn view_entry(lang: &crate::i18n::I18n, key: DimensionView, parent: Option<DimensionView>, direction: ProjectionDirection) -> ViewEntry {
-    let mut label = match direction {
+fn direction_label(lang: &crate::i18n::I18n, direction: ProjectionDirection) -> &str {
+    match direction {
         ProjectionDirection::Front => lang.t("cube-front", "FRONT"),
         ProjectionDirection::Top => lang.t("cube-top", "TOP"),
         ProjectionDirection::Left => lang.t("cube-left", "LEFT"),
@@ -205,7 +209,10 @@ fn view_entry(lang: &crate::i18n::I18n, key: DimensionView, parent: Option<Dimen
         ProjectionDirection::Right => lang.t("cube-right", "RIGHT"),
         ProjectionDirection::Inclined { .. } => lang.t("drawing-tree-inclined", "Inclined"),
     }
-    .to_owned();
+}
+
+fn view_entry(lang: &crate::i18n::I18n, key: DimensionView, parent: Option<DimensionView>, direction: ProjectionDirection) -> ViewEntry {
+    let mut label = direction_label(lang, direction).to_owned();
     if let DimensionView::Instance(id) = key {
         label.push_str(&format!(" #{id}"));
     }
@@ -536,14 +543,17 @@ impl Standalone {
     }
 
     pub(crate) fn rename_sheet(&mut self, index: usize, name: &str) -> Result<(), String> {
+        self.cancel_command();
         self.session_edit(|session| session.rename_sheet(index, name))
     }
 
     pub(crate) fn update_sheet_format(&mut self, index: usize, format: &str, orientation: Option<&str>) -> Result<(), String> {
+        self.cancel_command();
         self.session_edit(|session| session.update_sheet_format(index, format, orientation))
     }
 
     pub(crate) fn update_sheet_standard(&mut self, index: usize, standard: &str) -> Result<(), String> {
+        self.cancel_command();
         self.session_edit(|session| session.update_sheet_standard(index, standard))
     }
 
@@ -620,7 +630,63 @@ impl Standalone {
         self.view.scale = scale;
     }
 
+    #[cfg(test)]
+    pub(crate) fn command_active(&self) -> bool {
+        self.view.dimension.is_some() || self.view.creation.is_some()
+    }
+
+    pub(crate) fn cancel_command(&mut self) {
+        self.view.creation = None;
+        self.view.dimension = None;
+    }
+
+    fn preview_ready(&self) -> bool {
+        self.pending.is_none() && !self.render_needed && self.replacement.is_none() && self.checking.is_none()
+    }
+
+    pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui, lang: &crate::i18n::I18n) {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cancel_command();
+        }
+        self.view_toolbar(ui, lang);
+        let ready = self.preview_ready() && self.pages().iter().any(|page| !page.dimension_views.is_empty());
+        ui.add_enabled_ui(ready, |ui| self.view.dimension_toolbar(ui, lang));
+        if self.view.dimension.is_some() {
+            self.view.creation = None;
+        }
+    }
+
+    fn add_dimension(&mut self, name: &str, dimension: DrawingAnnotation) -> Result<(), String> {
+        let key = dimension.view();
+        let page = self.pages().iter().position(|p| p.name == name && p.dimension_views.contains_key(&key)).ok_or("missing drawing view")?;
+        let sheet = self.session_edit(|session| {
+            session.edit(|doc| {
+                let (index, sheet) = doc
+                    .sheets_mut()
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, s)| s.get("name").and_then(Value::as_str) == Some(name))
+                    .ok_or("missing drawing sheet")?;
+                let metadata = sheet.get_mut("metadata").and_then(Value::as_object_mut).ok_or("missing sheet metadata")?;
+                metadata
+                    .entry(METADATA_KEY)
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+                    .ok_or("invalid drawing dimensions")?
+                    .push(serde_json::to_value(dimension).map_err(|e| e.to_string())?);
+                Ok(index)
+            })
+        })?;
+        self.selected_sheet = sheet;
+        self.view.selected_view = Some((page, key));
+        if !self.view.continuing_series() {
+            self.cancel_command();
+        }
+        Ok(())
+    }
+
     pub(crate) fn scale_selected_view(&mut self, scale: f64) -> Result<(), String> {
+        self.cancel_command();
         let Some((page, view)) = self.selected_view() else { return Err("no drawing view selected".into()) };
         let linked = linked_view_keys(page, view.key());
         let sheet_name = page.name.clone();
@@ -665,6 +731,7 @@ impl Standalone {
     }
 
     pub(crate) fn clear_selection(&mut self) {
+        self.cancel_command();
         self.view.selected_view = None;
         self.view.selected_edge = None;
         self.isolation = None;
@@ -825,7 +892,9 @@ impl Standalone {
             rename = None;
         }
         if let Some((sheet, page_index, key)) = view_click {
+            let command = self.view.creation.take();
             self.select_sheet(sheet);
+            self.view.creation = command;
             self.view.selected_view = page_index.map(|page| (page, key));
             rename = None;
         }
@@ -961,6 +1030,9 @@ impl Standalone {
                 return;
             }
         }
+        let mut pick = Some(pick);
+        self.creation_panel(ui, lang, |dir| pick.take()?(dir), &mut sources);
+        self.view.dimension_panel(ui, lang);
         let reload = ui
             .horizontal(|ui| {
                 let clicked = ui.button(lang.t("drawing-reload", "Refresh drawing")).clicked();
@@ -994,10 +1066,11 @@ impl Standalone {
             });
         }
         if let Some(old) = chosen
-            && let Some(file) = pick(self.path.parent().map(Path::to_path_buf))
+            && let Some(file) = pick.and_then(|pick| pick(self.path.parent().map(Path::to_path_buf)))
             && let Some(base) = self.doc().cloned()
         {
             let (tx, rx) = std::sync::mpsc::channel();
+            self.cancel_command();
             self.checking = Some(rx);
             self.error = None;
             let path = self.path.clone();
@@ -1010,7 +1083,19 @@ impl Standalone {
         }
         match &self.loaded {
             Some(Ok(drawing)) => {
-                drawing.preview.show(ui, &mut self.view, colors, |_, _| false);
+                let ready = self.preview_ready();
+                let action = ui.add_enabled_ui(ready, |ui| drawing.preview.show(ui, &mut self.view, colors, |_, _| false)).inner;
+                if let Some(DrawingAction::Create(view)) = action {
+                    if let Err(error) = self.commit_view(view) {
+                        self.error = Some(error);
+                    }
+                } else if let Some(DrawingAction::AddDimension(page, dimension)) = action {
+                    let name = page.name.clone();
+                    if let Err(error) = self.add_dimension(&name, dimension) {
+                        self.cancel_command();
+                        self.error = Some(error);
+                    }
+                }
             }
             Some(Err(error)) => {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -1045,16 +1130,18 @@ impl Preview {
             .iter()
             .fold([0.0_f64; 2], |size, page| [size[0].max(page.sheet.origin_x_mm + page.sheet.size_mm[0]), size[1].max(page.sheet.size_mm[1])]);
         let (rect, response) = ui.allocate_exact_size(ui.available_size().max(Vec2::splat(1.0)), egui::Sense::click_and_drag());
-        if !view.canvas.adjusted || view.dimension.is_none() && response.double_clicked() {
+        if !view.canvas.adjusted || view.dimension.is_none() && view.creation.is_none() && response.double_clicked() {
             view.canvas.fit(size, rect);
         }
         let fit = view.canvas.fit_scale;
         view.canvas.navigate(ui, &response, fit / 16.0..=fit * 32.0);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
-        let pointer =
-            (response.clicked() && (view.dimension.is_some() || !response.double_clicked())).then(|| response.interact_pointer_pos()).flatten();
-        if response.clicked() {
+        let pointer = (response.clicked() && (view.dimension.is_some() || view.creation.is_some() || !response.double_clicked()))
+            .then(|| response.interact_pointer_pos())
+            .flatten();
+        let placing = view.creation.as_ref().is_some_and(creation::Command::placing);
+        if response.clicked() && !placing {
             view.selected_view = None;
             view.selected_edge = None;
             ui.ctx().request_repaint();
@@ -1072,7 +1159,7 @@ impl Preview {
             let painter = painter.with_clip_rect(paper);
             let pointer = pointer.filter(|&at| paper.contains(at));
             let scale = view.canvas.scale as f32;
-            let select_pointer = pointer.filter(|_| view.dimension.is_none() && view.placement.is_none());
+            let select_pointer = pointer.filter(|_| view.dimension.is_none() && view.placement.is_none() && !placing);
             if !page.targets.is_empty() {
                 let bounds = |v: &datum_model::drawing::DrawingView| {
                     let [x, y] = v.origin;
@@ -1128,6 +1215,13 @@ impl Preview {
                 } else {
                     pick = Some(DrawingAction::Select(page, id));
                 }
+            }
+            if let Some(cmd) = &view.creation
+                && let Some(at) = pointer.or(hover).filter(|&p| paper.contains(p))
+                && let Some(candidate) = cmd.show(page, &painter, point, view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.]))
+                && pointer.is_some()
+            {
+                pick = Some(DrawingAction::Create(candidate));
             }
             if let Some(tool) = &mut view.placement {
                 let local = |at| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
@@ -1522,6 +1616,32 @@ mod tests {
         assert_eq!(drawing.selected_sheet(), added);
         drawing.remove_selected_sheet().unwrap();
         assert_eq!(drawing.doc().unwrap().sheets()[0]["name"], "part");
+    }
+
+    #[test]
+    fn standalone_dimension_records_one_step_on_the_picked_sheet() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let before = drawing.doc().unwrap().sheets().to_vec();
+        let mut dimension = DrawingAnnotation::deserialize(&before[1]["metadata"][METADATA_KEY][0]).unwrap();
+        dimension.set_placement([24., 225.]);
+        drawing.add_dimension("compare", dimension).unwrap();
+        assert_eq!(drawing.selected_sheet(), 1);
+        assert_eq!(drawing.selection().unwrap().1, DimensionView::Instance(1));
+        assert!(drawing.is_modified());
+        let after = drawing.doc().unwrap().sheets().to_vec();
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1]["metadata"][METADATA_KEY].as_array().unwrap().len(), 4);
+        drawing.undo().unwrap();
+        assert!(!drawing.is_modified());
+        assert_eq!(drawing.doc().unwrap().sheets(), before);
+        drawing.redo().unwrap();
+        assert_eq!(drawing.doc().unwrap().sheets(), after);
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        assert!(drawing.pages()[1].unresolved_dimensions.is_empty());
     }
 
     #[test]
