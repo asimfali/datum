@@ -1601,7 +1601,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "mcadr-brep"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "blake3",
  "libm",
@@ -1613,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "mcadr-cli"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "mcadr-brep",
  "mcadr-graph",
@@ -1628,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "mcadr-drawing"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "blake3",
  "flate2",
@@ -1643,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "mcadr-graph"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "blake3",
  "criterion",
@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "mcadr-math"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "criterion",
  "libm",
@@ -1672,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "mcadr-mcp"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "mcadr-model",
  "mcadr-view",
@@ -1681,7 +1681,7 @@ dependencies = [
 
 [[package]]
 name = "mcadr-model"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "blake3",
  "libm",
@@ -1698,7 +1698,7 @@ dependencies = [
 
 [[package]]
 name = "mcadr-ops"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "blake3",
  "criterion",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "mcadr-sketch"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "libm",
  "mcadr-math",
@@ -1730,11 +1730,11 @@ dependencies = [
 
 [[package]]
 name = "mcadr-table"
-version = "0.6.1"
+version = "0.6.2"
 
 [[package]]
 name = "mcadr-view"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "eframe",
  "egui",
