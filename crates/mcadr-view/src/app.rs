@@ -2969,18 +2969,18 @@ fn reopen(found: bool, disk: Option<(SystemTime, u64)>, known: Option<(SystemTim
     }
 }
 
-/// Drawing files always end in `.drawing.json`: `plan` and `plan.json` both become `plan.drawing.json`.
+/// Drawing files end in `.mdw` (D478) or legacy `.drawing.json`: `plan` and `plan.json` become `plan.mdw`.
 /// Canonical or absolute key of a drawing or model path, the same on every tab.
 pub(crate) fn drawing_document_key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf())
 }
 
 pub(crate) fn normalize_drawing_path(path: PathBuf) -> PathBuf {
-    if path.file_name().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().ends_with(".drawing.json")) {
+    if mcadr_model::workspace::is_drawing_ext(&path) {
         return path;
     }
     let Some(stem) = path.file_stem().map(|stem| stem.to_string_lossy().to_string()) else { return path };
-    path.with_file_name(format!("{stem}.drawing.json"))
+    path.with_file_name(format!("{stem}.{}", mcadr_model::workspace::DRAWING_EXT))
 }
 
 /// A file's modification time and size, when it can be read.
@@ -3320,10 +3320,10 @@ impl Viewer {
         };
         let title =
             if from_model { self.i18n.t("drawing-from-model-title", "Drawing from model") } else { self.i18n.t("drawing-new-title", "New drawing") };
-        let default_name = model
-            .as_deref()
-            .and_then(Path::file_stem)
-            .map_or_else(|| "drawing.drawing.json".to_string(), |stem| format!("{}.drawing.json", stem.to_string_lossy()));
+        let default_name = model.as_deref().and_then(Path::file_stem).map_or_else(
+            || format!("drawing.{}", mcadr_model::workspace::DRAWING_EXT),
+            |stem| format!("{}.{}", stem.to_string_lossy(), mcadr_model::workspace::DRAWING_EXT),
+        );
         let Some(path) = self.drawings().set_title(title).set_file_name(default_name).save_file() else { return };
         let Some(path) = self.new_drawing_path(path, |path| self.ask_overwrite_drawing(path)) else { return };
         let choice =
@@ -3444,9 +3444,14 @@ impl Viewer {
         self.part_error = None;
     }
 
-    /// A dialog for models opened in `folder`.
+    /// A dialog for MCADR documents opened in `folder`.
     fn models_in(folder: Option<PathBuf>) -> rfd::FileDialog {
-        let dialog = rfd::FileDialog::new().add_filter("MCADR model", &["json"]);
+        let dialog = rfd::FileDialog::new()
+            .add_filter("MCADR files", mcadr_model::workspace::DOCUMENT_EXTS)
+            .add_filter("MCADR part", &[mcadr_model::workspace::PART_EXT])
+            .add_filter("MCADR drawing", &[mcadr_model::workspace::DRAWING_EXT])
+            .add_filter("MCADR assembly", &[mcadr_model::workspace::ASSEMBLY_EXT])
+            .add_filter("JSON", &["json"]);
         match folder {
             Some(d) => dialog.set_directory(d),
             None => dialog,
@@ -3456,7 +3461,11 @@ impl Viewer {
     /// Where a new model is saved by dialog: `part` of the workspace (the project, or the folder
     /// beside the program), made if it is not there yet (D115).
     fn parts(&self) -> rfd::FileDialog {
-        Self::models_in(kept_in(self.current_project().as_deref(), "part"))
+        let dialog = rfd::FileDialog::new().add_filter("MCADR part", &[mcadr_model::workspace::PART_EXT, "json"]).add_filter("JSON", &["json"]);
+        match kept_in(self.current_project().as_deref(), "part") {
+            Some(d) => dialog.set_directory(d),
+            None => dialog,
+        }
     }
 
     /// The workspace folder for standalone drawings (`drawing` or the project's name for it),
@@ -3467,7 +3476,11 @@ impl Viewer {
 
     /// Where a new drawing is saved by dialog: the workspace drawing folder.
     fn drawings(&self) -> rfd::FileDialog {
-        Self::models_in(self.drawing_folder())
+        let dialog = rfd::FileDialog::new().add_filter("MCADR drawing", &[mcadr_model::workspace::DRAWING_EXT, "json"]).add_filter("JSON", &["json"]);
+        match self.drawing_folder() {
+            Some(d) => dialog.set_directory(d),
+            None => dialog,
+        }
     }
 
     /// The dialog to export as `kind` (`dxf`, …): in that folder of the source's project, named
@@ -3765,10 +3778,10 @@ impl Viewer {
         let path = match (&self.docs[self.active].path, ask) {
             (Some(p), false) => Some(p.clone()),
             (Some(p), true) => {
-                let name = p.file_name().map_or_else(|| "model.json".to_string(), |n| n.to_string_lossy().to_string());
+                let name = p.file_name().map_or_else(|| format!("model.{}", mcadr_model::workspace::PART_EXT), |n| n.to_string_lossy().to_string());
                 self.where_working().set_file_name(name).save_file()
             }
-            (None, _) => self.parts().set_file_name("model.json").save_file(),
+            (None, _) => self.parts().set_file_name(format!("model.{}", mcadr_model::workspace::PART_EXT)).save_file(),
         };
         let Some(p) = path else { return false };
         self.send(Request::Command("save", json!({"path": p.display().to_string()})));
@@ -3854,7 +3867,7 @@ impl Viewer {
     /// a new one; a changed file is reloaded there, asked about if the tab is dirty.
     fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.last_opened = Some(std::path::absolute(&path).unwrap_or_else(|_| path.clone()));
-        if path.file_name().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().ends_with(".drawing.json")) {
+        if mcadr_model::workspace::is_drawing_ext(&path) {
             self.open_drawing(ctx, path);
             return;
         }
@@ -18445,13 +18458,14 @@ mod tests {
 
     #[test]
     fn new_drawing_paths_are_normalized_and_overwrite_is_confirmed() {
-        assert_eq!(normalize_drawing_path(PathBuf::from("/tmp/plan.json")), PathBuf::from("/tmp/plan.drawing.json"));
-        assert_eq!(normalize_drawing_path(PathBuf::from("/tmp/plan")), PathBuf::from("/tmp/plan.drawing.json"));
+        assert_eq!(normalize_drawing_path(PathBuf::from("/tmp/plan.json")), PathBuf::from("/tmp/plan.mdw"));
+        assert_eq!(normalize_drawing_path(PathBuf::from("/tmp/plan")), PathBuf::from("/tmp/plan.mdw"));
+        assert_eq!(normalize_drawing_path(PathBuf::from("/tmp/plan.mdw")), PathBuf::from("/tmp/plan.mdw"));
         assert_eq!(normalize_drawing_path(PathBuf::from("/tmp/plan.drawing.json")), PathBuf::from("/tmp/plan.drawing.json"));
         let dir = std::env::temp_dir().join(format!("mcadr-view-drawing-path-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let existing = dir.join("plan.drawing.json");
+        let existing = dir.join("plan.mdw");
         std::fs::write(&existing, b"old").unwrap();
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         assert_eq!(v.new_drawing_path(dir.join("plan.json"), |_| false), None);
@@ -18464,7 +18478,7 @@ mod tests {
         let ctx = egui::Context::default();
         v.create_drawing(&ctx, chosen.clone(), None).unwrap();
         assert!(!chosen.exists());
-        let normalized = sub.join("plan.drawing.json");
+        let normalized = sub.join("plan.mdw");
         assert!(normalized.exists());
         assert_eq!(v.standalone.as_ref().unwrap().path(), normalized.as_path());
         let (mut reopened, _second) = viewer("symmetric_plate.json");
