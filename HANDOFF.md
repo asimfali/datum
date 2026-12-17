@@ -4,7 +4,9 @@
 
 ## Задача
 
-**[Ребрендинг MCADR, этап 2](architecture/decisions.md), D477–D478.** Переименованы 11 крейтов (`datum-*` → `mcadr-*`), бинарник `mcadr`, `mcadr-project.json` (с fallback `datum-project.json`), `MCADR_BLESS`, UI/MCP, скрипты и `release.yml`. Утверждены расширения `.mpt`/`.mdw`/`.mam` и установщик `.msi` (D478) — следующий PR.
+**[Расширения .mpt/.mdw/.mam и MSI](architecture/decisions.md), D478.** Добавлены нативные расширения `.mpt` (деталь), `.mdw` (чертёж), `.mam` (сборка) поверх UTF-8 JSON с полной обратной совместимостью с `.json`/`.drawing.json`, плюс `perUser` установщик `wix/mcadr.wxs` с файловыми ассоциациями в `release.yml`.
+
+**[Ребрендинг MCADR, этап 2](architecture/decisions.md), D477–D478.** Переименованы 11 крейтов (`datum-*` → `mcadr-*`), бинарник `mcadr`, `mcadr-project.json` (с fallback `datum-project.json`), `MCADR_BLESS`, UI/MCP, скрипты и `release.yml`.
 
 [DeepSeek](DEEPSEEK.md) — обмен через `ab-datum` дома проверен из Codex и Antigravity (`agy`). Повторить на работе.
 

@@ -19,6 +19,34 @@ pub const PROJECT_FILE: &str = "mcadr-project.json";
 /// Legacy project marker accepted on read for backwards compatibility (D477).
 pub const LEGACY_PROJECT_FILE: &str = "datum-project.json";
 
+/// Native MCADR document extensions (UTF-8 JSON inside, D478).
+pub const PART_EXT: &str = "mpt";
+pub const DRAWING_EXT: &str = "mdw";
+pub const ASSEMBLY_EXT: &str = "mam";
+
+/// All extensions accepted when opening an MCADR document (native + legacy `.json`).
+pub const DOCUMENT_EXTS: &[&str] = &[PART_EXT, DRAWING_EXT, ASSEMBLY_EXT, "json"];
+
+/// Whether `path` has a model extension (`.mpt`, `.mam`, or `.json`).
+pub fn is_model_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(PART_EXT) || e.eq_ignore_ascii_case(ASSEMBLY_EXT) || e.eq_ignore_ascii_case("json"))
+}
+
+/// Whether `path` has a standalone drawing extension (`.mdw` or legacy `.drawing.json`).
+pub fn is_drawing_ext(path: &Path) -> bool {
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(DRAWING_EXT)) {
+        return true;
+    }
+    path.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(".drawing.json"))
+}
+
+/// Whether `path` has any MCADR document extension (`.mpt`, `.mdw`, `.mam`, or `.json`).
+pub fn is_document_ext(path: &Path) -> bool {
+    is_model_ext(path) || path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(DRAWING_EXT))
+}
+
 /// Existing project file in `folder`, preferring [`PROJECT_FILE`] over [`LEGACY_PROJECT_FILE`].
 pub fn project_file(folder: &Path) -> Option<PathBuf> {
     let current = folder.join(PROJECT_FILE);
@@ -268,5 +296,35 @@ mod tests {
         let dirs = font_dirs(None).unwrap();
         assert!(find_font_in("GOST2.304-81TypeB-Regular.ttf", &dirs).is_some(), "Regular GOST font must be bundled");
         assert!(find_font_in("GOST2.304-81TypeB-Slanted.ttf", &dirs).is_some(), "Slanted GOST font must be bundled");
+    }
+
+    #[test]
+    fn native_extensions_and_legacy_fallback() {
+        assert!(is_model_ext(Path::new("part.mpt")));
+        assert!(is_model_ext(Path::new("PART.MPT")));
+        assert!(is_model_ext(Path::new("assy.mam")));
+        assert!(is_model_ext(Path::new("legacy.json")));
+        assert!(!is_model_ext(Path::new("sheet.mdw")));
+        assert!(!is_model_ext(Path::new("out.pdf")));
+
+        assert!(is_drawing_ext(Path::new("sheet.mdw")));
+        assert!(is_drawing_ext(Path::new("SHEET.MDW")));
+        assert!(is_drawing_ext(Path::new("legacy.drawing.json")));
+        assert!(!is_drawing_ext(Path::new("part.mpt")));
+
+        assert!(is_document_ext(Path::new("part.mpt")));
+        assert!(is_document_ext(Path::new("sheet.mdw")));
+        assert!(is_document_ext(Path::new("assy.mam")));
+        assert!(is_document_ext(Path::new("legacy.json")));
+        assert!(!is_document_ext(Path::new("out.pdf")));
+
+        let dir = std::env::temp_dir().join(format!("mcadr-legacy-proj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(LEGACY_PROJECT_FILE), "{}").unwrap();
+        assert_eq!(project_file(&dir), Some(dir.join(LEGACY_PROJECT_FILE)));
+        std::fs::write(dir.join(PROJECT_FILE), "{}").unwrap();
+        assert_eq!(project_file(&dir), Some(dir.join(PROJECT_FILE)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

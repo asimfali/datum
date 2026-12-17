@@ -1,7 +1,7 @@
 name: Release
 
-# A tag `v0.1.0` (and so on) builds Datum for Windows and Linux, checks it as CI does, and
-# publishes a GitHub release with a portable archive for each and their SHA-256 sums. Run by
+# A tag `v0.1.0` (and so on) builds MCADR for Windows and Linux, checks it as CI does, and
+# publishes a GitHub release with a portable archive, Windows per-user MSI, and SHA-256 sums. Run by
 # hand, it builds the archives as artifacts and publishes nothing: a dry run.
 on:
   push:
@@ -21,6 +21,7 @@ jobs:
         include:
           - os: windows-latest
             archive: mcadr-${{ github.ref_name }}-windows-x64.zip
+            msi: mcadr-${{ github.ref_name }}-windows-x64.msi
           - os: windows-latest
             archive: mcadr-${{ github.ref_name }}-windows7-x64.zip
             win7: true
@@ -80,6 +81,21 @@ jobs:
         with:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
+      - name: Build Windows MSI installer
+        if: ${{ matrix.msi != '' }}
+        shell: bash
+        run: |
+          if ! command -v wix >/dev/null 2>&1; then
+            dotnet tool install --global wix --version 5.0.2
+            export PATH="$HOME/.dotnet/tools:$PATH"
+          fi
+          ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          wix build wix/mcadr.wxs -arch x64 -d Version="$ver" -d StageDir="mcadr-${{ github.ref_name }}" -o "${{ matrix.msi }}"
+      - if: ${{ matrix.msi != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.msi }}
+          path: ${{ matrix.msi }}
 
   publish:
     needs: build
@@ -97,4 +113,4 @@ jobs:
         run: |
           cd dist
           sha256sum * > SHA256SUMS
-          gh release create "${{ github.ref_name }}" * --title "Datum ${{ github.ref_name }}" --notes-file ../TESTERS.md
+          gh release create "${{ github.ref_name }}" * --title "MCADR ${{ github.ref_name }}" --notes-file ../TESTERS.md

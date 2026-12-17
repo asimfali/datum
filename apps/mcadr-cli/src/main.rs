@@ -365,15 +365,14 @@ fn write_mesh(bodies: &[&Body], path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Model files named by `args`; directories give their `*.json` files, sorted.
+/// Model files named by `args`; directories give their model files (`.mpt`, `.mam`, `.json`), sorted.
 fn model_files(args: &[String]) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for a in args {
         let p = PathBuf::from(a);
         if p.is_dir() {
             let rd = std::fs::read_dir(&p).map_err(|e| format!("{a}: {e}"))?;
-            let mut found: Vec<PathBuf> =
-                rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|f| f.extension().is_some_and(|x| x == "json")).collect();
+            let mut found: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|f| mcadr_model::workspace::is_model_ext(f)).collect();
             found.sort();
             files.extend(found);
         } else {

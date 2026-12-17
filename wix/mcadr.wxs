@@ -1,0 +1,67 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="MCADR"
+    Manufacturer="MCADR Contributors"
+    Version="$(var.Version)"
+    UpgradeCode="7E9F6A41-9B2C-4F1D-8E5A-3C7D1A9B4E20"
+    Scope="perUser"
+    InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of MCADR is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="McadrIcon" SourceFile="assets\icon\datum.ico" />
+    <Property Id="ARPPRODUCTICON" Value="McadrIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/asimfali/datum" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="MCADR" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Component Id="MainExecutable" Directory="INSTALLFOLDER" Guid="B8C4E2A9-51F0-4D3B-9A6E-1F2C3D4E5F60">
+      <File Id="McadrExe" Source="$(var.StageDir)\mcadr.exe" KeyPath="yes" />
+
+      <Shortcut
+        Id="StartMenuShortcut"
+        Directory="ProgramMenuFolder"
+        Name="MCADR"
+        Description="MCADR — Multi-Core CAD in Rust"
+        Target="[#McadrExe]"
+        WorkingDirectory="INSTALLFOLDER"
+        Icon="McadrIcon" />
+
+      <ProgId Id="MCADR.Part" Description="MCADR Part" Icon="McadrIcon">
+        <Extension Id="mpt" ContentType="application/json">
+          <Verb Id="open" Command="Open" TargetFile="McadrExe" Argument="&quot;%1&quot;" />
+        </Extension>
+      </ProgId>
+
+      <ProgId Id="MCADR.Drawing" Description="MCADR Drawing" Icon="McadrIcon">
+        <Extension Id="mdw" ContentType="application/json">
+          <Verb Id="open" Command="Open" TargetFile="McadrExe" Argument="&quot;%1&quot;" />
+        </Extension>
+      </ProgId>
+
+      <ProgId Id="MCADR.Assembly" Description="MCADR Assembly" Icon="McadrIcon">
+        <Extension Id="mam" ContentType="application/json">
+          <Verb Id="open" Command="Open" TargetFile="McadrExe" Argument="&quot;%1&quot;" />
+        </Extension>
+      </ProgId>
+    </Component>
+
+    <ComponentGroup Id="BundledAssets" Directory="INSTALLFOLDER">
+      <Files Include="$(var.StageDir)\**">
+        <Exclude Files="$(var.StageDir)\mcadr.exe" />
+      </Files>
+    </ComponentGroup>
+
+    <Feature Id="Main" Title="MCADR" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentGroupRef Id="BundledAssets" />
+    </Feature>
+  </Package>
+</Wix>
