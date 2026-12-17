@@ -3867,7 +3867,7 @@ impl Viewer {
     /// a new one; a changed file is reloaded there, asked about if the tab is dirty.
     fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.last_opened = Some(std::path::absolute(&path).unwrap_or_else(|_| path.clone()));
-        if path.file_name().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().ends_with(".drawing.json")) {
+        if mcadr_model::workspace::is_drawing_ext(&path) {
             self.open_drawing(ctx, path);
             return;
         }
@@ -18465,7 +18465,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mcadr-view-drawing-path-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let existing = dir.join("plan.drawing.json");
+        let existing = dir.join("plan.mdw");
         std::fs::write(&existing, b"old").unwrap();
         let (mut v, _inbox) = viewer("symmetric_plate.json");
         assert_eq!(v.new_drawing_path(dir.join("plan.json"), |_| false), None);
@@ -18478,7 +18478,7 @@ mod tests {
         let ctx = egui::Context::default();
         v.create_drawing(&ctx, chosen.clone(), None).unwrap();
         assert!(!chosen.exists());
-        let normalized = sub.join("plan.drawing.json");
+        let normalized = sub.join("plan.mdw");
         assert!(normalized.exists());
         assert_eq!(v.standalone.as_ref().unwrap().path(), normalized.as_path());
         let (mut reopened, _second) = viewer("symmetric_plate.json");
