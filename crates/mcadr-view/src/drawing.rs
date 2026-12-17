@@ -112,6 +112,8 @@ pub(crate) struct DrawingView {
     pub(crate) repair: Option<(String, DrawingAnnotation)>,
     /// The scale chosen for new views; `None` lets the sheet's blank pick one.
     pub(crate) scale: Option<f64>,
+    /// Local sketch ID being placed on the sheet by the next click.
+    fragment_place: Option<String>,
 }
 
 pub(crate) enum DrawingAction<'a> {
@@ -120,6 +122,7 @@ pub(crate) enum DrawingAction<'a> {
     Move(&'a DrawingPage, Vec<mcadr_model::drawing::DrawingView>),
     Select(&'a DrawingPage, TopoId),
     AddDimension(&'a DrawingPage, DrawingAnnotation),
+    PlaceFragment(&'a DrawingPage, [f64; 2]),
 }
 
 pub struct Preview {
@@ -143,6 +146,8 @@ pub(crate) struct Standalone {
     tree: Option<(String, Vec<SheetRow>)>,
     orientation: Option<(usize, Option<mcadr_drawing::sheet::Orientation>)>,
     render_needed: bool,
+    /// Selected local sketch ID (or the first when none chosen).
+    fragment: Option<String>,
     pub(crate) isolation: Option<crate::app::Isolation>,
 }
 
@@ -511,6 +516,7 @@ impl Standalone {
             tree: None,
             orientation: None,
             render_needed: false,
+            fragment: None,
             isolation: None,
         };
         match DrawingSession::open(&standalone.path) {
@@ -770,6 +776,30 @@ impl Standalone {
 
     pub(crate) fn set_view_scale(&mut self, scale: Option<f64>) {
         self.view.scale = scale;
+    }
+
+    pub(crate) fn fragment_selected(&self, doc: &DrawingDocument) -> Option<String> {
+        self.fragment.clone().filter(|id| doc.local_sketch(id).is_some()).or_else(|| doc.local_sketches().keys().next().cloned())
+    }
+
+    pub(crate) fn select_fragment(&mut self, id: Option<String>) {
+        self.fragment = id;
+    }
+
+    pub(crate) fn fragment_placing(&self) -> bool {
+        self.view.fragment_place.is_some()
+    }
+
+    pub(crate) fn toggle_fragment_place(&mut self, id: Option<String>) {
+        self.view.fragment_place = id;
+    }
+
+    pub(crate) fn place_local_fragment(&mut self, sheet: usize, sketch: &str, origin: [f64; 2], scale: f64) -> Result<usize, String> {
+        self.session_edit(|session| session.place_local_fragment(sheet, sketch, origin, scale))
+    }
+
+    pub(crate) fn commit_local_sketch(&mut self, id: &str, sketch: mcadr_sketch::Sketch) -> Result<(), String> {
+        self.session_edit(|session| session.replace_local_sketch(id, sketch))
     }
 
     #[cfg(test)]
@@ -1309,6 +1339,17 @@ impl Standalone {
                     if let Err(error) = self.move_views(&name, &old, views) {
                         self.error = Some(error);
                     }
+                } else if let Some(DrawingAction::PlaceFragment(page, origin)) = action {
+                    let name = page.name.clone();
+                    let Some(sketch) = self.view.fragment_place.clone() else { return };
+                    let Some(sheet) = self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet["name"] == name)) else {
+                        self.error = Some(format!("unknown drawing sheet `{name}`"));
+                        return;
+                    };
+                    let scale = self.view_scale().unwrap_or(1.0);
+                    if let Err(error) = self.place_local_fragment(sheet, &sketch, origin, scale) {
+                        self.error = Some(error);
+                    }
                 }
             }
             Some(Err(error)) => {
@@ -1344,6 +1385,10 @@ impl Preview {
             .iter()
             .fold([0.0_f64; 2], |size, page| [size[0].max(page.sheet.origin_x_mm + page.sheet.size_mm[0]), size[1].max(page.sheet.size_mm[1])]);
         let (rect, response) = ui.allocate_exact_size(ui.available_size().max(Vec2::splat(1.0)), egui::Sense::click_and_drag());
+        if view.fragment_place.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            view.fragment_place = None;
+            ui.ctx().request_repaint();
+        }
         if !view.canvas.adjusted || view.dimension.is_none() && view.creation.is_none() && response.double_clicked() {
             view.canvas.fit(size, rect);
         }
@@ -1357,14 +1402,15 @@ impl Preview {
         let initial_selection = view.selected_view;
         let selected_parent = initial_selection.and_then(|(sheet, key)| self.pages.get(sheet)?.views.iter().find(|view| view.key() == key).copied());
         let placing = view.creation.as_ref().is_some_and(|cmd| cmd.placing(selected_parent));
-        if response.clicked() && !placing {
+        let placing_fragment = view.fragment_place.is_some();
+        if response.clicked() && !placing && !placing_fragment {
             view.selected_view = None;
             view.selected_edge = None;
             ui.ctx().request_repaint();
         }
         let hover = response.hover_pos();
         let mut pick = None;
-        let drag_enabled = view.creation.is_none() && view.dimension.is_none() && view.placement.is_none();
+        let drag_enabled = view.creation.is_none() && view.dimension.is_none() && view.placement.is_none() && !placing_fragment;
         let press_origin = ui.input(|input| input.pointer.press_origin());
         let latest_pointer = ui.input(|input| input.pointer.latest_pos());
         let (ctrl, shift) = ui.input(|input| (input.modifiers.ctrl, input.modifiers.shift));
@@ -1447,7 +1493,14 @@ impl Preview {
             let painter = painter.with_clip_rect(paper);
             let pointer = pointer.filter(|&at| paper.contains(at));
             let scale = view.canvas.scale as f32;
-            let select_pointer = pointer.filter(|_| view.dimension.is_none() && view.placement.is_none() && !placing);
+            let select_pointer = pointer.filter(|_| view.dimension.is_none() && view.placement.is_none() && !placing && !placing_fragment);
+            if placing_fragment
+                && response.clicked()
+                && let Some(at) = response.interact_pointer_pos().filter(|&at| paper.contains(at))
+            {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                pick = Some(DrawingAction::PlaceFragment(page, local));
+            }
             if !page.targets.is_empty() {
                 let bounds = |v: &mcadr_model::drawing::DrawingView| view_rect(page, v, point);
                 if let Some(at) = select_pointer {

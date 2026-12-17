@@ -11,10 +11,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use super::{
-    DimensionView, DrawingView, ProjectionDirection, STANDARD_KEY, VIEWS_KEY, ViewReference, load_standard, resolve_standard, resolve_view_links,
+    DimensionView, DrawingView, FRAGMENTS_KEY, ProjectionDirection, STANDARD_KEY, VIEWS_KEY, ViewReference, load_standard, resolve_standard,
+    resolve_view_links,
 };
 use crate::session::UNDO_DEPTH;
-use crate::{add_feature, build_graph};
+use crate::{add_feature, build_graph, patch_sketch};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -22,7 +23,20 @@ struct DrawingFile {
     format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sketches: BTreeMap<String, mcadr_sketch::Sketch>,
     sheets: Vec<Map<String, Value>>,
+}
+
+/// One local sketch instance on a sheet (D453): lower-left sheet position of the sketch origin
+/// and the sketch's model millimetres per paper millimetre, as for a projected view.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LocalFragment {
+    /// Stable ID of a document-level local sketch.
+    pub sketch: String,
+    pub origin: [f64; 2],
+    pub scale: f64,
 }
 
 /// A root view selects an output in a specific model configuration.
@@ -54,6 +68,34 @@ pub struct ViewChoices {
 }
 
 type Sheet = Map<String, Value>;
+
+pub(super) fn prepare_local_sketch(sketch: &mcadr_sketch::Sketch) -> Result<(mcadr_sketch::Sketch, mcadr_ops::Placed), String> {
+    let lookup = |name: &str| Err(mcadr_math::expr::ExprError::Unknown(name.to_string()));
+    let resolved = sketch.resolve(&lookup)?;
+    let source = |_: Option<&str>| Err(mcadr_brep::BrepError::Sketch("a local drawing sketch projects nothing".into()));
+    let placed = mcadr_ops::place(&resolved, None, None, None, None, &BTreeMap::new(), &source, None).map_err(|e| e.to_string())?;
+    Ok((resolved, placed))
+}
+
+fn sheet_fragments(sheet: &Sheet) -> Result<Vec<LocalFragment>, String> {
+    match sheet.get("metadata").and_then(|metadata| metadata.get(FRAGMENTS_KEY)) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|e| format!("{FRAGMENTS_KEY}: {e}")),
+    }
+}
+
+fn set_sheet_fragments(sheet: &mut Sheet, fragments: &[LocalFragment]) -> Result<(), String> {
+    if fragments.is_empty() && !sheet.get("metadata").is_some_and(|metadata| metadata.get(FRAGMENTS_KEY).is_some()) {
+        return Ok(());
+    }
+    let metadata = sheet.entry("metadata").or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid sheet metadata")?;
+    if fragments.is_empty() {
+        metadata.remove(FRAGMENTS_KEY);
+    } else {
+        metadata.insert(FRAGMENTS_KEY.into(), serde_json::to_value(fragments).map_err(|e| e.to_string())?);
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 struct Sources {
@@ -108,7 +150,7 @@ fn check_path(path: &Path, source: &Path) -> Result<(), String> {
 }
 
 /// Editable drawing data. Relative references stay anchored to the opened file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DrawingDocument {
     path: PathBuf,
     file: DrawingFile,
@@ -195,14 +237,24 @@ impl DrawingDocument {
 
     /// New standalone drawing with one default sheet; nothing is written until `save`.
     pub fn new_empty(path: &Path) -> Result<Self, String> {
-        let file = DrawingFile { format: "datum-drawing/1".into(), source: None, sheets: vec![sheet_fields("sheet", "ESKD", "A4")] };
+        let file = DrawingFile {
+            format: "datum-drawing/1".into(),
+            source: None,
+            sketches: BTreeMap::new(),
+            sheets: vec![sheet_fields("sheet", "ESKD", "A4")],
+        };
         Self::new(path, file)
     }
 
     /// New standalone drawing with a relative model source and one default sheet.
     pub fn new_from_model(path: &Path, model: &Path) -> Result<Self, String> {
         let source = relative_path(path, model).map_err(|e| format!("{}: {e}", path.display()))?;
-        let file = DrawingFile { format: "datum-drawing/1".into(), source: Some(source), sheets: vec![sheet_fields("sheet", "ESKD", "A4")] };
+        let file = DrawingFile {
+            format: "datum-drawing/1".into(),
+            source: Some(source),
+            sketches: BTreeMap::new(),
+            sheets: vec![sheet_fields("sheet", "ESKD", "A4")],
+        };
         Self::new(path, file)
     }
 
@@ -283,6 +335,22 @@ impl DrawingDocument {
         &mut self.file.sheets
     }
 
+    /// Document-level local sketches by stable ID.
+    pub fn local_sketches(&self) -> &BTreeMap<String, mcadr_sketch::Sketch> {
+        &self.file.sketches
+    }
+
+    /// One local sketch by ID.
+    pub fn local_sketch(&self, id: &str) -> Option<&mcadr_sketch::Sketch> {
+        self.file.sketches.get(id)
+    }
+
+    /// Local sketch instances placed on sheet `index`.
+    pub fn local_fragments(&self, index: usize) -> Result<Vec<LocalFragment>, String> {
+        let sheet = self.file.sheets.get(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+        sheet_fragments(sheet)
+    }
+
     /// The file this document was opened or will be saved to.
     pub fn path(&self) -> &Path {
         &self.path
@@ -322,10 +390,27 @@ impl DrawingDocument {
         if self.sheets().is_empty() {
             return Err("expected at least one drawing sheet".into());
         }
+        for (id, sketch) in &self.file.sketches {
+            if id.trim().is_empty() {
+                return Err("local sketch ID cannot be empty".into());
+            }
+            prepare_local_sketch(sketch).map_err(|error| format!("local sketch `{id}`: {error}"))?;
+        }
         let mut local = Graph::default();
         for (index, sheet) in self.sheets().iter().enumerate() {
             if sheet.get("op").and_then(Value::as_str) != Some("drawing_sheet") {
                 return Err(format!("sheets[{index}]: expected drawing_sheet"));
+            }
+            for (position, fragment) in sheet_fragments(sheet).map_err(|e| format!("sheets[{index}]: {e}"))?.into_iter().enumerate() {
+                if !self.file.sketches.contains_key(&fragment.sketch) {
+                    return Err(format!("sheets[{index}]: local fragment {position} references unknown sketch `{}`", fragment.sketch));
+                }
+                if !fragment.scale.is_finite() || fragment.scale <= 0.0 {
+                    return Err(format!("sheets[{index}]: local fragment {position} needs a positive finite scale"));
+                }
+                if !fragment.origin.iter().all(|value| value.is_finite()) {
+                    return Err(format!("sheets[{index}]: local fragment {position} needs finite origin coordinates"));
+                }
             }
             let mut fields = sheet.clone();
             let bound = !take_sources(&mut fields, &self.path).map_err(|e| format!("sheets[{index}]: {e}"))?.roots.is_empty();
@@ -441,6 +526,27 @@ impl DrawingSession {
 
     pub fn new_from_model(path: &Path, model: &Path) -> Result<Self, String> {
         Ok(Self::new(DrawingDocument::new_from_model(path, model)?))
+    }
+
+    /// A scratch session on a copy of `doc`, with its own empty history.
+    pub fn from_document(doc: DrawingDocument) -> Result<Self, String> {
+        doc.validate()?;
+        Ok(Self::new(doc))
+    }
+
+    /// A scratch session that starts with a new empty local sketch `id`; dismissing the scratch
+    /// session leaves the main drawing completely unchanged.
+    pub fn begin_local_sketch(mut doc: DrawingDocument, id: &str) -> Result<Self, String> {
+        if id.trim().is_empty() {
+            return Err("local sketch ID cannot be empty".into());
+        }
+        if doc.file.sketches.contains_key(id) {
+            return Err(format!("local sketch `{id}` already exists"));
+        }
+        doc.validate()?;
+        doc.file.sketches.insert(id.into(), mcadr_sketch::Sketch::default());
+        doc.validate()?;
+        Ok(Self::new(doc))
     }
 
     fn new(doc: DrawingDocument) -> Self {
@@ -616,6 +722,98 @@ impl DrawingSession {
             Ok(())
         })
     }
+
+    /// Transfer one local sketch by stable ID into this document as one history step, leaving
+    /// the rest of the document (path, sheets, other sketches and fragments) untouched.
+    pub fn replace_local_sketch(&mut self, id: &str, sketch: mcadr_sketch::Sketch) -> Result<(), String> {
+        if id.trim().is_empty() {
+            return Err("local sketch ID cannot be empty".into());
+        }
+        self.edit(|target| {
+            target.file.sketches.insert(id.into(), sketch);
+            Ok(())
+        })
+    }
+
+    /// Add a named empty local sketch, or one with the given content.
+    pub fn add_local_sketch(&mut self, id: &str, sketch: mcadr_sketch::Sketch) -> Result<(), String> {
+        if id.trim().is_empty() {
+            return Err("local sketch ID cannot be empty".into());
+        }
+        self.edit(|doc| {
+            if doc.file.sketches.contains_key(id) {
+                return Err(format!("local sketch `{id}` already exists"));
+            }
+            doc.file.sketches.insert(id.into(), sketch);
+            Ok(())
+        })
+    }
+
+    /// Create an empty local sketch with a fresh stable ID.
+    pub fn create_local_sketch(&mut self) -> Result<String, String> {
+        self.edit(|doc| {
+            let id = (1..).map(|k| format!("fragment{k}")).find(|id| !doc.file.sketches.contains_key(id)).ok_or("no free local sketch ID")?;
+            doc.file.sketches.insert(id.clone(), mcadr_sketch::Sketch::default());
+            Ok(id)
+        })
+    }
+
+    /// Apply an `edit_sketch` patch to local sketch `id` as one history step.
+    pub fn edit_local_sketch(&mut self, id: &str, params: &Map<String, Value>) -> Result<(), String> {
+        self.edit(|doc| {
+            let sketch = doc.file.sketches.get(id).ok_or_else(|| format!("unknown local sketch `{id}`"))?.clone();
+            let mut fields = Map::new();
+            fields.insert("sketch".into(), serde_json::to_value(&sketch).map_err(|e| e.to_string())?);
+            patch_sketch(&mut fields, params)?;
+            let sketch: mcadr_sketch::Sketch =
+                serde_json::from_value(fields.remove("sketch").unwrap_or(Value::Null)).map_err(|e| format!("local sketch `{id}`: {e}"))?;
+            doc.file.sketches.insert(id.into(), sketch);
+            Ok(())
+        })
+    }
+
+    /// Place a local sketch instance on sheet `sheet` at sheet `origin` and `scale`.
+    pub fn place_local_fragment(&mut self, sheet: usize, sketch: &str, origin: [f64; 2], scale: f64) -> Result<usize, String> {
+        self.edit(|doc| {
+            if !doc.file.sketches.contains_key(sketch) {
+                return Err(format!("unknown local sketch `{sketch}`"));
+            }
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err("local fragment scale must be positive and finite".into());
+            }
+            if !origin.iter().all(|value| value.is_finite()) {
+                return Err("local fragment origin must be finite".into());
+            }
+            let target = doc.file.sheets.get_mut(sheet).ok_or_else(|| format!("unknown drawing sheet {sheet}"))?;
+            let mut fragments = sheet_fragments(target)?;
+            fragments.push(LocalFragment { sketch: sketch.into(), origin, scale });
+            let index = fragments.len() - 1;
+            set_sheet_fragments(target, &fragments)?;
+            Ok(index)
+        })
+    }
+
+    /// Move or rescale one placed local fragment as one history step.
+    pub fn update_local_fragment(&mut self, sheet: usize, index: usize, origin: Option<[f64; 2]>, scale: Option<f64>) -> Result<(), String> {
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet).ok_or_else(|| format!("unknown drawing sheet {sheet}"))?;
+            let mut fragments = sheet_fragments(target)?;
+            let fragment = fragments.get_mut(index).ok_or_else(|| format!("unknown local fragment {index}"))?;
+            if let Some(origin) = origin {
+                if !origin.iter().all(|value| value.is_finite()) {
+                    return Err("local fragment origin must be finite".into());
+                }
+                fragment.origin = origin;
+            }
+            if let Some(scale) = scale {
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err("local fragment scale must be positive and finite".into());
+                }
+                fragment.scale = scale;
+            }
+            set_sheet_fragments(target, &fragments)
+        })
+    }
 }
 
 pub(super) type ModelKey = (PathBuf, Option<String>);
@@ -625,6 +823,7 @@ pub(super) struct Models {
     pub(super) legacy: Option<ModelKey>,
     loaded: BTreeMap<ModelKey, (Graph, Evaluation)>,
     sheets: BTreeMap<String, Vec<Group>>,
+    pub(super) sketches: BTreeMap<String, mcadr_sketch::Sketch>,
 }
 
 struct Group {
@@ -822,7 +1021,7 @@ impl DrawingDocument {
         mut issues: Option<&mut BTreeMap<(String, DimensionView), String>>,
         lookup: &Lookup<'_>,
     ) -> Result<(Graph, Models), String> {
-        let mut models = Models::default();
+        let mut models = Models { sketches: self.file.sketches.clone(), ..Models::default() };
         if let Some(path) = self.source() {
             models.legacy = Some((self.path.with_file_name(path), level.map(str::to_owned)));
             return Ok((self.resolve(level, lookup)?, models));
@@ -1467,6 +1666,215 @@ mod tests {
         }
         assert_eq!(undone, crate::session::UNDO_DEPTH);
         assert!(depth.undo().unwrap_err().contains("nothing to undo"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_fragment_instances_track_source_edits_undo_save_and_pdf() {
+        use super::super::{PdfOverrides, write_pdf_files};
+        let dir = temp_dir("local-fragments");
+        let path = dir.join("local.drawing.json");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        let id = session.create_local_sketch().unwrap();
+        assert_eq!(id, "fragment1");
+        session
+            .edit_local_sketch(
+                &id,
+                json!({
+                    "points": {"a": [0, 0], "b": [20, 0], "c": [20, 10], "d": [0, 10]},
+                    "lines": {
+                        "ab": {"from": "a", "to": "b"},
+                        "bc": {"from": "b", "to": "c"},
+                        "cd": {"from": "c", "to": "d"},
+                        "da": {"from": "d", "to": "a"}
+                    }
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        session.place_local_fragment(0, &id, [50., 100.], 1.0).unwrap();
+        session.place_local_fragment(0, &id, [140., 100.], 2.0).unwrap();
+        assert_eq!(
+            session.doc().local_fragments(0).unwrap(),
+            vec![
+                LocalFragment { sketch: id.clone(), origin: [50., 100.], scale: 1.0 },
+                LocalFragment { sketch: id.clone(), origin: [140., 100.], scale: 2.0 },
+            ]
+        );
+
+        let widths = |doc: &DrawingDocument| -> Vec<f64> {
+            let preview = DrawingPreview::default().render(doc).unwrap();
+            let mut widths: Vec<f64> = preview.pages[0]
+                .strokes
+                .iter()
+                .filter_map(|stroke| match stroke.geometry {
+                    mcadr_drawing::pdf::Geometry::Line { from, to } if from[1] == to[1] => Some((to[0] - from[0]).abs()),
+                    _ => None,
+                })
+                .collect();
+            widths.sort_by(f64::total_cmp);
+            widths
+        };
+        assert_eq!(widths(session.doc()), vec![10.0, 10.0, 20.0, 20.0]);
+
+        session.edit_local_sketch(&id, json!({"points": {"b": [30, 0], "c": [30, 10]}}).as_object().unwrap()).unwrap();
+        assert_eq!(widths(session.doc()), vec![15.0, 15.0, 30.0, 30.0]);
+        session.undo().unwrap();
+        assert_eq!(widths(session.doc()), vec![10.0, 10.0, 20.0, 20.0]);
+        session.redo().unwrap();
+        assert_eq!(widths(session.doc()), vec![15.0, 15.0, 30.0, 30.0]);
+
+        let saved = session.doc().local_sketches()[&id].clone();
+        let original = session.doc().clone();
+        let mut scratch = DrawingSession::from_document(original.clone()).unwrap();
+        scratch.edit_local_sketch(&id, json!({"points": {"b": [40, 0]}}).as_object().unwrap()).unwrap();
+        scratch.update_sheet_format(0, "A3", None).unwrap();
+        assert_eq!(session.doc().local_sketches(), original.local_sketches(), "scratch edits leave the main session unchanged");
+        assert_eq!(session.doc().sheets(), original.sheets());
+        let sketch = scratch.doc().local_sketch(&id).unwrap().clone();
+        session.replace_local_sketch(&id, sketch).unwrap();
+        assert_ne!(session.doc().local_sketches()[&id], saved);
+        assert_eq!(session.doc().sheets(), original.sheets(), "only the sketch is transferred");
+        session.undo().unwrap();
+        assert_eq!(session.doc().local_sketches()[&id], saved);
+        session.redo().unwrap();
+
+        session.save().unwrap();
+        let saved_json: Value = serde_json::from_str(&read(&path).unwrap()).unwrap();
+        assert!(saved_json["sketches"]["fragment1"].is_object());
+        assert_eq!(saved_json["sheets"][0]["metadata"][FRAGMENTS_KEY].as_array().unwrap().len(), 2);
+        let reopened = DrawingDocument::open(&path).unwrap();
+        assert_eq!(widths(&reopened), vec![15.0, 20.0, 30.0, 40.0]);
+
+        let pdf = dir.join("local.pdf");
+        write_pdf_files([path.as_path()], None, None, &pdf, PdfOverrides::default()).unwrap();
+        let bytes = fs::read(&pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        assert_eq!(bytes, {
+            let second = dir.join("second.pdf");
+            write_pdf_files([path.as_path()], None, None, &second, PdfOverrides::default()).unwrap();
+            fs::read(second).unwrap()
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_local_fragment_and_invalid_edits_keep_the_document() {
+        let dir = temp_dir("local-fragment-errors");
+        let path = dir.join("empty.drawing.json");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        let empty = session.create_local_sketch().unwrap();
+        session.place_local_fragment(0, &empty, [20., 20.], 1.0).unwrap();
+        let preview = DrawingPreview::default().render(session.doc()).unwrap();
+        assert!(preview.pages[0].strokes.is_empty());
+
+        let geometry = session.create_local_sketch().unwrap();
+        session
+            .edit_local_sketch(
+                &geometry,
+                json!({"points": {"a": [0, 0], "b": [10, 0]}, "lines": {"ab": {"from": "a", "to": "b"}}}).as_object().unwrap(),
+            )
+            .unwrap();
+        let before = session.doc().local_sketches().clone();
+        let error = session
+            .edit_local_sketch(
+                &geometry,
+                json!({"add_constraints": [
+                    {"type": "distance", "points": ["a", "b"], "value": 10},
+                    {"type": "horizontal", "line": "ab"},
+                    {"type": "vertical", "line": "ab"}
+                ]})
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert!(error.contains("conflict") || error.contains("constraints"), "{error}");
+        assert_eq!(session.doc().local_sketches(), &before);
+        assert!(session.place_local_fragment(0, "missing", [0., 0.], 1.0).is_err());
+        assert!(session.place_local_fragment(0, &geometry, [0., 0.], 0.0).is_err());
+        assert_eq!(session.doc().local_fragments(0).unwrap().len(), 1);
+        assert_eq!(session.doc().local_sketches(), &before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_fragment_expressions_validate_and_render_alike() {
+        let dir = temp_dir("local-fragment-expressions");
+        let path = dir.join("expressions.drawing.json");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        let id = session.create_local_sketch().unwrap();
+        session
+            .edit_local_sketch(
+                &id,
+                json!({
+                    "points": {"o": [0, 0]},
+                    "circles": {"c": {"center": "o", "diameter": "2 * 5"}}
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        session.place_local_fragment(0, &id, [10., 20.], 1.0).unwrap();
+        let preview = DrawingPreview::default().render(session.doc()).unwrap();
+        let radius = preview.pages[0]
+            .strokes
+            .iter()
+            .find_map(|stroke| match stroke.geometry {
+                mcadr_drawing::pdf::Geometry::Arc { radius_mm, .. } => Some(radius_mm),
+                _ => None,
+            })
+            .unwrap();
+        assert!((radius - 5.0).abs() < 1e-9, "{radius}");
+
+        let before = session.doc().clone();
+        let error = session.edit_local_sketch(&id, json!({"circles": {"c": {"diameter": "missing * 2"}}}).as_object().unwrap()).unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(session.doc().local_sketches(), before.local_sketches());
+        assert_eq!(session.doc().sheets(), before.sheets());
+        assert!(session.save().is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_fragment_patterns_render_and_skip_construction() {
+        let dir = temp_dir("local-fragment-patterns");
+        let path = dir.join("patterns.drawing.json");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        let id = session.create_local_sketch().unwrap();
+        session
+            .edit_local_sketch(
+                &id,
+                json!({
+                    "points": {"a": [0, 0], "b": [10, 0], "c": [10, 10], "d": [0, 10]},
+                    "lines": {
+                        "ab": {"from": "a", "to": "b"},
+                        "bc": {"from": "b", "to": "c"},
+                        "cd": {"from": "c", "to": "d"},
+                        "da": {"from": "d", "to": "a"},
+                        "guide": {"from": "a", "to": "c", "construction": true}
+                    },
+                    "groups": {"cell": ["ab", "bc", "cd", "da"]},
+                    "patterns": {"copies": {"of": "cell", "step": [[20.0, 0.0], [0.0, 0.0]], "count": [2.0, 1.0]}}
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        session.place_local_fragment(0, &id, [0., 0.], 1.0).unwrap();
+        let preview = DrawingPreview::default().render(session.doc()).unwrap();
+        let lines: Vec<[f64; 4]> = preview.pages[0]
+            .strokes
+            .iter()
+            .filter_map(|stroke| match stroke.geometry {
+                mcadr_drawing::pdf::Geometry::Line { from, to } => Some([from[0], from[1], to[0], to[1]]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 8, "two copies of the four profile lines; construction skipped");
+        assert!(lines.iter().all(|[a, b, c, d]| (a - c).abs() == 10.0 || (b - d).abs() == 10.0));
+        assert!(lines.iter().all(|[a, _, c, _]| *a >= 0.0 && *c < 40.0));
+        assert!(lines.iter().all(|l| l != &[0.0, 0.0, 10.0, 10.0] && l != &[10.0, 10.0, 0.0, 0.0]), "construction line is not drawn");
         fs::remove_dir_all(dir).unwrap();
     }
 

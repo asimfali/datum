@@ -32,7 +32,9 @@ pub mod deletion;
 pub mod dimensions;
 mod document;
 pub use command::{DrawingCommand, DrawingEdit, run_drawing};
-pub use document::{DrawingDocument, DrawingPreview, DrawingSession, PreviewResult, ViewChoicePlane, ViewChoices, ViewSource, load_pdf_graph};
+pub use document::{
+    DrawingDocument, DrawingPreview, DrawingSession, LocalFragment, PreviewResult, ViewChoicePlane, ViewChoices, ViewSource, load_pdf_graph,
+};
 mod linked;
 mod standard;
 use dimensions::{
@@ -1110,6 +1112,13 @@ fn layout_sources(
             page.strokes.push(stroke);
             page.sources.push(source);
         }
+        if let Some(value) = node.metadata.get(FRAGMENTS_KEY) {
+            let layer = template.resolved_layer(DrawingElement::Contour);
+            for stroke in local_fragment_strokes(value, &models.sketches, &node.name, &layer)? {
+                page.strokes.push(stroke);
+                page.sources.push(None);
+            }
+        }
         let legend_start = page.strokes.len();
         page.strokes.extend(legend);
         page.dimensions.legend = legend_start..page.strokes.len();
@@ -1120,6 +1129,188 @@ fn layout_sources(
         out.push(page);
     }
     Ok(out)
+}
+
+fn local_fragment_strokes(
+    value: &Value,
+    sketches: &BTreeMap<String, mcadr_sketch::Sketch>,
+    sheet: &str,
+    layer: &ResolvedLayer,
+) -> Result<Vec<Stroke<'static>>, String> {
+    let fragments: Vec<document::LocalFragment> =
+        serde_json::from_value(value.clone()).map_err(|e| format!("sheet `{sheet}`: {FRAGMENTS_KEY}: {e}"))?;
+    let mut prepared = BTreeMap::new();
+    for (index, fragment) in fragments.iter().enumerate() {
+        if prepared.contains_key(fragment.sketch.as_str()) {
+            continue;
+        }
+        let sketch = sketches
+            .get(&fragment.sketch)
+            .ok_or_else(|| format!("sheet `{sheet}`: local fragment {index} references unknown sketch `{}`", fragment.sketch))?;
+        let prepared_sketch =
+            document::prepare_local_sketch(sketch).map_err(|e| format!("sheet `{sheet}`: local sketch `{}`: {e}", fragment.sketch))?;
+        prepared.insert(fragment.sketch.as_str(), prepared_sketch);
+    }
+    let mut strokes = Vec::new();
+    for (index, fragment) in fragments.iter().enumerate() {
+        let (resolved, placed) = &prepared[fragment.sketch.as_str()];
+        local_sketch_strokes(fragment, resolved, placed, layer, &mut strokes)
+            .map_err(|e| format!("sheet `{sheet}`: local fragment {index}, sketch `{}`: {e}", fragment.sketch))?;
+    }
+    Ok(strokes)
+}
+
+struct LocalSketchStrokes<'a> {
+    resolved: &'a mcadr_sketch::Sketch,
+    placed: &'a mcadr_ops::Placed,
+    layer: &'a ResolvedLayer,
+    origin: [f64; 2],
+    scale: f64,
+}
+
+impl LocalSketchStrokes<'_> {
+    fn paper(&self, p: Vec2) -> [f64; 2] {
+        [self.origin[0] + p.x / self.scale, self.origin[1] + p.y / self.scale]
+    }
+
+    fn point(&self, name: &str) -> Result<Vec2, String> {
+        self.placed.solved.points.get(name).copied().ok_or_else(|| format!("missing sketch point `{name}`"))
+    }
+
+    fn push(&self, out: &mut Vec<Stroke<'static>>, geometry: Geometry) {
+        out.push(Stroke {
+            element: DrawingElement::Contour,
+            geometry,
+            width_mm: self.layer.width_mm,
+            dash_mm: self.layer.dash_mm,
+            dash_phase_mm: 0.0,
+            round_caps: self.layer.dash_mm.is_empty(),
+        });
+    }
+
+    fn emit_curve(&self, name: &str, place: &mcadr_ops::Place, out: &mut Vec<Stroke<'static>>) -> Result<(), String> {
+        use std::f64::consts::TAU;
+        if let Some(line) = self.placed.lines.get(name) {
+            if !line.construction {
+                let a = place.apply(self.point(&line.from)?);
+                let b = place.apply(self.point(&line.to)?);
+                self.push(out, Geometry::Line { from: self.paper(a), to: self.paper(b) });
+            }
+            return Ok(());
+        }
+        if let Some(arc) = self.placed.arcs.get(name) {
+            if !arc.construction {
+                let (c, f, t) = (self.point(&arc.center)?, self.point(&arc.from)?, self.point(&arc.to)?);
+                let start = libm::atan2(f.y - c.y, f.x - c.x);
+                let end = libm::atan2(t.y - c.y, t.x - c.x);
+                let raw = (end - start).rem_euclid(TAU);
+                let sweep = if raw == 0.0 { TAU } else { raw };
+                let tc = place.apply(c);
+                let tf = place.apply(f);
+                self.push(
+                    out,
+                    Geometry::Arc {
+                        center: self.paper(tc),
+                        radius_mm: libm::hypot(tf.x - tc.x, tf.y - tc.y) / self.scale,
+                        start_rad: libm::atan2(tf.y - tc.y, tf.x - tc.x),
+                        sweep_rad: sweep,
+                    },
+                );
+            }
+            return Ok(());
+        }
+        if let Some(circle) = self.placed.circles.get(name) {
+            if !circle.construction {
+                let c = place.apply(self.point(&circle.center)?);
+                let diameter = circle.diameter.value().ok_or_else(|| "unresolved circle diameter".to_string())?;
+                self.push(out, Geometry::Arc { center: self.paper(c), radius_mm: 0.5 * diameter / self.scale, start_rad: 0.0, sweep_rad: TAU });
+            }
+            return Ok(());
+        }
+        if let Some(ellipse) = self.placed.ellipses.get(name) {
+            if !ellipse.construction {
+                let c = self.point(&ellipse.center)?;
+                let (start, sweep) = match &ellipse.ends {
+                    Some([from, to]) => {
+                        let f0 = ellipse.parameter(c, self.point(from)?);
+                        let t0 = ellipse.parameter(c, self.point(to)?);
+                        let sweep = (t0 - f0).rem_euclid(TAU);
+                        (f0, if sweep == 0.0 { TAU } else { sweep })
+                    }
+                    None => (0.0, TAU),
+                };
+                let steps = (sweep / TAU * 64.0).ceil().max(1.0) as usize;
+                let mut prev = self.paper(place.apply(ellipse.at(c, start)));
+                for k in 1..=steps {
+                    let next = self.paper(place.apply(ellipse.at(c, start + sweep * k as f64 / steps as f64)));
+                    self.push(out, Geometry::Line { from: prev, to: next });
+                    prev = next;
+                }
+            }
+            return Ok(());
+        }
+        Err(format!("missing sketch curve `{name}`"))
+    }
+
+    fn run(&self) -> Result<Vec<Stroke<'static>>, String> {
+        let mut out = Vec::new();
+        let identity = mcadr_ops::Place::moved(Vec2::default());
+        // A cell of a filling pattern (`source == false`) is only a sample; it is not an original.
+        let samples: std::collections::BTreeSet<&str> =
+            self.placed.patterns.iter().filter(|copy| !copy.source).flat_map(|copy| copy.cell.iter().map(String::as_str)).collect();
+        for name in self.placed.lines.keys().chain(self.placed.arcs.keys()).chain(self.placed.circles.keys()).chain(self.placed.ellipses.keys()) {
+            if !samples.contains(name.as_str()) {
+                self.emit_curve(name, &identity, &mut out)?;
+            }
+        }
+        for copy in &self.placed.patterns {
+            for (key, place) in &copy.at {
+                if copy.source && *key == [0, 0] {
+                    continue;
+                }
+                for name in &copy.cell {
+                    self.emit_curve(name, place, &mut out)?;
+                }
+            }
+            for chain in &copy.chains {
+                let pts = chain.outline();
+                for pair in pts.windows(2) {
+                    self.push(
+                        &mut out,
+                        Geometry::Line { from: self.paper(Vec2::new(pair[0][0], pair[0][1])), to: self.paper(Vec2::new(pair[1][0], pair[1][1])) },
+                    );
+                }
+            }
+        }
+        let mut flattened = Vec::new();
+        for (name, text) in &self.resolved.texts {
+            let anchor = self.point(&text.at)?;
+            let outlines = mcadr_sketch::text_outlines(text, anchor).map_err(|e| format!("text `{name}`: {e}"))?;
+            for lp in outlines.loops {
+                for seg in lp {
+                    flattened.clear();
+                    flattened.push(seg.start());
+                    seg.flatten_into(8, &mut flattened);
+                    for pair in flattened.windows(2) {
+                        self.push(&mut out, Geometry::Line { from: self.paper(pair[0]), to: self.paper(pair[1]) });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn local_sketch_strokes(
+    fragment: &document::LocalFragment,
+    resolved: &mcadr_sketch::Sketch,
+    placed: &mcadr_ops::Placed,
+    layer: &ResolvedLayer,
+    out: &mut Vec<Stroke<'static>>,
+) -> Result<(), String> {
+    let strokes = LocalSketchStrokes { resolved, placed, layer, origin: fragment.origin, scale: fragment.scale }.run()?;
+    out.extend(strokes);
+    Ok(())
 }
 
 /// Maps projected model millimetres (or blank coordinates) to paper millimetres.
@@ -1216,6 +1407,8 @@ fn vertical_row_axis(view: &mcadr_brep::OrthographicProjection, mid: f64) -> boo
 }
 
 pub const VIEWS_KEY: &str = "drawing.views";
+/// Sheet metadata: placed instances of the document's local sketches (D453).
+pub const FRAGMENTS_KEY: &str = "drawing.fragments";
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
