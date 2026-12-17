@@ -7,7 +7,7 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 version=$1
 tag="v$version"
 branch="release/$version"
-repo=asimfali/datum
+repo=asimfali/mcadr
 root=$(git rev-parse --show-toplevel)
 ref="refs/tags/$tag"
 
@@ -79,7 +79,7 @@ notes.write_text(notes_text)
 PY
             cargo update --workspace --offline
             body=$(mktemp .release-pr.XXXXXX)
-            printf 'Подготовка Datum %s к выпуску. Обновлены версия workspace, Cargo.lock и заметки для тестировщиков.\n' "$version" >"$body"
+            printf 'Подготовка MCADR %s к выпуску. Обновлены версия workspace, Cargo.lock и заметки для тестировщиков.\n' "$version" >"$body"
             bash "$root/scripts/pr.sh" "$branch" "Release $version" "$body" -- Cargo.toml Cargo.lock TESTERS.md
         )
     else
@@ -94,7 +94,7 @@ if [[ -z $remote_tag ]]; then
     if git show-ref --verify --quiet "$ref"; then
         [[ $(git rev-parse "$ref^{commit}") == "$commit" ]] || die "Local $tag points to a different commit."
     else
-        git tag -a "$tag" "$commit" -m "Datum $tag"
+        git tag -a "$tag" "$commit" -m "MCADR $tag"
     fi
     git push origin "$ref:$ref"
 fi

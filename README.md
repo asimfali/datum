@@ -107,7 +107,7 @@ Coordinates `10⁷ m` from the origin (in mm) preserve full topology: no modelin
 
 ## Try it
 
-Download a portable build for Windows (including Windows 7 x64) or Linux from [Releases](https://github.com/asimfali/datum/releases), unpack it anywhere, and launch `mcadr`. What to try first: [`TESTERS.md`](TESTERS.md) (in Russian).
+Download a portable build for Windows (including Windows 7 x64) or Linux from [Releases](https://github.com/asimfali/mcadr/releases), unpack it anywhere, and launch `mcadr`. What to try first: [`TESTERS.md`](TESTERS.md) (in Russian).
 
 From source:
 

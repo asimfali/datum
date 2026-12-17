@@ -23,7 +23,7 @@ if [[ $current_branch != "$branch" ]]; then
     fi
 fi
 
-repo=asimfali/datum
+repo=asimfali/mcadr
 git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
 base=$(git rev-parse --verify refs/remotes/origin/main)
 if [[ $current_branch == main ]]; then

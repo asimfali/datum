@@ -6,7 +6,7 @@ members = ["crates/*", "apps/*"]
 version = "0.6.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/asimfali/datum"
+repository = "https://github.com/asimfali/mcadr"
 
 [workspace.dependencies]
 mcadr-math = { path = "crates/mcadr-math" }
