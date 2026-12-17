@@ -2,13 +2,77 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mcadr_math::{Sign, Vec2, Vec3, orient2d, orient2d_det, orient3d_coords, orient3d_det, parallel2d};
+use mcadr_math::{Rigid, Sign, Vec2, Vec3, orient2d, orient2d_det, orient3d_coords, orient3d_det, parallel2d};
 use rayon::prelude::*;
 
 use crate::{Arc, Body, Box2, BrepError, Ix, Surface, TopoId, Torus, edge_points, face_mesh, in_order, overlap};
 
 type Segment = [Vec2; 2];
 type EdgeSegment = (TopoId, Segment);
+
+/// One body as it appears in an orthographic view: a rigid placement and a stable identity.
+#[derive(Clone, Copy)]
+pub struct ViewBody<'a> {
+    pub body: &'a Body,
+    /// Rigid motion from body coordinates into the model frame.
+    pub placement: Rigid,
+    /// Stable identity of this occurrence. Supports are scoped by it so equal bodies stay
+    /// distinguishable; `None` keeps the body's own topology IDs for legacy single-body views.
+    pub occurrence: Option<TopoId>,
+}
+
+impl<'a> ViewBody<'a> {
+    /// One body in its own coordinates with unscoped topology IDs.
+    pub fn single(body: &'a Body) -> Self {
+        Self { body, placement: Rigid::IDENTITY, occurrence: None }
+    }
+
+    /// A placed body occurrence with its own stable identity.
+    pub fn placed(body: &'a Body, placement: Rigid, occurrence: TopoId) -> Self {
+        Self { body, placement, occurrence: Some(occurrence) }
+    }
+
+    /// Bounds of the placed body in the model frame.
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        let (lo, hi) = self.body.bounds();
+        if self.placement == Rigid::IDENTITY {
+            return (lo, hi);
+        }
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for x in [lo.x, hi.x] {
+            for y in [lo.y, hi.y] {
+                for z in [lo.z, hi.z] {
+                    let p = self.placement.apply(Vec3::new(x, y, z));
+                    for (i, value) in [p.x, p.y, p.z].into_iter().enumerate() {
+                        min[i] = min[i].min(value);
+                        max[i] = max[i].max(value);
+                    }
+                }
+            }
+        }
+        (Vec3::new(min[0], min[1], min[2]), Vec3::new(max[0], max[1], max[2]))
+    }
+
+    fn point(&self, p: Vec3) -> Vec3 {
+        if self.placement == Rigid::IDENTITY { p } else { self.placement.apply(p) }
+    }
+
+    fn vector(&self, v: Vec3) -> Vec3 {
+        if self.placement == Rigid::IDENTITY { v } else { self.placement.apply_vector(v) }
+    }
+
+    fn surface(&self, surface: Surface) -> Surface {
+        if self.placement == Rigid::IDENTITY { surface } else { surface.moved(&self.placement) }
+    }
+
+    fn id(&self, local: TopoId) -> TopoId {
+        match self.occurrence {
+            None => local,
+            Some(occurrence) => TopoId::derive("drawing.occurrence").id(occurrence).id(local).finish(),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Candidate {
@@ -17,6 +81,8 @@ struct Candidate {
     silhouette_faces: [Option<Ix>; 2],
     meridian: bool,
     edge: Option<Ix>,
+    chord: f64,
+    scope: Option<TopoId>,
 }
 
 struct Triangle {
@@ -102,60 +168,170 @@ pub const STANDARD_FRAMES: [[Vec3; 3]; 6] = {
 /// Each view keeps sharp boundaries and silhouettes and clips lines behind nearer faces.
 /// Curved boundaries and surfaces use the kernel's display chord tolerance.
 pub fn orthographic_projections(body: &Body) -> Result<[OrthographicProjection; 3], BrepError> {
-    projections_in_frames(body, &STANDARD_FRAMES[..3])?.try_into().map_err(|_| BrepError::Invalid("expected three projections".into()))
+    projections_of_bodies_in_frames(&[ViewBody::single(body)], &STANDARD_FRAMES[..3])?
+        .try_into()
+        .map_err(|_| BrepError::Invalid("expected three projections".into()))
 }
 
-/// One projection per right-handed orthonormal [right, up, towards the viewer]
-/// frame, in input order. Mesh and edge preparation are shared across frames.
+/// One projection of a single body per right-handed orthonormal [right, up, towards the
+/// viewer] frame, in input order. Mesh and edge preparation are shared across frames.
 pub fn projections_in_frames(body: &Body, frames: &[[Vec3; 3]]) -> Result<Vec<OrthographicProjection>, BrepError> {
+    projections_of_bodies_in_frames(&[ViewBody::single(body)], frames)
+}
+
+/// One projection of a placed set of bodies per right-handed orthonormal [right, up, towards
+/// the viewer] frame. Multiple bodies require unique occurrence identities and are ordered by
+/// them before preparation. All bodies share one visibility calculation: faces of any occurrence
+/// hide lines of the others. Mesh and edge preparation are shared across frames.
+pub fn projections_of_bodies_in_frames(bodies: &[ViewBody<'_>], frames: &[[Vec3; 3]]) -> Result<Vec<OrthographicProjection>, BrepError> {
+    let sorted;
+    let bodies: &[ViewBody<'_>] = if bodies.len() > 1 {
+        sorted = sort_bodies(bodies)?;
+        &sorted
+    } else {
+        bodies
+    };
     if frames.is_empty() {
         return Ok(Vec::new());
     }
-    let chord = if body.has_curves() { body.chord() } else { 0.0 };
-    let meshes = in_order((0..body.faces().len() as Ix).into_par_iter().map(|face| face_mesh(body, face, false, chord)))?;
-    let triangles: Vec<_> = meshes
-        .iter()
-        .enumerate()
-        .flat_map(|(face, mesh)| {
-            mesh.triangles.iter().map(move |tri| Triangle {
-                points: tri.map(|i| mesh.points[i as usize]),
-                face: face as Ix,
-                curved: body.faces()[face].surface.plane().is_none(),
-            })
-        })
-        .collect();
-    let mut edges = Vec::new();
-    for (index, edge) in body.edges().iter().enumerate() {
-        let half = &body.half_edges()[edge.half as usize];
-        let faces = [edge.half, half.twin].map(|h| body.loops()[body.half_edges()[h as usize].loop_ix as usize].face);
-        let surfaces = faces.map(|f| &body.faces()[f as usize].surface);
-        // Adjacent torus patches sharing the generating circle's centre line
-        // and an edge have the same minor radius, even when reconstructed from
-        // different endpoints of a split sketch arc.
-        let torus_seam = matches!(surfaces, [Surface::Torus(a), Surface::Torus(b)]
-            if a.center == b.center && a.axis == b.axis && a.major == b.major && a.convex == b.convex);
-        if torus_seam || surfaces[0] == surfaces[1] || matches!(surfaces.map(|s| s.plane()), [Some(a), Some(b)] if same_direction(a.normal, b.normal))
-        {
-            continue;
-        }
-        let incident_faces = faces.map(Some);
-        edges.extend(edge_points(body, index as Ix, chord).windows(2).map(|p| Candidate {
-            points: [p[0], p[1]],
-            incident_faces,
-            silhouette_faces: [None; 2],
-            meridian: false,
-            edge: Some(index as Ix),
-        }));
-    }
-    let sides = if body.faces().iter().any(|face| face.surface.plane().is_none()) { mesh_sides(&triangles) } else { Vec::new() };
-    let sectors: Vec<_> = (0..body.faces().len() as Ix).map(|face| torus_sector(body, face)).collect();
+    let prepared = prepare_bodies(bodies)?;
     Ok(frames
         .par_iter()
         .map(|&[right, up, eye]| {
             let project = |p: Vec3| Vec3::new(p.dot(right), p.dot(up), p.dot(eye));
-            visible_lines(body, &triangles, &edges, &sides, &sectors, chord, project)
+            visible_lines(&prepared, project)
         })
         .collect())
+}
+
+fn sort_bodies<'a>(bodies: &[ViewBody<'a>]) -> Result<Vec<ViewBody<'a>>, BrepError> {
+    if bodies.iter().any(|body| body.occurrence.is_none()) {
+        return Err(BrepError::Invalid("multiple view bodies require occurrence identities".into()));
+    }
+    let mut ordered = bodies.to_vec();
+    ordered.sort_by_key(|body| body.occurrence);
+    if let Some(pair) = ordered.windows(2).find(|pair| pair[0].occurrence == pair[1].occurrence) {
+        return Err(BrepError::Invalid(format!("duplicate view occurrence identity {:?}", pair[0].occurrence)));
+    }
+    Ok(ordered)
+}
+
+struct PreparedBody<'a> {
+    view: ViewBody<'a>,
+    chord: f64,
+    face_base: Ix,
+    edge_base: Ix,
+}
+
+struct PreparedBodies<'a> {
+    bodies: Vec<PreparedBody<'a>>,
+    /// Global face index to (body index, local face).
+    faces: Vec<(usize, Ix)>,
+    /// Global edge index to (body index, local edge).
+    edges: Vec<(usize, Ix)>,
+    triangles: Vec<Triangle>,
+    candidates: Vec<Candidate>,
+    sides: Vec<MeshSide>,
+    sectors: Vec<Option<TorusSector>>,
+}
+
+impl<'a> PreparedBodies<'a> {
+    fn face(&self, global: Ix) -> (usize, Ix) {
+        self.faces[global as usize]
+    }
+
+    fn edge(&self, global: Ix) -> (usize, Ix) {
+        self.edges[global as usize]
+    }
+
+    fn edge_id(&self, global: Ix) -> TopoId {
+        let (body, local) = self.edge(global);
+        let view = self.bodies[body].view;
+        view.id(view.body.edges()[local as usize].id)
+    }
+
+    fn chord_of_face(&self, global: Ix) -> f64 {
+        self.bodies[self.face(global).0].chord
+    }
+
+    fn scope_of_face(&self, global: Ix) -> Option<TopoId> {
+        self.bodies[self.face(global).0].view.occurrence
+    }
+
+    fn global_edge(&self, body: usize, local: Ix) -> Ix {
+        self.bodies[body].edge_base + local
+    }
+}
+
+fn prepare_bodies<'a>(views: &[ViewBody<'a>]) -> Result<PreparedBodies<'a>, BrepError> {
+    let mut prepared = PreparedBodies {
+        bodies: Vec::with_capacity(views.len()),
+        faces: Vec::new(),
+        edges: Vec::new(),
+        triangles: Vec::new(),
+        candidates: Vec::new(),
+        sides: Vec::new(),
+        sectors: Vec::new(),
+    };
+    for (body_index, &view) in views.iter().enumerate() {
+        let body = view.body;
+        let chord = if body.has_curves() { body.chord() } else { 0.0 };
+        let face_base = prepared.faces.len() as Ix;
+        let edge_base = prepared.edges.len() as Ix;
+        prepared.faces.extend((0..body.faces().len() as Ix).map(|local| (body_index, local)));
+        prepared.edges.extend((0..body.edges().len() as Ix).map(|local| (body_index, local)));
+        let meshes = in_order((0..body.faces().len() as Ix).into_par_iter().map(|face| face_mesh(body, face, false, chord)))?;
+        let triangle_base = prepared.triangles.len();
+        for (local_face, mesh) in meshes.iter().enumerate() {
+            let face = face_base + local_face as Ix;
+            for tri in &mesh.triangles {
+                prepared.triangles.push(Triangle {
+                    points: tri.map(|i| view.point(mesh.points[i as usize])),
+                    face,
+                    curved: body.faces()[local_face].surface.plane().is_none(),
+                });
+            }
+        }
+        if body.faces().iter().any(|face| face.surface.plane().is_none()) {
+            let mut sides = mesh_sides(&prepared.triangles[triangle_base..], body_index);
+            for (_, _, triangle) in &mut sides {
+                *triangle += triangle_base;
+            }
+            prepared.sides.extend(sides);
+        }
+        for (local_edge, edge) in body.edges().iter().enumerate() {
+            let half = &body.half_edges()[edge.half as usize];
+            let faces = [edge.half, half.twin].map(|h| body.loops()[body.half_edges()[h as usize].loop_ix as usize].face);
+            let surfaces = faces.map(|f| &body.faces()[f as usize].surface);
+            // Adjacent torus patches sharing the generating circle's centre line
+            // and an edge have the same minor radius, even when reconstructed from
+            // different endpoints of a split sketch arc.
+            let torus_seam = matches!(surfaces, [Surface::Torus(a), Surface::Torus(b)]
+                if a.center == b.center && a.axis == b.axis && a.major == b.major && a.convex == b.convex);
+            if torus_seam
+                || surfaces[0] == surfaces[1]
+                || matches!(surfaces.map(|s| s.plane()), [Some(a), Some(b)] if same_direction(a.normal, b.normal))
+            {
+                continue;
+            }
+            let incident_faces = faces.map(|f| Some(face_base + f));
+            let global_edge = edge_base + local_edge as Ix;
+            prepared.candidates.extend(edge_points(body, local_edge as Ix, chord).windows(2).map(|p| Candidate {
+                points: [view.point(p[0]), view.point(p[1])],
+                incident_faces,
+                silhouette_faces: [None; 2],
+                meridian: false,
+                edge: Some(global_edge),
+                chord,
+                scope: view.occurrence,
+            }));
+        }
+        for local_face in 0..body.faces().len() as Ix {
+            prepared.sectors.push(torus_sector(body, local_face).map(|sector| sector.moved(view.placement)));
+        }
+        prepared.bodies.push(PreparedBody { view, chord, face_base, edge_base });
+    }
+    Ok(prepared)
 }
 
 fn same_direction(a: Vec3, b: Vec3) -> bool {
@@ -171,16 +347,16 @@ fn point_key(p: Vec3) -> [u64; 3] {
     p.to_array().map(|v| (v + 0.0).to_bits())
 }
 
-type MeshSide = ([[u64; 3]; 2], usize);
+type MeshSide = (usize, [[u64; 3]; 2], usize);
 
-fn mesh_sides(triangles: &[Triangle]) -> Vec<MeshSide> {
+fn mesh_sides(triangles: &[Triangle], body: usize) -> Vec<MeshSide> {
     let mut sides = Vec::with_capacity(3 * triangles.len());
     for (index, tri) in triangles.iter().enumerate() {
         let [a, b, c] = tri.points.map(point_key);
         for mut ends in [[a, b], [b, c], [c, a]] {
             ends.sort_unstable();
             if ends[0] != ends[1] {
-                sides.push((ends, index));
+                sides.push((body, ends, index));
             }
         }
     }
@@ -251,6 +427,20 @@ fn torus_sector(body: &Body, face: Ix) -> Option<TorusSector> {
 }
 
 impl TorusSector {
+    fn moved(self, m: Rigid) -> Self {
+        if m == Rigid::IDENTITY {
+            return self;
+        }
+        let arc = |a: Arc| Arc { center: m.apply(a.center), axis: m.apply_vector(a.axis), ..a };
+        Self {
+            surface: Torus { center: m.apply(self.surface.center), axis: m.apply_vector(self.surface.axis), ..self.surface },
+            meridian: arc(self.meridian),
+            meridian_ends: self.meridian_ends.map(|p| m.apply(p)),
+            parallel: arc(self.parallel),
+            parallel_ends: self.parallel_ends.map(|p| m.apply(p)),
+        }
+    }
+
     fn outline(self, project: impl Fn(Vec3) -> Vec3 + Copy, chord: f64) -> Option<Vec<[Vec3; 2]>> {
         let axis = project(self.surface.axis);
         if axis.z != 0.0 {
@@ -296,18 +486,10 @@ impl TorusSector {
     }
 }
 
-fn visible_lines(
-    body: &Body,
-    triangles: &[Triangle],
-    edges: &[Candidate],
-    sides: &[MeshSide],
-    sectors: &[Option<TorusSector>],
-    chord: f64,
-    project: impl Fn(Vec3) -> Vec3 + Copy,
-) -> OrthographicProjection {
+fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Copy) -> OrthographicProjection {
     let mut front = Vec::new();
-    let mut facing = Vec::with_capacity(triangles.len());
-    for tri in triangles {
+    let mut facing = Vec::with_capacity(prepared.triangles.len());
+    for tri in &prepared.triangles {
         let points = tri.points.map(project);
         let [a, b, c] = points.map(xy);
         let faces_eye = orient2d_det(a, b, c) > 0.0;
@@ -316,10 +498,13 @@ fn visible_lines(
             front.push(Triangle { points, ..*tri });
         }
     }
-    let mut candidates: Vec<_> = edges.iter().map(|edge| Candidate { points: edge.points.map(project), ..*edge }).collect();
-    let mut sector_faces = vec![false; sectors.len()];
-    for (face, sector) in sectors.iter().enumerate() {
-        let Some(lines) = sector.and_then(|sector| sector.outline(project, chord)) else { continue };
+    let mut candidates: Vec<_> = prepared.candidates.iter().map(|edge| Candidate { points: edge.points.map(project), ..*edge }).collect();
+    let mut sector_faces = vec![false; prepared.sectors.len()];
+    for (face, sector) in prepared.sectors.iter().enumerate() {
+        let Some(sector) = sector else { continue };
+        let chord = prepared.chord_of_face(face as Ix);
+        let scope = prepared.scope_of_face(face as Ix);
+        let Some(lines) = sector.outline(project, chord) else { continue };
         sector_faces[face] = true;
         candidates.extend(lines.into_iter().map(|points| Candidate {
             points,
@@ -327,28 +512,37 @@ fn visible_lines(
             silhouette_faces: [None; 2],
             meridian: true,
             edge: None,
+            chord,
+            scope,
         }));
     }
-    let mut sphere_group: Vec<Option<u32>> = vec![None; body.faces().len()];
+    let mut sphere_group: Vec<Option<u32>> = vec![None; prepared.faces.len()];
     let mut next_sphere_group = 0_u32;
-    let mut sphere_groups_3d: BTreeMap<([u64; 3], u64), Vec<Ix>> = BTreeMap::new();
-    for (face_ix, face) in body.faces().iter().enumerate() {
-        let Surface::Torus(t) = face.surface else { continue };
+    let mut sphere_groups_3d: BTreeMap<(usize, [u64; 3], u64), Vec<Ix>> = BTreeMap::new();
+    for face_ix in 0..prepared.faces.len() as Ix {
+        let (body_index, local_face) = prepared.face(face_ix);
+        let view = prepared.bodies[body_index].view;
+        let face = &view.body.faces()[local_face as usize];
+        let Surface::Torus(t) = view.surface(face.surface) else { continue };
         if t.major != 0.0 || t.minor <= 0.0 {
             continue;
         }
-        let key = ([(t.center.x + 0.0).to_bits(), (t.center.y + 0.0).to_bits(), (t.center.z + 0.0).to_bits()], (t.minor + 0.0).to_bits());
-        sphere_groups_3d.entry(key).or_default().push(face_ix as Ix);
+        let key = (body_index, [(t.center.x + 0.0).to_bits(), (t.center.y + 0.0).to_bits(), (t.center.z + 0.0).to_bits()], (t.minor + 0.0).to_bits());
+        sphere_groups_3d.entry(key).or_default().push(face_ix);
     }
-    for (_, group_faces) in sphere_groups_3d {
+    for ((body_index, _, _), group_faces) in sphere_groups_3d {
+        let prepared_body = &prepared.bodies[body_index];
+        let view = prepared_body.view;
+        let body = view.body;
         let face_set: BTreeSet<Ix> = group_faces.iter().copied().collect();
         let closed = !group_faces.is_empty()
             && group_faces.iter().all(|&face| {
-                body.face_loops(face).all(|loop_ix| {
+                let (_, local) = prepared.face(face);
+                body.face_loops(local).all(|loop_ix| {
                     body.loop_half_edges(loop_ix).all(|h| {
                         let twin = body.half_edges()[h as usize].twin;
                         let twin_face = body.loops()[body.half_edges()[twin as usize].loop_ix as usize].face;
-                        face_set.contains(&twin_face)
+                        face_set.contains(&(prepared_body.face_base + twin_face))
                     })
                 })
             });
@@ -356,7 +550,8 @@ fn visible_lines(
             continue;
         }
         let first_face = group_faces[0];
-        let Surface::Torus(t) = body.faces()[first_face as usize].surface else { continue };
+        let (_, first_local) = prepared.face(first_face);
+        let Surface::Torus(t) = view.surface(body.faces()[first_local as usize].surface) else { continue };
         let group_id = next_sphere_group;
         next_sphere_group += 1;
         for &face in &group_faces {
@@ -365,7 +560,7 @@ fn visible_lines(
         }
         let center3 = project(t.center);
         let radius = t.minor;
-        let half = libm::acos((1.0 - chord / radius).clamp(-1.0, 1.0));
+        let half = libm::acos((1.0 - prepared_body.chord / radius).clamp(-1.0, 1.0));
         let steps = if half > 0.0 { (std::f64::consts::PI / half).ceil() as usize } else { 64 }.clamp(32, 512);
         let mut prev = Vec3::new(center3.x + radius, center3.y, center3.z);
         for i in 1..=steps {
@@ -378,38 +573,44 @@ fn visible_lines(
                 silhouette_faces: [Some(first_face), None],
                 meridian: true,
                 edge: None,
+                chord: prepared_body.chord,
+                scope: view.occurrence,
             });
             prev = next;
         }
     }
     // A shared mesh side between front and back triangles is a silhouette, including within
     // curved faces where the body has no B-rep edge.
-    candidates.extend(sides.chunk_by(|a, b| a.0 == b.0).filter_map(|group| {
-        let (ends, first) = group[0];
-        let opposite = group[1..].iter().find(|&&(_, index)| facing[first] != facing[index] && !sector_faces[triangles[index].face as usize]);
-        (!sector_faces[triangles[first].face as usize]).then_some(opposite).flatten().map(|&(_, other)| Candidate {
+    candidates.extend(prepared.sides.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1).filter_map(|group| {
+        let (_, ends, first) = group[0];
+        let first_face = prepared.triangles[first].face;
+        let opposite =
+            group[1..].iter().find(|&&(_, _, index)| facing[first] != facing[index] && !sector_faces[prepared.triangles[index].face as usize]);
+        (!sector_faces[first_face as usize]).then_some(opposite).flatten().map(|&(_, _, other)| Candidate {
             points: ends.map(|key| project(key.map(f64::from_bits).into())),
             incident_faces: [None; 2],
-            silhouette_faces: [Some(triangles[first].face), Some(triangles[other].face)],
+            silhouette_faces: [Some(first_face), Some(prepared.triangles[other].face)],
             meridian: false,
             edge: None,
+            chord: prepared.chord_of_face(first_face),
+            scope: prepared.scope_of_face(first_face),
         })
     }));
     candidates.retain(|edge| xy(edge.points[0]) != xy(edge.points[1]));
 
     let mut hidden = vec![Vec::new(); candidates.len()];
-    clip_candidates(&candidates, &front, &sphere_group, chord, &mut hidden);
+    clip_candidates(&candidates, &front, &sphere_group, &mut hidden);
     let mut lines = Vec::new();
     let mut line_meta: Vec<(Option<TopoId>, [Option<Ix>; 2])> = Vec::new();
     let mut straight_edges = BTreeMap::new();
     let mut outline_edges = BTreeMap::new();
     let mut vertices = BTreeMap::new();
     let mut visible_edges = BTreeSet::new();
-    let mut clipped_edges = vec![false; body.edges().len()];
-    let mut visible_ends = vec![[false; 2]; body.edges().len()];
+    let mut clipped_edges = vec![false; prepared.edges.len()];
+    let mut visible_ends = vec![[false; 2]; prepared.edges.len()];
     let mut arcs = BTreeMap::new();
     let mut arc_tangencies = BTreeMap::new();
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<(Option<TopoId>, [[u64; 2]; 2])> = BTreeSet::new();
     for (edge, intervals) in candidates.iter().zip(&mut hidden) {
         if let Some(index) = edge.edge
             && !intervals.is_empty()
@@ -423,46 +624,53 @@ fn visible_lines(
             if start < end {
                 let points = [at(start), at(end)];
                 if let Some(index) = edge.edge {
-                    let source = &body.edges()[index as usize];
-                    if let Some(arc) = body.edge_arc(source) {
-                        let axis = project(arc.axis);
+                    let (body_index, local) = prepared.edge(index);
+                    let view = prepared.bodies[body_index].view;
+                    let source = &view.body.edges()[local as usize];
+                    if let Some(arc) = view.body.edge_arc(source) {
+                        let axis = project(view.vector(arc.axis));
                         if axis.x == 0.0 && axis.y == 0.0 {
-                            let extrema = arc_tangencies.entry(source.id).or_insert([None; 4]);
-                            visible_tangencies(xy(project(arc.center)), arc.radius, points, extrema);
+                            let extrema = arc_tangencies.entry(view.id(source.id)).or_insert([None; 4]);
+                            visible_tangencies(xy(project(view.point(arc.center))), arc.radius, points, extrema);
                         }
                     }
                 }
                 let mut key = points.map(|p| [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()]);
                 key.sort_unstable();
-                if key[0] != key[1] && seen.insert(key) {
-                    let edge_id = edge.edge.map(|index| body.edges()[index as usize].id);
+                if key[0] != key[1] && seen.insert((edge.scope, key)) {
+                    let edge_id = edge.edge.map(|index| prepared.edge_id(index));
                     let faces = if edge.edge.is_some() { edge.incident_faces } else { edge.silhouette_faces };
                     lines.push(points);
                     line_meta.push((edge_id, faces));
                     if let Some(index) = edge.edge {
                         visible_edges.insert(index);
-                        let source = &body.edges()[index as usize];
+                        let (body_index, local) = prepared.edge(index);
+                        let view = prepared.bodies[body_index].view;
+                        let body = view.body;
+                        let source = &body.edges()[local as usize];
                         if source.curve.is_none() {
                             straight_edges
-                                .entry(source.id)
+                                .entry(view.id(source.id))
                                 .or_insert_with(|| ProjectedStraightEdge { endpoints: [a, b], visible: Vec::new() })
                                 .visible
                                 .push(points);
                         }
                         let half = &body.half_edges()[source.half as usize];
                         if let Some(arc) = body.edge_arc(source) {
-                            let axis = project(arc.axis);
+                            let axis = project(view.vector(arc.axis));
                             if axis.x == 0.0 && axis.y == 0.0 {
-                                let target = arcs.entry(source.id).or_insert_with(|| {
-                                    let from = body.point(half.origin);
-                                    let to = body.point(body.half_edges()[half.twin as usize].origin);
-                                    let center = xy(project(arc.center));
+                                let target = arcs.entry(view.id(source.id)).or_insert_with(|| {
+                                    let from_local = body.point(half.origin);
+                                    let to_local = body.point(body.half_edges()[half.twin as usize].origin);
+                                    let from = view.point(from_local);
+                                    let to = view.point(to_local);
+                                    let center = xy(project(view.point(arc.center)));
                                     let start = xy(project(if axis.z > 0.0 { from } else { to }));
                                     ProjectedArc {
                                         center,
                                         radius: arc.radius,
                                         start: libm::atan2(start.y - center.y, start.x - center.x),
-                                        sweep: arc.sweep(from, to),
+                                        sweep: arc.sweep(from_local, to_local),
                                         visible: Vec::new(),
                                     }
                                 });
@@ -471,9 +679,9 @@ fn visible_lines(
                         }
                         for (end_index, vertex) in [half.origin, body.half_edges()[half.twin as usize].origin].into_iter().enumerate() {
                             let vertex = &body.vertices()[vertex as usize];
-                            let projected = project(vertex.point);
+                            let projected = project(view.point(vertex.point));
                             if (start == 0.0 && projected == edge.points[0]) || (end == 1.0 && projected == edge.points[1]) {
-                                vertices.insert(vertex.id, xy(projected));
+                                vertices.insert(view.id(vertex.id), xy(projected));
                                 visible_ends[index as usize][end_index] = true;
                             }
                         }
@@ -496,11 +704,17 @@ fn visible_lines(
     let mut projected_circles = BTreeMap::new();
     let mut hole_faces = BTreeMap::new();
     let mut circular_edges = BTreeSet::new();
-    let tol = (4.0 * chord).max(0.1);
     for &index in &visible_edges {
-        let edge = &body.edges()[index as usize];
+        let (body_index, local) = prepared.edge(index);
+        let prepared_body = &prepared.bodies[body_index];
+        let view = prepared_body.view;
+        let body = view.body;
+        let tol = (4.0 * prepared_body.chord).max(0.1);
+        let edge = &body.edges()[local as usize];
+        let edge_id = view.id(edge.id);
         let Some(arc) = body.edge_arc(edge) else { continue };
-        let axis = project(arc.axis);
+        let axis = project(view.vector(arc.axis));
+        let center3 = view.point(arc.center);
         if axis.x != 0.0 || axis.y != 0.0 {
             if axis.z != 0.0 {
                 continue;
@@ -511,7 +725,7 @@ fn visible_lines(
                 .filter_map(|part_edge| {
                     let part = body.edge_arc(part_edge)?;
                     (part.center == arc.center && (part.axis == arc.axis || part.axis == -arc.axis) && part.radius == arc.radius)
-                        .then_some(part_edge.id)
+                        .then(|| view.id(part_edge.id))
                 })
                 .collect();
             let mut derived = TopoId::derive("drawing.circle");
@@ -532,7 +746,7 @@ fn visible_lines(
                 normal = Vec2::new(-normal.x, -normal.y);
             }
             let radius = arc.radius;
-            let center = xy(project(arc.center));
+            let center = xy(project(center3));
             let mut intervals: Vec<[f64; 2]> = lines
                 .iter()
                 .zip(&line_meta)
@@ -583,8 +797,8 @@ fn visible_lines(
             outline_edges.insert(circle_id, ProjectedStraightEdge { endpoints: [at(-radius), at(radius)], visible });
             continue;
         }
-        let center = xy(project(arc.center));
-        arc_centers.insert(edge.id, center);
+        let center = xy(project(center3));
+        arc_centers.insert(edge_id, center);
         let half = &body.half_edges()[edge.half as usize];
         let straight_sides = [edge.half, half.twin].map(|h| {
             let half = &body.half_edges()[h as usize];
@@ -598,34 +812,34 @@ fn visible_lines(
             let segment = |side: &crate::HalfEdge, at_arc: Ix, far: Ix| {
                 let straight = &body.edges()[side.edge as usize];
                 let at_second = at_arc != body.half_edges()[straight.half as usize].origin;
-                (straight.curve.is_none() && visible_ends[side.edge as usize][usize::from(at_second)])
-                    .then(|| (straight.id, [xy(project(body.point(far))), xy(project(body.point(at_arc)))]))
+                (straight.curve.is_none() && visible_ends[prepared.global_edge(body_index, side.edge) as usize][usize::from(at_second)])
+                    .then(|| (view.id(straight.id), [xy(project(view.point(body.point(far)))), xy(project(view.point(body.point(at_arc))))]))
             };
             Some([segment(before, half.origin, before.origin)?, segment(after, after.origin, body.half_edges()[after.twin as usize].origin)?])
         });
         match straight_sides {
             [Some(a), Some(b)] if a != [b[1], b[0]] => {}
             [Some(sides), _] | [_, Some(sides)] => {
-                rounded_sides.insert(edge.id, sides);
+                rounded_sides.insert(edge_id, sides);
             }
             [None, None] => {}
         }
         for loop_ix in [half.loop_ix, body.half_edges()[half.twin as usize].loop_ix] {
-            if !checked_loops.insert(loop_ix) {
+            if !checked_loops.insert((body_index, loop_ix)) {
                 continue;
             }
             // The loop closes the arcs by topology. Its radii can differ by rounding.
             let radius = body.loop_half_edges(loop_ix).try_fold(arc.radius, |radius, i| {
                 let index = body.half_edges()[i as usize].edge;
                 let part = body.edge_arc(&body.edges()[index as usize])?;
-                let axis = project(part.axis);
+                let axis = project(view.vector(part.axis));
                 (part.center == arc.center && axis.x == 0.0 && axis.y == 0.0).then_some(radius.max(part.radius))
             });
             if let Some(radius) = radius {
                 let edges = body.loop_half_edges(loop_ix).map(|i| body.half_edges()[i as usize].edge);
-                if edges.clone().all(|index| visible_edges.contains(&index)) {
+                if edges.clone().all(|index| visible_edges.contains(&prepared.global_edge(body_index, index))) {
                     circles.push((center, radius));
-                    let mut loop_ids: Vec<_> = edges.clone().map(|index| body.edges()[index as usize].id).collect();
+                    let mut loop_ids: Vec<_> = edges.clone().map(|index| view.id(body.edges()[index as usize].id)).collect();
                     loop_ids.sort_unstable();
                     let mut derived = TopoId::derive("drawing.circle");
                     for &id in &loop_ids {
@@ -636,19 +850,20 @@ fn visible_lines(
                     let face = &body.faces()[body.loops()[loop_ix as usize].face as usize];
                     // A boss also has an inner loop at its foot. Only a concave wall bounds a bore.
                     if loop_ix != face.first_loop
-                        && face.surface.plane().is_some_and(|plane| project(plane.normal).z > 0.0)
+                        && face.surface.plane().is_some_and(|plane| project(view.vector(plane.normal)).z > 0.0)
                         && body.loop_half_edges(loop_ix).all(|h| {
                             let half = &body.half_edges()[h as usize];
                             let twin = &body.half_edges()[half.twin as usize];
                             let wall = &body.faces()[body.loops()[twin.loop_ix as usize].face as usize];
-                            !clipped_edges[half.edge as usize] && matches!(wall.surface, Surface::Cylinder(c) if !c.convex)
+                            !clipped_edges[prepared.global_edge(body_index, half.edge) as usize]
+                                && matches!(wall.surface, Surface::Cylinder(c) if !c.convex)
                         })
                     {
-                        hole_faces.insert(id, face.id);
+                        hole_faces.insert(id, view.id(face.id));
                     }
                     projected_circles.insert(id, ProjectedCircle { center, radius, visible });
                 }
-                circular_edges.extend(edges.map(|index| body.edges()[index as usize].id));
+                circular_edges.extend(edges.map(|index| view.id(body.edges()[index as usize].id)));
             }
         }
     }
@@ -667,7 +882,7 @@ fn visible_lines(
         }
         let t = orient2d_det(c, d, b) / (orient2d_det(c, d, a) - orient2d_det(c, d, b));
         let s = orient2d_det(a, b, d) / (orient2d_det(a, b, c) - orient2d_det(a, b, d));
-        let corner = Vec2::new(b.x + (b.x - a.x) * t, b.y + (b.y - a.y) * t);
+        let corner = Vec2::new(b.x + (b.x - a.x) * t, b.y + (b.y - a.y) * s);
         if t > 0.0 && s > 0.0 && corner.x.is_finite() && corner.y.is_finite() {
             small_fillets.insert(arc_id);
             let replacements = [[b, corner], [d, corner]];
@@ -675,7 +890,7 @@ fn visible_lines(
             for segment in replacements {
                 let mut key = segment.map(|p| [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()]);
                 key.sort_unstable();
-                if key[0] != key[1] && seen.insert(key) {
+                if key[0] != key[1] && seen.insert((None, key)) {
                     lines.push(segment);
                     line_meta.push((None, [None; 2]));
                 }
@@ -705,10 +920,15 @@ fn visible_lines(
         t_max: f64,
         visible_sides: [Vec<[Vec2; 2]>; 2],
     }
-    type CylKey = (i64, i64, i64, i64);
+    type CylKey = (usize, i64, i64, i64, i64);
     let mut cyl_groups: BTreeMap<CylKey, Vec<CylinderPart>> = BTreeMap::new();
-    for (face_ix, face) in body.faces().iter().enumerate() {
-        let Surface::Cylinder(cyl) = face.surface else { continue };
+    for face_ix in 0..prepared.faces.len() as Ix {
+        let (body_index, local_face) = prepared.face(face_ix);
+        let prepared_body = &prepared.bodies[body_index];
+        let view = prepared_body.view;
+        let body = view.body;
+        let face = &body.faces()[local_face as usize];
+        let Surface::Cylinder(cyl) = view.surface(face.surface) else { continue };
         let axis = project(cyl.axis);
         if axis.z != 0.0 {
             continue;
@@ -728,8 +948,9 @@ fn visible_lines(
         let mut visible_sides = [Vec::new(), Vec::new()];
         let mut t_min = f64::INFINITY;
         let mut t_max = f64::NEG_INFINITY;
+        let tol = (4.0 * prepared_body.chord).max(0.1);
         for (&[a, b], &(_, faces)) in lines.iter().zip(&line_meta) {
-            if !faces.contains(&Some(face_ix as Ix)) {
+            if !faces.contains(&Some(face_ix)) {
                 continue;
             }
             let d = Vec2::new(b.x - a.x, b.y - a.y);
@@ -750,9 +971,9 @@ fn visible_lines(
         }
         if !visible_sides[0].is_empty() || !visible_sides[1].is_empty() {
             let quant = |v: f64| (v * 1e6).round() as i64;
-            let key = (quant(axis_dir.x), quant(axis_dir.y), quant(perp), quant(cyl.radius));
+            let key = (body_index, quant(axis_dir.x), quant(axis_dir.y), quant(perp), quant(cyl.radius));
             cyl_groups.entry(key).or_default().push(CylinderPart {
-                face_id: face.id,
+                face_id: view.id(face.id),
                 axis_origin,
                 axis_dir,
                 radius: cyl.radius,
@@ -762,7 +983,8 @@ fn visible_lines(
             });
         }
     }
-    for (_, mut parts) in cyl_groups {
+    for ((body_index, ..), mut parts) in cyl_groups {
+        let tol = (4.0 * prepared.bodies[body_index].chord).max(0.1);
         parts.sort_by(|a, b| a.t_min.total_cmp(&b.t_min).then(a.t_max.total_cmp(&b.t_max)).then(a.face_id.cmp(&b.face_id)));
         struct MergedCylinder {
             face_ids: Vec<TopoId>,
@@ -833,8 +1055,12 @@ fn visible_lines(
     }
 
     // Cone silhouettes: internal mesh outlines of the cone face, in the face's provenance.
-    for (face_ix, face) in body.faces().iter().enumerate() {
-        let Surface::Cone(cone) = face.surface else { continue };
+    for face_ix in 0..prepared.faces.len() as Ix {
+        let (body_index, local_face) = prepared.face(face_ix);
+        let view = prepared.bodies[body_index].view;
+        let body = view.body;
+        let face = &body.faces()[local_face as usize];
+        let Surface::Cone(cone) = view.surface(face.surface) else { continue };
         let axis = project(cone.axis);
         if axis.z != 0.0 || (axis.x == 0.0 && axis.y == 0.0) {
             continue;
@@ -842,13 +1068,13 @@ fn visible_lines(
         let axis_dir = Vec2::new(axis.x, axis.y);
         let normal = Vec2::new(-axis_dir.y, axis_dir.x);
         let origin = xy(project(cone.origin));
-        let fi = face_ix as Ix;
+        let fi = face_ix;
         let mut t_min = f64::INFINITY;
         let mut t_max = f64::NEG_INFINITY;
-        for loop_ix in body.face_loops(fi) {
+        for loop_ix in body.face_loops(local_face) {
             for half in body.loop_half_edges(loop_ix) {
                 let origin_vertex = body.half_edges()[half as usize].origin;
-                let point = body.point(origin_vertex);
+                let point = view.point(body.point(origin_vertex));
                 let t = (point - cone.origin).dot(cone.axis);
                 t_min = t_min.min(t);
                 t_max = t_max.max(t);
@@ -888,25 +1114,28 @@ fn visible_lines(
                 let r = cone.radius + cone.slope * t;
                 Vec2::new(origin.x + axis_dir.x * t + normal.x * sign * r, origin.y + axis_dir.y * t + normal.y * sign * r)
             };
-            let id = TopoId::derive("drawing.cone.side").id(face.id).index(side as u64).finish();
+            let id = TopoId::derive("drawing.cone.side").id(view.id(face.id)).index(side as u64).finish();
             outline_edges.insert(id, ProjectedStraightEdge { endpoints: [line(t_min), line(t_max)], visible: segments });
         }
     }
 
     type SphereGroup = (Vec2, f64, Vec<TopoId>, Vec<[Vec2; 2]>);
     let mut spheres = BTreeSet::new();
-    let mut sphere_groups: BTreeMap<([u64; 2], u64), SphereGroup> = BTreeMap::new();
-    for (face_ix, face) in body.faces().iter().enumerate() {
-        let Surface::Torus(t) = face.surface else { continue };
+    let mut sphere_groups: BTreeMap<(usize, [u64; 2], u64), SphereGroup> = BTreeMap::new();
+    for face_ix in 0..prepared.faces.len() as Ix {
+        let (body_index, local_face) = prepared.face(face_ix);
+        let view = prepared.bodies[body_index].view;
+        let face = &view.body.faces()[local_face as usize];
+        let Surface::Torus(t) = view.surface(face.surface) else { continue };
         if t.major != 0.0 || t.minor <= 0.0 {
             continue;
         }
         let center = xy(project(t.center));
-        let key = ([(center.x + 0.0).to_bits(), (center.y + 0.0).to_bits()], (t.minor + 0.0).to_bits());
+        let key = (body_index, [(center.x + 0.0).to_bits(), (center.y + 0.0).to_bits()], (t.minor + 0.0).to_bits());
         let entry = sphere_groups.entry(key).or_insert_with(|| (center, t.minor, Vec::new(), Vec::new()));
-        entry.2.push(face.id);
+        entry.2.push(view.id(face.id));
         for (&segment, &(_, faces)) in lines.iter().zip(&line_meta) {
-            if faces.contains(&Some(face_ix as Ix)) {
+            if faces.contains(&Some(face_ix)) {
                 entry.3.push(segment);
             }
         }
@@ -967,7 +1196,7 @@ fn bounds(points: &[Vec3]) -> Box2 {
         .fold((xy(points[0]), xy(points[0])), |(a, b), p| (Vec2::new(a.x.min(p.x), a.y.min(p.y)), Vec2::new(b.x.max(p.x), b.y.max(p.y))))
 }
 
-fn clip_candidates(candidates: &[Candidate], triangles: &[Triangle], sphere_group: &[Option<u32>], chord: f64, hidden: &mut [Vec<[f64; 2]>]) {
+fn clip_candidates(candidates: &[Candidate], triangles: &[Triangle], sphere_group: &[Option<u32>], hidden: &mut [Vec<[f64; 2]>]) {
     let edges: Vec<_> = candidates.iter().map(|e| bounds(&e.points)).collect();
     let faces: Vec<_> = triangles.iter().map(|t| bounds(&t.points)).collect();
     let mut events: Vec<_> =
@@ -977,7 +1206,7 @@ fn clip_candidates(candidates: &[Candidate], triangles: &[Triangle], sphere_grou
     let mut active_faces: Vec<usize> = Vec::new();
     let mut clip = |e: usize, f: usize| {
         if overlap(edges[e], faces[f])
-            && let Some(interval) = hidden_interval(&candidates[e], &triangles[f], sphere_group, chord)
+            && let Some(interval) = hidden_interval(&candidates[e], &triangles[f], sphere_group)
         {
             hidden[e].push(interval);
         }
@@ -999,7 +1228,7 @@ fn clip_candidates(candidates: &[Candidate], triangles: &[Triangle], sphere_grou
     }
 }
 
-fn hidden_interval(edge: &Candidate, triangle: &Triangle, sphere_group: &[Option<u32>], chord: f64) -> Option<[f64; 2]> {
+fn hidden_interval(edge: &Candidate, triangle: &Triangle, sphere_group: &[Option<u32>]) -> Option<[f64; 2]> {
     let [a, b, c] = triangle.points;
     let incident = edge.incident_faces.contains(&Some(triangle.face))
         || (edge.meridian
@@ -1013,7 +1242,7 @@ fn hidden_interval(edge: &Candidate, triangle: &Triangle, sphere_group: &[Option
     // exact mesh depth, including other parts of the body in front of the edge.
     let [start, end] = edge.points.map(|mut p| {
         if incident {
-            p.z += chord;
+            p.z += edge.chord;
         }
         p
     });
@@ -1047,19 +1276,8 @@ mod tests {
 
     #[test]
     fn only_the_inner_circle_of_a_washer_is_a_hole_on_the_visible_cap() {
-        use crate::{ProfileArc, ProfileLoop, Region, extrude};
-        let circle = |tag, radius| {
-            let id = |k| TopoId::derive(tag).index(k).finish();
-            ProfileLoop {
-                points: [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)].map(|(x, y)| Vec2::new(x * radius, y * radius)).to_vec(),
-                vertices: (0..4).map(|k| [id(k), id(k + 4)]).collect(),
-                sides: (8..12).map(id).collect(),
-                arcs: vec![Some(ProfileArc { center: Vec2::default(), ccw: true }); 4],
-            }
-        };
         let caps = ["bottom", "top"].map(|tag| TopoId::derive(tag).finish());
-        let region = Region { outer: circle("outer", 8.), holes: vec![circle("inner", 2.)], caps };
-        let body = extrude(&[region], 0., 1.).unwrap();
+        let body = washer();
         let [front, top, left] = orthographic_projections(&body).unwrap();
         assert!(front.hole_faces.is_empty() && left.hole_faces.is_empty());
         assert_eq!(top.lines.len(), top.line_sources.len());
@@ -1104,21 +1322,220 @@ mod tests {
     #[test]
     fn clips_only_the_middle_of_a_line_behind_a_face() {
         let points = [Vec3::new(-2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)];
-        let edge = Candidate { points, incident_faces: [None; 2], silhouette_faces: [None; 2], meridian: false, edge: None };
+        let edge = Candidate { points, incident_faces: [None; 2], silhouette_faces: [None; 2], meridian: false, edge: None, chord: 0.0, scope: None };
         let face = Triangle { points: [Vec3::new(-1.0, -1.0, 1.0), Vec3::new(1.0, -1.0, 1.0), Vec3::new(0.0, 1.0, 1.0)], face: 0, curved: false };
-        assert_eq!(hidden_interval(&edge, &face, &[], 0.0), Some([0.375, 0.625]));
+        assert_eq!(hidden_interval(&edge, &face, &[]), Some([0.375, 0.625]));
         let nearer = Candidate { points: points.map(|p| Vec3::new(p.x, p.y, 2.0)), ..edge };
-        assert_eq!(hidden_interval(&nearer, &face, &[], 0.0), None);
+        assert_eq!(hidden_interval(&nearer, &face, &[]), None);
+    }
+
+    fn box_body(tag: &str, at: Vec3, size: Vec3) -> Body {
+        let max = Vec3::new(at.x + size.x, at.y + size.y, at.z + size.z);
+        crate::cuboid(TopoId::derive(tag).finish(), at, max).unwrap()
+    }
+
+    fn occurrence(tag: &str) -> TopoId {
+        TopoId::derive("test.occurrence").tag(tag).finish()
+    }
+
+    fn washer() -> Body {
+        use crate::{ProfileArc, ProfileLoop, Region, extrude};
+        let circle = |tag, radius| {
+            let id = |k| TopoId::derive(tag).index(k).finish();
+            ProfileLoop {
+                points: [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)].map(|(x, y)| Vec2::new(x * radius, y * radius)).to_vec(),
+                vertices: (0..4).map(|k| [id(k), id(k + 4)]).collect(),
+                sides: (8..12).map(id).collect(),
+                arcs: vec![Some(ProfileArc { center: Vec2::default(), ccw: true }); 4],
+            }
+        };
+        let caps = ["bottom", "top"].map(|tag| TopoId::derive(tag).finish());
+        let region = Region { outer: circle("outer", 8.), holes: vec![circle("inner", 2.)], caps };
+        extrude(&[region], 0., 1.).unwrap()
+    }
+
+    #[test]
+    fn a_single_body_keeps_unscoped_supports_through_the_set_api() {
+        let body = box_body("single", Vec3::ZERO, Vec3::new(10., 20., 5.));
+        let direct = projections_in_frames(&body, &STANDARD_FRAMES[..3]).unwrap();
+        let via_set = projections_of_bodies_in_frames(&[ViewBody::single(&body)], &STANDARD_FRAMES[..3]).unwrap();
+        let raw: BTreeSet<_> = body.edges().iter().map(|edge| edge.id).collect();
+        for (direct, via_set) in direct.iter().zip(&via_set) {
+            assert_eq!(direct.lines, via_set.lines);
+            assert_eq!(direct.line_sources, via_set.line_sources);
+            assert_eq!(direct.straight_edges.keys().collect::<Vec<_>>(), via_set.straight_edges.keys().collect::<Vec<_>>());
+            assert_eq!(direct.vertices, via_set.vertices);
+            assert!(via_set.line_sources.iter().flatten().all(|id| raw.contains(id)));
+        }
+    }
+
+    #[test]
+    fn different_bodies_share_one_visibility_result() {
+        let a_body = box_body("a", Vec3::ZERO, Vec3::new(10., 10., 2.));
+        let b_body = box_body("b", Vec3::new(20., 0., 0.), Vec3::new(30., 10., 2.));
+        let a = ViewBody::placed(&a_body, Rigid::IDENTITY, occurrence("a"));
+        let b = ViewBody::placed(&b_body, Rigid::IDENTITY, occurrence("b"));
+        let frame = [STANDARD_FRAMES[0]];
+        let alone = |view: ViewBody<'_>| projections_of_bodies_in_frames(&[view], &frame).unwrap().pop().unwrap();
+        let alone_a = alone(a);
+        let alone_b = alone(b);
+        let both = projections_of_bodies_in_frames(&[a, b], &frame).unwrap().pop().unwrap();
+        assert_eq!(both.lines.len(), alone_a.lines.len() + alone_b.lines.len());
+        let sources: BTreeSet<_> = both.line_sources.iter().flatten().copied().collect();
+        let expected: BTreeSet<_> = alone_a.line_sources.iter().chain(&alone_b.line_sources).flatten().copied().collect();
+        assert_eq!(sources, expected);
+    }
+
+    #[test]
+    fn multiple_bodies_require_unique_occurrence_identities() {
+        let a = box_body("missing_a", Vec3::ZERO, Vec3::new(10., 10., 2.));
+        let b = box_body("missing_b", Vec3::new(20., 0., 0.), Vec3::new(10., 10., 2.));
+        let frame = [STANDARD_FRAMES[0]];
+        assert!(matches!(projections_of_bodies_in_frames(&[ViewBody::single(&a), ViewBody::single(&b)], &frame), Err(BrepError::Invalid(_))));
+        let same = occurrence("same");
+        assert!(matches!(
+            projections_of_bodies_in_frames(&[ViewBody::placed(&a, Rigid::IDENTITY, same), ViewBody::placed(&b, Rigid::IDENTITY, same)], &frame),
+            Err(BrepError::Invalid(_))
+        ));
+        assert!(matches!(
+            projections_of_bodies_in_frames(&[ViewBody::placed(&a, Rigid::IDENTITY, occurrence("one")), ViewBody::single(&b)], &frame),
+            Err(BrepError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn two_placements_of_one_body_keep_occurrence_supports_distinct() {
+        let body = box_body("repeated", Vec3::ZERO, Vec3::new(10., 10., 2.));
+        let a = occurrence("a");
+        let b = occurrence("b");
+        let first = ViewBody::placed(&body, Rigid::IDENTITY, a);
+        let second = ViewBody::placed(&body, Rigid::translation(Vec3::new(20., 0., 0.)), b);
+        let frame = [STANDARD_FRAMES[0]];
+        let one = projections_of_bodies_in_frames(&[first], &frame).unwrap().pop().unwrap();
+        let both = projections_of_bodies_in_frames(&[first, second], &frame).unwrap().pop().unwrap();
+        let raw: BTreeSet<_> = body.edges().iter().map(|edge| edge.id).collect();
+        let keys: BTreeSet<_> = both.straight_edges.keys().copied().collect();
+        let a_keys: BTreeSet<_> = one.straight_edges.keys().copied().collect();
+        assert!(keys.is_disjoint(&raw));
+        assert!(both.line_sources.iter().flatten().all(|id| !raw.contains(id)));
+        assert_eq!(both.lines.len(), 2 * one.lines.len());
+        assert_eq!(keys.len(), 2 * one.straight_edges.len());
+        for &id in &a_keys {
+            assert!(keys.contains(&id), "first occurrence support");
+            let raw_id = raw.iter().copied().find(|&raw_id| first.id(raw_id) == id).unwrap();
+            assert_eq!(first.id(raw_id), TopoId::derive("drawing.occurrence").id(a).id(raw_id).finish());
+        }
+        let single_b = projections_of_bodies_in_frames(&[second], &frame).unwrap().pop().unwrap();
+        let b_keys: BTreeSet<_> = single_b.straight_edges.keys().copied().collect();
+        assert!(a_keys.is_disjoint(&b_keys));
+        assert!(a_keys.is_subset(&keys) && b_keys.is_subset(&keys));
+        assert_eq!(keys.len(), a_keys.len() + b_keys.len());
+        let coincident = projections_of_bodies_in_frames(&[first, ViewBody::placed(&body, Rigid::IDENTITY, b)], &frame).unwrap().pop().unwrap();
+        assert_eq!(coincident.lines.len(), 2 * one.lines.len());
+        assert_eq!(coincident.straight_edges.len(), 2 * one.straight_edges.len());
+    }
+
+    #[test]
+    fn another_occurrence_hides_lines_behind_its_face() {
+        let body = box_body("overlap", Vec3::ZERO, Vec3::new(10., 10., 2.));
+        let front = ViewBody::placed(&body, Rigid::IDENTITY, occurrence("front"));
+        let back = ViewBody::placed(&body, Rigid::translation(Vec3::new(5., 10., 0.)), occurrence("back"));
+        let frame = [STANDARD_FRAMES[0]];
+        let alone_front = projections_of_bodies_in_frames(&[front], &frame).unwrap().pop().unwrap();
+        let alone_back = projections_of_bodies_in_frames(&[back], &frame).unwrap().pop().unwrap();
+        let both = projections_of_bodies_in_frames(&[front, back], &frame).unwrap().pop().unwrap();
+        assert!(both.lines.len() < alone_front.lines.len() + alone_back.lines.len());
+        assert_eq!(alone_front.lines.len(), 4);
+        for line in &alone_front.lines {
+            assert!(both.lines.contains(line), "near occurrence stays visible");
+        }
+        let line_key = |[a, b]: &[Vec2; 2]| {
+            let ends = [[(a.x + 0.0).to_bits(), (a.y + 0.0).to_bits()], [(b.x + 0.0).to_bits(), (b.y + 0.0).to_bits()]];
+            if ends[0] <= ends[1] { [ends[0], ends[1]] } else { [ends[1], ends[0]] }
+        };
+        let back_visible: BTreeSet<_> = both
+            .line_sources
+            .iter()
+            .zip(&both.lines)
+            .filter(|(source, _)| source.is_some_and(|id| alone_back.line_sources.iter().flatten().any(|other| *other == id)))
+            .map(|(_, line)| line_key(line))
+            .collect();
+        assert!(!back_visible.is_empty());
+        assert!(back_visible.len() < alone_back.lines.len());
+    }
+
+    #[test]
+    fn placed_projection_is_deterministic_and_independent_of_occurrence_order() {
+        let body = box_body("ordered", Vec3::ZERO, Vec3::new(10., 10., 2.));
+        let front = ViewBody::placed(&body, Rigid::IDENTITY, occurrence("front"));
+        let back = ViewBody::placed(&body, Rigid::translation(Vec3::new(5., 10., 0.)), occurrence("back"));
+        let frame = [STANDARD_FRAMES[0]];
+        let run = |bodies: &[ViewBody<'_>]| projections_of_bodies_in_frames(bodies, &frame).unwrap().pop().unwrap();
+        let first = run(&[front, back]);
+        let again = run(&[front, back]);
+        assert_eq!(first.lines, again.lines);
+        assert_eq!(first.line_sources, again.line_sources);
+        let single_thread = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| run(&[front, back]));
+        assert_eq!(first.lines, single_thread.lines);
+        assert_eq!(first.line_sources, single_thread.line_sources);
+        let reversed = run(&[back, front]);
+        assert_eq!(first.lines, reversed.lines);
+        assert_eq!(first.line_sources, reversed.line_sources);
+        assert_eq!(first.straight_edges.keys().collect::<Vec<_>>(), reversed.straight_edges.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_completely_covered_occurrence_has_no_visible_supports() {
+        let cover_body = box_body("cover", Vec3::ZERO, Vec3::new(30., 10., 20.));
+        let hidden_body = box_body("covered", Vec3::new(10., 20., 5.), Vec3::new(10., 10., 10.));
+        let cover = ViewBody::placed(&cover_body, Rigid::IDENTITY, occurrence("cover"));
+        let hidden = ViewBody::placed(&hidden_body, Rigid::IDENTITY, occurrence("covered"));
+        let frame = [STANDARD_FRAMES[0]];
+        let alone_cover = projections_of_bodies_in_frames(&[cover], &frame).unwrap().pop().unwrap();
+        let alone_hidden = projections_of_bodies_in_frames(&[hidden], &frame).unwrap().pop().unwrap();
+        let both = projections_of_bodies_in_frames(&[cover, hidden], &frame).unwrap().pop().unwrap();
+        assert_eq!(both.lines, alone_cover.lines);
+        assert_eq!(both.line_sources, alone_cover.line_sources);
+        let hidden_sources: BTreeSet<_> = alone_hidden.line_sources.iter().flatten().copied().collect();
+        assert!(both.line_sources.iter().flatten().all(|id| !hidden_sources.contains(id)));
+        assert!(both.straight_edges.keys().all(|id| !hidden_sources.contains(id)));
+    }
+
+    #[test]
+    fn a_rotated_curved_body_projects_scoped_geometry() {
+        let body = washer();
+        let rotation = Rigid::frame(Vec3::ZERO, Vec3::new(1., 0., 0.), Vec3::new(0., 0., 1.), Vec3::new(0., -1., 0.));
+        let placed = ViewBody::placed(&body, rotation, occurrence("rotated"));
+        let view = projections_of_bodies_in_frames(&[placed], &[STANDARD_FRAMES[0]]).unwrap().pop().unwrap();
+        assert!(!view.lines.is_empty());
+        assert!(view.projected_circles.values().any(|circle| circle.radius == 8.0));
+        assert!(view.projected_circles.values().any(|circle| circle.radius == 2.0));
+        let raw: BTreeSet<_> = body.edges().iter().map(|edge| edge.id).collect();
+        let expected: BTreeSet<_> =
+            body.edges().iter().filter(|edge| body.edge_arc(edge).is_some_and(|arc| arc.center.z == 1.0)).map(|edge| placed.id(edge.id)).collect();
+        assert_eq!(expected.len(), 8);
+        assert!(expected.is_disjoint(&raw));
+        let sources: BTreeSet<_> = view
+            .projected_circles
+            .values()
+            .flat_map(|circle| &circle.visible)
+            .map(|segment| {
+                let index = view.lines.iter().position(|line| line == segment).unwrap();
+                view.line_sources[index].unwrap()
+            })
+            .collect();
+        assert_eq!(sources, expected);
     }
 
     #[test]
     fn an_incident_rim_uses_the_mesh_chord_without_ignoring_nearer_surfaces() {
         let points = [Vec3::new(-2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)];
-        let edge = Candidate { points, incident_faces: [Some(0), None], silhouette_faces: [None; 2], meridian: false, edge: None };
+        let edge =
+            Candidate { points, incident_faces: [Some(0), None], silhouette_faces: [None; 2], meridian: false, edge: None, chord: 0.5, scope: None };
         let mut face =
             Triangle { points: [Vec3::new(-1.0, -1.0, 0.25), Vec3::new(1.0, -1.0, 0.25), Vec3::new(0.0, 1.0, 0.25)], face: 0, curved: true };
-        assert_eq!(hidden_interval(&edge, &face, &[], 0.5), None);
+        assert_eq!(hidden_interval(&edge, &face, &[]), None);
         face.face = 1;
-        assert_eq!(hidden_interval(&edge, &face, &[], 0.5), Some([0.375, 0.625]));
+        assert_eq!(hidden_interval(&edge, &face, &[]), Some([0.375, 0.625]));
     }
 }

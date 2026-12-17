@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use mcadr_brep::orthographic_views;
-use mcadr_brep::{Body, STANDARD_FRAMES, TopoId, projections_in_frames};
+use mcadr_brep::{Body, STANDARD_FRAMES, TopoId, ViewBody, projections_of_bodies_in_frames};
 use mcadr_drawing::dimension::{
     AngularLine, ArcLengthLine, ArrowClearance, ChamferCallout, DiameterLine, DimensionLayout, LinearDimension, LinearDirection, LinearMark,
     RadiusLine, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, break_around_arrows, break_centerline, stroke_inside_rect,
@@ -1385,17 +1385,76 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
     Ok(())
 }
 
-// The evaluator returns the same immutable value on a cache hit. Keep the Arc
-// alive while comparing identities, never use addresses for ordering or IDs.
+/// A body source for geometry preparation: an evaluated value plus its placement and identity.
+#[derive(Clone, Copy)]
+struct ProjectionBody<'a> {
+    value: &'a mcadr_graph::ValueRef,
+    placement: mcadr_math::Rigid,
+    occurrence: Option<TopoId>,
+}
+
+impl<'a> ProjectionBody<'a> {
+    fn single(value: &'a mcadr_graph::ValueRef) -> Self {
+        Self { value, placement: mcadr_math::Rigid::IDENTITY, occurrence: None }
+    }
+
+    #[cfg(test)]
+    fn placed(value: &'a mcadr_graph::ValueRef, placement: mcadr_math::Rigid, occurrence: TopoId) -> Self {
+        Self { value, placement, occurrence: Some(occurrence) }
+    }
+
+    fn view(self) -> Result<ViewBody<'a>, String> {
+        let value: &'a mcadr_graph::ValueRef = self.value;
+        let body = value.body().ok_or_else(|| "missing drawing body".to_owned())?;
+        Ok(ViewBody { body, placement: self.placement, occurrence: self.occurrence })
+    }
+}
+
+// The evaluator returns the same immutable value on a cache hit. Keep every source
+// Arc alive while comparing identities, never use addresses for ordering or IDs.
+#[derive(Clone)]
+struct ProjectionSource {
+    value: mcadr_graph::ValueRef,
+    placement: mcadr_math::Rigid,
+    occurrence: Option<TopoId>,
+}
+
+impl ProjectionSource {
+    fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.value, &other.value) && self.placement == other.placement && self.occurrence == other.occurrence
+    }
+}
+
 struct PreparedProjection {
     line_sources: Vec<Option<TopoId>>,
-    owner: mcadr_graph::ValueRef,
+    sources: Vec<ProjectionSource>,
+    bounds: (Vec3, Vec3),
     direction: ProjectionDirection,
     frame: [Vec3; 3],
     lines: Arc<Vec<[Vec2; 2]>>,
     targets: Arc<dimensions::ProjectionTargets>,
     holes: BTreeMap<TopoId, TopoId>,
     symmetric: bool,
+}
+
+fn bodies_bounds(bodies: &[ViewBody<'_>]) -> Option<(Vec3, Vec3)> {
+    let first = bodies.first()?;
+    let (lo, hi) = first.bounds();
+    if bodies.len() == 1 {
+        return Some((lo, hi));
+    }
+    let mut lo = lo.to_array();
+    let mut hi = hi.to_array();
+    for body in &bodies[1..] {
+        let (a, b) = body.bounds();
+        for (i, value) in a.to_array().into_iter().enumerate() {
+            lo[i] = lo[i].min(value);
+        }
+        for (i, value) in b.to_array().into_iter().enumerate() {
+            hi[i] = hi[i].max(value);
+        }
+    }
+    Some((Vec3::new(lo[0], lo[1], lo[2]), Vec3::new(hi[0], hi[1], hi[2])))
 }
 
 #[derive(Default)]
@@ -1406,28 +1465,35 @@ struct ProjectionCache {
 }
 
 impl ProjectionCache {
-    fn prepare(
-        &mut self,
-        owner: &mcadr_graph::ValueRef,
-        body: &Body,
-        directions: &[ProjectionDirection],
-    ) -> Result<Vec<Arc<PreparedProjection>>, String> {
-        let mut ready: Vec<_> = directions
+    fn prepare(&mut self, bodies: &[ProjectionBody<'_>], directions: &[ProjectionDirection]) -> Result<Vec<Arc<PreparedProjection>>, String> {
+        let sources: Vec<ProjectionSource> = bodies
             .iter()
-            .map(|&direction| self.entries.iter().find(|p| Arc::ptr_eq(&p.owner, owner) && p.direction == direction).cloned())
+            .map(|body| ProjectionSource { value: Arc::clone(body.value), placement: body.placement, occurrence: body.occurrence })
             .collect();
+        let matches = |entry: &PreparedProjection| {
+            entry.sources.len() == sources.len() && entry.sources.iter().zip(&sources).all(|(stored, current)| stored.matches(current))
+        };
+        let mut ready: Vec<_> =
+            directions.iter().map(|&direction| self.entries.iter().find(|p| matches(p) && p.direction == direction).cloned()).collect();
         let missing: Vec<_> = directions.iter().zip(&ready).filter_map(|(&d, p)| p.is_none().then_some(d)).collect();
+        if missing.is_empty() {
+            self.reused += directions.len();
+            return ready.into_iter().map(|p| p.ok_or_else(|| "missing drawing projection".to_owned())).collect();
+        }
+        let views: Vec<ViewBody<'_>> = bodies.iter().map(|body| body.view()).collect::<Result<_, _>>()?;
+        let bounds = bodies_bounds(&views).ok_or("missing drawing body")?;
         let frames = missing.iter().map(|d| d.frame()).collect::<Result<Vec<_>, _>>()?;
-        let projections = projections_in_frames(body, &frames).map_err(|e| e.to_string())?;
+        let projections = projections_of_bodies_in_frames(&views, &frames).map_err(|e| e.to_string())?;
         self.computed += missing.len();
         self.reused += directions.len() - missing.len();
-        let (lo, hi) = body.bounds();
+        let (lo, hi) = bounds;
         for (((direction, frame), mut projection), slot) in
             missing.into_iter().zip(frames).zip(projections).zip(ready.iter_mut().filter(|p| p.is_none()))
         {
             let symmetric = direction == ProjectionDirection::Top && vertical_row_axis(&projection, f64::midpoint(lo.x, hi.x));
             let item = Arc::new(PreparedProjection {
-                owner: Arc::clone(owner),
+                sources: sources.clone(),
+                bounds,
                 direction,
                 frame,
                 symmetric,
@@ -1574,11 +1640,12 @@ impl DrawingPage {
     /// Preview a single output even on an empty or mixed-source sheet.
     pub fn project_body(&self, body: &mcadr_brep::Body, direction: ProjectionDirection) -> Result<Arc<ProjectionPreview>, String> {
         let frame = direction.frame()?;
-        let projection = projections_in_frames(body, &[frame]).map_err(|e| e.to_string())?.pop().ok_or("missing projection")?;
+        let projection =
+            projections_of_bodies_in_frames(&[ViewBody::single(body)], &[frame]).map_err(|e| e.to_string())?.pop().ok_or("missing projection")?;
         Ok(Arc::new(ProjectionPreview::new(
             direction,
             frame,
-            body,
+            body.bounds(),
             Arc::new(projection.lines),
             self.label_margin,
             self.label_style.clone(),
@@ -1591,13 +1658,13 @@ impl ProjectionPreview {
     fn new(
         direction: ProjectionDirection,
         frame: [Vec3; 3],
-        body: &Body,
+        bounds: (Vec3, Vec3),
         lines: Arc<Vec<[Vec2; 2]>>,
         label_margin: f64,
         label_style: TextStyle,
         label_face: Option<FontFace>,
     ) -> Self {
-        let (lo, hi) = body.bounds();
+        let (lo, hi) = bounds;
         let [x, y, _] = frame;
         let (minimum, size) = if matches!(direction, ProjectionDirection::Inclined { .. }) {
             let mut min = [f64::INFINITY; 2];
@@ -1812,7 +1879,7 @@ fn layout_body(
             directions.push(v.direction);
         }
     }
-    let views = cache.prepare(page.source_body.as_ref().ok_or("missing drawing body")?, body, &directions)?;
+    let views = cache.prepare(&[ProjectionBody::single(page.source_body.as_ref().ok_or("missing drawing body")?)], &directions)?;
     let label_style = page.label_style.clone();
     let label_face = page.label_face.clone();
     page.projections = views
@@ -1821,7 +1888,7 @@ fn layout_body(
             Arc::new(ProjectionPreview::new(
                 p.direction,
                 p.frame,
-                body,
+                p.bounds,
                 Arc::clone(&p.lines),
                 page.label_margin,
                 label_style.clone(),
@@ -2453,6 +2520,79 @@ mod tests {
         }
         let pdf = || mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
         assert_eq!(pdf(), pdf());
+    }
+
+    #[test]
+    fn projection_geometry_preparation_accepts_placed_occurrences_and_scopes_supports() {
+        let source = r#"{
+          "format":"datum/1",
+          "features":[{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10}]
+        }"#;
+        let graph = crate::parse(source).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let value = evaluation.results[0].as_ref().unwrap().clone();
+        let body = value.body().unwrap();
+        let raw: BTreeSet<_> = body.edges().iter().map(|edge| edge.id).collect();
+        let directions = [ProjectionDirection::Front];
+        let mut cache = ProjectionCache::default();
+        let single = cache.prepare(&[ProjectionBody::single(&value)], &directions).unwrap();
+        assert_eq!(cache.computed, 1);
+        assert!(single[0].line_sources.iter().flatten().all(|id| raw.contains(id)));
+
+        let a = TopoId::derive("test.occurrence").tag("a").finish();
+        let b = TopoId::derive("test.occurrence").tag("b").finish();
+        let first = ProjectionBody::placed(&value, mcadr_math::Rigid::IDENTITY, a);
+        let second = ProjectionBody::placed(&value, mcadr_math::Rigid::translation(Vec3::new(50., 0., 0.)), b);
+        let both = cache.prepare(&[first, second], &directions).unwrap();
+        assert_eq!(cache.computed, 2);
+        assert_eq!(both[0].lines.len(), 2 * single[0].lines.len());
+        assert!(both[0].line_sources.iter().flatten().all(|id| !raw.contains(id)));
+
+        let again = cache.prepare(&[first, second], &directions).unwrap();
+        assert_eq!(cache.computed, 2);
+        assert_eq!(again[0].lines, both[0].lines);
+        let single_again = cache.prepare(&[ProjectionBody::single(&value)], &directions).unwrap();
+        assert_eq!(cache.computed, 2);
+        assert_eq!(single_again[0].line_sources, single[0].line_sources);
+    }
+
+    #[test]
+    fn projection_cache_tracks_each_source_value_ref() {
+        let evaluate = |height: f64| {
+            let source = format!(
+                r#"{{"format":"datum/1","features":[{{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":{height}}}]}}"#
+            );
+            let graph = crate::parse(&source).unwrap();
+            let evaluation = Evaluator::default().evaluate(&graph);
+            evaluation.results[0].as_ref().unwrap().clone()
+        };
+        let base = evaluate(10.0);
+        let second_v1 = evaluate(10.0);
+        let second_v2 = evaluate(20.0);
+        assert!(!Arc::ptr_eq(&second_v1, &second_v2));
+        assert_eq!(
+            second_v1.body().unwrap().edges()[0].id,
+            second_v2.body().unwrap().edges()[0].id,
+            "the changed source keeps the same topology identity"
+        );
+
+        let a = TopoId::derive("test.occurrence").tag("a").finish();
+        let b = TopoId::derive("test.occurrence").tag("b").finish();
+        let placement = mcadr_math::Rigid::translation(Vec3::new(50., 0., 0.));
+        let directions = [ProjectionDirection::Front];
+        let mut cache = ProjectionCache::default();
+        let first = ProjectionBody::placed(&base, mcadr_math::Rigid::IDENTITY, a);
+        let before_body = ProjectionBody::placed(&second_v1, placement, b);
+        let after_body = ProjectionBody::placed(&second_v2, placement, b);
+        let before = cache.prepare(&[first, before_body], &directions).unwrap();
+        assert_eq!(cache.computed, 1);
+        let repeated = cache.prepare(&[first, before_body], &directions).unwrap();
+        assert_eq!(cache.computed, 1);
+        assert_eq!(repeated[0].lines, before[0].lines);
+
+        let after = cache.prepare(&[first, after_body], &directions).unwrap();
+        assert_eq!(cache.computed, 2, "the changed second source invalidates the entry");
+        assert_ne!(after[0].lines, before[0].lines);
     }
 
     #[test]

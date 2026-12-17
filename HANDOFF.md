@@ -4,6 +4,8 @@
 
 ## Задача
 
+**[В1.5 §3](status/drawing-documents.md), D479.** В `feat/view-occurrences` готова общая проекция тел с размещениями и ID вхождений. Видимость и опоры — `mcadr-brep/src/orthographic.rs`, кеш по каждому источнику — `mcadr-model/src/drawing.rs`. Окно пока передаёт одну деталь. Состав сборки подключим на этапе сборок. `scripts/check.sh` прошёл. Далее — локальный эскиз чертежа и два его экземпляра.
+
 **[Расширения .mpt/.mdw/.mam и MSI](architecture/decisions.md), D478.** Влито (#382, #383, #384): `.mpt`/`.mdw`/`.mam` поверх JSON, иконки `assets/icon/mcadr-*.ico`, `wix/mcadr.wxs` (`perUser`) в `release.yml`. Сухой прогон MSI (`run 50003223775`) зелёный, шина `ab` в `~/develop/mcadr` проверена, репозиторий переименован в `asimfali/mcadr`, ссылки обновлены.
 
 **[Ребрендинг MCADR, этап 2](architecture/decisions.md), D477–D478.** Переименованы 11 крейтов (`datum-*` → `mcadr-*`), бинарник `mcadr`, `mcadr-project.json` (с fallback `datum-project.json`), `MCADR_BLESS`, UI/MCP, скрипты и `release.yml`.
