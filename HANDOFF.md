@@ -46,7 +46,7 @@
 
 ## Проверки
 
-- В1.5 §2.2 — scripts/check.sh с OCP, win-build e6a6471, scripts/check-drawing.py в Linux и Windows прошли. В datum-demo отсутствуют «Лист 2 мм» и «Ролик R6» рядом с debug-сборкой и в библиотеке проекта.
+- В1.5 §2.2 — scripts/check.sh с OCP, win-build e6a6471, scripts/check-drawing.py в Linux и Windows прошли. Для datum-demo нужны «Лист 2 мм» и «Ролик R6». После сборки scripts/win-build.sh добавляет недостающие материалы, правила и инструменты рядом с exe. В model4 и test3 отдельно проверить вырез через гиб и потерю грани.
 
 - В1.5 — три теста `drawing::document` и выпуск общей PDF-книги из двух примеров прошли.
 
