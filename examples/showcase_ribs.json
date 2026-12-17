@@ -1,0 +1,196 @@
+{
+  "format": "datum/1",
+  "features": [
+    {
+      "name": "base_sketch",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [],
+        "lines": {
+          "ab": {
+            "from": "a",
+            "to": "b"
+          },
+          "bc": {
+            "from": "b",
+            "to": "c"
+          },
+          "cd": {
+            "from": "c",
+            "to": "d"
+          },
+          "da": {
+            "from": "d",
+            "to": "a"
+          }
+        },
+        "points": {
+          "a": [
+            0.0,
+            0.0
+          ],
+          "b": [
+            240.0,
+            0.0
+          ],
+          "c": [
+            240.0,
+            160.0
+          ],
+          "d": [
+            0.0,
+            160.0
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "base_sketch"
+      ],
+      "name": "plate",
+      "op": "plate",
+      "thickness": 2.0
+    },
+    {
+      "angle": 90.0,
+      "edges": [
+        "3489ce77abfd1cc29e371b79f028f68d",
+        "e0a23887328334329e8ab0a2c79d9c18"
+      ],
+      "height": 30.0,
+      "inputs": [
+        "plate"
+      ],
+      "k_factor": 0.5,
+      "name": "flanges",
+      "op": "flange",
+      "radius": 2.0
+    },
+    {
+      "flat": "front",
+      "inputs": [
+        "flanges"
+      ],
+      "k_factor": 0.5,
+      "name": "bend_cut_sketch",
+      "op": "sketch",
+      "sketch": {
+        "circles": {
+          "c1": {
+            "center": "h1",
+            "diameter": 16.0
+          },
+          "c2": {
+            "center": "h2",
+            "diameter": 16.0
+          },
+          "c3": {
+            "center": "t1",
+            "diameter": 20.0
+          }
+        },
+        "constraints": [],
+        "lines": {},
+        "points": {
+          "h1": [
+            191.5,
+            60.0
+          ],
+          "h2": [
+            191.5,
+            180.0
+          ],
+          "t1": [
+            31.5,
+            120.0
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "flanges",
+        "bend_cut_sketch"
+      ],
+      "mode": "cut",
+      "name": "bend_cuts",
+      "op": "extrude",
+      "through": true,
+      "wall": true,
+      "z0": 0.0
+    },
+    {
+      "face": "a5b6771cb252be4ce5807d72a33abb7c",
+      "inputs": [
+        "bend_cuts"
+      ],
+      "name": "rib_sketch",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [],
+        "lines": {
+          "r1": {
+            "from": "a1",
+            "to": "b1"
+          },
+          "r2": {
+            "from": "a2",
+            "to": "b2"
+          },
+          "r3": {
+            "from": "a3",
+            "to": "b3"
+          }
+        },
+        "points": {
+          "a1": [
+            35.0,
+            40.0
+          ],
+          "a2": [
+            35.0,
+            80.0
+          ],
+          "a3": [
+            35.0,
+            120.0
+          ],
+          "b1": [
+            205.0,
+            40.0
+          ],
+          "b2": [
+            205.0,
+            80.0
+          ],
+          "b3": [
+            205.0,
+            120.0
+          ]
+        }
+      }
+    },
+    {
+      "depth": 3.0,
+      "diameter": 12.0,
+      "inputs": [
+        "bend_cuts",
+        "rib_sketch"
+      ],
+      "name": "ribs",
+      "op": "rib",
+      "shoulder": 2.0,
+      "tool": "КПС-12"
+    },
+    {
+      "face": "a5b6771cb252be4ce5807d72a33abb7c",
+      "inputs": [
+        "ribs"
+      ],
+      "k_factor": 0.5,
+      "name": "unfold",
+      "op": "unfold"
+    }
+  ]
+}

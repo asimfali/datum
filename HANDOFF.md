@@ -4,6 +4,8 @@
 
 ## Задача
 
+**[Ребрендинг MCADR, этап 1](architecture/decisions.md), D477.** Переписаны `README.md` и `README.ru.md` под бренд **MCADR** (*Multi-Core CAD in Rust*) с честным сравнением CAD (дополняет D136). Добавлены 3 демонстрационные листовые детали (`examples/showcase_{housing,louvers,ribs}.json`), 2 двухлистовых чертежа ЕСКД (`examples/showcase_{ru,en}.drawing.json`) и 5 скриншотов в `docs/images/`. Следующий этап — переименование крейтов (`datum-*` → `mcadr-*`), бинарника и CI отдельным PR.
+
 [DeepSeek](DEEPSEEK.md) — обмен через `ab-datum` дома проверен из Codex и Antigravity (`agy`). Повторить на работе.
 
 **[В1.5 §2.2](status/drawing-documents.md#22-общие-команды-и-выпуск).** Автор принял §2.1 (D467–D474). D475 — команда `drawing` для CLI и MCP, общие с окном правки листов и выпуск PDF. См. [пример](architecture/commands.md#самостоятельный-чертёж-d475), datum-model/src/drawing/command.rs и datum-view/src/app.rs.

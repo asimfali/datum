@@ -1,0 +1,49 @@
+{
+  "format": "datum-drawing/1",
+  "source": "showcase_housing.json",
+  "sheets": [
+    {
+      "name": "views",
+      "op": "drawing_sheet",
+      "inputs": ["bend_cuts"],
+      "format": "A3",
+      "orientation": "landscape",
+      "standard": "ESKD",
+      "title_block": "form1",
+      "properties": {
+        "designation": "MCADR.001.001",
+        "title": "Кожух листовой",
+        "material": "Лист 1,5 08пс ГОСТ 16523-97",
+        "organization": "MCADR",
+        "scale": "1:2"
+      },
+      "metadata": {
+        "drawing.technical_requirements": [
+          "1. Неуказанные предельные отклонения размеров: H14, h14, ±IT14/2.",
+          "2. Внутренний радиус гибов R2, коэффициент нейтрального слоя K = 0,5.",
+          "3. Развёртку см. на листе 2."
+        ]
+      }
+    },
+    {
+      "name": "unfold",
+      "op": "drawing_sheet",
+      "inputs": ["views", "unfold"],
+      "format": "A3",
+      "orientation": "landscape",
+      "standard": "ESKD",
+      "title_block": "form2a",
+      "properties": {
+        "designation": "MCADR.001.001",
+        "title": "Кожух листовой — Развёртка",
+        "scale": "1:2"
+      },
+      "metadata": {
+        "drawing.technical_requirements": [
+          "1. Развёртка построена ассоциативно по 3D-модели (K = 0,5).",
+          "2. Линии гибов — тонкие штрихпунктирные с двумя точками."
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,1515 @@
+{
+  "format": "datum/1",
+  "features": [
+    {
+      "name": "base_sketch",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [],
+        "lines": {
+          "ab": {
+            "from": "a",
+            "to": "b"
+          },
+          "bc": {
+            "from": "b",
+            "to": "c"
+          },
+          "cd": {
+            "from": "c",
+            "to": "d"
+          },
+          "da": {
+            "from": "d",
+            "to": "a"
+          }
+        },
+        "points": {
+          "a": [
+            0.0,
+            0.0
+          ],
+          "b": [
+            240.0,
+            0.0
+          ],
+          "c": [
+            240.0,
+            180.0
+          ],
+          "d": [
+            0.0,
+            180.0
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "base_sketch"
+      ],
+      "name": "plate",
+      "op": "plate",
+      "thickness": 1.0
+    },
+    {
+      "angle": 90.0,
+      "edges": [
+        "3489ce77abfd1cc29e371b79f028f68d",
+        "e0a23887328334329e8ab0a2c79d9c18"
+      ],
+      "height": 30.0,
+      "inputs": [
+        "plate"
+      ],
+      "k_factor": 0.5,
+      "name": "flanges",
+      "op": "flange",
+      "radius": 2.0
+    },
+    {
+      "flat": "front",
+      "inputs": [
+        "flanges"
+      ],
+      "k_factor": 0.5,
+      "name": "bend_cut_sketch",
+      "op": "sketch",
+      "sketch": {
+        "circles": {
+          "c1": {
+            "center": "h1",
+            "diameter": 16.0
+          },
+          "c2": {
+            "center": "h2",
+            "diameter": 16.0
+          },
+          "c3": {
+            "center": "t1",
+            "diameter": 20.0
+          }
+        },
+        "constraints": [],
+        "lines": {},
+        "points": {
+          "h1": [
+            211.0,
+            60.0
+          ],
+          "h2": [
+            211.0,
+            180.0
+          ],
+          "t1": [
+            31.0,
+            120.0
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "flanges",
+        "bend_cut_sketch"
+      ],
+      "mode": "cut",
+      "name": "bend_cuts",
+      "op": "extrude",
+      "through": true,
+      "wall": true,
+      "z0": 0.0
+    },
+    {
+      "face": "a5b6771cb252be4ce5807d72a33abb7c",
+      "inputs": [
+        "bend_cuts"
+      ],
+      "name": "louver_places",
+      "op": "sketch",
+      "sketch": {
+        "constraints": [],
+        "lines": {},
+        "points": {
+          "lv1": [
+            60.0,
+            90.0
+          ],
+          "lv2": [
+            95.0,
+            90.0
+          ],
+          "lv3": [
+            130.0,
+            90.0
+          ],
+          "lv4": [
+            165.0,
+            90.0
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "bend_cuts",
+        "louver_places"
+      ],
+      "k_factor": 0.5,
+      "name": "louver1",
+      "op": "component",
+      "part": {
+        "anchor": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "features": [
+          {
+            "name": "sketch1",
+            "op": {
+              "op": "sketch",
+              "sketch": {
+                "arcs": {
+                  "a1": {
+                    "center": "p6",
+                    "from": "p7",
+                    "to": "p8"
+                  }
+                },
+                "constraints": [
+                  {
+                    "points": [
+                      "origin",
+                      "p8"
+                    ],
+                    "type": "coincident"
+                  },
+                  {
+                    "line": "l1",
+                    "type": "horizontal"
+                  },
+                  {
+                    "curves": [
+                      "a1",
+                      "l1"
+                    ],
+                    "type": "tangent"
+                  },
+                  {
+                    "points": [
+                      "origin",
+                      "p7"
+                    ],
+                    "type": "horizontal_distance",
+                    "value": 10.0
+                  },
+                  {
+                    "line": "l1",
+                    "point": "origin",
+                    "type": "point_line",
+                    "value": 2.0
+                  }
+                ],
+                "lines": {
+                  "l1": {
+                    "construction": true,
+                    "from": "p7",
+                    "to": "p9"
+                  }
+                },
+                "points": {
+                  "p6": [
+                    6.989649560285593,
+                    -15.137864944007637
+                  ],
+                  "p7": [
+                    6.989649560285593,
+                    1.5357716131029897
+                  ],
+                  "p8": [
+                    7.706161656417472e-18,
+                    -7.679539864310641e-18
+                  ],
+                  "p9": [
+                    10.171761822053222,
+                    1.5357716131029897
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "inputs": [
+              "sketch1"
+            ],
+            "name": "sketch2",
+            "op": {
+              "op": "sketch",
+              "plane": {
+                "normal": [
+                  0.0,
+                  -1.0,
+                  0.0
+                ],
+                "origin": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "x_axis": [
+                  1.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "project": {
+                "v1": {
+                  "at": [
+                    [
+                      8.174335926435694,
+                      0.0
+                    ]
+                  ],
+                  "element": "p9",
+                  "from": "sketch1"
+                },
+                "v2": {
+                  "at": [
+                    [
+                      0.0,
+                      0.0
+                    ]
+                  ],
+                  "element": "p8",
+                  "from": "sketch1"
+                }
+              },
+              "sketch": {
+                "arcs": {
+                  "a1": {
+                    "center": "p2",
+                    "from": "p1",
+                    "to": "p3"
+                  },
+                  "a2": {
+                    "center": "p6",
+                    "from": "p7",
+                    "to": "p5"
+                  }
+                },
+                "constraints": [
+                  {
+                    "line": "l1",
+                    "type": "length",
+                    "value": 25.0
+                  },
+                  {
+                    "line": "l1",
+                    "type": "vertical"
+                  },
+                  {
+                    "points": [
+                      "p3",
+                      "origin"
+                    ],
+                    "type": "vertical"
+                  },
+                  {
+                    "line": "l3",
+                    "type": "horizontal"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "p1",
+                      "p5"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "p2",
+                      "p6"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "p3",
+                      "p7"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "v1",
+                      "p8"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "lines": [
+                      "l1",
+                      "l4"
+                    ],
+                    "type": "equal"
+                  },
+                  {
+                    "lines": [
+                      "l2",
+                      "l5"
+                    ],
+                    "type": "equal"
+                  },
+                  {
+                    "curves": [
+                      "a1",
+                      "a2"
+                    ],
+                    "type": "equal_radius"
+                  },
+                  {
+                    "line": "l4",
+                    "type": "length",
+                    "value": 25.0
+                  },
+                  {
+                    "line": "l4",
+                    "type": "vertical"
+                  },
+                  {
+                    "points": [
+                      "p7",
+                      "origin"
+                    ],
+                    "type": "vertical"
+                  }
+                ],
+                "lines": {
+                  "l1": {
+                    "from": "v1",
+                    "to": "p1"
+                  },
+                  "l2": {
+                    "from": "p3",
+                    "to": "origin"
+                  },
+                  "l3": {
+                    "construction": true,
+                    "from": "origin",
+                    "to": "p4"
+                  },
+                  "l4": {
+                    "from": "p8",
+                    "to": "p5"
+                  },
+                  "l5": {
+                    "from": "p7",
+                    "to": "origin"
+                  }
+                },
+                "metadata": {
+                  "a1": {
+                    "stamp.role": "transition"
+                  },
+                  "a2": {
+                    "stamp.role": "transition"
+                  },
+                  "l1": {
+                    "stamp.role": "cut"
+                  },
+                  "l2": {
+                    "stamp.role": "transition"
+                  },
+                  "l4": {
+                    "stamp.role": "cut"
+                  },
+                  "l5": {
+                    "stamp.role": "transition"
+                  }
+                },
+                "points": {
+                  "p1": [
+                    8.174335926435694,
+                    25.0
+                  ],
+                  "p2": [
+                    9.96924253695339,
+                    15.363959378848495
+                  ],
+                  "p3": [
+                    0.16765301988070203,
+                    15.302221774644705
+                  ],
+                  "p4": [
+                    19.293421643201146,
+                    0.0
+                  ],
+                  "p5": [
+                    8.174335926435694,
+                    -25.0
+                  ],
+                  "p6": [
+                    9.88604399072282,
+                    -15.263188645219103
+                  ],
+                  "p7": [
+                    0.0,
+                    -15.302863189061014
+                  ],
+                  "p8": [
+                    8.174335926435694,
+                    0.0
+                  ]
+                }
+              }
+            }
+          }
+        ],
+        "forming": {
+          "boundary": "sketch2",
+          "section": "sketch1"
+        },
+        "kind": "stamp",
+        "name": "Louver",
+        "roles": {}
+      },
+      "placements": [
+        {
+          "input": 1,
+          "placement": "point",
+          "point": "lv1"
+        }
+      ],
+      "radius": 1.0,
+      "thickness": 1.0
+    },
+    {
+      "inputs": [
+        "louver1",
+        "louver_places"
+      ],
+      "k_factor": 0.5,
+      "name": "louver2",
+      "op": "component",
+      "part": {
+        "anchor": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "features": [
+          {
+            "name": "sketch1",
+            "op": {
+              "op": "sketch",
+              "sketch": {
+                "arcs": {
+                  "a1": {
+                    "center": "p6",
+                    "from": "p7",
+                    "to": "p8"
+                  }
+                },
+                "constraints": [
+                  {
+                    "points": [
+                      "origin",
+                      "p8"
+                    ],
+                    "type": "coincident"
+                  },
+                  {
+                    "line": "l1",
+                    "type": "horizontal"
+                  },
+                  {
+                    "curves": [
+                      "a1",
+                      "l1"
+                    ],
+                    "type": "tangent"
+                  },
+                  {
+                    "points": [
+                      "origin",
+                      "p7"
+                    ],
+                    "type": "horizontal_distance",
+                    "value": 10.0
+                  },
+                  {
+                    "line": "l1",
+                    "point": "origin",
+                    "type": "point_line",
+                    "value": 2.0
+                  }
+                ],
+                "lines": {
+                  "l1": {
+                    "construction": true,
+                    "from": "p7",
+                    "to": "p9"
+                  }
+                },
+                "points": {
+                  "p6": [
+                    6.989649560285593,
+                    -15.137864944007637
+                  ],
+                  "p7": [
+                    6.989649560285593,
+                    1.5357716131029897
+                  ],
+                  "p8": [
+                    7.706161656417472e-18,
+                    -7.679539864310641e-18
+                  ],
+                  "p9": [
+                    10.171761822053222,
+                    1.5357716131029897
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "inputs": [
+              "sketch1"
+            ],
+            "name": "sketch2",
+            "op": {
+              "op": "sketch",
+              "plane": {
+                "normal": [
+                  0.0,
+                  -1.0,
+                  0.0
+                ],
+                "origin": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "x_axis": [
+                  1.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "project": {
+                "v1": {
+                  "at": [
+                    [
+                      8.174335926435694,
+                      0.0
+                    ]
+                  ],
+                  "element": "p9",
+                  "from": "sketch1"
+                },
+                "v2": {
+                  "at": [
+                    [
+                      0.0,
+                      0.0
+                    ]
+                  ],
+                  "element": "p8",
+                  "from": "sketch1"
+                }
+              },
+              "sketch": {
+                "arcs": {
+                  "a1": {
+                    "center": "p2",
+                    "from": "p1",
+                    "to": "p3"
+                  },
+                  "a2": {
+                    "center": "p6",
+                    "from": "p7",
+                    "to": "p5"
+                  }
+                },
+                "constraints": [
+                  {
+                    "line": "l1",
+                    "type": "length",
+                    "value": 25.0
+                  },
+                  {
+                    "line": "l1",
+                    "type": "vertical"
+                  },
+                  {
+                    "points": [
+                      "p3",
+                      "origin"
+                    ],
+                    "type": "vertical"
+                  },
+                  {
+                    "line": "l3",
+                    "type": "horizontal"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "p1",
+                      "p5"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "p2",
+                      "p6"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "p3",
+                      "p7"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "v1",
+                      "p8"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "lines": [
+                      "l1",
+                      "l4"
+                    ],
+                    "type": "equal"
+                  },
+                  {
+                    "lines": [
+                      "l2",
+                      "l5"
+                    ],
+                    "type": "equal"
+                  },
+                  {
+                    "curves": [
+                      "a1",
+                      "a2"
+                    ],
+                    "type": "equal_radius"
+                  },
+                  {
+                    "line": "l4",
+                    "type": "length",
+                    "value": 25.0
+                  },
+                  {
+                    "line": "l4",
+                    "type": "vertical"
+                  },
+                  {
+                    "points": [
+                      "p7",
+                      "origin"
+                    ],
+                    "type": "vertical"
+                  }
+                ],
+                "lines": {
+                  "l1": {
+                    "from": "v1",
+                    "to": "p1"
+                  },
+                  "l2": {
+                    "from": "p3",
+                    "to": "origin"
+                  },
+                  "l3": {
+                    "construction": true,
+                    "from": "origin",
+                    "to": "p4"
+                  },
+                  "l4": {
+                    "from": "p8",
+                    "to": "p5"
+                  },
+                  "l5": {
+                    "from": "p7",
+                    "to": "origin"
+                  }
+                },
+                "metadata": {
+                  "a1": {
+                    "stamp.role": "transition"
+                  },
+                  "a2": {
+                    "stamp.role": "transition"
+                  },
+                  "l1": {
+                    "stamp.role": "cut"
+                  },
+                  "l2": {
+                    "stamp.role": "transition"
+                  },
+                  "l4": {
+                    "stamp.role": "cut"
+                  },
+                  "l5": {
+                    "stamp.role": "transition"
+                  }
+                },
+                "points": {
+                  "p1": [
+                    8.174335926435694,
+                    25.0
+                  ],
+                  "p2": [
+                    9.96924253695339,
+                    15.363959378848495
+                  ],
+                  "p3": [
+                    0.16765301988070203,
+                    15.302221774644705
+                  ],
+                  "p4": [
+                    19.293421643201146,
+                    0.0
+                  ],
+                  "p5": [
+                    8.174335926435694,
+                    -25.0
+                  ],
+                  "p6": [
+                    9.88604399072282,
+                    -15.263188645219103
+                  ],
+                  "p7": [
+                    0.0,
+                    -15.302863189061014
+                  ],
+                  "p8": [
+                    8.174335926435694,
+                    0.0
+                  ]
+                }
+              }
+            }
+          }
+        ],
+        "forming": {
+          "boundary": "sketch2",
+          "section": "sketch1"
+        },
+        "kind": "stamp",
+        "name": "Louver",
+        "roles": {}
+      },
+      "placements": [
+        {
+          "input": 1,
+          "placement": "point",
+          "point": "lv2"
+        }
+      ],
+      "radius": 1.0,
+      "thickness": 1.0
+    },
+    {
+      "inputs": [
+        "louver2",
+        "louver_places"
+      ],
+      "k_factor": 0.5,
+      "name": "louver3",
+      "op": "component",
+      "part": {
+        "anchor": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "features": [
+          {
+            "name": "sketch1",
+            "op": {
+              "op": "sketch",
+              "sketch": {
+                "arcs": {
+                  "a1": {
+                    "center": "p6",
+                    "from": "p7",
+                    "to": "p8"
+                  }
+                },
+                "constraints": [
+                  {
+                    "points": [
+                      "origin",
+                      "p8"
+                    ],
+                    "type": "coincident"
+                  },
+                  {
+                    "line": "l1",
+                    "type": "horizontal"
+                  },
+                  {
+                    "curves": [
+                      "a1",
+                      "l1"
+                    ],
+                    "type": "tangent"
+                  },
+                  {
+                    "points": [
+                      "origin",
+                      "p7"
+                    ],
+                    "type": "horizontal_distance",
+                    "value": 10.0
+                  },
+                  {
+                    "line": "l1",
+                    "point": "origin",
+                    "type": "point_line",
+                    "value": 2.0
+                  }
+                ],
+                "lines": {
+                  "l1": {
+                    "construction": true,
+                    "from": "p7",
+                    "to": "p9"
+                  }
+                },
+                "points": {
+                  "p6": [
+                    6.989649560285593,
+                    -15.137864944007637
+                  ],
+                  "p7": [
+                    6.989649560285593,
+                    1.5357716131029897
+                  ],
+                  "p8": [
+                    7.706161656417472e-18,
+                    -7.679539864310641e-18
+                  ],
+                  "p9": [
+                    10.171761822053222,
+                    1.5357716131029897
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "inputs": [
+              "sketch1"
+            ],
+            "name": "sketch2",
+            "op": {
+              "op": "sketch",
+              "plane": {
+                "normal": [
+                  0.0,
+                  -1.0,
+                  0.0
+                ],
+                "origin": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "x_axis": [
+                  1.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "project": {
+                "v1": {
+                  "at": [
+                    [
+                      8.174335926435694,
+                      0.0
+                    ]
+                  ],
+                  "element": "p9",
+                  "from": "sketch1"
+                },
+                "v2": {
+                  "at": [
+                    [
+                      0.0,
+                      0.0
+                    ]
+                  ],
+                  "element": "p8",
+                  "from": "sketch1"
+                }
+              },
+              "sketch": {
+                "arcs": {
+                  "a1": {
+                    "center": "p2",
+                    "from": "p1",
+                    "to": "p3"
+                  },
+                  "a2": {
+                    "center": "p6",
+                    "from": "p7",
+                    "to": "p5"
+                  }
+                },
+                "constraints": [
+                  {
+                    "line": "l1",
+                    "type": "length",
+                    "value": 25.0
+                  },
+                  {
+                    "line": "l1",
+                    "type": "vertical"
+                  },
+                  {
+                    "points": [
+                      "p3",
+                      "origin"
+                    ],
+                    "type": "vertical"
+                  },
+                  {
+                    "line": "l3",
+                    "type": "horizontal"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "p1",
+                      "p5"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "p2",
+                      "p6"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "p3",
+                      "p7"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "v1",
+                      "p8"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "lines": [
+                      "l1",
+                      "l4"
+                    ],
+                    "type": "equal"
+                  },
+                  {
+                    "lines": [
+                      "l2",
+                      "l5"
+                    ],
+                    "type": "equal"
+                  },
+                  {
+                    "curves": [
+                      "a1",
+                      "a2"
+                    ],
+                    "type": "equal_radius"
+                  },
+                  {
+                    "line": "l4",
+                    "type": "length",
+                    "value": 25.0
+                  },
+                  {
+                    "line": "l4",
+                    "type": "vertical"
+                  },
+                  {
+                    "points": [
+                      "p7",
+                      "origin"
+                    ],
+                    "type": "vertical"
+                  }
+                ],
+                "lines": {
+                  "l1": {
+                    "from": "v1",
+                    "to": "p1"
+                  },
+                  "l2": {
+                    "from": "p3",
+                    "to": "origin"
+                  },
+                  "l3": {
+                    "construction": true,
+                    "from": "origin",
+                    "to": "p4"
+                  },
+                  "l4": {
+                    "from": "p8",
+                    "to": "p5"
+                  },
+                  "l5": {
+                    "from": "p7",
+                    "to": "origin"
+                  }
+                },
+                "metadata": {
+                  "a1": {
+                    "stamp.role": "transition"
+                  },
+                  "a2": {
+                    "stamp.role": "transition"
+                  },
+                  "l1": {
+                    "stamp.role": "cut"
+                  },
+                  "l2": {
+                    "stamp.role": "transition"
+                  },
+                  "l4": {
+                    "stamp.role": "cut"
+                  },
+                  "l5": {
+                    "stamp.role": "transition"
+                  }
+                },
+                "points": {
+                  "p1": [
+                    8.174335926435694,
+                    25.0
+                  ],
+                  "p2": [
+                    9.96924253695339,
+                    15.363959378848495
+                  ],
+                  "p3": [
+                    0.16765301988070203,
+                    15.302221774644705
+                  ],
+                  "p4": [
+                    19.293421643201146,
+                    0.0
+                  ],
+                  "p5": [
+                    8.174335926435694,
+                    -25.0
+                  ],
+                  "p6": [
+                    9.88604399072282,
+                    -15.263188645219103
+                  ],
+                  "p7": [
+                    0.0,
+                    -15.302863189061014
+                  ],
+                  "p8": [
+                    8.174335926435694,
+                    0.0
+                  ]
+                }
+              }
+            }
+          }
+        ],
+        "forming": {
+          "boundary": "sketch2",
+          "section": "sketch1"
+        },
+        "kind": "stamp",
+        "name": "Louver",
+        "roles": {}
+      },
+      "placements": [
+        {
+          "input": 1,
+          "placement": "point",
+          "point": "lv3"
+        }
+      ],
+      "radius": 1.0,
+      "thickness": 1.0
+    },
+    {
+      "inputs": [
+        "louver3",
+        "louver_places"
+      ],
+      "k_factor": 0.5,
+      "name": "louver4",
+      "op": "component",
+      "part": {
+        "anchor": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "features": [
+          {
+            "name": "sketch1",
+            "op": {
+              "op": "sketch",
+              "sketch": {
+                "arcs": {
+                  "a1": {
+                    "center": "p6",
+                    "from": "p7",
+                    "to": "p8"
+                  }
+                },
+                "constraints": [
+                  {
+                    "points": [
+                      "origin",
+                      "p8"
+                    ],
+                    "type": "coincident"
+                  },
+                  {
+                    "line": "l1",
+                    "type": "horizontal"
+                  },
+                  {
+                    "curves": [
+                      "a1",
+                      "l1"
+                    ],
+                    "type": "tangent"
+                  },
+                  {
+                    "points": [
+                      "origin",
+                      "p7"
+                    ],
+                    "type": "horizontal_distance",
+                    "value": 10.0
+                  },
+                  {
+                    "line": "l1",
+                    "point": "origin",
+                    "type": "point_line",
+                    "value": 2.0
+                  }
+                ],
+                "lines": {
+                  "l1": {
+                    "construction": true,
+                    "from": "p7",
+                    "to": "p9"
+                  }
+                },
+                "points": {
+                  "p6": [
+                    6.989649560285593,
+                    -15.137864944007637
+                  ],
+                  "p7": [
+                    6.989649560285593,
+                    1.5357716131029897
+                  ],
+                  "p8": [
+                    7.706161656417472e-18,
+                    -7.679539864310641e-18
+                  ],
+                  "p9": [
+                    10.171761822053222,
+                    1.5357716131029897
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "inputs": [
+              "sketch1"
+            ],
+            "name": "sketch2",
+            "op": {
+              "op": "sketch",
+              "plane": {
+                "normal": [
+                  0.0,
+                  -1.0,
+                  0.0
+                ],
+                "origin": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "x_axis": [
+                  1.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "project": {
+                "v1": {
+                  "at": [
+                    [
+                      8.174335926435694,
+                      0.0
+                    ]
+                  ],
+                  "element": "p9",
+                  "from": "sketch1"
+                },
+                "v2": {
+                  "at": [
+                    [
+                      0.0,
+                      0.0
+                    ]
+                  ],
+                  "element": "p8",
+                  "from": "sketch1"
+                }
+              },
+              "sketch": {
+                "arcs": {
+                  "a1": {
+                    "center": "p2",
+                    "from": "p1",
+                    "to": "p3"
+                  },
+                  "a2": {
+                    "center": "p6",
+                    "from": "p7",
+                    "to": "p5"
+                  }
+                },
+                "constraints": [
+                  {
+                    "line": "l1",
+                    "type": "length",
+                    "value": 25.0
+                  },
+                  {
+                    "line": "l1",
+                    "type": "vertical"
+                  },
+                  {
+                    "points": [
+                      "p3",
+                      "origin"
+                    ],
+                    "type": "vertical"
+                  },
+                  {
+                    "line": "l3",
+                    "type": "horizontal"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "p1",
+                      "p5"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "p2",
+                      "p6"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "p3",
+                      "p7"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "line": "l3",
+                    "points": [
+                      "v1",
+                      "p8"
+                    ],
+                    "type": "symmetric"
+                  },
+                  {
+                    "lines": [
+                      "l1",
+                      "l4"
+                    ],
+                    "type": "equal"
+                  },
+                  {
+                    "lines": [
+                      "l2",
+                      "l5"
+                    ],
+                    "type": "equal"
+                  },
+                  {
+                    "curves": [
+                      "a1",
+                      "a2"
+                    ],
+                    "type": "equal_radius"
+                  },
+                  {
+                    "line": "l4",
+                    "type": "length",
+                    "value": 25.0
+                  },
+                  {
+                    "line": "l4",
+                    "type": "vertical"
+                  },
+                  {
+                    "points": [
+                      "p7",
+                      "origin"
+                    ],
+                    "type": "vertical"
+                  }
+                ],
+                "lines": {
+                  "l1": {
+                    "from": "v1",
+                    "to": "p1"
+                  },
+                  "l2": {
+                    "from": "p3",
+                    "to": "origin"
+                  },
+                  "l3": {
+                    "construction": true,
+                    "from": "origin",
+                    "to": "p4"
+                  },
+                  "l4": {
+                    "from": "p8",
+                    "to": "p5"
+                  },
+                  "l5": {
+                    "from": "p7",
+                    "to": "origin"
+                  }
+                },
+                "metadata": {
+                  "a1": {
+                    "stamp.role": "transition"
+                  },
+                  "a2": {
+                    "stamp.role": "transition"
+                  },
+                  "l1": {
+                    "stamp.role": "cut"
+                  },
+                  "l2": {
+                    "stamp.role": "transition"
+                  },
+                  "l4": {
+                    "stamp.role": "cut"
+                  },
+                  "l5": {
+                    "stamp.role": "transition"
+                  }
+                },
+                "points": {
+                  "p1": [
+                    8.174335926435694,
+                    25.0
+                  ],
+                  "p2": [
+                    9.96924253695339,
+                    15.363959378848495
+                  ],
+                  "p3": [
+                    0.16765301988070203,
+                    15.302221774644705
+                  ],
+                  "p4": [
+                    19.293421643201146,
+                    0.0
+                  ],
+                  "p5": [
+                    8.174335926435694,
+                    -25.0
+                  ],
+                  "p6": [
+                    9.88604399072282,
+                    -15.263188645219103
+                  ],
+                  "p7": [
+                    0.0,
+                    -15.302863189061014
+                  ],
+                  "p8": [
+                    8.174335926435694,
+                    0.0
+                  ]
+                }
+              }
+            }
+          }
+        ],
+        "forming": {
+          "boundary": "sketch2",
+          "section": "sketch1"
+        },
+        "kind": "stamp",
+        "name": "Louver",
+        "roles": {}
+      },
+      "placements": [
+        {
+          "input": 1,
+          "placement": "point",
+          "point": "lv4"
+        }
+      ],
+      "radius": 1.0,
+      "thickness": 1.0
+    },
+    {
+      "face": "a5b6771cb252be4ce5807d72a33abb7c",
+      "inputs": [
+        "louver4"
+      ],
+      "k_factor": 0.5,
+      "name": "unfold",
+      "op": "unfold"
+    }
+  ]
+}
