@@ -1,0 +1,270 @@
+{
+  "format": "datum/1",
+  "features": [
+    {
+      "name": "base_sketch",
+      "op": "sketch",
+      "sketch": {
+        "arcs": {
+          "a1": {
+            "center": "c1",
+            "from": "p2",
+            "to": "p3"
+          },
+          "a2": {
+            "center": "c2",
+            "from": "p4",
+            "to": "p3"
+          },
+          "a3": {
+            "center": "c3",
+            "from": "p4",
+            "to": "p5"
+          }
+        },
+        "constraints": [
+          {
+            "line": "l_bottom",
+            "type": "horizontal"
+          },
+          {
+            "line": "l_right",
+            "type": "vertical"
+          },
+          {
+            "line": "l_top",
+            "type": "horizontal"
+          },
+          {
+            "line": "l_left",
+            "type": "vertical"
+          },
+          {
+            "curves": [
+              "l_right",
+              "a1"
+            ],
+            "type": "tangent"
+          },
+          {
+            "curves": [
+              "a1",
+              "a2"
+            ],
+            "type": "tangent"
+          },
+          {
+            "curves": [
+              "a2",
+              "a3"
+            ],
+            "type": "tangent"
+          },
+          {
+            "curves": [
+              "a3",
+              "l_top"
+            ],
+            "type": "tangent"
+          }
+        ],
+        "lines": {
+          "l_bottom": {
+            "from": "p0",
+            "to": "p1"
+          },
+          "l_left": {
+            "from": "p6",
+            "to": "p0"
+          },
+          "l_right": {
+            "from": "p1",
+            "to": "p2"
+          },
+          "l_top": {
+            "from": "p5",
+            "to": "p6"
+          }
+        },
+        "points": {
+          "c1": [
+            210.0,
+            70.0
+          ],
+          "c2": [
+            210.0,
+            170.0
+          ],
+          "c3": [
+            110.0,
+            170.0
+          ],
+          "p0": [
+            0.0,
+            0.0
+          ],
+          "p1": [
+            260.0,
+            0.0
+          ],
+          "p2": [
+            260.0,
+            70.0
+          ],
+          "p3": [
+            210.0,
+            120.0
+          ],
+          "p4": [
+            160.0,
+            170.0
+          ],
+          "p5": [
+            110.0,
+            220.0
+          ],
+          "p6": [
+            0.0,
+            220.0
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "base_sketch"
+      ],
+      "name": "plate",
+      "op": "plate",
+      "thickness": 1.5
+    },
+    {
+      "edges": [
+        "21c1b5729f1aeff8da002275ec1a28b4",
+        "9a5e435a4889315f830db16d5e4cd58b",
+        "a0c4eb01c28f0740b6de42a9d6991cf9",
+        "f30853fc7aeddeb639cc3c465567f6ad",
+        "fd1623820322ffb67ba06d8ed0e1d0d9"
+      ],
+      "inputs": [
+        "plate"
+      ],
+      "name": "curved_edges",
+      "op": "feature_group"
+    },
+    {
+      "angle": 90.0,
+      "edges": [],
+      "height": 28.0,
+      "inputs": [
+        "plate",
+        "curved_edges"
+      ],
+      "k_factor": 0.5,
+      "name": "curved_flange",
+      "op": "flange",
+      "path": true,
+      "radius": 2.0
+    },
+    {
+      "angle": 90.0,
+      "edges": [
+        "41d5438eb5fa78be19de05c0197859dd"
+      ],
+      "height": 35.0,
+      "inputs": [
+        "curved_flange"
+      ],
+      "k_factor": 0.5,
+      "name": "bottom_flange",
+      "op": "flange",
+      "radius": 2.0
+    },
+    {
+      "flat": "front",
+      "inputs": [
+        "bottom_flange"
+      ],
+      "k_factor": 0.5,
+      "name": "bend_cut_sketch",
+      "op": "sketch",
+      "sketch": {
+        "circles": {
+          "c1": {
+            "center": "h1",
+            "diameter": 18.0
+          },
+          "c2": {
+            "center": "h2",
+            "diameter": 24.0
+          },
+          "c3": {
+            "center": "h3",
+            "diameter": 18.0
+          },
+          "c_main": {
+            "center": "m1",
+            "diameter": 40.0
+          },
+          "c_side": {
+            "center": "s1",
+            "diameter": 16.0
+          },
+          "c_top": {
+            "center": "t1",
+            "diameter": 20.0
+          }
+        },
+        "constraints": [],
+        "lines": {},
+        "points": {
+          "h1": [
+            65.0,
+            36.0
+          ],
+          "h2": [
+            130.0,
+            36.0
+          ],
+          "h3": [
+            195.0,
+            36.0
+          ],
+          "m1": [
+            80.0,
+            145.0
+          ],
+          "s1": [
+            262.0,
+            72.0
+          ],
+          "t1": [
+            55.0,
+            256.5
+          ]
+        }
+      }
+    },
+    {
+      "inputs": [
+        "bottom_flange",
+        "bend_cut_sketch"
+      ],
+      "mode": "cut",
+      "name": "bend_cuts",
+      "op": "extrude",
+      "through": true,
+      "wall": true,
+      "z0": 0.0
+    },
+    {
+      "face": "a5b6771cb252be4ce5807d72a33abb7c",
+      "inputs": [
+        "bend_cuts"
+      ],
+      "k_factor": 0.5,
+      "name": "unfold",
+      "op": "unfold"
+    }
+  ]
+}

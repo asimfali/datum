@@ -1,0 +1,49 @@
+{
+  "format": "datum-drawing/1",
+  "source": "showcase_housing.json",
+  "sheets": [
+    {
+      "name": "views",
+      "op": "drawing_sheet",
+      "inputs": ["bend_cuts"],
+      "format": "A3",
+      "orientation": "landscape",
+      "standard": "ESKD",
+      "title_block": "form1",
+      "properties": {
+        "designation": "MCADR.001.001",
+        "title": "Sheet Metal Housing",
+        "material": "Sheet 1.5 mm Steel DC01",
+        "organization": "MCADR",
+        "scale": "1:2"
+      },
+      "metadata": {
+        "drawing.technical_requirements": [
+          "1. General tolerances: ISO 2768-mK.",
+          "2. Inside bend radius R2, neutral K-factor = 0.5.",
+          "3. See sheet 2 for associative flat pattern."
+        ]
+      }
+    },
+    {
+      "name": "unfold",
+      "op": "drawing_sheet",
+      "inputs": ["views", "unfold"],
+      "format": "A3",
+      "orientation": "landscape",
+      "standard": "ESKD",
+      "title_block": "form2a",
+      "properties": {
+        "designation": "MCADR.001.001",
+        "title": "Sheet Metal Housing — Flat Pattern",
+        "scale": "1:2"
+      },
+      "metadata": {
+        "drawing.technical_requirements": [
+          "1. Flat pattern computed associatively from 3D B-rep (K = 0.5).",
+          "2. Includes curved toroidal bend lines and cuts across bends."
+        ]
+      }
+    }
+  ]
+}
