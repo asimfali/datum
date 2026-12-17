@@ -1,6 +1,6 @@
 ---
 name: geometry-debug
-description: Track down a wrong or failed geometry result in Datum — `Degenerate`, a failed build, a body that does not validate, or hashes that differ between thread counts.
+description: Track down a wrong or failed geometry result in MCADR — `Degenerate`, a failed build, a body that does not validate, or hashes that differ between thread counts.
 ---
 
 Work from the smallest model that still fails. A wrong body is a claim about one operation, and the whole

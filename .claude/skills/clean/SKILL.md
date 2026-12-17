@@ -1,6 +1,6 @@
 ---
 name: clean
-description: Free disk space taken by Datum's build directory (target/) without a full rebuild. Use when the user asks to clean target, free space, or says the build takes too much disk.
+description: Free disk space taken by MCADR's build directory (target/) without a full rebuild. Use when the user asks to clean target, free space, or says the build takes too much disk.
 ---
 
 Run from the repository root. Report sizes before and after.
