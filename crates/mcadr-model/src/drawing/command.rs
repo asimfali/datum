@@ -66,7 +66,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 fn check_pdf_target(pdf: &Path, doc: &DrawingDocument) -> Result<(), String> {
     if crate::workspace::is_document_ext(pdf) {
-        return Err(format!("PDF output `{}` must not be a model or drawing file", pdf.display()));
+        return Err(format!("PDF output `{}` must not be a JSON or MCADR document file", pdf.display()));
     }
     let target = absolute_path(pdf)?;
     let mut inputs = vec![doc.path().to_path_buf()];
