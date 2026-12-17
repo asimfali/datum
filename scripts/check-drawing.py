@@ -42,10 +42,10 @@ def windows_exe():
     user = windows_command("echo %USERNAME%")
     if user in ("Simanov", "simanov"):
         root = Path(f"/mnt/c/Users/{user}/datum-src")
-        exe = root / "target/release/datum.exe"
+        exe = root / "target/release/mcadr.exe"
     elif user == "simfali":
         root = Path(os.environ.get("DATUM_WIN", "/mnt/c/develop/datum"))
-        exe = root / "target/debug/datum.exe"
+        exe = root / "target/debug/mcadr.exe"
     else:
         raise SystemExit(f"unknown Windows user '{user}': no build profile")
     if not exe.is_file():
@@ -79,9 +79,9 @@ def main():
     if args not in ([], ["windows"]):
         raise SystemExit(f"usage: {Path(sys.argv[0]).name} [windows]")
     windows = bool(args)
-    exe = windows_exe() if windows else ROOT / "target/debug/datum"
+    exe = windows_exe() if windows else ROOT / "target/debug/mcadr"
     if not exe.is_file():
-        raise SystemExit(f"missing {exe}; build it with cargo build -p datum-cli")
+        raise SystemExit(f"missing {exe}; build it with cargo build -p mcadr-cli")
 
     temp_dir = windows_temp() if windows else Path("/tmp")
     with tempfile.TemporaryDirectory(prefix="datum-22-", dir=temp_dir) as root:

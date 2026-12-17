@@ -1,0 +1,28 @@
+[package]
+name = "mcadr-cli"
+description = "Command-line front end of MCADR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+default-run = "mcadr"
+
+[[bin]]
+name = "mcadr"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+mcadr-math = { workspace = true }
+mcadr-brep = { workspace = true }
+mcadr-graph = { workspace = true }
+mcadr-model = { workspace = true }
+mcadr-mcp = { workspace = true }
+rayon = { workspace = true }
+mcadr-view = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

@@ -9,11 +9,11 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/asimfali/datum"
 
 [workspace.dependencies]
-datum-math = { path = "crates/datum-math" }
-datum-brep = { path = "crates/datum-brep" }
-datum-ops = { path = "crates/datum-ops" }
-datum-graph = { path = "crates/datum-graph" }
-datum-model = { path = "crates/datum-model" }
+mcadr-math = { path = "crates/mcadr-math" }
+mcadr-brep = { path = "crates/mcadr-brep" }
+mcadr-ops = { path = "crates/mcadr-ops" }
+mcadr-graph = { path = "crates/mcadr-graph" }
+mcadr-model = { path = "crates/mcadr-model" }
 blake3 = "1.8"
 robust = "1.2"
 libm = "0.2"
@@ -21,16 +21,16 @@ num-bigint = { version = "0.5", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 schemars = "1.2"
-datum-mcp = { path = "crates/datum-mcp" }
-datum-sketch = { path = "crates/datum-sketch" }
-datum-table = { path = "crates/datum-table" }
-datum-drawing = { path = "crates/datum-drawing" }
+mcadr-mcp = { path = "crates/mcadr-mcp" }
+mcadr-sketch = { path = "crates/mcadr-sketch" }
+mcadr-table = { path = "crates/mcadr-table" }
+mcadr-drawing = { path = "crates/mcadr-drawing" }
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "glyph-names"] }
 proptest = "1.12"
 rayon = "1.12"
 criterion = { version = "0.8", default-features = false }
 smallvec = "1.15"
-datum-view = { path = "crates/datum-view" }
+mcadr-view = { path = "crates/mcadr-view" }
 # The viewer (M4): the same egui stack as CADCraft (D13).
 egui = "0.36"
 eframe = { version = "0.36", default-features = false }
@@ -43,7 +43,7 @@ sys-locale = "0.3"
 egui_kittest = "0.36"
 
 [workspace.lints.rust]
-# Denied, not forbidden: the one exception (Windows, `datum-cli`) is allowed where it stands.
+# Denied, not forbidden: the one exception (Windows, `mcadr-cli`) is allowed where it stands.
 unsafe_code = "deny"
 
 [workspace.lints.clippy]
@@ -95,14 +95,14 @@ opt-level = 2
 [profile.dev.package.crossbeam-utils]
 opt-level = 2
 
-[profile.dev.package.datum-math]
+[profile.dev.package.mcadr-math]
 opt-level = 2
 
-[profile.dev.package.datum-brep]
+[profile.dev.package.mcadr-brep]
 opt-level = 2
 
-[profile.dev.package.datum-ops]
+[profile.dev.package.mcadr-ops]
 opt-level = 2
 
-[profile.dev.package.datum-sketch]
+[profile.dev.package.mcadr-sketch]
 opt-level = 2

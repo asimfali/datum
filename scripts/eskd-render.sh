@@ -3,13 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ $# != 1 || -z $1 || $1 == -* ]]; then
-    echo "Usage: bash scripts/eskd-render.sh <datum-model-test-filter>" >&2
+    echo "Usage: bash scripts/eskd-render.sh <mcadr-model-test-filter>" >&2
     exit 2
 fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-TMPDIR="$tmp" cargo test -q -p datum-model --lib "$1"
+TMPDIR="$tmp" cargo test -q -p mcadr-model --lib "$1"
 
 shopt -s nullglob
 files=("$tmp"/datum-eskd-*.pdf)

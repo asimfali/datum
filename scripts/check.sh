@@ -36,8 +36,8 @@ cargo test --workspace
 # The dev profile the tests just built (the kernel at opt-level 2): a release build of its own
 # was a third compilation of the workspace, the longest step on Windows CI. Rust keeps IEEE
 # float semantics at every opt level, so the hashes are the release ones.
-if [[ -d apps/datum-cli && -d tests/models ]]; then
-    cargo run -p datum-cli -- determinism-check tests/models
+if [[ -d apps/mcadr-cli && -d tests/models ]]; then
+    cargo run -p mcadr-cli -- determinism-check tests/models
 fi
 
 # STEP read back by OpenCASCADE (D130): valid solids, the validation properties met. Needs Python
@@ -45,11 +45,11 @@ fi
 # Linux installs it, elsewhere it is skipped. Files up to 1 MB: OCCT reads a large perforation
 # for minutes.
 python=${DATUM_OCP_PYTHON:-python3}
-if [[ -d apps/datum-cli && -d tests/models ]] && "$python" -c "import OCP" 2>/dev/null; then
+if [[ -d apps/mcadr-cli && -d tests/models ]] && "$python" -c "import OCP" 2>/dev/null; then
     out=$(mktemp -d)
     trap 'rm -rf "$out"' EXIT
-    cargo build -q -p datum-cli
-    datum="${CARGO_TARGET_DIR:-target}/debug/datum"
+    cargo build -q -p mcadr-cli
+    datum="${CARGO_TARGET_DIR:-target}/debug/mcadr"
     for m in tests/models/*.json; do
         # B-splines where STEP has no exact type (D147): OCCT checks them too. A model with
         # levels (D152): each part and variant; its frame, if it holds no body, is not exported.

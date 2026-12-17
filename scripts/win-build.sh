@@ -61,7 +61,7 @@ if [ "$mode" = mirror ]; then
   # here, and its file is missing from the mirror rather than dangling.
   rsync -rt --delete --exclude target/ "$tmp"/ "$WIN"/
   sha=$(git -C "$WSL" rev-parse --short "$branch")
-  profile="cargo build -q -p datum-cli --release"
+  profile="cargo build -q -p mcadr-cli --release"
 else
   WIN=${DATUM_WIN:-/mnt/c/develop/datum}
   WIN_DOS=$(wslpath -w "$WIN")
@@ -76,16 +76,16 @@ else
   gw fetch --quiet "$WSL" "$branch"
   gw checkout --quiet --detach FETCH_HEAD
   sha=$(gw rev-parse --short HEAD)
-  profile="cargo build -q -p datum-cli"
+  profile="cargo build -q -p mcadr-cli"
 fi
 
 if [ "$win7" = 1 ]; then
-  profile="cargo +nightly-2026-12-15 build -q -p datum-cli --release --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort --config patch.crates-io.windows-link.path='vendor/windows-link'"
-  exe=target/x86_64-win7-windows-msvc/release/datum.exe
+  profile="cargo +nightly-2026-12-15 build -q -p mcadr-cli --release --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort --config patch.crates-io.windows-link.path='vendor/windows-link'"
+  exe=target/x86_64-win7-windows-msvc/release/mcadr.exe
 elif [ "$mode" = mirror ]; then
-  exe=target/release/datum.exe
+  exe=target/release/mcadr.exe
 else
-  exe=target/debug/datum.exe
+  exe=target/debug/mcadr.exe
 fi
 exe_dir="$WIN/$(dirname "$exe")"
 exe_win=${exe//\//\\}

@@ -38,7 +38,7 @@ Library-based formed **louvers** (with blank pre-cuts in the flat pattern) and *
 - **Sheet metal:** contour sheet, straight flanges, **curved path flanges (toroidal bends)**, rolled shells & cones, pipe intersections, sheet-metal lofts (including round-to-rectangle transitions), **cuts directly across bends** from the flat pattern, **formed stamps** (louvers, dimples, tongues, embosses), **rolled stiffening ribs**, part variants, and exact flat-pattern DXF.
 - **Standalone drawings (`*.drawing.json`):** infinite horizontal sheet canvas (views and flat pattern side by side), associative 3D↔2D highlighting, ESKD drafting rules with built-in **GOST 2.304 Type B** vector fonts, dimensions, tables, and vector PDF books. Drafting standards are stored as editable JSON templates.
 - **Export:** STEP (AP242, exact analytic geometry), DXF (R2000), vector PDF, STL, OBJ.
-- **AI-agent native (today):** open JSON feature graph and an MCP server (`datum mcp`) using the exact same command registry as the GUI and CLI (`execute`, `inspect`, `query_faces`, `query_edges`, `render`, metadata).
+- **AI-agent native (today):** open JSON feature graph and an MCP server (`mcadr mcp`) using the exact same command registry as the GUI and CLI (`execute`, `inspect`, `query_faces`, `query_edges`, `render`, metadata).
 
 ### What is not there yet
 
@@ -107,22 +107,22 @@ Coordinates `10⁷ m` from the origin (in mm) preserve full topology: no modelin
 
 ## Try it
 
-Download a portable build for Windows (including Windows 7 x64) or Linux from [Releases](https://github.com/asimfali/datum/releases), unpack it anywhere, and launch the binary *(crate and binary rename from `datum` to `mcadr` is in progress)*. What to try first: [`TESTERS.md`](TESTERS.md) (in Russian).
+Download a portable build for Windows (including Windows 7 x64) or Linux from [Releases](https://github.com/asimfali/datum/releases), unpack it anywhere, and launch `mcadr`. What to try first: [`TESTERS.md`](TESTERS.md) (in Russian).
 
 From source:
 
 ```bash
-cargo run --release -p datum-cli -- examples/showcase_housing.json   # open 3D + flat pattern in the GUI
-cargo run --release -p datum-cli -- dxf examples/showcase_housing.json --out housing.dxf
-cargo run --release -p datum-cli -- pdf examples/showcase_en.drawing.json --out housing.pdf
-cargo run --release -p datum-cli -- build tests/models/drilled_plate.json --out part.step
+cargo run --release -p mcadr-cli -- examples/showcase_housing.json   # open 3D + flat pattern in the GUI
+cargo run --release -p mcadr-cli -- dxf examples/showcase_housing.json --out housing.dxf
+cargo run --release -p mcadr-cli -- pdf examples/showcase_en.drawing.json --out housing.pdf
+cargo run --release -p mcadr-cli -- build tests/models/drilled_plate.json --out part.step
 ```
 
 Development & MCP server:
 
 ```bash
 scripts/check.sh                          # fmt, clippy, tests, determinism check
-cargo run --release -p datum-cli -- mcp   # JSON-RPC 2.0 MCP server on stdio
+cargo run --release -p mcadr-cli -- mcp   # JSON-RPC 2.0 MCP server on stdio
 ```
 
 ---
