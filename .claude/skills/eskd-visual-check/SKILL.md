@@ -21,7 +21,7 @@ description: Обязательная визуальная проверка оф
    `python3 scripts/pdf_text.py <ГОСТ.pdf>` → `/tmp/<имя>.txt`, дальше `rg`.
 3. **Свои листы.** Из корня запусти `bash scripts/eskd-render.sh <фильтр-теста>`.
    Для круга — `circular_holes_follow_station_geometry`, для сетки —
-   `hole_grid_on_a_plate`. Тесты библиотеки datum-model пишут
+   `hole_grid_on_a_plate`. Тесты библиотеки mcadr-model пишут
    `datum-eskd-<имя>.pdf` в `std::env::temp_dir()`. Скрипт выводит новую
    папку `render/eskd.*/` с PDF и PNG всех страниц. В HANDOFF и приёмке
    указывай путь успешного прогона. Для готового PDF используй

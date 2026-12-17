@@ -1,6 +1,6 @@
 ---
 name: check
-description: Run the mandatory Datum pre-completion checks (fmt, clippy, tests, determinism) and report results. Use before finishing any code task or when the user asks to check/verify the project.
+description: Run the mandatory MCADR pre-completion checks (fmt, clippy, tests, determinism) and report results. Use before finishing any code task or when the user asks to check/verify the project.
 ---
 
 Run `scripts/check.sh` from the repository root (it is the single source of the check list; do not inline its commands).

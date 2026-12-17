@@ -1,6 +1,6 @@
 ---
 name: merge-pr
-description: Merge a Datum pull request after CI passes, then sync local main. Use only when the user has explicitly allowed Claude to merge (in this conversation or durably); otherwise tell them how to merge it themselves.
+description: Merge a MCADR pull request after CI passes, then sync local main. Use only when the user has explicitly allowed Claude to merge (in this conversation or durably); otherwise tell them how to merge it themselves.
 ---
 
 Merging is outward-facing: do it only with the user's explicit permission.
