@@ -11,22 +11,25 @@
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="McadrIcon" SourceFile="assets\icon\datum.ico" />
-    <Icon Id="McadrPartIcon" SourceFile="assets\icon\mcadr-part.ico" />
-    <Icon Id="McadrDrawingIcon" SourceFile="assets\icon\mcadr-drawing.ico" />
-    <Icon Id="McadrAssemblyIcon" SourceFile="assets\icon\mcadr-assembly.ico" />
     <Property Id="ARPPRODUCTICON" Value="McadrIcon" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/asimfali/datum" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsDir" Name="Programs">
-        <Directory Id="INSTALLFOLDER" Name="MCADR" />
+        <Directory Id="INSTALLFOLDER" Name="MCADR">
+          <Directory Id="IconsDir" Name="icons" />
+        </Directory>
       </Directory>
     </StandardDirectory>
 
     <StandardDirectory Id="ProgramMenuFolder" />
 
     <Component Id="MainExecutable" Directory="INSTALLFOLDER" Guid="B8C4E2A9-51F0-4D3B-9A6E-1F2C3D4E5F60">
-      <File Id="McadrExe" Source="$(var.StageDir)\mcadr.exe" KeyPath="yes" />
+      <RegistryValue Root="HKCU" Key="Software\MCADR" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+      <File Id="McadrExe" Source="$(var.StageDir)\mcadr.exe" />
+
+      <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+      <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
 
       <Shortcut
         Id="StartMenuShortcut"
@@ -37,23 +40,31 @@
         WorkingDirectory="INSTALLFOLDER"
         Icon="McadrIcon" />
 
-      <ProgId Id="MCADR.Part" Description="MCADR Part" Icon="McadrPartIcon">
+      <ProgId Id="MCADR.Part" Description="MCADR Part" Icon="McadrPartIcon" IconIndex="0">
         <Extension Id="mpt" ContentType="application/json">
           <Verb Id="open" Command="Open" TargetFile="McadrExe" Argument="&quot;%1&quot;" />
         </Extension>
       </ProgId>
 
-      <ProgId Id="MCADR.Drawing" Description="MCADR Drawing" Icon="McadrDrawingIcon">
+      <ProgId Id="MCADR.Drawing" Description="MCADR Drawing" Icon="McadrDrawingIcon" IconIndex="0">
         <Extension Id="mdw" ContentType="application/json">
           <Verb Id="open" Command="Open" TargetFile="McadrExe" Argument="&quot;%1&quot;" />
         </Extension>
       </ProgId>
 
-      <ProgId Id="MCADR.Assembly" Description="MCADR Assembly" Icon="McadrAssemblyIcon">
+      <ProgId Id="MCADR.Assembly" Description="MCADR Assembly" Icon="McadrAssemblyIcon" IconIndex="0">
         <Extension Id="mam" ContentType="application/json">
           <Verb Id="open" Command="Open" TargetFile="McadrExe" Argument="&quot;%1&quot;" />
         </Extension>
       </ProgId>
+    </Component>
+
+    <Component Id="FileIcons" Directory="IconsDir" Guid="4A7D2E18-8C3B-4F6A-9E12-5B8D3C7A1F90">
+      <RegistryValue Root="HKCU" Key="Software\MCADR" Name="IconsInstalled" Type="integer" Value="1" KeyPath="yes" />
+      <File Id="McadrPartIcon" Source="assets\icon\mcadr-part.ico" />
+      <File Id="McadrDrawingIcon" Source="assets\icon\mcadr-drawing.ico" />
+      <File Id="McadrAssemblyIcon" Source="assets\icon\mcadr-assembly.ico" />
+      <RemoveFolder Id="RemoveIconsDir" Directory="IconsDir" On="uninstall" />
     </Component>
 
     <ComponentGroup Id="BundledAssets" Directory="INSTALLFOLDER">
@@ -64,6 +75,7 @@
 
     <Feature Id="Main" Title="MCADR" Level="1">
       <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="FileIcons" />
       <ComponentGroupRef Id="BundledAssets" />
     </Feature>
   </Package>
