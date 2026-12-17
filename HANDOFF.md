@@ -4,7 +4,7 @@
 
 ## Задача
 
-**[Ребрендинг MCADR, этап 1](architecture/decisions.md), D477.** Переписаны `README.md`/`README.ru.md` (дополняет D136), добавлены `examples/showcase_*.json` и скриншоты `docs/images/`. Далее — переименование крейтов (`datum-*` → `mcadr-*`), бинарника и CI.
+**[Ребрендинг MCADR, этап 2](architecture/decisions.md), D477–D478.** Переименованы 11 крейтов (`datum-*` → `mcadr-*`), бинарник `mcadr`, `mcadr-project.json` (с fallback `datum-project.json`), `MCADR_BLESS`, UI/MCP, скрипты и `release.yml`. Утверждены расширения `.mpt`/`.mdw`/`.mam` и установщик `.msi` (D478) — следующий PR.
 
 [DeepSeek](DEEPSEEK.md) — обмен через `ab-datum` дома проверен из Codex и Antigravity (`agy`). Повторить на работе.
 

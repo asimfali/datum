@@ -665,166 +665,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
-name = "datum-brep"
-version = "0.6.1"
-dependencies = [
- "blake3",
- "datum-math",
- "libm",
- "proptest",
- "rayon",
- "smallvec",
-]
-
-[[package]]
-name = "datum-cli"
-version = "0.6.1"
-dependencies = [
- "datum-brep",
- "datum-graph",
- "datum-math",
- "datum-mcp",
- "datum-model",
- "datum-view",
- "rayon",
- "serde_json",
- "winresource",
-]
-
-[[package]]
-name = "datum-drawing"
-version = "0.6.1"
-dependencies = [
- "blake3",
- "datum-table",
- "flate2",
- "libm",
- "pdf-writer",
- "schemars",
- "serde",
- "serde_json",
- "ttf-parser",
-]
-
-[[package]]
-name = "datum-graph"
-version = "0.6.1"
-dependencies = [
- "blake3",
- "criterion",
- "datum-brep",
- "datum-math",
- "datum-ops",
- "libm",
- "rayon",
- "serde_json",
-]
-
-[[package]]
-name = "datum-math"
-version = "0.6.1"
-dependencies = [
- "criterion",
- "libm",
- "num-bigint",
- "proptest",
- "rayon",
- "robust",
- "schemars",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "datum-mcp"
-version = "0.6.1"
-dependencies = [
- "datum-model",
- "datum-view",
- "serde_json",
-]
-
-[[package]]
-name = "datum-model"
-version = "0.6.1"
-dependencies = [
- "blake3",
- "datum-brep",
- "datum-drawing",
- "datum-graph",
- "datum-math",
- "datum-ops",
- "datum-sketch",
- "libm",
- "schemars",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "datum-ops"
-version = "0.6.1"
-dependencies = [
- "blake3",
- "criterion",
- "datum-brep",
- "datum-math",
- "datum-sketch",
- "libm",
- "proptest",
- "rayon",
- "schemars",
- "serde",
- "serde_json",
- "smallvec",
-]
-
-[[package]]
-name = "datum-sketch"
-version = "0.6.1"
-dependencies = [
- "datum-math",
- "libm",
- "proptest",
- "rayon",
- "schemars",
- "serde",
- "serde_json",
- "ttf-parser",
-]
-
-[[package]]
-name = "datum-table"
-version = "0.6.1"
-
-[[package]]
-name = "datum-view"
-version = "0.6.1"
-dependencies = [
- "datum-brep",
- "datum-drawing",
- "datum-graph",
- "datum-math",
- "datum-model",
- "datum-ops",
- "datum-sketch",
- "datum-table",
- "eframe",
- "egui",
- "egui-wgpu",
- "egui_dock",
- "egui_kittest",
- "libm",
- "png",
- "pollster 0.4.0",
- "rayon",
- "rfd",
- "serde",
- "serde_json",
- "sys-locale",
-]
-
-[[package]]
 name = "dify"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1758,6 +1598,166 @@ name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+
+[[package]]
+name = "mcadr-brep"
+version = "0.6.1"
+dependencies = [
+ "blake3",
+ "libm",
+ "mcadr-math",
+ "proptest",
+ "rayon",
+ "smallvec",
+]
+
+[[package]]
+name = "mcadr-cli"
+version = "0.6.1"
+dependencies = [
+ "mcadr-brep",
+ "mcadr-graph",
+ "mcadr-math",
+ "mcadr-mcp",
+ "mcadr-model",
+ "mcadr-view",
+ "rayon",
+ "serde_json",
+ "winresource",
+]
+
+[[package]]
+name = "mcadr-drawing"
+version = "0.6.1"
+dependencies = [
+ "blake3",
+ "flate2",
+ "libm",
+ "mcadr-table",
+ "pdf-writer",
+ "schemars",
+ "serde",
+ "serde_json",
+ "ttf-parser",
+]
+
+[[package]]
+name = "mcadr-graph"
+version = "0.6.1"
+dependencies = [
+ "blake3",
+ "criterion",
+ "libm",
+ "mcadr-brep",
+ "mcadr-math",
+ "mcadr-ops",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
+name = "mcadr-math"
+version = "0.6.1"
+dependencies = [
+ "criterion",
+ "libm",
+ "num-bigint",
+ "proptest",
+ "rayon",
+ "robust",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mcadr-mcp"
+version = "0.6.1"
+dependencies = [
+ "mcadr-model",
+ "mcadr-view",
+ "serde_json",
+]
+
+[[package]]
+name = "mcadr-model"
+version = "0.6.1"
+dependencies = [
+ "blake3",
+ "libm",
+ "mcadr-brep",
+ "mcadr-drawing",
+ "mcadr-graph",
+ "mcadr-math",
+ "mcadr-ops",
+ "mcadr-sketch",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mcadr-ops"
+version = "0.6.1"
+dependencies = [
+ "blake3",
+ "criterion",
+ "libm",
+ "mcadr-brep",
+ "mcadr-math",
+ "mcadr-sketch",
+ "proptest",
+ "rayon",
+ "schemars",
+ "serde",
+ "serde_json",
+ "smallvec",
+]
+
+[[package]]
+name = "mcadr-sketch"
+version = "0.6.1"
+dependencies = [
+ "libm",
+ "mcadr-math",
+ "proptest",
+ "rayon",
+ "schemars",
+ "serde",
+ "serde_json",
+ "ttf-parser",
+]
+
+[[package]]
+name = "mcadr-table"
+version = "0.6.1"
+
+[[package]]
+name = "mcadr-view"
+version = "0.6.1"
+dependencies = [
+ "eframe",
+ "egui",
+ "egui-wgpu",
+ "egui_dock",
+ "egui_kittest",
+ "libm",
+ "mcadr-brep",
+ "mcadr-drawing",
+ "mcadr-graph",
+ "mcadr-math",
+ "mcadr-model",
+ "mcadr-ops",
+ "mcadr-sketch",
+ "mcadr-table",
+ "png",
+ "pollster 0.4.0",
+ "rayon",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sys-locale",
+]
 
 [[package]]
 name = "memchr"

@@ -38,7 +38,7 @@
 - **Листовой металл:** лист по траектории, прямые фланцы, **криволинейная отбортовка по пути (тороидальные гибы)**, обечайки и конусы, врезка труб, лофт-фланцы (включая переход круг ↔ прямоугольник), **сквозные вырезы прямо через гибы** с ассоциативной развёртки, **штампы** (жалюзи, пуклёвки, языки, вытяжки), **откатанные рёбра жёсткости (КПС)**, исполнения деталей, точный DXF.
 - **Самостоятельные чертежи (`*.drawing.json`):** бесконечный горизонтальный холст листов (основной лист + развёртка рядом), синхронная подсветка 3D ↔ чертёж, оформление по ЕСКД (ГОСТ 2.104, ГОСТ 2.307) со встроенными шрифтами **ГОСТ 2.304 Type B**, тексты и таблицы, векторный PDF, редактируемый стандарт СТП в JSON.
 - **Экспорт:** STEP (AP242, точная аналитическая геометрия), DXF (R2000), векторный PDF, STL, OBJ.
-- **Нативная работа с ИИ-агентами (сегодня):** открытый JSON-граф модели и MCP-сервер (`datum mcp`) на том же реестре команд, что окно и CLI (`execute`, `inspect`, `query_faces`, `query_edges`, `render`, метаданные).
+- **Нативная работа с ИИ-агентами (сегодня):** открытый JSON-граф модели и MCP-сервер (`mcadr mcp`) на том же реестре команд, что окно и CLI (`execute`, `inspect`, `query_faces`, `query_edges`, `render`, метаданные).
 
 ### Чего пока нет
 
@@ -106,22 +106,22 @@
 
 ## Попробовать
 
-Скачайте портативную сборку для Windows (включая Windows 7 x64) или Linux со страницы [Releases](https://github.com/asimfali/datum/releases), распакуйте куда угодно и запустите программу *(переименование крейтов и бинарника `datum` → `mcadr` идёт следующим шагом)*. Что попробовать первым делом — [`TESTERS.md`](TESTERS.md).
+Скачайте портативную сборку для Windows (включая Windows 7 x64) или Linux со страницы [Releases](https://github.com/asimfali/datum/releases), распакуйте куда угодно и запустите `mcadr`. Что попробовать первым делом — [`TESTERS.md`](TESTERS.md).
 
 Из исходников:
 
 ```bash
-cargo run --release -p datum-cli -- examples/showcase_housing.json   # открыть 3D и развёртку в окне
-cargo run --release -p datum-cli -- dxf examples/showcase_housing.json --out housing.dxf
-cargo run --release -p datum-cli -- pdf examples/showcase_ru.drawing.json --out housing.pdf
-cargo run --release -p datum-cli -- build tests/models/drilled_plate.json --out part.step
+cargo run --release -p mcadr-cli -- examples/showcase_housing.json   # открыть 3D и развёртку в окне
+cargo run --release -p mcadr-cli -- dxf examples/showcase_housing.json --out housing.dxf
+cargo run --release -p mcadr-cli -- pdf examples/showcase_ru.drawing.json --out housing.pdf
+cargo run --release -p mcadr-cli -- build tests/models/drilled_plate.json --out part.step
 ```
 
 Разработка и MCP-сервер:
 
 ```bash
 scripts/check.sh                          # fmt, clippy, тесты, проверка детерминизма
-cargo run --release -p datum-cli -- mcp   # MCP-сервер JSON-RPC 2.0 на stdio
+cargo run --release -p mcadr-cli -- mcp   # MCP-сервер JSON-RPC 2.0 на stdio
 ```
 
 ---

@@ -1,0 +1,1487 @@
+//! Standalone drawing files (D398). Resolve the source only for calculation.
+//! The combined graph is transient and must never be saved as the part.
+use std::path::{Component, Path, PathBuf};
+
+use mcadr_drawing::sheet::{Orientation, StandardTemplate};
+use mcadr_graph::{Evaluation, Evaluator, Graph};
+use mcadr_ops::{DrawingOrientation, Op};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+
+use super::{
+    DimensionView, DrawingView, ProjectionDirection, STANDARD_KEY, VIEWS_KEY, ViewReference, load_standard, resolve_standard, resolve_view_links,
+};
+use crate::session::UNDO_DEPTH;
+use crate::{add_feature, build_graph};
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct DrawingFile {
+    format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<PathBuf>,
+    sheets: Vec<Map<String, Value>>,
+}
+
+/// A root view selects an output in a specific model configuration.
+/// Face and plane IDs on DrawingView are scoped to this reference.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ViewSource {
+    pub document: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    pub output: ViewReference,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occurrences: Vec<ViewReference>,
+}
+
+/// One work plane in an evaluated source configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewChoicePlane {
+    pub name: String,
+    pub reference: ViewReference,
+    pub direction: ProjectionDirection,
+    pub plane: mcadr_ops::SketchPlane,
+}
+
+/// Body outputs and work planes of one evaluated source configuration.
+pub struct ViewChoices {
+    pub outputs: Vec<(String, ViewSource, mcadr_graph::ValueRef)>,
+    pub planes: Vec<ViewChoicePlane>,
+}
+
+type Sheet = Map<String, Value>;
+
+#[derive(Default)]
+struct Sources {
+    roots: BTreeMap<DimensionView, ViewSource>,
+    parents: BTreeMap<DimensionView, DimensionView>,
+    keys: Vec<DimensionView>,
+}
+
+fn take_sources(sheet: &mut Sheet, path: &Path) -> Result<Sources, String> {
+    let Some(data) = sheet.get_mut("metadata").and_then(|m| m.get_mut(VIEWS_KEY)) else { return Ok(Sources::default()) };
+    let views = data.as_array_mut().ok_or("expected drawing.views array")?;
+    let mut result = Sources::default();
+    let mut sources = Vec::new();
+    for (i, view) in views.iter_mut().enumerate() {
+        let root = view.get("parent").is_none_or(Value::is_null);
+
+        if let Some(value) = view.as_object_mut().and_then(|v| v.remove("source")) {
+            if !root {
+                return Err(format!("views[{i}]: derived views inherit the parent source"));
+            }
+            let source: ViewSource = serde_json::from_value(value).map_err(|e| format!("views[{i}]: {e}"))?;
+            check_path(path, &source.document)?;
+            sources.push((i, source));
+        }
+    }
+    if !sources.is_empty() {
+        let mut parsed: Vec<DrawingView> = serde::Deserialize::deserialize(&*data).map_err(|e| e.to_string())?;
+        resolve_view_links(&mut parsed)?;
+        for (i, source) in sources {
+            result.roots.insert(parsed[i].key(), source);
+        }
+        for view in parsed {
+            result.keys.push(view.key());
+            if let Some(parent) = view.parent {
+                result.parents.insert(view.key(), parent);
+            } else if !result.roots.contains_key(&view.key()) {
+                return Err("each root view needs a source".into());
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn check_path(path: &Path, source: &Path) -> Result<(), String> {
+    if source.as_os_str().is_empty() || source.components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir)) {
+        return Err("expected a relative drawing source".into());
+    }
+    if path.with_file_name(source) == path {
+        return Err("circular drawing source".into());
+    }
+    Ok(())
+}
+
+/// Editable drawing data. Relative references stay anchored to the opened file.
+#[derive(Clone, Debug)]
+pub struct DrawingDocument {
+    path: PathBuf,
+    file: DrawingFile,
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Write `bytes` beside `path` into a freshly created temporary file and rename it over `path`.
+/// `create_new` never follows an existing link, and `rename` replaces the directory entry rather
+/// than the inode a hard link or symlink points at; an existing foreign temporary file is left
+/// untouched.
+pub(super) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
+    let written = file.write_all(bytes);
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("{}: {error}", path.display()));
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("{}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+pub(super) fn absolute_path(path: &Path) -> Result<PathBuf, String> {
+    let joined = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_err(|e| e.to_string())?.join(path) };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => out.push(component.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+
+/// Relative reference from the folder of `drawing` to `model`, with `..` where needed.
+fn relative_path(drawing: &Path, model: &Path) -> Result<PathBuf, String> {
+    let base = absolute_path(drawing.parent().unwrap_or(Path::new("")))?;
+    let target = absolute_path(model)?;
+    if base == target {
+        return Err("circular drawing source".into());
+    }
+    let base: Vec<_> = base.components().collect();
+    let target: Vec<_> = target.components().collect();
+    let common = base.iter().zip(&target).take_while(|(a, b)| a == b).count();
+    let mut relative = PathBuf::new();
+    for _ in common..base.len() {
+        relative.push("..");
+    }
+    for component in &target[common..] {
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            return Err("expected a relative drawing source".into());
+        }
+        relative.push(component.as_os_str());
+    }
+    Ok(relative)
+}
+
+fn sheet_fields(name: &str, standard: &str, format: &str) -> Sheet {
+    let mut sheet = Sheet::new();
+    sheet.insert("name".into(), Value::String(name.into()));
+    sheet.insert("op".into(), Value::String("drawing_sheet".into()));
+    sheet.insert("standard".into(), Value::String(standard.into()));
+    sheet.insert("format".into(), Value::String(format.into()));
+    sheet
+}
+
+impl DrawingDocument {
+    /// Open without loading the source, even when it is offline.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let file = serde_json::from_str(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::new(path, file)
+    }
+
+    /// New standalone drawing with one default sheet; nothing is written until `save`.
+    pub fn new_empty(path: &Path) -> Result<Self, String> {
+        let file = DrawingFile { format: "datum-drawing/1".into(), source: None, sheets: vec![sheet_fields("sheet", "ESKD", "A4")] };
+        Self::new(path, file)
+    }
+
+    /// New standalone drawing with a relative model source and one default sheet.
+    pub fn new_from_model(path: &Path, model: &Path) -> Result<Self, String> {
+        let source = relative_path(path, model).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = DrawingFile { format: "datum-drawing/1".into(), source: Some(source), sheets: vec![sheet_fields("sheet", "ESKD", "A4")] };
+        Self::new(path, file)
+    }
+
+    fn new(path: &Path, file: DrawingFile) -> Result<Self, String> {
+        let doc = Self { path: path.into(), file };
+        doc.validate().map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(doc)
+    }
+
+    /// A document-wide source on an empty drawing is a default for the first view.
+    /// Existing legacy model inputs must not be silently discarded.
+    fn append_view(&mut self, index: usize, view: DrawingView, source: Option<&ViewSource>) -> Result<(), String> {
+        if view.parent.is_some() == source.is_some() {
+            return Err("only a root view requires a source".into());
+        }
+        let mut entry = serde_json::to_value(view).map_err(|e| e.to_string())?;
+        if let Some(source) = source {
+            if self.source().is_some() {
+                let mut earlier = BTreeSet::new();
+                for sheet in self.sheets() {
+                    if sheet
+                        .get("inputs")
+                        .and_then(Value::as_array)
+                        .is_some_and(|inputs| inputs.iter().any(|v| !earlier.contains(v.as_str().unwrap_or_default())))
+                        || sheet.get("metadata").and_then(|m| m.get(VIEWS_KEY)).and_then(Value::as_array).is_some_and(|v| !v.is_empty())
+                    {
+                        return Err("existing document-wide model inputs require migration".into());
+                    }
+                    earlier.insert(sheet["name"].as_str().ok_or("missing sheet name")?);
+                }
+                self.file.source = None;
+            }
+            entry["source"] = serde_json::to_value(source).map_err(|e| e.to_string())?;
+        }
+        let sheet = self.sheets_mut().get_mut(index).ok_or("unknown sheet")?;
+        let metadata = sheet.entry("metadata").or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid sheet metadata")?;
+        metadata.entry(VIEWS_KEY).or_insert_with(|| Value::Array(Vec::new())).as_array_mut().ok_or("invalid drawing views")?.push(entry);
+        Ok(())
+    }
+
+    /// Explicit view source, following projection links without loading the model.
+    /// Legacy drawings use the document-wide source instead.
+    pub fn view_source(&self, sheet: usize, view: DimensionView) -> Result<Option<ViewSource>, String> {
+        let mut fields = self.sheets().get(sheet).ok_or("unknown sheet")?.clone();
+        let mut sources = take_sources(&mut fields, &self.path)?;
+        if sources.roots.is_empty() {
+            return Ok(None);
+        }
+        let view = sources.root(view);
+        sources.roots.remove(&view).map(Some).ok_or_else(|| format!("unknown view {view:?}"))
+    }
+
+    /// Legacy document-wide source.
+    pub fn source(&self) -> Option<&Path> {
+        self.file.source.as_deref()
+    }
+
+    /// Every model file the drawing reads: the document-wide legacy source or each root view's source.
+    pub fn source_paths(&self) -> Result<Vec<PathBuf>, String> {
+        let mut paths = Vec::new();
+        if let Some(source) = self.source() {
+            paths.push(self.path.with_file_name(source));
+        }
+        for sheet in &self.file.sheets {
+            let mut fields = sheet.clone();
+            for source in take_sources(&mut fields, &self.path)?.roots.into_values() {
+                paths.push(self.path.with_file_name(source.document));
+            }
+        }
+        Ok(paths)
+    }
+
+    pub fn sheets(&self) -> &[Map<String, Value>] {
+        &self.file.sheets
+    }
+
+    pub fn sheets_mut(&mut self) -> &mut [Map<String, Value>] {
+        &mut self.file.sheets
+    }
+
+    /// The file this document was opened or will be saved to.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The standard template of the sheet, including its accepted snapshot in metadata.
+    pub fn sheet_standard(&self, index: usize) -> Result<StandardTemplate, String> {
+        let sheet = self.file.sheets.get(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+        let standard = sheet.get("standard").and_then(Value::as_str).ok_or("expected sheet standard")?;
+        let snapshot = sheet.get("metadata").and_then(|metadata| metadata.get(STANDARD_KEY));
+        standard_template(self, standard, snapshot)
+    }
+
+    /// Formats of the sheet's accepted standard, longest first.
+    pub fn sheet_formats(&self, index: usize) -> Result<Vec<String>, String> {
+        Ok(self.sheet_standard(index)?.formats.into_keys().rev().collect())
+    }
+
+    /// The explicit sheet orientation or the accepted standard format's default.
+    pub fn sheet_orientation(&self, index: usize) -> Result<Orientation, String> {
+        let sheet = self.file.sheets.get(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+        if let Some(value) = sheet.get("orientation") {
+            return serde_json::from_value::<Orientation>(value.clone()).map_err(|e| format!("invalid orientation: {e}"));
+        }
+        let format = sheet.get("format").and_then(Value::as_str).ok_or("expected sheet format")?;
+        let template = self.sheet_standard(index)?;
+        Ok(template.formats.get(format).map_or(Orientation::Portrait, |spec| spec.default_orientation))
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.file.format != "datum-drawing/1" {
+            return Err(format!("unsupported drawing format {}", self.file.format));
+        }
+        if let Some(source) = self.source() {
+            check_path(&self.path, source)?;
+        }
+        if self.sheets().is_empty() {
+            return Err("expected at least one drawing sheet".into());
+        }
+        let mut local = Graph::default();
+        for (index, sheet) in self.sheets().iter().enumerate() {
+            if sheet.get("op").and_then(Value::as_str) != Some("drawing_sheet") {
+                return Err(format!("sheets[{index}]: expected drawing_sheet"));
+            }
+            let mut fields = sheet.clone();
+            let bound = !take_sources(&mut fields, &self.path).map_err(|e| format!("sheets[{index}]: {e}"))?.roots.is_empty();
+            if !bound
+                && self.source().is_none()
+                && fields.get("metadata").and_then(|m| m.get(VIEWS_KEY)).and_then(Value::as_array).is_some_and(|v| !v.is_empty())
+            {
+                return Err(format!("sheets[{index}]: missing view source"));
+            }
+            if bound && self.source().is_some() {
+                return Err(format!("sheets[{index}]: conflicting document and view sources"));
+            }
+            if let Some(inputs) = fields.remove("inputs") {
+                let names: Vec<String> = serde_json::from_value(inputs).map_err(|e| format!("sheets[{index}]: inputs: {e}"))?;
+                match names.as_slice() {
+                    [] => (),
+                    [name] if local.find(name).is_some() || self.source().is_some() => (),
+                    [previous, _] if local.find(previous).is_some() && self.source().is_some() => (),
+                    _ => return Err(format!("sheets[{index}]: expected an earlier sheet or a model source")),
+                }
+            }
+            add_feature(&mut local, fields).map_err(|e| format!("sheets[{index}]: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Validate edits before replacing the drawing. Never serialize the PDF graph.
+    pub fn save(&self) -> Result<(), String> {
+        self.validate()?;
+        let mut bytes = serde_json::to_vec_pretty(&self.file).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        write_file_atomic(&self.path, &bytes)
+    }
+
+    /// Resolve only models. A drawing cannot be another drawing's source.
+    pub fn pdf_graph(&self, level: Option<&str>) -> Result<Graph, String> {
+        self.validate()?;
+        self.resolve(level, &|_| None)
+    }
+
+    fn resolve(&self, level: Option<&str>, lookup: &Lookup<'_>) -> Result<Graph, String> {
+        let mut sheets = self.file.sheets.clone();
+        let mut selected = self.source().map(|p| (p.to_owned(), level.map(str::to_owned)));
+        let mut outputs = BTreeMap::new();
+        for (index, sheet) in sheets.iter_mut().enumerate() {
+            for (view, source) in take_sources(sheet, &self.path)?.roots {
+                source.check_pdf(level).map_err(|e| format!("sheets[{index}] {view:?}: {e}"))?;
+                let key = (source.document, source.level);
+                if selected.as_ref().is_some_and(|s| s != &key) || outputs.insert(index, source.output).is_some_and(|id| id != source.output) {
+                    return Err(format!("sheets[{index}] {view:?}: multiple sources require write_pdf_files"));
+                }
+                selected = Some(key);
+            }
+        }
+        let graph = if let Some((source, level)) = selected {
+            let path = self.path.with_file_name(source);
+            model_graph(&path, level.as_deref(), lookup)?
+        } else {
+            Graph::default()
+        };
+        attach_sheets(graph, sheets, outputs)
+    }
+}
+
+/// Editable standalone drawing with undo, redo and a saved snapshot.
+#[derive(Debug)]
+pub struct DrawingSession {
+    doc: DrawingDocument,
+    saved: DrawingFile,
+    undo: Vec<DrawingDocument>,
+    redo: Vec<DrawingDocument>,
+}
+
+fn standard_template(doc: &DrawingDocument, standard: &str, snapshot: Option<&Value>) -> Result<StandardTemplate, String> {
+    match snapshot {
+        Some(snapshot) => resolve_standard(snapshot),
+        None => load_standard(standard, crate::workspace::project_root(&doc.path).as_deref()),
+    }
+}
+
+fn next_sheet_name(doc: &DrawingDocument) -> String {
+    let taken: BTreeSet<String> = doc
+        .file
+        .sheets
+        .iter()
+        .flat_map(|sheet| {
+            let name = sheet.get("name").and_then(Value::as_str).map(str::to_owned);
+            let title = sheet.get("title").and_then(Value::as_str).map(|title| title.trim().to_owned()).filter(|title| !title.is_empty());
+            name.into_iter().chain(title)
+        })
+        .collect();
+    if !taken.contains("sheet") {
+        return "sheet".into();
+    }
+    let mut number = 2_u64;
+    loop {
+        let candidate = format!("sheet{number}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+impl DrawingSession {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Ok(Self::new(DrawingDocument::open(path)?))
+    }
+
+    pub fn new_empty(path: &Path) -> Result<Self, String> {
+        Ok(Self::new(DrawingDocument::new_empty(path)?))
+    }
+
+    pub fn new_from_model(path: &Path, model: &Path) -> Result<Self, String> {
+        Ok(Self::new(DrawingDocument::new_from_model(path, model)?))
+    }
+
+    fn new(doc: DrawingDocument) -> Self {
+        let saved = doc.file.clone();
+        Self { doc, saved, undo: Vec::new(), redo: Vec::new() }
+    }
+
+    pub fn doc(&self) -> &DrawingDocument {
+        &self.doc
+    }
+
+    pub fn is_modified(&self) -> bool {
+        self.doc.file != self.saved
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo(&mut self) -> Result<(), String> {
+        let previous = self.undo.pop().ok_or("nothing to undo")?;
+        let current = std::mem::replace(&mut self.doc, previous);
+        self.redo.push(current);
+        Ok(())
+    }
+
+    pub fn redo(&mut self) -> Result<(), String> {
+        let next = self.redo.pop().ok_or("nothing to redo")?;
+        let current = std::mem::replace(&mut self.doc, next);
+        self.undo.push(current);
+        Ok(())
+    }
+
+    /// Apply a change to a copy; only a changed, validated document becomes a history step.
+    pub fn edit<R>(&mut self, edit: impl FnOnce(&mut DrawingDocument) -> Result<R, String>) -> Result<R, String> {
+        let mut candidate = self.doc.clone();
+        let result = edit(&mut candidate)?;
+        candidate.validate()?;
+        if candidate.file == self.doc.file {
+            return Ok(result);
+        }
+        let previous = std::mem::replace(&mut self.doc, candidate);
+        self.undo.push(previous);
+        if self.undo.len() > UNDO_DEPTH {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        Ok(result)
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        self.doc.save()?;
+        self.saved = self.doc.file.clone();
+        Ok(())
+    }
+
+    pub fn add_view(&mut self, index: usize, view: DrawingView, source: Option<&ViewSource>) -> Result<(), String> {
+        self.edit(|doc| doc.append_view(index, view, source))
+    }
+
+    pub fn add_sheet(&mut self, standard: &str, format: &str) -> Result<usize, String> {
+        self.edit(|doc| {
+            let template = standard_template(doc, standard, None)?;
+            if !template.formats.contains_key(format) {
+                return Err(format!("`{format}` is not a format of standard `{}`", template.name));
+            }
+            let name = next_sheet_name(doc);
+            let index = doc.file.sheets.len();
+            doc.file.sheets.push(sheet_fields(&name, standard, format));
+            Ok(index)
+        })
+    }
+
+    pub fn remove_sheet(&mut self, index: usize) -> Result<(), String> {
+        self.edit(|doc| {
+            if index >= doc.file.sheets.len() {
+                return Err(format!("unknown drawing sheet {index}"));
+            }
+            if doc.file.sheets.len() == 1 {
+                return Err("cannot remove the last drawing sheet".into());
+            }
+            doc.file.sheets.remove(index);
+            Ok(())
+        })
+    }
+
+    pub fn rename_sheet(&mut self, index: usize, name: &str) -> Result<(), String> {
+        self.edit(|doc| {
+            let old = doc
+                .file
+                .sheets
+                .get(index)
+                .ok_or_else(|| format!("unknown drawing sheet {index}"))?
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("expected sheet name")?
+                .to_owned();
+            if name.trim().is_empty() {
+                return Err("sheet name cannot be empty".into());
+            }
+            if old == name {
+                return Ok(());
+            }
+            for (other_index, other) in doc.file.sheets.iter().enumerate() {
+                if other_index == index {
+                    continue;
+                }
+                let same_name = other.get("name").and_then(Value::as_str) == Some(name);
+                let same_title = other.get("title").and_then(Value::as_str).is_some_and(|title| title.trim() == name);
+                if same_name || same_title {
+                    return Err(format!("sheet `{name}` already exists"));
+                }
+            }
+            doc.file.sheets[index].insert("name".into(), Value::String(name.into()));
+            for sheet in &mut doc.file.sheets {
+                let Some(inputs) = sheet.get_mut("inputs").and_then(Value::as_array_mut) else { continue };
+                for input in inputs {
+                    if input.as_str() == Some(&old) {
+                        *input = Value::String(name.into());
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn update_sheet_format(&mut self, index: usize, format: &str, orientation: Option<&str>) -> Result<(), String> {
+        self.edit(|doc| {
+            let template = doc.sheet_standard(index)?;
+            let orientation = orientation
+                .map(|value| {
+                    serde_json::from_value::<DrawingOrientation>(Value::String(value.into())).map_err(|e| format!("invalid orientation: {e}"))
+                })
+                .transpose()?;
+            if !template.formats.contains_key(format) {
+                return Err(format!("`{format}` is not a format of standard `{}`", template.name));
+            }
+            let sheet = doc.file.sheets.get_mut(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+            sheet.insert("format".into(), Value::String(format.into()));
+            if let Some(orientation) = orientation {
+                sheet.insert("orientation".into(), serde_json::to_value(orientation).map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn update_sheet_standard(&mut self, index: usize, standard: &str) -> Result<(), String> {
+        self.edit(|doc| {
+            let format = doc
+                .file
+                .sheets
+                .get(index)
+                .ok_or_else(|| format!("unknown drawing sheet {index}"))?
+                .get("format")
+                .and_then(Value::as_str)
+                .ok_or("expected sheet format")?
+                .to_owned();
+            let template = load_standard(standard, crate::workspace::project_root(&doc.path).as_deref())?;
+            if !template.formats.contains_key(&format) {
+                return Err(format!("`{format}` is not a format of standard `{}`", template.name));
+            }
+            let sheet = doc.file.sheets.get_mut(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+            sheet.insert("standard".into(), Value::String(standard.into()));
+            if let Some(metadata) = sheet.get_mut("metadata").and_then(Value::as_object_mut)
+                && metadata.contains_key(STANDARD_KEY)
+            {
+                metadata.insert(STANDARD_KEY.into(), serde_json::to_value(&template).map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })
+    }
+}
+
+pub(super) type ModelKey = (PathBuf, Option<String>);
+
+#[derive(Default)]
+pub(super) struct Models {
+    pub(super) legacy: Option<ModelKey>,
+    loaded: BTreeMap<ModelKey, (Graph, Evaluation)>,
+    sheets: BTreeMap<String, Vec<Group>>,
+}
+
+struct Group {
+    model: ModelKey,
+    output: u32,
+    views: Value,
+}
+
+impl Models {
+    pub(super) fn groups(&self, name: &str) -> impl Iterator<Item = (&Graph, &Evaluation, u32, &Value, &ModelKey)> {
+        self.sheets.get(name).into_iter().flatten().map(|group| {
+            let (graph, evaluation) = &self.loaded[&group.model];
+            (graph, evaluation, group.output, &group.views, &group.model)
+        })
+    }
+}
+
+type Lookup<'a> = dyn Fn(&Path) -> Option<&'a crate::levels::Doc> + 'a;
+
+fn model_graph(path: &Path, level: Option<&str>, lookup: &Lookup<'_>) -> Result<Graph, String> {
+    if let Some(doc) = lookup(path) {
+        return crate::build_doc(path, level, doc);
+    }
+    let text = read(path)?;
+    build_graph(path, level, &text).map_err(|error| {
+        if serde_json::from_str::<DrawingFile>(&text).is_ok() {
+            format!("{}: drawing-to-drawing references are unsupported", path.display())
+        } else {
+            error
+        }
+    })
+}
+
+impl ViewSource {
+    /// Evaluate one configuration, offering body outputs in reverse construction order and the
+    /// work planes in the same pass.
+    pub fn choices(drawing: &Path, model: &Path, doc: &crate::levels::Doc, level: Option<&str>) -> Result<ViewChoices, String> {
+        let document = relative_path(drawing, model)?;
+        check_path(drawing, &document)?;
+        let graph = crate::build_doc(model, level, doc)?;
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let mut outputs = Vec::new();
+        let mut planes = Vec::new();
+        for (node, result) in graph.nodes().iter().zip(evaluation.results) {
+            let Ok(value) = result else { continue };
+            if let Some(plane) = value.plane() {
+                planes.push(ViewChoicePlane {
+                    name: node.name.clone(),
+                    reference: ViewReference(node.id),
+                    direction: ProjectionDirection::from_plane(plane),
+                    plane: *plane,
+                });
+            }
+            if value.body().is_some() {
+                let source =
+                    Self { document: document.clone(), level: level.map(str::to_owned), output: ViewReference(node.id), occurrences: Vec::new() };
+                outputs.push((node.name.clone(), source, value));
+            }
+        }
+        outputs.reverse();
+        Ok(ViewChoices { outputs, planes })
+    }
+
+    fn check_pdf(&self, level: Option<&str>) -> Result<(), String> {
+        if !self.occurrences.is_empty() {
+            return Err("occurrence paths are unsupported for PDF".into());
+        }
+        if level.is_some() && level != self.level.as_deref() {
+            return Err("level conflicts with view source".into());
+        }
+        Ok(())
+    }
+}
+
+impl Sources {
+    fn root(&self, mut view: DimensionView) -> DimensionView {
+        while let Some(parent) = self.parents.get(&view) {
+            view = *parent;
+        }
+        view
+    }
+}
+
+/// Reuse this session across edits. Missing models are reported per dependent view.
+#[derive(Default)]
+pub struct DrawingPreview {
+    evaluator: Evaluator,
+    cache: super::ProjectionCache,
+}
+
+pub struct PreviewResult {
+    pub fonts: super::FontStore,
+    pub pages: Vec<super::DrawingPage>,
+    pub unavailable: BTreeMap<(String, DimensionView), String>,
+    pub computed_projections: usize,
+    pub reused_projections: usize,
+}
+
+impl DrawingPreview {
+    /// Replace a moved model in all explicit views as one edit. Keep the
+    /// original references if a configuration, support or annotation is lost.
+    pub fn relink(&mut self, doc: &mut DrawingDocument, old: &Path, new: &Path) -> Result<PreviewResult, String> {
+        self.relink_with(doc, old, new, &|_| None)
+    }
+
+    /// Validate the replacement against the same open models as the preview.
+    pub fn relink_with(&mut self, doc: &mut DrawingDocument, old: &Path, new: &Path, lookup: &Lookup<'_>) -> Result<PreviewResult, String> {
+        check_path(&doc.path, new)?;
+        let mut candidate = doc.clone();
+        let mut affected = BTreeSet::new();
+        for sheet in candidate.sheets_mut() {
+            let mut fields = sheet.clone();
+            let sources = take_sources(&mut fields, &doc.path)?;
+            let Some(data) = sheet.get_mut("metadata").and_then(|m| m.get_mut(VIEWS_KEY)).and_then(Value::as_array_mut) else { continue };
+            let name = fields.get("name").and_then(Value::as_str).ok_or("expected sheet name")?;
+            for (item, &key) in data.iter_mut().zip(&sources.keys) {
+                if sources.roots[&sources.root(key)].document == old {
+                    affected.insert((name.to_owned(), key));
+                    if sources.roots.contains_key(&key) {
+                        item["source"]["document"] = serde_json::to_value(new).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+        if affected.is_empty() {
+            return Err(format!("no views reference {}", old.display()));
+        }
+        let result = self.render_with(&candidate, lookup)?;
+        for (sheet, key) in &affected {
+            if let Some(reason) = result.unavailable.get(&(sheet.clone(), *key)) {
+                return Err(reason.clone());
+            }
+            let page = result.pages.iter().find(|p| p.name == *sheet).ok_or_else(|| format!("cannot verify disabled sheet {sheet}"))?;
+            if page.lost_supports.contains_key(key) || page.lost_dimensions().any(|d| d.view() == *key) {
+                return Err(format!("{sheet} {key:?}: lost support or dimension"));
+            }
+        }
+        *doc = candidate;
+        Ok(result)
+    }
+
+    pub fn render(&mut self, doc: &DrawingDocument) -> Result<PreviewResult, String> {
+        self.render_with(doc, &|_| None)
+    }
+
+    /// Use an open document for each matching source, falling back to disk.
+    pub fn render_with(&mut self, doc: &DrawingDocument, lookup: &Lookup<'_>) -> Result<PreviewResult, String> {
+        doc.validate()?;
+        let project = crate::workspace::project_root(&doc.path);
+        let fonts = super::FontStore::load_dirs(&crate::workspace::font_dirs(project.as_deref())?).map_err(|e| e.to_string())?;
+        let mut unavailable = BTreeMap::new();
+        let (graph, models) = doc.clone().prepare_row(None, &self.evaluator, Some(&mut unavailable), lookup)?;
+        let evaluation = self.evaluator.evaluate(&graph);
+        self.cache.computed = 0;
+        self.cache.reused = 0;
+        let pages = super::layout_sources(&graph, &evaluation, project.as_deref(), &BTreeMap::new(), &fonts, &models, &mut self.cache)?;
+        Ok(PreviewResult { fonts, pages, unavailable, computed_projections: self.cache.computed, reused_projections: self.cache.reused })
+    }
+}
+
+impl Models {
+    fn resolve_output(&mut self, model: &ModelKey, id: mcadr_brep::TopoId, evaluator: &Evaluator, lookup: &Lookup<'_>) -> Result<u32, String> {
+        let (graph, evaluation) = match self.loaded.entry(model.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let graph = model_graph(&model.0, model.1.as_deref(), lookup)?;
+                let evaluation = evaluator.evaluate(&graph);
+                entry.insert((graph, evaluation))
+            }
+        };
+        let output =
+            graph.nodes().iter().position(|node| node.id == id).ok_or_else(|| format!("{}: missing view output {id:?}", model.0.display()))?;
+        evaluation.results[output]
+            .as_ref()
+            .map_err(|e| format!("{}: {e}", model.0.display()))?
+            .body()
+            .ok_or_else(|| format!("{}: expected body {id:?}", model.0.display()))?;
+        Ok(output as u32)
+    }
+
+    pub(super) fn has_sheet(&self, name: &str) -> bool {
+        self.sheets.contains_key(name)
+    }
+}
+
+impl DrawingDocument {
+    fn into_row(self, level: Option<&str>, evaluator: &Evaluator) -> Result<(Graph, Models), String> {
+        self.prepare_row(level, evaluator, None, &|_| None)
+    }
+
+    fn prepare_row(
+        mut self,
+        level: Option<&str>,
+        evaluator: &Evaluator,
+        mut issues: Option<&mut BTreeMap<(String, DimensionView), String>>,
+        lookup: &Lookup<'_>,
+    ) -> Result<(Graph, Models), String> {
+        let mut models = Models::default();
+        if let Some(path) = self.source() {
+            models.legacy = Some((self.path.with_file_name(path), level.map(str::to_owned)));
+            return Ok((self.resolve(level, lookup)?, models));
+        }
+        for (index, sheet) in self.file.sheets.iter_mut().enumerate() {
+            let sources = take_sources(sheet, &self.path)?;
+            if sources.roots.is_empty() {
+                continue;
+            }
+            let name = sheet["name"].as_str().ok_or("missing sheet name")?.to_owned();
+            let mut groups = BTreeMap::<(ModelKey, u32), Vec<Value>>::new();
+            let mut outputs = BTreeMap::new();
+            for (root, source) in &sources.roots {
+                let key = (self.path.with_file_name(&source.document), source.level.clone());
+                let resolved = source.check_pdf(level).and_then(|()| models.resolve_output(&key, source.output.0, evaluator, lookup));
+                outputs.insert(*root, resolved.map(|ix| (key, ix)));
+            }
+            let data = sheet.get_mut("metadata").and_then(|m| m.get_mut(VIEWS_KEY)).and_then(Value::as_array_mut).ok_or("missing views")?;
+            for (value, &view) in std::mem::take(data).into_iter().zip(&sources.keys) {
+                match &outputs[&sources.root(view)] {
+                    Ok(key) => groups.entry(key.clone()).or_default().push(value),
+                    Err(reason) => {
+                        let Some(ref mut errors) = issues else { return Err(format!("sheets[{index}] {view:?}: {reason}")) };
+                        errors.insert((name.clone(), view), reason.clone());
+                    }
+                }
+            }
+            models
+                .sheets
+                .insert(name, groups.into_iter().map(|((model, output), views)| Group { model, output, views: Value::Array(views) }).collect());
+        }
+        Ok((attach_sheets(Graph::default(), self.file.sheets, BTreeMap::new())?, models))
+    }
+}
+
+pub(super) fn load_row(path: &Path, level: Option<&str>, evaluator: &Evaluator) -> Result<(Graph, Models), String> {
+    match parse_row(path, level)? {
+        Row::Model(graph) => Ok((graph, Models::default())),
+        Row::Drawing(doc) => doc.into_row(level, evaluator).map_err(|e| format!("{}: {e}", path.display())),
+    }
+}
+
+enum Row {
+    Model(Graph),
+    Drawing(DrawingDocument),
+}
+/// Build one PDF row from an independent drawing or a legacy model with embedded sheets.
+pub fn load_pdf_graph(path: &Path, level: Option<&str>) -> Result<Graph, String> {
+    match parse_row(path, level)? {
+        Row::Model(graph) => Ok(graph),
+        Row::Drawing(doc) => doc.resolve(level, &|_| None).map_err(|e| format!("{}: {e}", path.display())),
+    }
+}
+
+fn parse_row(path: &Path, level: Option<&str>) -> Result<Row, String> {
+    let text = read(path)?;
+    // Keep the legacy model path single-pass. Only a drawing needs a second
+    // parse, and its file contains no source geometry.
+    match build_graph(path, level, &text) {
+        Ok(graph) => Ok(Row::Model(graph)),
+        Err(model_error) => {
+            let Ok(drawing) = serde_json::from_str::<DrawingFile>(&text) else {
+                return Err(model_error);
+            };
+            DrawingDocument::new(path, drawing).map(Row::Drawing)
+        }
+    }
+}
+
+// Source selection is by graph output, independent of the producing operation.
+fn attach_sheets(mut graph: Graph, sheets: Vec<Sheet>, outputs: BTreeMap<usize, ViewReference>) -> Result<Graph, String> {
+    if graph.nodes().iter().any(|node| matches!(node.op, Op::DrawingSheet { .. })) {
+        return Err("source contains embedded sheets".into());
+    }
+    let model_len = graph.nodes().len();
+    let local_keys: BTreeSet<_> = sheets
+        .iter()
+        .flat_map(|sheet| {
+            [sheet.get("name").and_then(Value::as_str), sheet.get("title").and_then(Value::as_str).map(str::trim)]
+                .into_iter()
+                .flatten()
+                .map(str::to_owned)
+        })
+        .collect();
+    let mut aliases = BTreeMap::<String, String>::new();
+    for (index, mut sheet) in sheets.into_iter().enumerate() {
+        let name = sheet["name"].as_str().ok_or("expected sheet name")?.to_owned();
+        if let Some(inputs) = sheet.get_mut("inputs").and_then(Value::as_array_mut) {
+            let count = inputs.len();
+            for (position, input) in inputs.iter_mut().enumerate() {
+                let key = input.as_str().ok_or("expected input name")?;
+                let model = graph.find(key).is_some_and(|ix| (ix as usize) < model_len);
+                if position == 0
+                    && let Some(alias) = aliases.get(key)
+                {
+                    if count == 1 && model {
+                        return Err(format!("sheets[{index}]: ambiguous input `{key}`"));
+                    }
+                    *input = Value::String(alias.clone());
+                } else if !model || (position == 0 && count == 2) {
+                    return Err(format!("sheets[{index}]: unknown input `{key}`"));
+                }
+            }
+        }
+        if let Some(output) = outputs.get(&index) {
+            let node = graph.nodes()[..model_len]
+                .iter()
+                .find(|n| n.id == output.0)
+                .ok_or_else(|| format!("sheets[{index}]: missing view output {:?}", output.0))?;
+            sheet
+                .entry("inputs")
+                .or_insert_with(|| Value::Array(vec![]))
+                .as_array_mut()
+                .ok_or("expected sheet inputs")?
+                .push(Value::String(node.name.clone()));
+        }
+        // Aliases exist only in the combined graph, never in the saved file.
+        for field in ["name", "title"] {
+            if let Some(Value::String(value)) = sheet.get_mut(field) {
+                if field == "title" {
+                    *value = value.trim().to_owned();
+                }
+                let taken = |key: &str| graph.find(key).is_some() || graph.nodes().iter().any(|node| node.title.as_deref() == Some(key));
+                if taken(value) {
+                    loop {
+                        value.insert_str(0, "sheet:");
+                        if !local_keys.contains(value) && !taken(value) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let ix = add_feature(&mut graph, sheet).map_err(|e| format!("sheets[{index}]: {e}"))?;
+        aliases.insert(name, graph.nodes()[ix as usize].name.clone());
+    }
+    Ok(graph)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    use serde_json::json;
+
+    #[test]
+    fn partial_preview_relinks_and_only_reprojects_changed_inputs() {
+        use super::super::{PdfOverrides, write_pdf_files};
+        let dir = std::env::temp_dir().join(format!("mcadr-view-relink-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants");
+        for file in ["a.json", "b.json", "example.drawing.json"] {
+            fs::copy(fixtures.join(file), dir.join(file)).unwrap();
+        }
+        let path = dir.join("example.drawing.json");
+        let mut doc = DrawingDocument::open(&path).unwrap();
+        let mut preview = DrawingPreview::default();
+        let first = preview.render(&doc).unwrap();
+        assert_eq!((first.computed_projections, first.reused_projections), (5, 2));
+        let meta = &mut doc.sheets_mut()[1]["metadata"];
+        meta[VIEWS_KEY].as_array_mut().unwrap().reverse();
+        doc.save().unwrap();
+        let mut doc = DrawingDocument::open(&path).unwrap();
+        let unchanged = preview.render(&doc).unwrap();
+        assert_eq!((unchanged.computed_projections, unchanged.reused_projections), (0, 7));
+        let labels = |result: &PreviewResult, values: [&str; 2]| {
+            let page = &result.pages[1];
+            assert!(page.unresolved_dimensions.is_empty());
+            for (i, value) in values.into_iter().enumerate() {
+                assert!(page.sheet.texts.iter().any(|t| t.text == value && (t.anchor[0] < 110.) == (i == 0)), "missing {value}");
+            }
+        };
+        labels(&unchanged, ["15", "30"]);
+        let model = dir.join("a.json");
+        let mut data: Value = serde_json::from_str(&read(&model).unwrap()).unwrap();
+        data["levels"]["01"]["parameters"]["height"] = json!(18);
+        let open = crate::parse_doc(&data.to_string()).unwrap();
+        let live = preview.render_with(&doc, &|path| (path == model).then_some(&open)).unwrap();
+        labels(&live, ["18", "30"]);
+        assert_eq!((live.computed_projections, live.reused_projections), (2, 5));
+        labels(&preview.render(&doc).unwrap(), ["15", "30"]);
+        fs::write(&model, data.to_string()).unwrap();
+        let changed = preview.render(&doc).unwrap();
+        // Saving the same geometry reuses the projections from the open model.
+        assert_eq!((changed.computed_projections, changed.reused_projections), (0, 7));
+        labels(&changed, ["18", "30"]);
+        fs::rename(&model, dir.join("moved.json")).unwrap();
+        let offline = preview.render(&doc).unwrap();
+        assert_eq!(offline.unavailable.len(), 6);
+        assert!(offline.pages[0].views.is_empty());
+        assert_eq!(offline.pages[1].views[0].key(), DimensionView::Instance(5));
+        assert_eq!(offline.pages[1].lost_dimensions().count(), 2);
+        assert!(offline.pages[1].sheet.texts.iter().any(|t| t.text == "25*"));
+        let pdf = dir.join("example.pdf");
+        let export = || write_pdf_files([path.as_path()], None, None, &pdf, PdfOverrides::default());
+        assert!(export().unwrap_err().contains("a.json"));
+        let old = Path::new("a.json");
+        assert!(preview.relink(&mut doc, old, Path::new("b.json")).is_err());
+        assert_eq!(doc.view_source(0, DimensionView::Top).unwrap().unwrap().document, old);
+        let restored = preview.relink(&mut doc, old, Path::new("moved.json")).unwrap();
+        assert!(restored.unavailable.is_empty());
+        labels(&restored, ["18", "30"]);
+        doc.save().unwrap();
+        assert_eq!(export().unwrap(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn independent_variants_share_one_sheet_and_reuse_models_across_sheets() {
+        use super::super::{FontStore, Geometry, layout_sources};
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let evaluator = Evaluator::default();
+        let fonts = FontStore::load_dirs(&crate::workspace::font_dirs(None).unwrap()).unwrap();
+        for reverse in [false, true] {
+            let mut doc = DrawingDocument::open(&path).unwrap();
+            if reverse {
+                doc.sheets_mut()[1]["metadata"][VIEWS_KEY].as_array_mut().unwrap().reverse();
+            }
+            let (graph, models) = doc.into_row(None, &evaluator).unwrap();
+            assert_eq!(models.loaded.len(), 3);
+            let pages = layout_sources(
+                &graph,
+                &evaluator.evaluate(&graph),
+                None,
+                &BTreeMap::new(),
+                &fonts,
+                &models,
+                &mut super::super::ProjectionCache::default(),
+            )
+            .unwrap();
+            assert_eq!(pages.len(), 2);
+            assert_eq!(pages[0].views.len(), 2);
+            let page = &pages[1];
+            assert_eq!(page.dimension_views.len(), 5);
+            let span = |id, axis: usize| {
+                let (_, range) = page.dimensions.contour_views.iter().find(|(v, _)| *v == DimensionView::Instance(id)).unwrap();
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for (stroke, _) in &page.dimensions.contours[range.clone()] {
+                    if let Geometry::Line { from, to } = stroke.geometry {
+                        lo = lo.min(from[axis]).min(to[axis]);
+                        hi = hi.max(from[axis]).max(to[axis]);
+                    }
+                }
+                hi - lo
+            };
+            assert_eq!([span(1, 1), span(2, 1), span(3, 0), span(4, 0), span(5, 0)], [15., 30., 60., 60., 40.]);
+        }
+    }
+
+    #[test]
+    fn view_source_survives_offline_edits_and_reordering() {
+        let dir = std::env::temp_dir().join(format!("mcadr-view-source-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drawing.json");
+        let mut model = json!({"format":"datum/1","levels":{"small":{"part":"base","parameters":{"width":12}}},"features":[
+            {"name":"base","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":5},
+            {"name":"pin","op":"prism","polygon":[[0,0],[4,0],[4,4],[0,4]],"z0":0,"z1":10}
+        ]});
+        let output = ViewReference(crate::parse(&model.to_string()).unwrap().nodes()[0].id);
+        let source = json!({"document":"part.json","level":"small","output":output});
+        let drawing = json!({"format":"datum-drawing/1","sheets":[
+            {"name":"sheet","op":"drawing_sheet","standard":"ESKD","format":"A4","metadata":{"drawing.views":[
+                {"direction":"top","origin":[50.,120.],"scale":1.,"parent":"front"},
+                {"direction":"front","origin":[50.,200.],"scale":1.,"source":source}
+            ]}}
+        ]});
+        fs::write(&path, drawing.to_string()).unwrap();
+        let mut doc = DrawingDocument::open(&path).unwrap();
+        let inherited = doc.view_source(0, DimensionView::Top).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(inherited).unwrap(), source);
+        doc.save().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&read(&path).unwrap()).unwrap(), drawing);
+        model["features"][0]["title"] = json!("Renamed");
+        model["features"].as_array_mut().unwrap().reverse();
+        let part = dir.join("part.json");
+        fs::write(&part, model.to_string()).unwrap();
+        let graph = load_pdf_graph(&path, None).unwrap();
+        assert_eq!(graph.parameters()["width"], mcadr_math::expr::Num::Value(12.));
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let (pages, _) = super::super::document_pages(&graph, &evaluation, None).unwrap();
+        assert_eq!(pages[0].body_name.as_deref(), Some("base"));
+        assert_eq!(pages[0].views.len(), 2);
+        assert!(doc.pdf_graph(Some("other")).unwrap_err().contains("conflicts"));
+        model["features"][1]["name"] = json!("replacement");
+        fs::write(&part, model.to_string()).unwrap();
+        assert!(doc.pdf_graph(None).unwrap_err().contains("missing view output"));
+        doc.sheets_mut()[0]["metadata"][VIEWS_KEY][0]["source"] = source;
+        assert!(doc.save().unwrap_err().contains("inherit"));
+        doc.sheets_mut()[0]["metadata"][VIEWS_KEY][0].as_object_mut().unwrap().remove("source");
+        doc.sheets_mut()[0]["metadata"][VIEWS_KEY][1]["source"]["occurrences"] = json!([output]);
+        doc.save().unwrap();
+        assert!(DrawingDocument::open(&path).unwrap().pdf_graph(None).unwrap_err().contains("occurrence"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn offline_round_trip_preserves_names_and_resolves_collisions_only_for_pdf() {
+        let dir = std::env::temp_dir().join(format!("datum-offline-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drawing.json");
+        let mut expected = json!({"format":"datum-drawing/1","source":"model.json","sheets":[
+            {"name":"flange","op":"drawing_sheet","inputs":["flange"],"standard":"ESKD","format":"A4"},
+            {"name":"next","op":"drawing_sheet","inputs":["flange","flange"],"standard":"ESKD","format":"A4"}
+        ]});
+        fs::write(&path, expected.to_string()).unwrap();
+        let mut doc = DrawingDocument::open(&path).unwrap();
+        assert!(doc.pdf_graph(None).unwrap_err().contains("model.json"));
+        doc.sheets_mut()[0].insert("format".into(), json!("A3"));
+        doc.save().unwrap();
+        expected["sheets"][0]["format"] = json!("A3");
+        let mut doc = DrawingDocument::open(&path).unwrap();
+        fs::write(dir.join("model.json"), include_str!("../../../../tests/models/flange.json")).unwrap();
+        let graph = doc.pdf_graph(None).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let (pages, _) = super::super::document_pages(&graph, &evaluation, None).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(pages.iter().all(|page| page.body_name.as_deref() == Some("flange")));
+        doc.save().unwrap();
+        doc.sheets_mut()[1].insert("inputs".into(), json!(["flange"]));
+        assert!(doc.pdf_graph(None).unwrap_err().contains("ambiguous"));
+        doc.sheets_mut()[1].insert("op".into(), json!("prism"));
+        assert!(doc.save().is_err());
+        assert_eq!(serde_json::from_str::<Value>(&read(&path).unwrap()).unwrap(), expected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drawing_sources_cannot_form_cycles() {
+        let dir = std::env::temp_dir().join(format!("datum-cycle-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, source: &str| {
+            let mut file: Value = serde_json::from_str(include_str!("../../../../tests/drawings/standalone.drawing.json")).unwrap();
+            file["source"] = json!(source);
+            fs::write(dir.join(name), file.to_string()).unwrap();
+        };
+        let path = dir.join("a.json");
+        write("a.json", "a.json");
+        assert!(load_pdf_graph(&path, None).unwrap_err().contains("circular"));
+        write("a.json", "b.json");
+        write("b.json", "a.json");
+        assert!(load_pdf_graph(&path, None).unwrap_err().contains("drawing-to-drawing"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_standalone_sheet_needs_no_model() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        let graph = load_pdf_graph(&path, None).unwrap();
+        assert_eq!(graph.nodes().len(), 1);
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let (pages, _) = super::super::document_pages(&graph, &evaluation, None).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].body_name.is_none());
+    }
+
+    #[test]
+    fn sheets_select_independent_outputs_of_one_source() {
+        let graph = crate::parse(
+            r#"{"format":"datum/1","features":[
+            {"name":"base","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":5},
+            {"name":"pin","op":"prism","polygon":[[0,0],[4,0],[4,4],[0,4]],"z0":0,"z1":10}
+        ]}"#,
+        )
+        .unwrap();
+        let sheets = serde_json::from_value(json!([
+            {"name":"one","op":"drawing_sheet","inputs":["base"],"standard":"ESKD","format":"A4"},
+            {"name":"two","op":"drawing_sheet","inputs":["one","pin"],"standard":"ESKD","format":"A4"}
+        ]))
+        .unwrap();
+        let graph = attach_sheets(graph, sheets, BTreeMap::new()).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let (pages, _) = super::super::document_pages(&graph, &evaluation, None).unwrap();
+        assert_eq!(pages.iter().map(|page| page.body_name.as_deref()).collect::<Vec<_>>(), [Some("base"), Some("pin")]);
+    }
+
+    #[test]
+    fn separate_flange_drawings_preserve_pdf_and_source() {
+        let dir = std::env::temp_dir().join(format!("mcadr-drawing-source-{}", std::process::id()));
+        fs::create_dir_all(dir.join("sheets")).unwrap();
+        let original = include_str!("../../../../tests/models/drawing-flange.json");
+        let mut model: Value = serde_json::from_str(original).unwrap();
+        let sheet = model["features"].as_array_mut().unwrap().pop().unwrap();
+        let part = dir.join("part.json");
+        let legacy = dir.join("legacy.json");
+        fs::write(&legacy, original).unwrap();
+        let bytes = serde_json::to_vec(&model).unwrap();
+        fs::write(&part, &bytes).unwrap();
+        let first = dir.join("sheets/first.json");
+        let second = dir.join("sheets/second.json");
+        let mut drawing = json!({"format":"datum-drawing/1","source":"../part.json","sheets":[sheet]});
+        fs::write(&first, drawing.to_string()).unwrap();
+        drawing["sheets"][0]["format"] = json!("A3");
+        fs::write(&second, drawing.to_string()).unwrap();
+        let pdf = |path: &Path| {
+            let graph = load_pdf_graph(path, None).unwrap();
+            let evaluation = Evaluator::default().evaluate(&graph);
+            let output = path.with_extension("pdf");
+            assert_eq!(super::super::write_pdf(&graph, &evaluation, None, &output).unwrap(), 1);
+            fs::read(output).unwrap()
+        };
+        assert_eq!(pdf(&first), pdf(&legacy));
+        assert_ne!(pdf(&first), pdf(&second));
+        assert_eq!(fs::read(&part).unwrap(), bytes);
+        for (field, value, reason) in [("op", json!("extrude"), "expected drawing_sheet"), ("inputs", json!(["lost"]), "unknown input")] {
+            let mut invalid = drawing.clone();
+            invalid["sheets"][0][field] = value;
+            fs::write(&second, invalid.to_string()).unwrap();
+            assert!(load_pdf_graph(&second, None).unwrap_err().contains(reason));
+        }
+        fs::rename(&part, dir.join("moved.json")).unwrap();
+        assert!(load_pdf_graph(&first, None).unwrap_err().contains("part.json"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("datum-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn drawing_session_new_empty_saves_and_opens_round_trip() {
+        let dir = temp_dir("drawing-session-empty");
+        let path = dir.join("drawing.drawing.json");
+        let direct = DrawingDocument::new_empty(&dir.join("direct.json")).unwrap();
+        assert_eq!(direct.sheets().len(), 1);
+        assert!(!dir.join("direct.json").exists());
+
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        assert!(!path.exists());
+        let sheet = &session.doc().sheets()[0];
+        assert_eq!(sheet["name"], json!("sheet"));
+        assert_eq!(sheet["op"], json!("drawing_sheet"));
+        assert_eq!(sheet["standard"], json!("ESKD"));
+        assert_eq!(sheet["format"], json!("A4"));
+        assert!(session.doc().source().is_none());
+        assert!(!session.is_modified());
+        assert!(!session.can_undo());
+        assert!(!session.can_redo());
+        assert!(session.undo().unwrap_err().contains("nothing to undo"));
+        assert!(session.redo().unwrap_err().contains("nothing to redo"));
+
+        assert_eq!(session.add_sheet("ESKD", "A3").unwrap(), 1);
+        assert_eq!(session.doc().sheets()[1]["name"], json!("sheet2"));
+        assert!(session.is_modified());
+        assert!(session.can_undo());
+        session.save().unwrap();
+        assert!(!session.is_modified());
+        assert!(session.can_undo());
+        let bytes = fs::read(&path).unwrap();
+        let file: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(file["format"], json!("datum-drawing/1"));
+        assert!(file.get("source").is_none());
+        assert!(!String::from_utf8(bytes).unwrap().contains("failed"));
+
+        let reopened = DrawingSession::open(&path).unwrap();
+        assert!(!reopened.is_modified());
+        assert_eq!(reopened.doc().sheets(), session.doc().sheets());
+        session.undo().unwrap();
+        assert!(session.is_modified());
+        assert!(session.can_redo());
+        assert_eq!(session.doc().sheets().len(), 1);
+        session.redo().unwrap();
+        assert!(!session.is_modified());
+        assert_eq!(session.doc().sheets().len(), 2);
+        assert!(session.redo().unwrap_err().contains("nothing to redo"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sheet_orientation_and_formats_follow_the_accepted_standard() {
+        let dir = temp_dir("drawing-sheet-orientation");
+        let path = dir.join("drawing.drawing.json");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        assert_eq!(session.doc().sheet_orientation(0).unwrap(), Orientation::Portrait);
+        assert!(session.doc().sheet_formats(0).unwrap().contains(&"A3".to_string()));
+
+        session.update_sheet_format(0, "A3", None).unwrap();
+        assert_eq!(session.doc().sheet_orientation(0).unwrap(), Orientation::Landscape);
+        session.update_sheet_format(0, "A3", Some("portrait")).unwrap();
+        assert_eq!(session.doc().sheet_orientation(0).unwrap(), Orientation::Portrait);
+
+        let mut standard = super::super::load_standard("ESKD", None).unwrap();
+        standard.formats.get_mut("A3").unwrap().default_orientation = Orientation::Portrait;
+        let snapshot = serde_json::to_value(&standard).unwrap();
+        session.update_sheet_format(0, "A4", None).unwrap();
+        session
+            .edit(|doc| {
+                doc.sheets_mut()[0].insert("metadata".into(), json!({STANDARD_KEY: snapshot}));
+                doc.sheets_mut()[0].remove("orientation");
+                Ok(())
+            })
+            .unwrap();
+        session.update_sheet_format(0, "A3", None).unwrap();
+        assert_eq!(session.doc().sheet_orientation(0).unwrap(), Orientation::Portrait, "the accepted snapshot wins");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drawing_session_new_from_model_keeps_a_relative_source_and_the_model_bytes() {
+        let dir = temp_dir("drawing-session-model");
+        fs::create_dir_all(dir.join("sheets")).unwrap();
+        let model = dir.join("part.json");
+        let model_bytes = include_str!("../../../../tests/models/flange.json").as_bytes().to_vec();
+        fs::write(&model, &model_bytes).unwrap();
+        let path = dir.join("sheets/flange.drawing.json");
+
+        let session = DrawingSession::new_from_model(&path, &model).unwrap();
+        assert!(!path.exists());
+        assert_eq!(session.doc().source(), Some(Path::new("../part.json")));
+        assert!(!session.is_modified());
+        assert_eq!(session.doc().sheets().len(), 1);
+        let other = DrawingSession::new_from_model(&path, &dir.join("other.json")).unwrap();
+        assert_eq!(other.doc().source(), Some(Path::new("../other.json")));
+        assert!(DrawingDocument::new_from_model(&path, &model).is_ok());
+        assert!(DrawingSession::new_from_model(&path, &path).unwrap_err().contains("circular"));
+        assert!(DrawingDocument::new_from_model(&path, &dir.join("sheets/./flange.drawing.json")).unwrap_err().contains("circular"));
+
+        let mut session = DrawingSession::new_from_model(&path, &model).unwrap();
+        session.add_sheet("ESKD", "A3").unwrap();
+        session.rename_sheet(0, "main").unwrap();
+        session.update_sheet_format(0, "A3", Some("landscape")).unwrap();
+        session.save().unwrap();
+        assert_eq!(fs::read(&model).unwrap(), model_bytes);
+        let reopened = DrawingSession::open(&path).unwrap();
+        assert_eq!(reopened.doc().source(), Some(Path::new("../part.json")));
+        assert_eq!(reopened.doc().sheets(), session.doc().sheets());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drawing_session_sheet_operations_validate_and_update_dependencies() {
+        let dir = temp_dir("drawing-session-operations");
+        let path = dir.join("drawing.drawing.json");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        let initial = session.doc().sheets().to_vec();
+
+        assert!(session.remove_sheet(0).unwrap_err().contains("last"));
+        assert!(session.remove_sheet(9).unwrap_err().contains("unknown"));
+        assert!(session.rename_sheet(9, "x").unwrap_err().contains("unknown"));
+        assert!(session.rename_sheet(0, "").unwrap_err().contains("empty"));
+        assert!(session.update_sheet_format(9, "A4", None).unwrap_err().contains("unknown"));
+        assert!(session.update_sheet_standard(9, "ESKD").unwrap_err().contains("unknown"));
+        assert!(session.update_sheet_format(0, "B5", None).unwrap_err().contains("is not a format of standard `ESKD`"));
+        assert!(session.update_sheet_format(0, "A4x3", None).unwrap_err().contains("is not a format of standard `ESKD`"));
+        assert!(session.update_sheet_format(0, "A4", Some("sideways")).unwrap_err().contains("invalid orientation"));
+        assert!(session.update_sheet_standard(0, "NoSuchStandard").is_err());
+        assert!(session.add_sheet("ESKD", "B5").unwrap_err().contains("is not a format of standard `ESKD`"));
+        assert!(session.add_sheet("NoSuchStandard", "A4").is_err());
+        assert_eq!(session.doc().sheets(), initial.as_slice());
+        assert!(!session.can_undo());
+
+        assert_eq!(session.add_sheet("ESKD", "A3").unwrap(), 1);
+        assert_eq!(session.add_sheet("ESKD", "A4").unwrap(), 2);
+        assert_eq!(session.doc().sheets()[1]["name"], json!("sheet2"));
+        assert_eq!(session.doc().sheets()[2]["name"], json!("sheet3"));
+        assert!(session.rename_sheet(1, "sheet").unwrap_err().contains("already exists"));
+        assert!(session.rename_sheet(1, "sheet3").unwrap_err().contains("already exists"));
+
+        session
+            .edit(|doc| {
+                doc.sheets_mut()[2].insert("inputs".into(), json!(["sheet"]));
+                Ok(())
+            })
+            .unwrap();
+        session.rename_sheet(0, "main").unwrap();
+        assert_eq!(session.doc().sheets()[0]["name"], json!("main"));
+        assert_eq!(session.doc().sheets()[2]["inputs"], json!(["main"]));
+
+        let before = session.doc().sheets().to_vec();
+        assert!(session.remove_sheet(0).unwrap_err().contains("expected an earlier sheet"));
+        assert_eq!(session.doc().sheets(), before.as_slice());
+        session.remove_sheet(1).unwrap();
+        assert_eq!(session.doc().sheets().iter().filter_map(|s| s["name"].as_str()).collect::<Vec<_>>(), ["main", "sheet3"]);
+
+        session.update_sheet_format(0, "A3", Some("portrait")).unwrap();
+        let sheet = &session.doc().sheets()[0];
+        assert_eq!(sheet["format"], json!("A3"));
+        assert_eq!(sheet["orientation"], json!("portrait"));
+        session.update_sheet_format(0, "A4", None).unwrap();
+        let sheet = &session.doc().sheets()[0];
+        assert_eq!(sheet["format"], json!("A4"));
+        assert_eq!(sheet["orientation"], json!("portrait"));
+
+        fs::write(dir.join("datum-project.json"), "{}").unwrap();
+        let mut shop = load_standard("ESKD", None).unwrap();
+        shop.name = "Shop".into();
+        crate::library::save_drawing_settings(&json!(shop), None, Some(&dir)).unwrap();
+        session.update_sheet_standard(0, "Shop").unwrap();
+        assert_eq!(session.doc().sheets()[0]["standard"], json!("Shop"));
+        assert!(session.doc().sheets()[0].get("metadata").is_none());
+        session.undo().unwrap();
+        assert_eq!(session.doc().sheets()[0]["standard"], json!("ESKD"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drawing_session_history_caps_depth_and_skips_failed_or_empty_edits() {
+        let dir = temp_dir("drawing-session-history");
+        let path = dir.join("drawing.drawing.json");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        session.update_sheet_format(0, "A3", None).unwrap();
+        assert!(
+            session
+                .edit(|doc| {
+                    doc.sheets_mut()[0].insert("format".into(), json!("A4"));
+                    Err::<(), _>("boom".to_owned())
+                })
+                .unwrap_err()
+                .contains("boom")
+        );
+        assert_eq!(session.doc().sheets()[0]["format"], json!("A3"));
+        assert!(
+            session
+                .edit(|doc| {
+                    doc.sheets_mut()[0].insert("op".into(), json!("prism"));
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(session.doc().sheets()[0]["op"], json!("drawing_sheet"));
+        session.edit(|_| Ok(())).unwrap();
+        session.undo().unwrap();
+        assert_eq!(session.doc().sheets()[0]["format"], json!("A4"));
+        assert!(!session.can_undo());
+        assert!(session.can_redo());
+        session.update_sheet_format(0, "A3", None).unwrap();
+        assert!(!session.can_redo());
+        assert!(session.can_undo());
+
+        let mut depth = DrawingSession::new_empty(&dir.join("depth.drawing.json")).unwrap();
+        for step in 0..crate::session::UNDO_DEPTH + 5 {
+            depth.update_sheet_format(0, if step % 2 == 0 { "A3" } else { "A4" }, None).unwrap();
+        }
+        let mut undone = 0;
+        while depth.can_undo() {
+            depth.undo().unwrap();
+            undone += 1;
+        }
+        assert_eq!(undone, crate::session::UNDO_DEPTH);
+        assert!(depth.undo().unwrap_err().contains("nothing to undo"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drawing_save_rejects_invalid_without_partial_file() {
+        let dir = temp_dir("drawing-save-invalid");
+        let path = dir.join("drawing.drawing.json");
+        let bytes = include_str!("../../../../tests/drawings/standalone.drawing.json").as_bytes().to_vec();
+        fs::write(&path, &bytes).unwrap();
+        let mut doc = DrawingDocument::open(&path).unwrap();
+        doc.sheets_mut()[0].insert("op".into(), json!("prism"));
+        let error = doc.save().unwrap_err();
+        assert!(error.contains("drawing_sheet"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

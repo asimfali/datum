@@ -13,7 +13,7 @@ fn main() -> io::Result<()> {
     // Override its opt-level only for the test harness and integration tests.
     if matches!(
         env::var("CARGO_PKG_NAME").as_deref(),
-        Ok("datum-math" | "datum-brep" | "datum-ops" | "datum-sketch")
+        Ok("mcadr-math" | "mcadr-brep" | "mcadr-ops" | "mcadr-sketch")
     ) && args.iter().any(|arg| arg == "--test")
     {
         compiler.arg("-Copt-level=0");

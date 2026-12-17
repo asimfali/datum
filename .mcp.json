@@ -1,8 +1,8 @@
 {
   "mcpServers": {
-    "datum": {
+    "mcadr": {
       "command": "cargo",
-      "args": ["run", "--quiet", "--release", "-p", "datum-cli", "--", "mcp"]
+      "args": ["run", "--quiet", "--release", "-p", "mcadr-cli", "--", "mcp"]
     }
   }
 }
