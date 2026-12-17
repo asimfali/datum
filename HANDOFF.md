@@ -4,7 +4,7 @@
 
 ## Задача
 
-**[Ребрендинг MCADR, этап 1](architecture/decisions.md), D477.** Переписаны `README.md` и `README.ru.md` под бренд **MCADR** (*Multi-Core CAD in Rust*) с честным сравнением CAD (дополняет D136). Добавлены 3 демонстрационные листовые детали (`examples/showcase_{housing,louvers,ribs}.json`), 2 двухлистовых чертежа ЕСКД (`examples/showcase_{ru,en}.drawing.json`) и 5 скриншотов в `docs/images/`. Следующий этап — переименование крейтов (`datum-*` → `mcadr-*`), бинарника и CI отдельным PR.
+**[Ребрендинг MCADR, этап 1](architecture/decisions.md), D477.** Переписаны `README.md`/`README.ru.md` (дополняет D136), добавлены `examples/showcase_*.json` и скриншоты `docs/images/`. Далее — переименование крейтов (`datum-*` → `mcadr-*`), бинарника и CI.
 
 [DeepSeek](DEEPSEEK.md) — обмен через `ab-datum` дома проверен из Codex и Antigravity (`agy`). Повторить на работе.
 
@@ -12,7 +12,7 @@
 
 **[Типовые центры видов](status/ESKD/views.md), D456.** Реализованы схемы А4–А0 в СТП, создание и смена формата с переносом размеров. Ручная доводка сохраняется до смены формата или ориентации. Тесты в drawing/standard.rs, проверка scripts/check.sh. Осталась ручная приёмка в Windows.
 
-**[В1.5](status/drawing-documents.md), D452–D466.** `DrawingDocument` и `DrawingSession` в datum-model, пример tests/drawings/variants/example.drawing.json; Ctrl+O и перетаскивание *.drawing.json открывают холст рядом с 3D. D461 — изоляция тела в исполнении вида, Esc восстанавливает показ. D462–D463 — открытие и «Обновить чертёж» берут несохранённые правки, выбор ребра подсвечивает его на виде и в 3D. D464 — «Указать файл…», тест standalone_relink. D465–D466 — канавка втулки и силуэт тора; тесты projects_the_, a_rotating_bush. D464–D466 приняты в Windows. Для встроенных листов остаётся `export_pdf`.
+**[В1.5](status/drawing-documents.md), D452–D466.** `DrawingDocument`/`DrawingSession` в datum-model; Ctrl+O и drop *.drawing.json открывают холст рядом с 3D. Изоляция тела (D461), несохранённые правки и подсветка рёбер (D462–D463), «Указать файл…» (D464), канавка и тор (D465–D466 — приняты в Windows). Для встроенных листов остаётся `export_pdf`.
 
 **[Поля масштаба и формата](status/drawing-panel-scale-format.md), D450, D476.** При смене масштаба каждый вид сохраняет свой центр на листе. Проверить на test24 переход 1:1 → 1:4 → 1:1 и отмену.
 
@@ -48,14 +48,8 @@
 
 ## Проверки
 
-- В1.5 §2.2 — scripts/check.sh с OCP, win-build e6a6471, scripts/check-drawing.py в Linux и Windows прошли. Для datum-demo нужны «Лист 2 мм» и «Ролик R6». После сборки scripts/win-build.sh добавляет недостающие материалы, правила и инструменты рядом с exe. В model4 и test3 отдельно проверить вырез через гиб и потерю грани.
-
-- В1.5 — три теста `drawing::document` и выпуск общей PDF-книги из двух примеров прошли.
-
-- В2, D451 — `scripts/check.sh` прошёл после пересборки тестов datum-sketch со старым путём к шрифтам. Сравнение сечений `render/flange-section-b2.svg` совпало на 1/4/16 потоках.
-
-- D374: check.sh зелёный; `--win7` собран, хеши сошлись.
-- D450, D396–D415: `CI=true scripts/check.sh` зелёный; приёмка размеров и осевых в Windows.
+- В1.5 §2.2 — scripts/check.sh с OCP, win-build e6a6471, scripts/check-drawing.py прошли. Для datum-demo нужны «Лист 2 мм» и «Ролик R6». В model4 и test3 проверить вырез через гиб и потерю грани.
+- В2 (D451), D374 (`--win7`), D450 — `scripts/check.sh` зелёный, хеши совпали.
 
 ## Не трогать
 
