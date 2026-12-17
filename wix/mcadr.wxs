@@ -12,7 +12,7 @@
 
     <Icon Id="McadrIcon" SourceFile="assets\icon\datum.ico" />
     <Property Id="ARPPRODUCTICON" Value="McadrIcon" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/asimfali/datum" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/asimfali/mcadr" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsDir" Name="Programs">

@@ -4,7 +4,7 @@
 
 ## Задача
 
-**[Расширения .mpt/.mdw/.mam и MSI](architecture/decisions.md), D478.** Добавлены нативные расширения `.mpt` (деталь), `.mdw` (чертёж), `.mam` (сборка) поверх UTF-8 JSON с полной обратной совместимостью с `.json`/`.drawing.json`, плюс `perUser` установщик `wix/mcadr.wxs` с файловыми ассоциациями в `release.yml`.
+**[Расширения .mpt/.mdw/.mam и MSI](architecture/decisions.md), D478.** Влито (#382, #383, #384): `.mpt`/`.mdw`/`.mam` поверх JSON, иконки `assets/icon/mcadr-*.ico`, `wix/mcadr.wxs` (`perUser`) в `release.yml`. Сухой прогон MSI (`run 50003223775`) зелёный, шина `ab` в `~/develop/mcadr` проверена, репозиторий переименован в `asimfali/mcadr`, ссылки обновлены.
 
 **[Ребрендинг MCADR, этап 2](architecture/decisions.md), D477–D478.** Переименованы 11 крейтов (`datum-*` → `mcadr-*`), бинарник `mcadr`, `mcadr-project.json` (с fallback `datum-project.json`), `MCADR_BLESS`, UI/MCP, скрипты и `release.yml`.
 

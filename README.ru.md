@@ -106,7 +106,7 @@
 
 ## Попробовать
 
-Скачайте портативную сборку для Windows (включая Windows 7 x64) или Linux со страницы [Releases](https://github.com/asimfali/datum/releases), распакуйте куда угодно и запустите `mcadr`. Что попробовать первым делом — [`TESTERS.md`](TESTERS.md).
+Скачайте портативную сборку для Windows (включая Windows 7 x64) или Linux со страницы [Releases](https://github.com/asimfali/mcadr/releases), распакуйте куда угодно и запустите `mcadr`. Что попробовать первым делом — [`TESTERS.md`](TESTERS.md).
 
 Из исходников:
 
