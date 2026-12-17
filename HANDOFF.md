@@ -6,9 +6,7 @@
 
 **[В1.5 §3](status/drawing-documents.md), D479–D480.** В `feat/view-occurrences` готовы проекция вхождений (`mcadr-brep/src/orthographic.rs`) и локальный фрагмент без модели. Эскизы и экземпляры в `mcadr-model/src/drawing/document.rs`, штрихи окна и PDF в `drawing.rs`, редактор в `mcadr-view/src/app.rs`. `scripts/check.sh` прошёл, PDF совпали на 1 и 4 потоках. Остаётся ручная приёмка в Windows по плану. Далее — связанный вид эскиза модели. Состав сборки подключим на этапе сборок.
 
-**[Расширения .mpt/.mdw/.mam и MSI](architecture/decisions.md), D478.** Влито (#382, #383, #384): `.mpt`/`.mdw`/`.mam` поверх JSON, иконки `assets/icon/mcadr-*.ico`, `wix/mcadr.wxs` (`perUser`) в `release.yml`. Сухой прогон MSI (`run 50003223775`) зелёный, шина `ab` в `~/develop/mcadr` проверена, репозиторий переименован в `asimfali/mcadr`, ссылки обновлены.
-
-**[Ребрендинг MCADR, этап 2](architecture/decisions.md), D477–D478.** Переименованы 11 крейтов (`datum-*` → `mcadr-*`), бинарник `mcadr`, `mcadr-project.json` (с fallback `datum-project.json`), `MCADR_BLESS`, UI/MCP, скрипты и `release.yml`.
+**D477–D478.** Ребрендинг MCADR, расширения `.mpt/.mdw/.mam` и MSI вошли в main (#382–384). Сухой прогон MSI прошёл.
 
 [DeepSeek](DEEPSEEK.md) — обмен через `ab-mcadr` дома проверен из Codex и Antigravity (`agy`). Повторить на работе.
 
