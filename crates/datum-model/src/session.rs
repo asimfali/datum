@@ -2198,8 +2198,17 @@ impl Session {
             if new.support == old.support && new.plane == old.plane {
                 supports_to_check.remove(&new.key());
             }
-            if new.origin != old.origin {
-                shifts.insert(old.key(), [new.origin[0] - old.origin[0], new.origin[1] - old.origin[1]]);
+            let (before, after) = if new.scale != old.scale
+                && new.support == old.support
+                && new.plane == old.plane
+                && let Some(projection) = page.view_projection(*old)
+            {
+                (projection.view_center(*old), projection.view_center(*new))
+            } else {
+                (old.origin, new.origin)
+            };
+            if before != after {
+                shifts.insert(old.key(), [after[0] - before[0], after[1] - before[1]]);
             }
         }
         let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
