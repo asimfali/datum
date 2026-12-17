@@ -101,7 +101,7 @@
 
 ## Среда автора (вне репозитория)
 
-- Репозиторий — `/home/simanov/develop/datum`; Windows-сборки: дома `C:\develop\datum`, на работе
+- Репозиторий — `/home/simanov/develop/mcadr`; Windows-сборки: дома `C:\develop\datum`, на работе
   `C:\Users\Simanov\datum-src` — скилл `win-build` (`scripts/win-build.sh [branch] [--test]`).
 - Рендеры для автора — PNG в `/tmp/opencode` (из Windows `\\wsl.localhost\Ubuntu\tmp\opencode\`);
   MCP-рендер держит старую сборку, поэтому рендерить OBJ питон-скриптом
