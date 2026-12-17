@@ -13,9 +13,9 @@
     "timeout": {
       "startup": 180000
     },
-    "datum": {
+    "mcadr": {
       "type": "local",
-      "command": ["cargo", "run", "--quiet", "--release", "-p", "datum-cli", "--", "mcp"],
+      "command": ["cargo", "run", "--quiet", "--release", "-p", "mcadr-cli", "--", "mcp"],
       "enabled": true
     }
   }
