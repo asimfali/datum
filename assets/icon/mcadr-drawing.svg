@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <path d="M 30 14 L 174 14 L 226 66 L 226 242 L 30 242 Z" fill="#14181D" stroke="#2D3540" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M 174 14 L 174 66 L 226 66 Z" fill="#262D37" stroke="#2D3540" stroke-width="3" stroke-linejoin="round"/>
+  <rect x="56" y="60" width="144" height="96" fill="none" stroke="#F4F7FA" stroke-width="6" rx="3"/>
+  <rect x="144" y="132" width="52" height="20" fill="#B8C4D0"/>
+  <rect x="72" y="76" width="50" height="38" fill="none" stroke="#F4F7FA" stroke-width="6"/>
+  <rect x="72" y="126" width="50" height="16" fill="none" stroke="#F4F7FA" stroke-width="5"/>
+  <circle cx="166" cy="96" r="20" fill="none" stroke="#F4F7FA" stroke-width="6"/>
+  <line x1="140" y1="96" x2="192" y2="96" stroke="#B8C4D0" stroke-width="4"/>
+  <line x1="166" y1="70" x2="166" y2="122" stroke="#B8C4D0" stroke-width="4"/>
+  <rect x="16" y="174" width="224" height="58" rx="14" fill="#B8C4D0"/>
+  <line x1="68.0" y1="221.9" x2="68.0" y2="184.1" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="68.0" y1="184.1" x2="84.0" y2="205.7" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="84.0" y1="205.7" x2="100.0" y2="184.1" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="100.0" y1="184.1" x2="100.0" y2="221.9" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="112.0" y1="221.9" x2="112.0" y2="184.1" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="112.0" y1="184.1" x2="131.2" y2="184.1" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="131.2" y1="184.1" x2="142.4" y2="192.2" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="142.4" y1="192.2" x2="142.4" y2="213.8" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="142.4" y1="213.8" x2="131.2" y2="221.9" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="131.2" y1="221.9" x2="112.0" y2="221.9" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="156.0" y1="184.1" x2="162.4" y2="221.9" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="162.4" y1="221.9" x2="172.0" y2="200.3" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="172.0" y1="200.3" x2="181.6" y2="221.9" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="181.6" y1="221.9" x2="188.0" y2="184.1" stroke="#0D1117" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

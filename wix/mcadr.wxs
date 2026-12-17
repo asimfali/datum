@@ -11,6 +11,9 @@
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="McadrIcon" SourceFile="assets\icon\datum.ico" />
+    <Icon Id="McadrPartIcon" SourceFile="assets\icon\mcadr-part.ico" />
+    <Icon Id="McadrDrawingIcon" SourceFile="assets\icon\mcadr-drawing.ico" />
+    <Icon Id="McadrAssemblyIcon" SourceFile="assets\icon\mcadr-assembly.ico" />
     <Property Id="ARPPRODUCTICON" Value="McadrIcon" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/asimfali/datum" />
 
@@ -34,19 +37,19 @@
         WorkingDirectory="INSTALLFOLDER"
         Icon="McadrIcon" />
 
-      <ProgId Id="MCADR.Part" Description="MCADR Part" Icon="McadrIcon">
+      <ProgId Id="MCADR.Part" Description="MCADR Part" Icon="McadrPartIcon">
         <Extension Id="mpt" ContentType="application/json">
           <Verb Id="open" Command="Open" TargetFile="McadrExe" Argument="&quot;%1&quot;" />
         </Extension>
       </ProgId>
 
-      <ProgId Id="MCADR.Drawing" Description="MCADR Drawing" Icon="McadrIcon">
+      <ProgId Id="MCADR.Drawing" Description="MCADR Drawing" Icon="McadrDrawingIcon">
         <Extension Id="mdw" ContentType="application/json">
           <Verb Id="open" Command="Open" TargetFile="McadrExe" Argument="&quot;%1&quot;" />
         </Extension>
       </ProgId>
 
-      <ProgId Id="MCADR.Assembly" Description="MCADR Assembly" Icon="McadrIcon">
+      <ProgId Id="MCADR.Assembly" Description="MCADR Assembly" Icon="McadrAssemblyIcon">
         <Extension Id="mam" ContentType="application/json">
           <Verb Id="open" Command="Open" TargetFile="McadrExe" Argument="&quot;%1&quot;" />
         </Extension>
