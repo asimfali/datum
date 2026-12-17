@@ -118,7 +118,28 @@ fn read(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn absolute_path(path: &Path) -> Result<PathBuf, String> {
+/// Write `bytes` beside `path` into a freshly created temporary file and rename it over `path`.
+/// `create_new` never follows an existing link, and `rename` replaces the directory entry rather
+/// than the inode a hard link or symlink points at; an existing foreign temporary file is left
+/// untouched.
+pub(super) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
+    let written = file.write_all(bytes);
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("{}: {error}", path.display()));
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("{}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+pub(super) fn absolute_path(path: &Path) -> Result<PathBuf, String> {
     let joined = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_err(|e| e.to_string())?.join(path) };
     let mut out = PathBuf::new();
     for component in joined.components() {
@@ -239,6 +260,21 @@ impl DrawingDocument {
         self.file.source.as_deref()
     }
 
+    /// Every model file the drawing reads: the document-wide legacy source or each root view's source.
+    pub fn source_paths(&self) -> Result<Vec<PathBuf>, String> {
+        let mut paths = Vec::new();
+        if let Some(source) = self.source() {
+            paths.push(self.path.with_file_name(source));
+        }
+        for sheet in &self.file.sheets {
+            let mut fields = sheet.clone();
+            for source in take_sources(&mut fields, &self.path)?.roots.into_values() {
+                paths.push(self.path.with_file_name(source.document));
+            }
+        }
+        Ok(paths)
+    }
+
     pub fn sheets(&self) -> &[Map<String, Value>] {
         &self.file.sheets
     }
@@ -321,15 +357,7 @@ impl DrawingDocument {
         self.validate()?;
         let mut bytes = serde_json::to_vec_pretty(&self.file).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
-        let temp = self.path.with_extension(format!("{}.tmp", std::process::id()));
-        let mut file = fs::File::create_new(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
-        use std::io::Write;
-        let result = file.write_all(&bytes);
-        drop(file);
-        result.and_then(|()| fs::rename(&temp, &self.path)).map_err(|e| {
-            let _ = fs::remove_file(temp);
-            format!("{}: {e}", self.path.display())
-        })
+        write_file_atomic(&self.path, &bytes)
     }
 
     /// Resolve only models. A drawing cannot be another drawing's source.

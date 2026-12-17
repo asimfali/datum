@@ -27,9 +27,11 @@ use serde_json::Value;
 
 use crate::{library, workspace};
 
+mod command;
 pub mod deletion;
 pub mod dimensions;
 mod document;
+pub use command::{DrawingCommand, DrawingEdit, run_drawing};
 pub use document::{DrawingDocument, DrawingPreview, DrawingSession, PreviewResult, ViewChoicePlane, ViewChoices, ViewSource, load_pdf_graph};
 mod linked;
 mod standard;
@@ -1631,6 +1633,12 @@ impl ProjectionPreview {
         Some([anchor[0], anchor[1], anchor[0] + width_mm, anchor[1] + height])
     }
 
+    /// Centre of the projected frame, without its scale label, in sheet millimetres.
+    pub fn view_center(&self, view: DrawingView) -> [f64; 2] {
+        let [w, h] = self.view_size(view);
+        [view.origin[0] + w / 2., view.origin[1] + h / 2.]
+    }
+
     pub fn center_on(&self, view: &mut DrawingView, center: [f64; 2]) {
         let size = self.view_size(*view);
         view.origin = std::array::from_fn(|i| center[i] - size[i] / 2.);
@@ -2385,7 +2393,7 @@ fn export_rows<T>(
     }
     let sheets: Vec<_> = layouts.iter().map(|page| datum_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }).collect();
     let bytes = datum_drawing::pdf::export_with_options(&sheets, &fonts, options)?;
-    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    document::write_file_atomic(path, &bytes)?;
     Ok(sheets.len())
 }
 

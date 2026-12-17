@@ -995,6 +995,56 @@ fn drawing_flange() -> (Session, datum_model::drawing::DrawingPage, Value) {
 }
 
 #[test]
+fn built_in_drawing_scale_keeps_manual_dimension_placement_and_follows_shift() {
+    use datum_model::drawing::{
+        DrawingView,
+        dimensions::{DimensionView, METADATA_KEY},
+    };
+
+    let (mut s, page, dimension) = drawing_flange();
+    run(&mut s, "add_drawing_dimension", json!({"sheet": "drawing", "dimension": dimension}));
+    let sheet = s.graph().find("drawing").unwrap() as usize;
+    let original: [f64; 2] = serde_json::from_value(s.graph().nodes()[sheet].metadata[METADATA_KEY][0]["placement"].clone()).unwrap();
+    let old_centres: Vec<(DimensionView, [f64; 2])> =
+        page.views.iter().map(|view| (view.key(), page.view_projection(*view).unwrap().view_center(*view))).collect();
+    let target = if page.views[0].scale == 4.0 { 2.0 } else { 4.0 };
+    let scaled = |scale: f64, shift: [f64; 2]| -> Vec<DrawingView> {
+        page.views
+            .iter()
+            .map(|view| {
+                let projection = page.view_projection(*view).unwrap();
+                let center = projection.view_center(*view);
+                let mut scaled = *view;
+                scaled.scale = scale;
+                projection.center_on(&mut scaled, center);
+                scaled.origin = [scaled.origin[0] + shift[0], scaled.origin[1] + shift[1]];
+                scaled
+            })
+            .collect()
+    };
+
+    run(&mut s, "set_drawing_views", json!({"sheet": "drawing", "views": scaled(target, [0.0, 0.0])}));
+    let placement: [f64; 2] = serde_json::from_value(s.graph().nodes()[sheet].metadata[METADATA_KEY][0]["placement"].clone()).unwrap();
+    assert_eq!(placement, original, "scaling around the view centre moved a manual annotation");
+    let updated = s.drawing_pages().unwrap().0.remove(0);
+    for (key, center) in &old_centres {
+        let view = updated.views.iter().find(|view| view.key() == *key).unwrap();
+        assert_eq!(view.scale, target);
+        assert_eq!(updated.view_projection(*view).unwrap().view_center(*view), *center);
+    }
+
+    run(&mut s, "undo", Value::Null);
+    run(&mut s, "set_drawing_views", json!({"sheet": "drawing", "views": scaled(target, [5.0, -2.0])}));
+    let placement: [f64; 2] = serde_json::from_value(s.graph().nodes()[sheet].metadata[METADATA_KEY][0]["placement"].clone()).unwrap();
+    assert_eq!(placement, [original[0] + 5.0, original[1] - 2.0]);
+    let updated = s.drawing_pages().unwrap().0.remove(0);
+    for (key, center) in &old_centres {
+        let view = updated.views.iter().find(|view| view.key() == *key).unwrap();
+        assert_eq!(updated.view_projection(*view).unwrap().view_center(*view), [center[0] + 5.0, center[1] - 2.0]);
+    }
+}
+
+#[test]
 fn drawing_view_move_and_dimensions_share_one_undo_step() {
     use datum_model::drawing::{
         VIEWS_KEY,

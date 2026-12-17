@@ -81,7 +81,14 @@ fi
 
 if [ "$win7" = 1 ]; then
   profile="cargo +nightly-2026-12-15 build -q -p datum-cli --release --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort --config patch.crates-io.windows-link.path='vendor/windows-link'"
+  exe=target/x86_64-win7-windows-msvc/release/datum.exe
+elif [ "$mode" = mirror ]; then
+  exe=target/release/datum.exe
+else
+  exe=target/debug/datum.exe
 fi
+exe_dir="$WIN/$(dirname "$exe")"
+exe_win=${exe//\//\\}
 
 log=$(mktemp)
 if ! ( cd "$WIN" && /mnt/c/Windows/System32/cmd.exe /C "$profile" ) >"$log" 2>&1; then
@@ -89,12 +96,10 @@ if ! ( cd "$WIN" && /mnt/c/Windows/System32/cmd.exe /C "$profile" ) >"$log" 2>&1
   exit 1
 fi
 
+bash "$WSL/scripts/install-starter-library.sh" "$WIN" "$exe_dir"
+
 if [ "$test" = 1 ]; then
-  if [ "$win7" = 1 ]; then
-    test_cmd='target\x86_64-win7-windows-msvc\release\datum.exe determinism-check tests\models'
-  else
-    test_cmd='cargo run -q -p datum-cli -- determinism-check tests\models'
-  fi
+  test_cmd="$exe_win determinism-check tests\\models"
   if ! ( cd "$WIN" && /mnt/c/Windows/System32/cmd.exe /C "$test_cmd" ) >"$log" 2>&1; then
     tail -n 40 "$log" >&2
     echo "the pinned hashes differ on Windows (C4)" >&2
@@ -102,9 +107,4 @@ if [ "$test" = 1 ]; then
   fi
 fi
 
-if [ "$win7" = 1 ]; then
-  exe='target\x86_64-win7-windows-msvc\release\datum.exe'
-else
-  exe="target\\$( [ "$mode" = mirror ] && echo release || echo debug )\\datum.exe"
-fi
-echo "built $sha ($branch, $mode): $WIN_DOS\\$exe"
+echo "built $sha ($branch, $mode): $WIN_DOS\\$exe_win"

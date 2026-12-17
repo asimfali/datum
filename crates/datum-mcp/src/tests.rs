@@ -494,3 +494,63 @@ fn a_title_is_set_and_inspected() {
     let (err, e) = tool(&mut s, "mass_properties", json!({"name": "Пластина"}));
     assert!(err && e.as_str().unwrap().contains("title of feature `plate`"), "{e}");
 }
+
+#[test]
+fn drawing_command_edits_standalone_and_leaves_model_history() {
+    let dir = std::env::temp_dir().join(format!("datum-mcp-drawing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let drawing = dir.join("standalone.drawing.json");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+    std::fs::copy(&fixture, &drawing).unwrap();
+    let pdf = dir.join("standalone.pdf");
+
+    let mut s = Server::default();
+    let add = json!({"name": "plate", "op": "prism", "polygon": [[0, 0], [10, 0], [10, 5], [0, 5]], "z0": 0, "z1": 2});
+    tool(&mut s, "execute", json!({"command": "add", "params": add}));
+    let before = tool(&mut s, "inspect_model", json!({})).1;
+
+    let commands = tool(&mut s, "list_commands", json!({})).1;
+    let drawing_command = commands["commands"].as_array().unwrap().iter().find(|c| c["name"] == "drawing").unwrap();
+    assert_eq!(drawing_command["params"]["type"], "object", "{drawing_command}");
+    assert!(drawing_command["params"].to_string().contains("rename_sheet"), "{drawing_command}");
+
+    let original = std::fs::read(&drawing).unwrap();
+    let (err, rejected) = tool(&mut s, "execute", json!({"command": "drawing", "params": {"path": drawing, "level": "missing"}}));
+    assert!(err, "unknown parameter `level` was accepted: {rejected}");
+    assert!(rejected.to_string().contains("level"), "{rejected}");
+    assert_eq!(std::fs::read(&drawing).unwrap(), original, "rejected command touched the drawing");
+
+    let (err, result) = tool(
+        &mut s,
+        "execute",
+        json!({"command": "drawing", "params": {
+            "path": drawing,
+            "edits": [
+                {"op": "rename_sheet", "index": 0, "name": "main"},
+                {"op": "add_sheet", "standard": "ESKD", "format": "A3"},
+                {"op": "update_sheet_format", "index": 0, "format": "A3", "orientation": "landscape"}
+            ],
+            "save": true,
+            "pdf": pdf,
+            "monochrome": true,
+            "thin_lines": false
+        }}),
+    );
+    assert!(!err, "{result}");
+    assert_eq!(result["saved"], json!(true));
+    assert_eq!(result["pages"], json!(2));
+    assert_eq!(result["sheets"].as_array().unwrap().len(), 2);
+    assert_eq!(result["sheets"][0]["name"], json!("main"));
+    assert_eq!(result["sheets"][0]["orientation"], json!("landscape"));
+    assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+
+    let after = tool(&mut s, "inspect_model", json!({})).1;
+    assert_eq!(after, before, "drawing command changed the model");
+    let (err, _) = tool(&mut s, "execute", json!({"command": "undo", "params": {}}));
+    assert!(!err);
+    let undone = tool(&mut s, "inspect_model", json!({})).1;
+    assert_eq!(undone["features"].as_array().map(Vec::len), Some(0), "{undone}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -24,6 +24,7 @@ fi
 # Windows CI proves cross-platform determinism only: fmt and clippy are OS-independent, and
 # Linux runs them (compiling the workspace twice is most of a run). A local Windows keeps them.
 if [[ $stage == all || $stage == lint ]] && [[ ${CI:-} != true || $(uname) == Linux ]]; then
+    bash scripts/test-install-starter-library.sh
     cargo fmt --all ${CI:+-- --check}
     cargo clippy --workspace --all-targets -- -D warnings
 fi

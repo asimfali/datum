@@ -237,6 +237,18 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "drawing",
+        description: "Work on an existing standalone drawing file without touching the model or its history: apply sheet `edits` in order \
+                      (`rename_sheet`, `add_sheet`, `remove_sheet`, `update_sheet_format`, `update_sheet_standard`, `index` from 0), \
+                      optionally `save` it back, and optionally export `pdf` with `monochrome`/`thin_lines` overrides. \
+                      Edits are not written unless `save` is true; PDF of unsaved edits is refused. Returns `sheets`, `saved` and `pages`.",
+        params: || json!(schemars::schema_for!(crate::drawing::DrawingCommand)),
+        run: |_s, p| {
+            let params: crate::drawing::DrawingCommand = serde_json::from_value(Value::Object(p.clone())).map_err(|e| format!("drawing: {e}"))?;
+            crate::drawing::run_drawing(&params)
+        },
+    },
+    Command {
         name: "export_step",
         description: "Write the final bodies as a STEP part (AP242, mm) to `path`, with validation properties (volume, area, \
                       centroid). Geometry STEP has no exact type for (cuts through a rolled sheet along circles or oblique lines) \
@@ -2186,8 +2198,17 @@ impl Session {
             if new.support == old.support && new.plane == old.plane {
                 supports_to_check.remove(&new.key());
             }
-            if new.origin != old.origin {
-                shifts.insert(old.key(), [new.origin[0] - old.origin[0], new.origin[1] - old.origin[1]]);
+            let (before, after) = if new.scale != old.scale
+                && new.support == old.support
+                && new.plane == old.plane
+                && let Some(projection) = page.view_projection(*old)
+            {
+                (projection.view_center(*old), projection.view_center(*new))
+            } else {
+                (old.origin, new.origin)
+            };
+            if before != after {
+                shifts.insert(old.key(), [after[0] - before[0], after[1] - before[1]]);
             }
         }
         let mut metadata = self.graph.nodes()[ix as usize].metadata.clone();
@@ -2317,7 +2338,7 @@ impl Session {
             _ => return Err("params must be an object".into()),
         };
         // `level` of these is what they work on (a library's level, too), not where they run.
-        if !matches!(c.name, "activate" | "choose" | "library" | "put_library" | "remove_library")
+        if !matches!(c.name, "activate" | "choose" | "library" | "put_library" | "remove_library" | "drawing")
             && let Some(level) = p.remove("level")
         {
             let back = self.active.clone();
@@ -2330,7 +2351,7 @@ impl Session {
     }
 
     fn run(&mut self, c: &Command, p: &Map<String, Value>) -> Result<Value, String> {
-        if matches!(c.name, "undo" | "redo") {
+        if matches!(c.name, "undo" | "redo" | "drawing") {
             return (c.run)(self, p);
         }
         // A command changes the model whole or not at all: one that fails halfway leaves it as

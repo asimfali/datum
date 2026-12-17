@@ -470,17 +470,28 @@ fn moved_views_fit(page: &DrawingPage, keys: &BTreeSet<DimensionView>, delta: [f
     })
 }
 
-/// `view` and every view linked to it through `parent`, transitively, all at `scale`. Origins stay
-/// where they are: a view is pinned to the lower left of its bounds.
+/// `view` and every view linked to it through `parent`, transitively, all at `scale`. Each scaled
+/// view keeps the centre of its projected frame in sheet millimetres; without a projection only
+/// its scale changes.
 pub(crate) fn scaled_views(page: &DrawingPage, view: DimensionView, scale: f64) -> Vec<datum_model::drawing::DrawingView> {
     let linked = linked_view_keys(page, view);
-    let mut views = page.views.clone();
-    for view in &mut views {
-        if linked.contains(&view.key()) {
-            view.scale = scale;
-        }
-    }
-    views
+    page.views
+        .iter()
+        .map(|view| {
+            if !linked.contains(&view.key()) {
+                return *view;
+            }
+            let mut scaled = *view;
+            if let Some(projection) = page.view_projection(*view) {
+                let center = projection.view_center(*view);
+                scaled.scale = scale;
+                projection.center_on(&mut scaled, center);
+            } else {
+                scaled.scale = scale;
+            }
+            scaled
+        })
+        .collect()
 }
 
 impl Standalone {
@@ -587,6 +598,10 @@ impl Standalone {
 
     pub(crate) fn report_error(&mut self, error: String) {
         self.error = Some(error);
+    }
+
+    pub(crate) fn clear_error(&mut self) {
+        self.error = None;
     }
 
     pub(crate) fn is_modified(&self) -> bool {
@@ -878,7 +893,9 @@ impl Standalone {
     pub(crate) fn scale_selected_view(&mut self, scale: f64) -> Result<(), String> {
         self.cancel_command();
         let Some((page, view)) = self.selected_view() else { return Err("no drawing view selected".into()) };
-        let linked = linked_view_keys(page, view.key());
+        let scaled = scaled_views(page, view.key(), scale);
+        let changed: BTreeMap<DimensionView, datum_model::drawing::DrawingView> =
+            page.views.iter().zip(scaled).filter(|&(old, new)| old != &new).map(|(old, new)| (old.key(), new)).collect();
         let sheet_name = page.name.clone();
         self.session_edit(|session| {
             session.edit(|doc| {
@@ -891,11 +908,11 @@ impl Standalone {
                     doc.sheets_mut()[index].get_mut("metadata").and_then(serde_json::Value::as_object_mut).ok_or("missing sheet metadata")?;
                 let views = metadata.get_mut(VIEWS_KEY).and_then(serde_json::Value::as_array_mut).ok_or("missing drawing views")?;
                 for entry in views {
-                    if metadata_view_key(entry).is_some_and(|key| linked.contains(&key))
-                        && let Some(object) = entry.as_object_mut()
-                    {
-                        object.insert("scale".into(), serde_json::json!(scale));
-                    }
+                    let Some(key) = metadata_view_key(entry) else { continue };
+                    let Some(new) = changed.get(&key) else { continue };
+                    let Some(object) = entry.as_object_mut() else { continue };
+                    object.insert("scale".into(), serde_json::json!(new.scale));
+                    object.insert("origin".into(), serde_json::json!(new.origin));
                 }
                 Ok(())
             })
@@ -1927,6 +1944,139 @@ mod tests {
         run_show(&mut drawing, &ctx);
         wait_for_preview(&mut drawing);
         assert!(drawing.pages()[1].unresolved_dimensions.is_empty());
+    }
+
+    fn scaling_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        use std::fs;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants");
+        let dir = std::env::temp_dir().join(format!("datum-ui-scale-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::copy(fixtures.join("a.json"), dir.join("a.json")).unwrap();
+        let example: Value = serde_json::from_str(&fs::read_to_string(fixtures.join("example.drawing.json")).unwrap()).unwrap();
+        let source = example["sheets"][1]["metadata"][VIEWS_KEY][0]["source"].clone();
+        let dimension = example["sheets"][1]["metadata"][METADATA_KEY][0].clone();
+        let drawing = serde_json::json!({
+            "format": "datum-drawing/1",
+            "sheets": [{
+                "name": "scale",
+                "op": "drawing_sheet",
+                "standard": "ESKD",
+                "format": "A4",
+                "properties": {"designation": "А.003", "title": "Scale", "scale": "1:1"},
+                "metadata": {
+                    VIEWS_KEY: [
+                        {"direction": "front", "id": 1, "origin": [37.0, 211.0], "scale": 1.0, "source": source},
+                        {"direction": "top", "parent": {"instance": 1}, "id": 2, "origin": [37.0, 163.0], "scale": 1.0},
+                        {"direction": "left", "parent": {"instance": 1}, "id": 3, "detached": true, "origin": [150.0, 120.0], "scale": 1.0},
+                        {"direction": "front", "id": 4, "origin": [120.0, 60.0], "scale": 1.0, "source": source}
+                    ],
+                    METADATA_KEY: [dimension],
+                    TECHNICAL_REQUIREMENTS_KEY: ["keep me"]
+                }
+            }]
+        });
+        let path = dir.join("scaling.drawing.json");
+        fs::write(&path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+        (dir, path)
+    }
+
+    fn projected_centre(page: &DrawingPage, view: &datum_model::drawing::DrawingView) -> [f64; 2] {
+        let [w, h] = page.view_projection(*view).unwrap().view_size(*view);
+        [view.origin[0] + w / 2.0, view.origin[1] + h / 2.0]
+    }
+
+    fn view_centre(page: &DrawingPage, key: datum_model::drawing::dimensions::DimensionView) -> [f64; 2] {
+        let view = page.views.iter().find(|view| view.key() == key).unwrap();
+        projected_centre(page, view)
+    }
+
+    #[test]
+    fn standalone_scaling_centres_views_undoes_and_saves_at_quarter_scale() {
+        use datum_model::drawing::dimensions::DimensionView;
+        use std::fs;
+        let (dir, path) = scaling_fixture("standalone");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        drawing.select_view(0, DimensionView::Instance(1));
+        let keys = [DimensionView::Instance(1), DimensionView::Instance(2), DimensionView::Instance(3)];
+        let initial_centres = keys.map(|key| view_centre(&drawing.pages()[0], key));
+        let initial_views = drawing.pages()[0].views.clone();
+        let initial_sheet = drawing.doc().unwrap().sheets()[0].clone();
+        let initial_dimension = serde_json::from_value::<DrawingAnnotation>(initial_sheet["metadata"][METADATA_KEY][0].clone()).unwrap();
+
+        drawing.scale_selected_view(4.0).unwrap();
+        assert!(drawing.is_modified() && drawing.can_undo() && !drawing.can_redo());
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        let page = &drawing.pages()[0];
+        for (key, centre) in keys.iter().zip(initial_centres) {
+            let view = page.views.iter().find(|view| view.key() == *key).unwrap();
+            assert_eq!(view.scale, 4.0);
+            assert_eq!(projected_centre(page, view), centre);
+        }
+        let root = page.views.iter().find(|view| view.key() == DimensionView::Instance(1)).unwrap();
+        let child = page.views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap();
+        let detached = page.views.iter().find(|view| view.key() == DimensionView::Instance(3)).unwrap();
+        assert_eq!((root.id, root.parent, root.detached), (Some(1), None, false));
+        assert_eq!((child.id, child.parent, child.detached), (Some(2), Some(DimensionView::Instance(1)), false));
+        assert_eq!((detached.id, detached.parent, detached.detached), (Some(3), Some(DimensionView::Instance(1)), true));
+        assert_eq!(root.origin[0], child.origin[0], "aligned child stays aligned with its parent");
+        let unrelated = page.views.iter().find(|view| view.key() == DimensionView::Instance(4)).unwrap();
+        assert_eq!(*unrelated, *initial_views.iter().find(|view| view.key() == DimensionView::Instance(4)).unwrap());
+        let scaled_sheet = drawing.doc().unwrap().sheets()[0].clone();
+        let raw_views = scaled_sheet["metadata"][VIEWS_KEY].as_array().unwrap();
+        let initial_raw_views = initial_sheet["metadata"][VIEWS_KEY].as_array().unwrap();
+        assert_eq!(raw_views[0]["source"], initial_raw_views[0]["source"]);
+        assert_eq!(raw_views[1]["parent"], serde_json::json!({"instance": 1}));
+        assert_eq!(raw_views[2]["detached"], serde_json::json!(true));
+        assert_eq!(scaled_sheet["properties"], initial_sheet["properties"]);
+        assert_eq!(scaled_sheet["metadata"][TECHNICAL_REQUIREMENTS_KEY], initial_sheet["metadata"][TECHNICAL_REQUIREMENTS_KEY]);
+        let scaled_dimension = serde_json::from_value::<DrawingAnnotation>(scaled_sheet["metadata"][METADATA_KEY][0].clone()).unwrap();
+        assert_eq!(
+            scaled_dimension.placement(),
+            initial_dimension.placement(),
+            "scaling must leave the manual annotation placement in sheet millimetres"
+        );
+
+        drawing.undo().unwrap();
+        assert!(!drawing.is_modified() && !drawing.can_undo() && drawing.can_redo());
+        assert_eq!(drawing.doc().unwrap().sheets()[0], initial_sheet);
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        for (key, centre) in keys.iter().zip(initial_centres) {
+            assert_eq!(view_centre(&drawing.pages()[0], *key), centre);
+        }
+
+        drawing.redo().unwrap();
+        assert_eq!(drawing.doc().unwrap().sheets()[0], scaled_sheet);
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        for (key, centre) in keys.iter().zip(initial_centres) {
+            let view = drawing.pages()[0].views.iter().find(|view| view.key() == *key).unwrap();
+            assert_eq!(view.scale, 4.0);
+            assert_eq!(projected_centre(&drawing.pages()[0], view), centre);
+        }
+
+        drawing.save().unwrap();
+        assert!(!drawing.is_modified());
+        let mut reopened = Standalone::open(path.clone(), ctx, OpenModels::default());
+        wait_for_preview(&mut reopened);
+        let page = &reopened.pages()[0];
+        for (key, centre) in keys.iter().zip(initial_centres) {
+            let view = page.views.iter().find(|view| view.key() == *key).unwrap();
+            assert_eq!(view.scale, 4.0);
+            assert_eq!(projected_centre(page, view), centre);
+        }
+        let reopened_sheet = reopened.doc().unwrap().sheets()[0].clone();
+        let reopened_dimension = serde_json::from_value::<DrawingAnnotation>(reopened_sheet["metadata"][METADATA_KEY][0].clone()).unwrap();
+        assert_eq!(reopened_dimension.placement(), initial_dimension.placement());
+        assert_eq!(reopened_sheet["metadata"][TECHNICAL_REQUIREMENTS_KEY], serde_json::json!(["keep me"]));
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["sheets"][0]["metadata"][VIEWS_KEY][0]["scale"], serde_json::json!(4.0));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
