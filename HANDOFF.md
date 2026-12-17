@@ -4,7 +4,7 @@
 
 ## Задача
 
-[DeepSeek](DEEPSEEK.md) — обмен через `ab-datum` дома проверен. Повторить на работе.
+[DeepSeek](DEEPSEEK.md) — обмен через `ab-datum` дома проверен из Codex и Antigravity (`agy`). Повторить на работе.
 
 **[В1.5 §2.1](status/drawing-documents.md#21-виды-и-размеры), D467–D474.** Самостоятельный чертёж. Проекции по ЕСКД, зазор СТП view_gap_mm, перенос вида мышью (Shift по оси, Ctrl группа). D472 — выбор рёбер втулки и повтор размеров до Esc. D473–D474 — открытая модель, исполнение и тело, направление по камере источника, кубу, плоской грани или плоскости. Проверить в Windows на втулке с кубом «Слева» и на наклонной грани, затем сохранить и открыть. Файлы datum-model/src/drawing/document.rs, datum-view/src/app.rs, cube.rs, drawing/{creation,placement,dimensions}.rs. Проверки standalone_views, window_, scripts/check.sh. Далее приёмка §2.1, §2.2 отложен. Старые inputs — перенос. После оформления — умный размер одной кнопкой (status/ESKD/README.md).
 
