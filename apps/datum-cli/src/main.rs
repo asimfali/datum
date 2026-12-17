@@ -30,6 +30,8 @@ const USAGE: &str = "usage:
                                                         vector PDF, one row per drawing or legacy model
                                                         in the supplied top-to-bottom order;
                                                         omitted options follow each sheet's standard
+  datum drawing <params.json>                           edit and/or export a standalone drawing using the
+                                                        shared `drawing` command parameters; prints JSON
   datum determinism-check <model.json|dir>...           same result on 1, 4 and 16 threads (C4)
   datum view <model.json>                               window: the model in 3D, parameters to edit
   datum <model.json>                                    the same (a model dropped on datum.exe)
@@ -98,6 +100,7 @@ fn run(args: &[String]) -> Result<(), String> {
     match args.split_first() {
         Some((cmd, rest)) if cmd == "build" => cmd_build(rest, level),
         Some((cmd, rest)) if cmd == "pdf" => cmd_pdf(rest, level),
+        Some((cmd, rest)) if cmd == "drawing" => cmd_drawing(rest),
         Some((cmd, rest)) if cmd == "dxf" => cmd_dxf(rest, level),
         Some((cmd, rest)) if cmd == "determinism-check" => cmd_determinism(rest),
         Some((cmd, rest)) if cmd == "snapshot" => cmd_snapshot(rest, level),
@@ -200,6 +203,19 @@ fn cmd_pdf(args: &[String], level: Option<&str>) -> Result<(), String> {
     let (models, output, options) = pdf_args(args)?;
     let project = datum_model::workspace::project_root(Path::new(models[0]));
     datum_model::drawing::write_pdf_files(models.into_iter().map(Path::new), level, project.as_deref(), output, options)?;
+    Ok(())
+}
+
+fn drawing_command(file: &str) -> Result<serde_json::Value, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let command: datum_model::drawing::DrawingCommand = serde_json::from_str(&text).map_err(|e| format!("{file}: {e}"))?;
+    datum_model::drawing::run_drawing(&command)
+}
+
+fn cmd_drawing(args: &[String]) -> Result<(), String> {
+    let [file] = args else { return Err(USAGE.into()) };
+    let result = drawing_command(file)?;
+    println!("{}", serde_json::to_string(&result).map_err(|e| e.to_string())?);
     Ok(())
 }
 
@@ -443,5 +459,34 @@ mod tests {
         assert!(pdf_args(&["--monochrome", "--out", "a.pdf"].map(String::from)).is_err());
         assert!(pdf_args(&["a.json", "--out", "--thin-lines"].map(String::from)).is_err());
         assert!(pdf_args(&["a.json", "--unknown", "--out", "a.pdf"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn drawing_command_uses_the_shared_handler() {
+        let dir = std::env::temp_dir().join(format!("datum-cli-drawing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("standalone.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        std::fs::copy(&fixture, &path).unwrap();
+        let params = dir.join("params.json");
+        let pdf = dir.join("out.pdf");
+        let text = serde_json::json!({
+            "path": path,
+            "edits": [{"op": "rename_sheet", "index": 0, "name": "main"}],
+            "save": true,
+            "pdf": pdf,
+            "thin_lines": true
+        })
+        .to_string();
+        std::fs::write(&params, text).unwrap();
+        let result = drawing_command(params.to_str().unwrap()).unwrap();
+        assert_eq!(result["saved"], serde_json::json!(true));
+        assert_eq!(result["sheets"][0]["name"], serde_json::json!("main"));
+        assert_eq!(result["pages"], serde_json::json!(1));
+        assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+        assert!(cmd_drawing(&[params.display().to_string()]).is_ok());
+        assert!(cmd_drawing(&[]).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

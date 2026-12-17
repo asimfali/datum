@@ -6,11 +6,11 @@
 
 [DeepSeek](DEEPSEEK.md) — обмен через `ab-datum` дома проверен из Codex и Antigravity (`agy`). Повторить на работе.
 
-**[В1.5 §2.1](status/drawing-documents.md#21-виды-и-размеры), D467–D474.** Самостоятельный чертёж. Проекции по ЕСКД, зазор СТП view_gap_mm, перенос вида мышью (Shift по оси, Ctrl группа). D472 — выбор рёбер втулки и повтор размеров до Esc. D473–D474 — открытая модель, исполнение и тело, направление по камере источника, кубу, плоской грани или плоскости. Проверить в Windows на втулке с кубом «Слева» и на наклонной грани, затем сохранить и открыть. Файлы datum-model/src/drawing/document.rs, datum-view/src/app.rs, cube.rs, drawing/{creation,placement,dimensions}.rs. Проверки standalone_views, window_, scripts/check.sh. Далее приёмка §2.1, §2.2 отложен. Старые inputs — перенос. После оформления — умный размер одной кнопкой (status/ESKD/README.md).
+**[В1.5 §2.2](status/drawing-documents.md#22-общие-команды-и-выпуск).** Автор принял §2.1 (D467–D474). D475 — команда `drawing` для CLI и MCP, общие с окном правки листов и выпуск PDF. См. [пример](architecture/commands.md#самостоятельный-чертёж-d475), datum-model/src/drawing/command.rs и datum-view/src/app.rs.
 
 **[Типовые центры видов](status/ESKD/views.md), D456.** Реализованы схемы А4–А0 в СТП, создание и смена формата с переносом размеров. Ручная доводка сохраняется до смены формата или ориентации. Тесты в drawing/standard.rs, проверка scripts/check.sh. Осталась ручная приёмка в Windows.
 
-**[В1.5](status/drawing-documents.md), D452–D466.** `DrawingDocument` и `DrawingSession` в datum-model, пример tests/drawings/variants/example.drawing.json; Ctrl+O и перетаскивание *.drawing.json открывают холст рядом с 3D. D461 — изоляция тела в исполнении вида, Esc восстанавливает показ. D462–D463 — открытие и «Обновить чертёж» берут несохранённые правки, выбор ребра подсвечивает его на виде и в 3D. D464 — «Указать файл…», тест standalone_relink. D465–D466 — канавка втулки и силуэт тора; тесты projects_the_, a_rotating_bush. D464–D466 приняты в Windows. MCP использует встроенные листы.
+**[В1.5](status/drawing-documents.md), D452–D466.** `DrawingDocument` и `DrawingSession` в datum-model, пример tests/drawings/variants/example.drawing.json; Ctrl+O и перетаскивание *.drawing.json открывают холст рядом с 3D. D461 — изоляция тела в исполнении вида, Esc восстанавливает показ. D462–D463 — открытие и «Обновить чертёж» берут несохранённые правки, выбор ребра подсвечивает его на виде и в 3D. D464 — «Указать файл…», тест standalone_relink. D465–D466 — канавка втулки и силуэт тора; тесты projects_the_, a_rotating_bush. D464–D466 приняты в Windows. Для встроенных листов остаётся `export_pdf`.
 
 **[Поля масштаба и формата](status/drawing-panel-scale-format.md), D450.** Влито #362 (`5832a73`), принято в Windows. «Масштаб», «Формат» и ориентация — в верхней панели; правка масштаба выделенного вида — при открытом инструменте «Виды».
 
@@ -46,7 +46,7 @@
 
 ## Проверки
 
-- В1.5 §2.1 — standalone_views и check.sh зелёные; Windows за автором.
+- В1.5 §2.1 — standalone_views, check.sh и приёмка в Windows пройдены.
 
 - В1.5 — три теста `drawing::document` и выпуск общей PDF-книги из двух примеров прошли.
 

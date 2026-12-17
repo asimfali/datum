@@ -687,6 +687,7 @@ dependencies = [
  "datum-model",
  "datum-view",
  "rayon",
+ "serde_json",
  "winresource",
 ]
 

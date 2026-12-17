@@ -589,6 +589,10 @@ impl Standalone {
         self.error = Some(error);
     }
 
+    pub(crate) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
     pub(crate) fn is_modified(&self) -> bool {
         self.session.as_ref().is_some_and(DrawingSession::is_modified)
     }

@@ -27,9 +27,11 @@ use serde_json::Value;
 
 use crate::{library, workspace};
 
+mod command;
 pub mod deletion;
 pub mod dimensions;
 mod document;
+pub use command::{DrawingCommand, DrawingEdit, run_drawing};
 pub use document::{DrawingDocument, DrawingPreview, DrawingSession, PreviewResult, ViewChoicePlane, ViewChoices, ViewSource, load_pdf_graph};
 mod linked;
 mod standard;
@@ -2385,7 +2387,7 @@ fn export_rows<T>(
     }
     let sheets: Vec<_> = layouts.iter().map(|page| datum_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }).collect();
     let bytes = datum_drawing::pdf::export_with_options(&sheets, &fonts, options)?;
-    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    document::write_file_atomic(path, &bytes)?;
     Ok(sheets.len())
 }
 

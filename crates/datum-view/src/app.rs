@@ -1736,7 +1736,6 @@ struct Document {
     flat: crate::flat::FlatView,
     drawing_open: bool,
     drawing_view: crate::drawing::DrawingView,
-    pdf_export: Option<datum_model::drawing::PdfOverrides>,
     table_fill: Option<table_fill::Editor>,
     drawing_pick: Option<datum_brep::TopoId>,
     /// A variant being named: below which variant (none: the base), of which part, and the name
@@ -1865,6 +1864,8 @@ struct Viewer {
     /// The standalone drawing tab has the focus of the window: its commands, title and undo.
     drawing_focus: bool,
     drawing_documents: BTreeSet<PathBuf>,
+    /// The open Export PDF dialog, remembering the document it was opened for.
+    pdf_export: Option<PdfExport>,
     /// The project open (its folder): where a new model is saved and the dialogs look while no
     /// model file says otherwise; it stays when a model of another project is opened (D142).
     project: Option<PathBuf>,
@@ -2890,7 +2891,6 @@ impl Document {
             flat: crate::flat::FlatView::default(),
             drawing_open: false,
             drawing_view: crate::drawing::DrawingView::default(),
-            pdf_export: None,
             drawing_pick: None,
             table_fill: None,
             new_level: None,
@@ -3005,6 +3005,18 @@ enum DrawingClose {
     Cancel,
 }
 
+/// The document an open PDF export dialog belongs to; switching tabs does not redirect it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PdfExportTarget {
+    Model(u64),
+    Drawing(PathBuf),
+}
+
+struct PdfExport {
+    target: PdfExportTarget,
+    options: datum_model::drawing::PdfOverrides,
+}
+
 enum DrawingFieldAction {
     Scale(Option<f64>, bool),
     Format { sheet: usize, format: String, orientation: &'static str },
@@ -3082,6 +3094,7 @@ impl Viewer {
             standalone: None,
             drawing_focus: false,
             drawing_documents: BTreeSet::new(),
+            pdf_export: None,
             project,
             recent_projects: Vec::new(),
             titled: String::new(),
@@ -3457,37 +3470,119 @@ impl Viewer {
         Self::models_in(self.drawing_folder())
     }
 
-    /// The dialog to export as `kind` (`dxf`, …): in that folder of the workspace, named after the
-    /// model, or after `feature` while the model has no file (D133).
-    fn exported(&self, kind: &str, feature: &str) -> rfd::FileDialog {
-        let stem = self.docs[self.active]
-            .path
-            .as_deref()
-            .and_then(std::path::Path::file_stem)
-            .map_or_else(|| feature.to_string(), |s| s.to_string_lossy().to_string());
+    /// The dialog to export as `kind` (`dxf`, …): in that folder of the source's project, named
+    /// after `source`, or after `feature` while there is no file (D133).
+    fn exported(&self, kind: &str, source: Option<&Path>, feature: &str) -> rfd::FileDialog {
+        let stem = source
+            .and_then(Path::file_stem)
+            .map(|stem| {
+                let stem = stem.to_string_lossy();
+                if kind.eq_ignore_ascii_case("pdf") { stem.trim_end_matches(".drawing").to_string() } else { stem.to_string() }
+            })
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| feature.to_string());
+        let project = datum_model::workspace::project_of(source, self.project.as_deref());
         let dialog = rfd::FileDialog::new().add_filter(kind.to_uppercase(), &[kind]).set_file_name(format!("{stem}.{kind}"));
-        match kept_in(self.current_project().as_deref(), kind) {
+        match kept_in(project.as_deref(), kind) {
             Some(d) => dialog.set_directory(d),
             None => dialog,
         }
     }
 
-    fn pdf_dialog(&mut self, ctx: &egui::Context) {
-        if self.drawing_active() {
-            self.docs[self.active].pdf_export = None;
-            return;
+    /// Exports the open standalone drawing with the same command handler and options as CLI/MCP;
+    /// unsaved drawing edits and modified source models are refused rather than exporting a stale
+    /// PDF from disk.
+    fn export_drawing_pdf(&mut self, path: &Path, options: datum_model::drawing::PdfOverrides) -> Result<usize, String> {
+        let save_drawing = self.i18n.t("drawing-save-before-pdf", "Save the drawing before exporting PDF").to_owned();
+        let save_model = self.i18n.t("drawing-save-model-before-pdf", "Save the modified source model before exporting PDF").to_owned();
+        let Some(drawing) = &mut self.standalone else { return Err("the drawing is not open".into()) };
+        if drawing.is_modified() {
+            drawing.report_error(save_drawing.clone());
+            return Err(save_drawing);
         }
-        let Some(options) = &mut self.docs[self.active].pdf_export else { return };
+        let drawing_path = drawing.path().to_path_buf();
+        let sources = match drawing.doc().map(datum_model::drawing::DrawingDocument::source_paths) {
+            Some(Ok(paths)) => paths,
+            Some(Err(error)) => {
+                drawing.report_error(error.clone());
+                return Err(error);
+            }
+            None => Vec::new(),
+        };
+        for source in sources {
+            let key = Self::drawing_document_key(&source);
+            let dirty = self
+                .docs
+                .iter()
+                .enumerate()
+                .find(|(_, doc)| doc.path.as_deref().is_some_and(|path| Self::drawing_document_key(path) == key))
+                .map(|(index, _)| index)
+                .is_some_and(|index| self.dirty(index));
+            if dirty {
+                if let Some(drawing) = self.standalone.as_mut() {
+                    drawing.report_error(save_model.clone());
+                }
+                return Err(save_model);
+            }
+        }
+        let command = datum_model::drawing::DrawingCommand {
+            path: drawing_path,
+            edits: Vec::new(),
+            save: false,
+            pdf: Some(path.to_path_buf()),
+            monochrome: options.monochrome,
+            thin_lines: options.thin_lines,
+        };
+        match datum_model::drawing::run_drawing(&command) {
+            Ok(reply) => {
+                if let Some(drawing) = self.standalone.as_mut() {
+                    drawing.clear_error();
+                }
+                Ok(reply["pages"].as_u64().unwrap_or(0) as usize)
+            }
+            Err(error) => {
+                if let Some(drawing) = self.standalone.as_mut() {
+                    drawing.report_error(error.clone());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Delivers a confirmed PDF export to the document its dialog was opened for, never to the
+    /// tab that happens to be active.
+    fn export_pdf_to(&mut self, state: PdfExport, path: PathBuf) {
+        let PdfExport { target, options } = state;
+        match target {
+            PdfExportTarget::Model(id) => {
+                if let Some(index) = self.docs.iter().position(|doc| doc.id == id) {
+                    let mut params = json!(options);
+                    params["path"] = json!(path);
+                    self.send_to(index, Request::Command("export_pdf", params));
+                }
+            }
+            PdfExportTarget::Drawing(key) => {
+                let target = self.standalone.as_ref().is_some_and(|drawing| Self::drawing_document_key(drawing.path()) == key);
+                if target {
+                    let _ = self.export_drawing_pdf(&path, options);
+                }
+            }
+        }
+    }
+
+    fn pdf_dialog(&mut self, ctx: &egui::Context) {
+        let Some(export) = self.pdf_export.as_mut() else { return };
+        let target = export.target.clone();
         let i18n = &self.i18n;
-        let mut export = false;
+        let mut export_clicked = false;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::new("datum_pdf_export")).show(ctx, |ui| {
             ui.heading(i18n.t("pdf-dialog-title", "Export PDF"));
             ui.label(i18n.t("pdf-dialog-hint", "These choices apply to this export only."));
             egui::Grid::new("pdf_modes").num_columns(4).show(ui, |ui| {
                 for (label, value) in [
-                    (i18n.t("pdf-monochrome", "Monochrome"), &mut options.monochrome),
-                    (i18n.t("pdf-thin-lines", "Thin lines"), &mut options.thin_lines),
+                    (i18n.t("pdf-monochrome", "Monochrome"), &mut export.options.monochrome),
+                    (i18n.t("pdf-thin-lines", "Thin lines"), &mut export.options.thin_lines),
                 ] {
                     ui.label(label);
                     ui.selectable_value(value, None, i18n.t("pdf-sheet-standard", "Sheet standard"));
@@ -3498,16 +3593,27 @@ impl Viewer {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                export = ui.button(i18n.t("pdf-save-as", "Save as…")).clicked();
+                export_clicked = ui.button(i18n.t("pdf-save-as", "Save as…")).clicked();
                 cancel = ui.button(i18n.t("cancel", "Cancel")).clicked();
             });
         });
-        if export || cancel || modal.should_close() {
-            let mut params = json!(*options);
-            self.docs[self.active].pdf_export = None;
-            if export && let Some(path) = self.exported("pdf", "drawing").save_file() {
-                params["path"] = json!(path);
-                self.send(Request::Command("export_pdf", params));
+        if export_clicked || cancel || modal.should_close() {
+            let Some(state) = self.pdf_export.take() else { return };
+            if !export_clicked {
+                return;
+            }
+            let source = match &target {
+                PdfExportTarget::Model(id) => self.docs.iter().find(|doc| doc.id == *id).map(|doc| doc.path.clone()),
+                PdfExportTarget::Drawing(key) => self
+                    .standalone
+                    .as_ref()
+                    .filter(|drawing| Self::drawing_document_key(drawing.path()) == *key)
+                    .map(|drawing| Some(drawing.path().to_path_buf())),
+            };
+            if let Some(source) = source
+                && let Some(path) = self.exported("pdf", source.as_deref(), "drawing").save_file()
+            {
+                self.export_pdf_to(state, path);
             }
         }
     }
@@ -3540,7 +3646,7 @@ impl Viewer {
                 return;
             }
         }
-        if let Some(p) = self.exported("step", "part").save_file() {
+        if let Some(p) = self.exported("step", self.docs[self.active].path.as_deref(), "part").save_file() {
             self.send(Request::Command("export_step", json!({"path": p.display().to_string(), "approximate": approximate})));
         }
     }
@@ -6830,7 +6936,7 @@ impl Viewer {
             if let Request::Command("__export_sketch_dxf_dialog", ref p) = r
                 && let Some(sname) = p["name"].as_str()
             {
-                if let Some(path) = self.exported("dxf", sname).save_file() {
+                if let Some(path) = self.exported("dxf", self.docs[self.active].path.as_deref(), sname).save_file() {
                     let mut cmd = p["opts"].as_object().cloned().unwrap_or_default();
                     cmd.insert("name".into(), json!(sname));
                     cmd.insert("path".into(), json!(path.display().to_string()));
@@ -7118,7 +7224,7 @@ impl Viewer {
                                 show_flat = Some(bare.to_string());
                             }
                             if ui.button("DXF…").clicked()
-                                && let Some(p) = self.exported("dxf", bare).save_file()
+                                && let Some(p) = self.exported("dxf", self.docs[self.active].path.as_deref(), bare).save_file()
                             {
                                 export = Some((bare.to_string(), p));
                             }
@@ -12693,7 +12799,7 @@ impl Viewer {
                 Act::Close => return true,
                 Act::NewDrawing => return true,
                 Act::DrawingFromModel => return self.docs[self.active].model.is_some() && self.docs[self.active].path.is_some(),
-                Act::ExportPdf => return false,
+                Act::ExportPdf => return self.standalone.as_ref().is_some_and(|drawing| drawing.session().is_some()),
                 Act::DrawingSheetAdd => return self.standalone.as_ref().is_some_and(|drawing| drawing.session().is_some()),
                 Act::DrawingSheetRemove => {
                     return self
@@ -12889,8 +12995,13 @@ impl Viewer {
             Act::PreviousTab => self.cycle_tab(-1),
             Act::Drawing => self.toggle_drawing(),
             Act::ExportPdf => {
-                if !self.drawing_active() {
-                    self.docs[self.active].pdf_export = Some(Default::default());
+                let target = if self.drawing_active() {
+                    self.standalone.as_ref().map(|drawing| PdfExportTarget::Drawing(Self::drawing_document_key(drawing.path())))
+                } else {
+                    Some(PdfExportTarget::Model(self.docs[self.active].id))
+                };
+                if let Some(target) = target {
+                    self.pdf_export = Some(PdfExport { target, options: datum_model::drawing::PdfOverrides::default() });
                 }
             }
             Act::ExportStep => self.export_step(),
@@ -13765,7 +13876,7 @@ impl Viewer {
         }
         if export
             && let Some(approximate) = self.dxf_approved(&chosen)
-            && let Some(p) = self.exported("dxf", &chosen).save_file()
+            && let Some(p) = self.exported("dxf", self.docs[self.active].path.as_deref(), &chosen).save_file()
         {
             self.send(Request::Command("export_dxf", json!({"name": chosen, "path": p.display().to_string(), "approximate": approximate})));
         }
@@ -14046,7 +14157,6 @@ mod tests {
             flat: crate::flat::FlatView::default(),
             drawing_open: false,
             drawing_view: crate::drawing::DrawingView::default(),
-            pdf_export: None,
             drawing_pick: None,
             table_fill: None,
             new_level: None,
@@ -14138,6 +14248,7 @@ mod tests {
             standalone: None,
             drawing_focus: false,
             drawing_documents: BTreeSet::new(),
+            pdf_export: None,
             project: None,
             recent_projects: Vec::new(),
             titled: String::new(),
@@ -18366,7 +18477,7 @@ mod tests {
     }
 
     #[test]
-    fn drawing_action_cancels_without_closing_and_export_pdf_stays_model_only() {
+    fn drawing_action_cancels_without_closing_and_export_pdf_handles_standalone_and_model() {
         use crate::dock::{Pane, close, is_open};
         let dir = std::env::temp_dir().join(format!("datum-view-drawing-action-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -18378,6 +18489,7 @@ mod tests {
         let (mut v, inbox) = viewer("symmetric_plate.json");
         let ctx = egui::Context::default();
         v.open_path(&ctx, path.clone());
+        v.standalone.as_mut().unwrap().wait_preview();
         v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
 
         close(&mut v.dock, Pane::Drawing);
@@ -18396,20 +18508,141 @@ mod tests {
         std::fs::remove_dir_all(&temp).unwrap();
 
         assert!(v.drawing_active());
-        assert!(!v.available(Act::ExportPdf.action()));
+        assert!(v.available(Act::ExportPdf.action()));
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::ExportPdf));
         output.textures_delta.clear();
-        assert!(v.docs[v.active].pdf_export.is_none());
-        v.docs[v.active].pdf_export = Some(Default::default());
-        v.pdf_dialog(&ctx);
-        assert!(v.docs[v.active].pdf_export.is_none());
+        assert!(v.pdf_export.is_some());
+        v.pdf_export = None;
+        let pdf = dir.join("standalone.pdf");
+        let options = datum_model::drawing::PdfOverrides { monochrome: Some(true), thin_lines: None };
+        let error = v.export_drawing_pdf(&pdf, options).unwrap_err();
+        assert!(error.contains("Save the drawing"), "{error}");
+        assert!(!pdf.exists(), "a stale PDF was written for unsaved edits");
+        assert!(v.standalone.as_ref().unwrap().error_text().is_some());
         assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))));
+
+        v.standalone.as_mut().unwrap().save().unwrap();
+        assert!(!v.standalone.as_ref().unwrap().is_modified());
+        assert_eq!(v.export_drawing_pdf(&pdf, options).unwrap(), 2);
+        let bytes = std::fs::read(&pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"), "PDF signature expected");
+        assert_ne!(std::fs::read(&path).unwrap(), original, "save wrote the edited drawing");
+        assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command(..))), "standalone export sent a model command");
 
         v.drawing_focus = false;
         assert!(v.available(Act::ExportPdf.action()));
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::ExportPdf));
         output.textures_delta.clear();
-        assert!(v.docs[v.active].pdf_export.is_some());
+        assert!(v.pdf_export.is_some());
+        drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn standalone_pdf_refuses_a_dirty_source_model_and_allows_an_unrelated_one() {
+        let dir = std::env::temp_dir().join(format!("datum-view-drawing-source-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::create_dir_all(dir.join("drawings")).unwrap();
+        std::fs::write(dir.join("datum-project.json"), "{}").unwrap();
+        let model = dir.join("models/flange.json");
+        let model_fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/flange.json");
+        std::fs::copy(&model_fixture, &model).unwrap();
+        let drawing = dir.join("drawings/flange.drawing.json");
+        let drawing_fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/flange.drawing.json");
+        std::fs::copy(&drawing_fixture, &drawing).unwrap();
+        let other = dir.join("models/other.json");
+        std::fs::write(&other, "{}").unwrap();
+
+        let (mut v, inbox) = viewer("flange.json");
+        let ctx = egui::Context::default();
+        v.docs[0].path = Some(model.clone());
+        v.docs[0].model.as_mut().unwrap().inspect["modified"] = json!(true);
+        assert!(v.dirty(0));
+        v.open_path(&ctx, drawing.clone());
+        assert!(v.drawing_active());
+
+        let pdf = dir.join("out.pdf");
+        let options = datum_model::drawing::PdfOverrides::default();
+        let error = v.export_drawing_pdf(&pdf, options).unwrap_err();
+        assert!(error.contains("source model"), "{error}");
+        assert!(!pdf.exists(), "a stale PDF was written from the modified source model");
+        assert!(v.standalone.as_ref().unwrap().error_text().is_some());
+        assert!(!v.standalone.as_ref().unwrap().is_modified());
+        assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))));
+
+        v.docs[0].model.as_mut().unwrap().inspect["modified"] = json!(false);
+        assert!(!v.dirty(0));
+        let (other_doc, _other_inbox) = document("parametric.json");
+        v.docs.push(other_doc);
+        v.docs[1].path = Some(other);
+        v.docs[1].model.as_mut().unwrap().inspect["modified"] = json!(true);
+        assert!(v.dirty(1));
+        assert_eq!(v.export_drawing_pdf(&pdf, options).unwrap(), 1);
+        assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+        assert_eq!(std::fs::read(&drawing).unwrap(), std::fs::read(drawing_fixture).unwrap());
+        assert_eq!(std::fs::read(&model).unwrap(), std::fs::read(model_fixture).unwrap());
+        assert!(!inbox.try_iter().any(|request| matches!(request, Request::Command(..))));
+        drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pdf_export_dialog_keeps_its_target_when_another_document_is_shown() {
+        let (mut v, first_inbox) = viewer("symmetric_plate.json");
+        let (second, second_inbox) = document("parametric.json");
+        let first_id = v.docs[0].id;
+        v.docs.push(second);
+        let ctx = egui::Context::default();
+        v.activate(0);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::ExportPdf));
+        output.textures_delta.clear();
+        let state = v.pdf_export.take().unwrap();
+        assert_eq!(state.target, PdfExportTarget::Model(first_id));
+
+        v.activate(1);
+        v.export_pdf_to(state, PathBuf::from("model-target.pdf"));
+        let sent: Vec<_> = first_inbox.try_iter().collect();
+        assert!(
+            sent.iter().any(|request| matches!(request, Request::Command("export_pdf", p) if p["path"] == json!("model-target.pdf"))),
+            "{sent:?}"
+        );
+        assert!(!second_inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))));
+
+        let dir = std::env::temp_dir().join(format!("datum-view-pdf-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_path = dir.join("a.drawing.json");
+        let b_path = dir.join("b.drawing.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
+        std::fs::copy(&fixture, &a_path).unwrap();
+        std::fs::copy(&fixture, &b_path).unwrap();
+        v.activate(0);
+        v.open_path(&ctx, a_path.clone());
+        v.standalone.as_mut().unwrap().wait_preview();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::ExportPdf));
+        output.textures_delta.clear();
+        let state = v.pdf_export.take().unwrap();
+        assert_eq!(state.target, PdfExportTarget::Drawing(drawing_document_key(&a_path)));
+
+        v.activate(1);
+        let pdf = dir.join("a.pdf");
+        v.export_pdf_to(state, pdf.clone());
+        assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+        assert!(!second_inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))));
+        assert!(!first_inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))));
+
+        v.drawing_focus = true;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::ExportPdf));
+        output.textures_delta.clear();
+        let state = v.pdf_export.take().unwrap();
+        assert_eq!(state.target, PdfExportTarget::Drawing(drawing_document_key(&a_path)));
+        assert!(v.open_drawing_with(&ctx, b_path.clone(), DrawingClose::Discard));
+        let redirected = dir.join("redirected.pdf");
+        v.export_pdf_to(state, redirected.clone());
+        assert!(!redirected.exists(), "the dialog exported to another drawing");
+        assert!(!first_inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))));
+        assert!(!second_inbox.try_iter().any(|request| matches!(request, Request::Command("export_pdf", _))));
         drop(v);
         let _ = std::fs::remove_dir_all(dir);
     }
