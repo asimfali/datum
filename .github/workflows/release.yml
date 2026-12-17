@@ -90,7 +90,8 @@ jobs:
             export PATH="$HOME/.dotnet/tools:$PATH"
           fi
           ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
-          wix build wix/mcadr.wxs -arch x64 -d Version="$ver" -d StageDir="mcadr-${{ github.ref_name }}" -o "${{ matrix.msi }}"
+          stage_dir=$(cygpath -w "$PWD/mcadr-${{ github.ref_name }}")
+          wix build wix/mcadr.wxs -arch x64 -d Version="$ver" -d StageDir="$stage_dir" -o "${{ matrix.msi }}"
       - if: ${{ matrix.msi != '' }}
         uses: actions/upload-artifact@v7
         with:
