@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use mcadr_brep::orthographic_views;
-use mcadr_brep::{Body, STANDARD_FRAMES, TopoId, projections_in_frames};
+use mcadr_brep::{Body, STANDARD_FRAMES, TopoId, ViewBody, projections_of_bodies_in_frames};
 use mcadr_drawing::dimension::{
     AngularLine, ArcLengthLine, ArrowClearance, ChamferCallout, DiameterLine, DimensionLayout, LinearDimension, LinearDirection, LinearMark,
     RadiusLine, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, break_around_arrows, break_centerline, stroke_inside_rect,
@@ -32,7 +32,9 @@ pub mod deletion;
 pub mod dimensions;
 mod document;
 pub use command::{DrawingCommand, DrawingEdit, run_drawing};
-pub use document::{DrawingDocument, DrawingPreview, DrawingSession, PreviewResult, ViewChoicePlane, ViewChoices, ViewSource, load_pdf_graph};
+pub use document::{
+    DrawingDocument, DrawingPreview, DrawingSession, LocalFragment, PreviewResult, ViewChoicePlane, ViewChoices, ViewSource, load_pdf_graph,
+};
 mod linked;
 mod standard;
 use dimensions::{
@@ -1110,6 +1112,13 @@ fn layout_sources(
             page.strokes.push(stroke);
             page.sources.push(source);
         }
+        if let Some(value) = node.metadata.get(FRAGMENTS_KEY) {
+            let layer = template.resolved_layer(DrawingElement::Contour);
+            for stroke in local_fragment_strokes(value, &models.sketches, &node.name, &layer)? {
+                page.strokes.push(stroke);
+                page.sources.push(None);
+            }
+        }
         let legend_start = page.strokes.len();
         page.strokes.extend(legend);
         page.dimensions.legend = legend_start..page.strokes.len();
@@ -1120,6 +1129,188 @@ fn layout_sources(
         out.push(page);
     }
     Ok(out)
+}
+
+fn local_fragment_strokes(
+    value: &Value,
+    sketches: &BTreeMap<String, mcadr_sketch::Sketch>,
+    sheet: &str,
+    layer: &ResolvedLayer,
+) -> Result<Vec<Stroke<'static>>, String> {
+    let fragments: Vec<document::LocalFragment> =
+        serde_json::from_value(value.clone()).map_err(|e| format!("sheet `{sheet}`: {FRAGMENTS_KEY}: {e}"))?;
+    let mut prepared = BTreeMap::new();
+    for (index, fragment) in fragments.iter().enumerate() {
+        if prepared.contains_key(fragment.sketch.as_str()) {
+            continue;
+        }
+        let sketch = sketches
+            .get(&fragment.sketch)
+            .ok_or_else(|| format!("sheet `{sheet}`: local fragment {index} references unknown sketch `{}`", fragment.sketch))?;
+        let prepared_sketch =
+            document::prepare_local_sketch(sketch).map_err(|e| format!("sheet `{sheet}`: local sketch `{}`: {e}", fragment.sketch))?;
+        prepared.insert(fragment.sketch.as_str(), prepared_sketch);
+    }
+    let mut strokes = Vec::new();
+    for (index, fragment) in fragments.iter().enumerate() {
+        let (resolved, placed) = &prepared[fragment.sketch.as_str()];
+        local_sketch_strokes(fragment, resolved, placed, layer, &mut strokes)
+            .map_err(|e| format!("sheet `{sheet}`: local fragment {index}, sketch `{}`: {e}", fragment.sketch))?;
+    }
+    Ok(strokes)
+}
+
+struct LocalSketchStrokes<'a> {
+    resolved: &'a mcadr_sketch::Sketch,
+    placed: &'a mcadr_ops::Placed,
+    layer: &'a ResolvedLayer,
+    origin: [f64; 2],
+    scale: f64,
+}
+
+impl LocalSketchStrokes<'_> {
+    fn paper(&self, p: Vec2) -> [f64; 2] {
+        [self.origin[0] + p.x / self.scale, self.origin[1] + p.y / self.scale]
+    }
+
+    fn point(&self, name: &str) -> Result<Vec2, String> {
+        self.placed.solved.points.get(name).copied().ok_or_else(|| format!("missing sketch point `{name}`"))
+    }
+
+    fn push(&self, out: &mut Vec<Stroke<'static>>, geometry: Geometry) {
+        out.push(Stroke {
+            element: DrawingElement::Contour,
+            geometry,
+            width_mm: self.layer.width_mm,
+            dash_mm: self.layer.dash_mm,
+            dash_phase_mm: 0.0,
+            round_caps: self.layer.dash_mm.is_empty(),
+        });
+    }
+
+    fn emit_curve(&self, name: &str, place: &mcadr_ops::Place, out: &mut Vec<Stroke<'static>>) -> Result<(), String> {
+        use std::f64::consts::TAU;
+        if let Some(line) = self.placed.lines.get(name) {
+            if !line.construction {
+                let a = place.apply(self.point(&line.from)?);
+                let b = place.apply(self.point(&line.to)?);
+                self.push(out, Geometry::Line { from: self.paper(a), to: self.paper(b) });
+            }
+            return Ok(());
+        }
+        if let Some(arc) = self.placed.arcs.get(name) {
+            if !arc.construction {
+                let (c, f, t) = (self.point(&arc.center)?, self.point(&arc.from)?, self.point(&arc.to)?);
+                let start = libm::atan2(f.y - c.y, f.x - c.x);
+                let end = libm::atan2(t.y - c.y, t.x - c.x);
+                let raw = (end - start).rem_euclid(TAU);
+                let sweep = if raw == 0.0 { TAU } else { raw };
+                let tc = place.apply(c);
+                let tf = place.apply(f);
+                self.push(
+                    out,
+                    Geometry::Arc {
+                        center: self.paper(tc),
+                        radius_mm: libm::hypot(tf.x - tc.x, tf.y - tc.y) / self.scale,
+                        start_rad: libm::atan2(tf.y - tc.y, tf.x - tc.x),
+                        sweep_rad: sweep,
+                    },
+                );
+            }
+            return Ok(());
+        }
+        if let Some(circle) = self.placed.circles.get(name) {
+            if !circle.construction {
+                let c = place.apply(self.point(&circle.center)?);
+                let diameter = circle.diameter.value().ok_or_else(|| "unresolved circle diameter".to_string())?;
+                self.push(out, Geometry::Arc { center: self.paper(c), radius_mm: 0.5 * diameter / self.scale, start_rad: 0.0, sweep_rad: TAU });
+            }
+            return Ok(());
+        }
+        if let Some(ellipse) = self.placed.ellipses.get(name) {
+            if !ellipse.construction {
+                let c = self.point(&ellipse.center)?;
+                let (start, sweep) = match &ellipse.ends {
+                    Some([from, to]) => {
+                        let f0 = ellipse.parameter(c, self.point(from)?);
+                        let t0 = ellipse.parameter(c, self.point(to)?);
+                        let sweep = (t0 - f0).rem_euclid(TAU);
+                        (f0, if sweep == 0.0 { TAU } else { sweep })
+                    }
+                    None => (0.0, TAU),
+                };
+                let steps = (sweep / TAU * 64.0).ceil().max(1.0) as usize;
+                let mut prev = self.paper(place.apply(ellipse.at(c, start)));
+                for k in 1..=steps {
+                    let next = self.paper(place.apply(ellipse.at(c, start + sweep * k as f64 / steps as f64)));
+                    self.push(out, Geometry::Line { from: prev, to: next });
+                    prev = next;
+                }
+            }
+            return Ok(());
+        }
+        Err(format!("missing sketch curve `{name}`"))
+    }
+
+    fn run(&self) -> Result<Vec<Stroke<'static>>, String> {
+        let mut out = Vec::new();
+        let identity = mcadr_ops::Place::moved(Vec2::default());
+        // A cell of a filling pattern (`source == false`) is only a sample; it is not an original.
+        let samples: std::collections::BTreeSet<&str> =
+            self.placed.patterns.iter().filter(|copy| !copy.source).flat_map(|copy| copy.cell.iter().map(String::as_str)).collect();
+        for name in self.placed.lines.keys().chain(self.placed.arcs.keys()).chain(self.placed.circles.keys()).chain(self.placed.ellipses.keys()) {
+            if !samples.contains(name.as_str()) {
+                self.emit_curve(name, &identity, &mut out)?;
+            }
+        }
+        for copy in &self.placed.patterns {
+            for (key, place) in &copy.at {
+                if copy.source && *key == [0, 0] {
+                    continue;
+                }
+                for name in &copy.cell {
+                    self.emit_curve(name, place, &mut out)?;
+                }
+            }
+            for chain in &copy.chains {
+                let pts = chain.outline();
+                for pair in pts.windows(2) {
+                    self.push(
+                        &mut out,
+                        Geometry::Line { from: self.paper(Vec2::new(pair[0][0], pair[0][1])), to: self.paper(Vec2::new(pair[1][0], pair[1][1])) },
+                    );
+                }
+            }
+        }
+        let mut flattened = Vec::new();
+        for (name, text) in &self.resolved.texts {
+            let anchor = self.point(&text.at)?;
+            let outlines = mcadr_sketch::text_outlines(text, anchor).map_err(|e| format!("text `{name}`: {e}"))?;
+            for lp in outlines.loops {
+                for seg in lp {
+                    flattened.clear();
+                    flattened.push(seg.start());
+                    seg.flatten_into(8, &mut flattened);
+                    for pair in flattened.windows(2) {
+                        self.push(&mut out, Geometry::Line { from: self.paper(pair[0]), to: self.paper(pair[1]) });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn local_sketch_strokes(
+    fragment: &document::LocalFragment,
+    resolved: &mcadr_sketch::Sketch,
+    placed: &mcadr_ops::Placed,
+    layer: &ResolvedLayer,
+    out: &mut Vec<Stroke<'static>>,
+) -> Result<(), String> {
+    let strokes = LocalSketchStrokes { resolved, placed, layer, origin: fragment.origin, scale: fragment.scale }.run()?;
+    out.extend(strokes);
+    Ok(())
 }
 
 /// Maps projected model millimetres (or blank coordinates) to paper millimetres.
@@ -1216,6 +1407,8 @@ fn vertical_row_axis(view: &mcadr_brep::OrthographicProjection, mid: f64) -> boo
 }
 
 pub const VIEWS_KEY: &str = "drawing.views";
+/// Sheet metadata: placed instances of the document's local sketches (D453).
+pub const FRAGMENTS_KEY: &str = "drawing.fragments";
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
@@ -1385,17 +1578,76 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
     Ok(())
 }
 
-// The evaluator returns the same immutable value on a cache hit. Keep the Arc
-// alive while comparing identities, never use addresses for ordering or IDs.
+/// A body source for geometry preparation: an evaluated value plus its placement and identity.
+#[derive(Clone, Copy)]
+struct ProjectionBody<'a> {
+    value: &'a mcadr_graph::ValueRef,
+    placement: mcadr_math::Rigid,
+    occurrence: Option<TopoId>,
+}
+
+impl<'a> ProjectionBody<'a> {
+    fn single(value: &'a mcadr_graph::ValueRef) -> Self {
+        Self { value, placement: mcadr_math::Rigid::IDENTITY, occurrence: None }
+    }
+
+    #[cfg(test)]
+    fn placed(value: &'a mcadr_graph::ValueRef, placement: mcadr_math::Rigid, occurrence: TopoId) -> Self {
+        Self { value, placement, occurrence: Some(occurrence) }
+    }
+
+    fn view(self) -> Result<ViewBody<'a>, String> {
+        let value: &'a mcadr_graph::ValueRef = self.value;
+        let body = value.body().ok_or_else(|| "missing drawing body".to_owned())?;
+        Ok(ViewBody { body, placement: self.placement, occurrence: self.occurrence })
+    }
+}
+
+// The evaluator returns the same immutable value on a cache hit. Keep every source
+// Arc alive while comparing identities, never use addresses for ordering or IDs.
+#[derive(Clone)]
+struct ProjectionSource {
+    value: mcadr_graph::ValueRef,
+    placement: mcadr_math::Rigid,
+    occurrence: Option<TopoId>,
+}
+
+impl ProjectionSource {
+    fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.value, &other.value) && self.placement == other.placement && self.occurrence == other.occurrence
+    }
+}
+
 struct PreparedProjection {
     line_sources: Vec<Option<TopoId>>,
-    owner: mcadr_graph::ValueRef,
+    sources: Vec<ProjectionSource>,
+    bounds: (Vec3, Vec3),
     direction: ProjectionDirection,
     frame: [Vec3; 3],
     lines: Arc<Vec<[Vec2; 2]>>,
     targets: Arc<dimensions::ProjectionTargets>,
     holes: BTreeMap<TopoId, TopoId>,
     symmetric: bool,
+}
+
+fn bodies_bounds(bodies: &[ViewBody<'_>]) -> Option<(Vec3, Vec3)> {
+    let first = bodies.first()?;
+    let (lo, hi) = first.bounds();
+    if bodies.len() == 1 {
+        return Some((lo, hi));
+    }
+    let mut lo = lo.to_array();
+    let mut hi = hi.to_array();
+    for body in &bodies[1..] {
+        let (a, b) = body.bounds();
+        for (i, value) in a.to_array().into_iter().enumerate() {
+            lo[i] = lo[i].min(value);
+        }
+        for (i, value) in b.to_array().into_iter().enumerate() {
+            hi[i] = hi[i].max(value);
+        }
+    }
+    Some((Vec3::new(lo[0], lo[1], lo[2]), Vec3::new(hi[0], hi[1], hi[2])))
 }
 
 #[derive(Default)]
@@ -1406,28 +1658,35 @@ struct ProjectionCache {
 }
 
 impl ProjectionCache {
-    fn prepare(
-        &mut self,
-        owner: &mcadr_graph::ValueRef,
-        body: &Body,
-        directions: &[ProjectionDirection],
-    ) -> Result<Vec<Arc<PreparedProjection>>, String> {
-        let mut ready: Vec<_> = directions
+    fn prepare(&mut self, bodies: &[ProjectionBody<'_>], directions: &[ProjectionDirection]) -> Result<Vec<Arc<PreparedProjection>>, String> {
+        let sources: Vec<ProjectionSource> = bodies
             .iter()
-            .map(|&direction| self.entries.iter().find(|p| Arc::ptr_eq(&p.owner, owner) && p.direction == direction).cloned())
+            .map(|body| ProjectionSource { value: Arc::clone(body.value), placement: body.placement, occurrence: body.occurrence })
             .collect();
+        let matches = |entry: &PreparedProjection| {
+            entry.sources.len() == sources.len() && entry.sources.iter().zip(&sources).all(|(stored, current)| stored.matches(current))
+        };
+        let mut ready: Vec<_> =
+            directions.iter().map(|&direction| self.entries.iter().find(|p| matches(p) && p.direction == direction).cloned()).collect();
         let missing: Vec<_> = directions.iter().zip(&ready).filter_map(|(&d, p)| p.is_none().then_some(d)).collect();
+        if missing.is_empty() {
+            self.reused += directions.len();
+            return ready.into_iter().map(|p| p.ok_or_else(|| "missing drawing projection".to_owned())).collect();
+        }
+        let views: Vec<ViewBody<'_>> = bodies.iter().map(|body| body.view()).collect::<Result<_, _>>()?;
+        let bounds = bodies_bounds(&views).ok_or("missing drawing body")?;
         let frames = missing.iter().map(|d| d.frame()).collect::<Result<Vec<_>, _>>()?;
-        let projections = projections_in_frames(body, &frames).map_err(|e| e.to_string())?;
+        let projections = projections_of_bodies_in_frames(&views, &frames).map_err(|e| e.to_string())?;
         self.computed += missing.len();
         self.reused += directions.len() - missing.len();
-        let (lo, hi) = body.bounds();
+        let (lo, hi) = bounds;
         for (((direction, frame), mut projection), slot) in
             missing.into_iter().zip(frames).zip(projections).zip(ready.iter_mut().filter(|p| p.is_none()))
         {
             let symmetric = direction == ProjectionDirection::Top && vertical_row_axis(&projection, f64::midpoint(lo.x, hi.x));
             let item = Arc::new(PreparedProjection {
-                owner: Arc::clone(owner),
+                sources: sources.clone(),
+                bounds,
                 direction,
                 frame,
                 symmetric,
@@ -1574,11 +1833,12 @@ impl DrawingPage {
     /// Preview a single output even on an empty or mixed-source sheet.
     pub fn project_body(&self, body: &mcadr_brep::Body, direction: ProjectionDirection) -> Result<Arc<ProjectionPreview>, String> {
         let frame = direction.frame()?;
-        let projection = projections_in_frames(body, &[frame]).map_err(|e| e.to_string())?.pop().ok_or("missing projection")?;
+        let projection =
+            projections_of_bodies_in_frames(&[ViewBody::single(body)], &[frame]).map_err(|e| e.to_string())?.pop().ok_or("missing projection")?;
         Ok(Arc::new(ProjectionPreview::new(
             direction,
             frame,
-            body,
+            body.bounds(),
             Arc::new(projection.lines),
             self.label_margin,
             self.label_style.clone(),
@@ -1591,13 +1851,13 @@ impl ProjectionPreview {
     fn new(
         direction: ProjectionDirection,
         frame: [Vec3; 3],
-        body: &Body,
+        bounds: (Vec3, Vec3),
         lines: Arc<Vec<[Vec2; 2]>>,
         label_margin: f64,
         label_style: TextStyle,
         label_face: Option<FontFace>,
     ) -> Self {
-        let (lo, hi) = body.bounds();
+        let (lo, hi) = bounds;
         let [x, y, _] = frame;
         let (minimum, size) = if matches!(direction, ProjectionDirection::Inclined { .. }) {
             let mut min = [f64::INFINITY; 2];
@@ -1812,7 +2072,7 @@ fn layout_body(
             directions.push(v.direction);
         }
     }
-    let views = cache.prepare(page.source_body.as_ref().ok_or("missing drawing body")?, body, &directions)?;
+    let views = cache.prepare(&[ProjectionBody::single(page.source_body.as_ref().ok_or("missing drawing body")?)], &directions)?;
     let label_style = page.label_style.clone();
     let label_face = page.label_face.clone();
     page.projections = views
@@ -1821,7 +2081,7 @@ fn layout_body(
             Arc::new(ProjectionPreview::new(
                 p.direction,
                 p.frame,
-                body,
+                p.bounds,
                 Arc::clone(&p.lines),
                 page.label_margin,
                 label_style.clone(),
@@ -2453,6 +2713,79 @@ mod tests {
         }
         let pdf = || mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
         assert_eq!(pdf(), pdf());
+    }
+
+    #[test]
+    fn projection_geometry_preparation_accepts_placed_occurrences_and_scopes_supports() {
+        let source = r#"{
+          "format":"datum/1",
+          "features":[{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10}]
+        }"#;
+        let graph = crate::parse(source).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let value = evaluation.results[0].as_ref().unwrap().clone();
+        let body = value.body().unwrap();
+        let raw: BTreeSet<_> = body.edges().iter().map(|edge| edge.id).collect();
+        let directions = [ProjectionDirection::Front];
+        let mut cache = ProjectionCache::default();
+        let single = cache.prepare(&[ProjectionBody::single(&value)], &directions).unwrap();
+        assert_eq!(cache.computed, 1);
+        assert!(single[0].line_sources.iter().flatten().all(|id| raw.contains(id)));
+
+        let a = TopoId::derive("test.occurrence").tag("a").finish();
+        let b = TopoId::derive("test.occurrence").tag("b").finish();
+        let first = ProjectionBody::placed(&value, mcadr_math::Rigid::IDENTITY, a);
+        let second = ProjectionBody::placed(&value, mcadr_math::Rigid::translation(Vec3::new(50., 0., 0.)), b);
+        let both = cache.prepare(&[first, second], &directions).unwrap();
+        assert_eq!(cache.computed, 2);
+        assert_eq!(both[0].lines.len(), 2 * single[0].lines.len());
+        assert!(both[0].line_sources.iter().flatten().all(|id| !raw.contains(id)));
+
+        let again = cache.prepare(&[first, second], &directions).unwrap();
+        assert_eq!(cache.computed, 2);
+        assert_eq!(again[0].lines, both[0].lines);
+        let single_again = cache.prepare(&[ProjectionBody::single(&value)], &directions).unwrap();
+        assert_eq!(cache.computed, 2);
+        assert_eq!(single_again[0].line_sources, single[0].line_sources);
+    }
+
+    #[test]
+    fn projection_cache_tracks_each_source_value_ref() {
+        let evaluate = |height: f64| {
+            let source = format!(
+                r#"{{"format":"datum/1","features":[{{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":{height}}}]}}"#
+            );
+            let graph = crate::parse(&source).unwrap();
+            let evaluation = Evaluator::default().evaluate(&graph);
+            evaluation.results[0].as_ref().unwrap().clone()
+        };
+        let base = evaluate(10.0);
+        let second_v1 = evaluate(10.0);
+        let second_v2 = evaluate(20.0);
+        assert!(!Arc::ptr_eq(&second_v1, &second_v2));
+        assert_eq!(
+            second_v1.body().unwrap().edges()[0].id,
+            second_v2.body().unwrap().edges()[0].id,
+            "the changed source keeps the same topology identity"
+        );
+
+        let a = TopoId::derive("test.occurrence").tag("a").finish();
+        let b = TopoId::derive("test.occurrence").tag("b").finish();
+        let placement = mcadr_math::Rigid::translation(Vec3::new(50., 0., 0.));
+        let directions = [ProjectionDirection::Front];
+        let mut cache = ProjectionCache::default();
+        let first = ProjectionBody::placed(&base, mcadr_math::Rigid::IDENTITY, a);
+        let before_body = ProjectionBody::placed(&second_v1, placement, b);
+        let after_body = ProjectionBody::placed(&second_v2, placement, b);
+        let before = cache.prepare(&[first, before_body], &directions).unwrap();
+        assert_eq!(cache.computed, 1);
+        let repeated = cache.prepare(&[first, before_body], &directions).unwrap();
+        assert_eq!(cache.computed, 1);
+        assert_eq!(repeated[0].lines, before[0].lines);
+
+        let after = cache.prepare(&[first, after_body], &directions).unwrap();
+        assert_eq!(cache.computed, 2, "the changed second source invalidates the entry");
+        assert_ne!(after[0].lines, before[0].lines);
     }
 
     #[test]

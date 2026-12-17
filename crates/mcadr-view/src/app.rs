@@ -1693,6 +1693,27 @@ enum ModelSelection {
     CylinderFace(String, mcadr_brep::TopoId),
 }
 
+/// A local drawing sketch being edited in the shared sketch editor: its stable ID and a
+/// scratch drawing session carrying the edit history until the change is confirmed.
+struct LocalSketchEdit {
+    id: String,
+    owner: std::path::PathBuf,
+    session: mcadr_model::drawing::DrawingSession,
+}
+
+fn local_sketch_feature(id: &str, sketch: &mcadr_sketch::Sketch) -> Json {
+    json!({
+        "name": id,
+        "op": "sketch",
+        "inputs": [],
+        "sketch": serde_json::to_value(sketch).unwrap_or(Json::Null),
+    })
+}
+
+fn local_sketch_context(id: &str) -> Context {
+    Context { id: mcadr_brep::TopoId::derive("drawing.local_sketch").tag(id).finish(), inputs: Vec::new(), sources: Vec::new() }
+}
+
 /// One open model: its session's channels, its picture, and everything the engineer does
 /// with it.
 struct Document {
@@ -1727,6 +1748,8 @@ struct Document {
     file_state: Option<(SystemTime, u64)>,
     /// The sketch being edited, and one asked for that the model has not brought yet.
     sketch: Option<SketchEdit>,
+    /// Set while `sketch` edits a document-level local sketch instead of a model feature.
+    local_sketch: Option<LocalSketchEdit>,
     entering: Option<String>,
     /// The containing feature while entering or editing a stamp sketch.
     forming_owner: Option<String>,
@@ -2885,6 +2908,7 @@ impl Document {
             path: None,
             file_state: None,
             sketch: None,
+            local_sketch: None,
             entering: None,
             forming_owner: None,
             menu: None,
@@ -3159,10 +3183,193 @@ impl Viewer {
     }
 
     fn focus_model(&mut self) {
+        if self.docs.get(self.active).is_some_and(|doc| doc.local_sketch.is_some()) {
+            self.leave();
+        }
         if let Some(drawing) = &mut self.standalone {
             drawing.cancel_command();
         }
         self.drawing_focus = false;
+    }
+
+    fn local_sketch_editing(&self) -> bool {
+        self.docs.get(self.active).is_some_and(|doc| doc.local_sketch.is_some())
+    }
+
+    fn local_draft_modified(&self) -> bool {
+        let Some(edit) = self.docs.get(self.active).and_then(|doc| doc.local_sketch.as_ref()) else {
+            return false;
+        };
+        self.standalone.as_ref().and_then(|drawing| drawing.doc()).is_none_or(|doc| doc != edit.session.doc())
+    }
+
+    fn drawing_dirty(&self) -> bool {
+        self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified()) || self.local_draft_modified()
+    }
+
+    fn create_local_fragment(&mut self) -> Result<(), String> {
+        if self.docs.get(self.active).is_some_and(|doc| doc.sketch.is_some()) {
+            return Err(self.i18n.t("drawing-sketch-busy", "Finish the open sketch first").into());
+        }
+        let (id, sketch, scratch, owner) = {
+            let drawing = self.standalone.as_ref().ok_or("the drawing is not open")?;
+            let session = drawing.session().ok_or("the drawing is not open")?;
+            let owner = session.doc().path().to_path_buf();
+            let id = (1..).map(|k| format!("fragment{k}")).find(|id| session.doc().local_sketch(id).is_none()).ok_or("no free local sketch ID")?;
+            let scratch = mcadr_model::drawing::DrawingSession::begin_local_sketch(session.doc().clone(), &id)?;
+            let sketch = scratch.doc().local_sketch(&id).ok_or("missing scratch local sketch")?.clone();
+            (id, sketch, scratch, owner)
+        };
+        if let Some(drawing) = self.standalone.as_mut() {
+            drawing.select_fragment(Some(id.clone()));
+        }
+        self.open_local_sketch_edit(id, sketch, scratch, owner)
+    }
+
+    fn begin_local_sketch_edit(&mut self, id: String) -> Result<(), String> {
+        if self.docs.get(self.active).is_none_or(|doc| doc.sketch.is_some()) {
+            return Err(self.i18n.t("drawing-sketch-busy", "Finish the open sketch first").into());
+        }
+        let (sketch, scratch, owner) = {
+            let drawing = self.standalone.as_ref().ok_or("the drawing is not open")?;
+            let session = drawing.session().ok_or("the drawing is not open")?;
+            let sketch = session.doc().local_sketch(&id).ok_or_else(|| format!("unknown local sketch `{id}`"))?.clone();
+            let owner = session.doc().path().to_path_buf();
+            (sketch, mcadr_model::drawing::DrawingSession::from_document(session.doc().clone())?, owner)
+        };
+        self.open_local_sketch_edit(id, sketch, scratch, owner)
+    }
+
+    fn open_local_sketch_edit(
+        &mut self,
+        id: String,
+        sketch: mcadr_sketch::Sketch,
+        scratch: mcadr_model::drawing::DrawingSession,
+        owner: std::path::PathBuf,
+    ) -> Result<(), String> {
+        let feature = local_sketch_feature(&id, &sketch);
+        let mut sk = SketchEdit::new(id.clone(), local_sketch_context(&id), feature, BTreeMap::new(), None);
+        sk.modes = self.modes;
+        sk.draft.fillet_presets = self.fillet_presets.clone();
+        sk.draft.chamfer_presets = self.chamfer_presets.clone();
+        let doc = &mut self.docs[self.active];
+        doc.sketch = Some(sk);
+        doc.local_sketch = Some(LocalSketchEdit { id, owner, session: scratch });
+        doc.menu = None;
+        doc.entering = None;
+        doc.forming_owner = None;
+        if let Some(drawing) = self.standalone.as_mut() {
+            drawing.toggle_fragment_place(None);
+        }
+        self.side_bar.visible = true;
+        self.side_bar.folded.retain(|section| *section != crate::sidebar::Section::Sketch);
+        Ok(())
+    }
+
+    fn refresh_local_sketch_editor(&mut self) {
+        let Some(id) = self.docs.get(self.active).and_then(|doc| doc.local_sketch.as_ref()).map(|edit| edit.id.clone()) else {
+            return;
+        };
+        let sketch =
+            self.docs.get(self.active).and_then(|doc| doc.local_sketch.as_ref()).and_then(|edit| edit.session.doc().local_sketch(&id)).cloned();
+        let Some(sketch) = sketch else {
+            if let Some(doc) = self.docs.get_mut(self.active) {
+                doc.sketch = None;
+                doc.local_sketch = None;
+            }
+            return;
+        };
+        let feature = local_sketch_feature(&id, &sketch);
+        let context = local_sketch_context(&id);
+        if let Some(sk) = self.docs.get_mut(self.active).and_then(|doc| doc.sketch.as_mut()) {
+            sk.drag = None;
+            sk.frame = None;
+            sk.refresh(context, feature, BTreeMap::new());
+        }
+    }
+
+    fn discard_local_sketch_edit(&mut self) {
+        if self.docs.get(self.active).is_some_and(|doc| doc.local_sketch.is_some())
+            && let Some(doc) = self.docs.get_mut(self.active)
+        {
+            doc.sketch = None;
+            doc.local_sketch = None;
+            doc.menu = None;
+            doc.entering = None;
+            doc.forming_owner = None;
+        }
+    }
+
+    fn cancel_local_sketch_edit(&mut self) {
+        if self.docs.get_mut(self.active).and_then(|doc| doc.local_sketch.take()).is_some()
+            && let Some(doc) = self.docs.get_mut(self.active)
+        {
+            doc.sketch = None;
+            doc.menu = None;
+        }
+    }
+
+    fn commit_local_sketch_edit(&mut self) -> bool {
+        let Some((owner, id, sketch)) = self
+            .docs
+            .get(self.active)
+            .and_then(|doc| doc.local_sketch.as_ref())
+            .map(|edit| (edit.owner.clone(), edit.id.clone(), edit.session.doc().local_sketch(&edit.id).cloned()))
+        else {
+            return true;
+        };
+        let result = if let Some(sketch) = sketch {
+            if self.standalone.as_ref().is_none_or(|drawing| drawing.path() != owner.as_path()) {
+                Err("the local sketch draft belongs to another drawing".to_owned())
+            } else {
+                self.standalone
+                    .as_mut()
+                    .ok_or_else(|| "the drawing is not open".to_owned())
+                    .and_then(|drawing| drawing.commit_local_sketch(&id, sketch))
+            }
+        } else {
+            Err(format!("local sketch `{id}` is missing from the draft"))
+        };
+        match result {
+            Ok(()) => {
+                self.discard_local_sketch_edit();
+                true
+            }
+            Err(error) => {
+                if let Some(sk) = self.docs.get_mut(self.active).and_then(|doc| doc.sketch.as_mut()) {
+                    sk.notice = Some(error.clone());
+                }
+                if let Some(drawing) = self.standalone.as_mut() {
+                    drawing.report_error(error);
+                }
+                false
+            }
+        }
+    }
+
+    fn apply_local_sketch_command(&mut self, id: &str, params: &Json) {
+        let result = match params.as_object() {
+            Some(params) => self
+                .docs
+                .get_mut(self.active)
+                .and_then(|doc| doc.local_sketch.as_mut())
+                .ok_or_else(|| "not editing a local sketch".to_owned())
+                .and_then(|edit| edit.session.edit_local_sketch(id, params)),
+            None => Err("sketch edit must be an object".into()),
+        };
+        match result {
+            Ok(()) => {
+                if let Some(sk) = self.docs.get_mut(self.active).and_then(|doc| doc.sketch.as_mut()) {
+                    sk.notice = None;
+                }
+            }
+            Err(error) => {
+                self.refresh_local_sketch_editor();
+                if let Some(sk) = self.docs.get_mut(self.active).and_then(|doc| doc.sketch.as_mut()) {
+                    sk.notice = Some(error);
+                }
+            }
+        }
     }
 
     fn drawing_active(&self) -> bool {
@@ -3176,6 +3383,13 @@ impl Viewer {
     fn show_drawing(&mut self, drawing: crate::drawing::Standalone) {
         self.clear_drawing_selection();
         self.cancel_stamp_placement();
+        if let Some(doc) = self.docs.get_mut(self.active)
+            && doc.local_sketch.is_some()
+        {
+            doc.sketch = None;
+            doc.local_sketch = None;
+            doc.menu = None;
+        }
         self.drawn = None;
         self.standalone = Some(drawing);
         self.drawing_focus = true;
@@ -3183,6 +3397,17 @@ impl Viewer {
     }
 
     fn drawing_replace_choice(&mut self, choice: DrawingClose) -> bool {
+        if self.docs.get(self.active).is_some_and(|doc| doc.local_sketch.is_some()) {
+            match choice {
+                DrawingClose::Cancel => return false,
+                DrawingClose::Save => {
+                    if !self.commit_local_sketch_edit() {
+                        return false;
+                    }
+                }
+                DrawingClose::Discard => self.discard_local_sketch_edit(),
+            }
+        }
         if self.standalone.as_ref().is_none_or(|drawing| !drawing.is_modified()) {
             return true;
         }
@@ -3212,8 +3437,7 @@ impl Viewer {
     }
 
     fn open_drawing(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let choice =
-            if self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified()) { self.ask_close_drawing() } else { DrawingClose::Discard };
+        let choice = if self.drawing_dirty() { self.ask_close_drawing() } else { DrawingClose::Discard };
         self.open_drawing_with(ctx, path, choice);
     }
 
@@ -3229,8 +3453,7 @@ impl Viewer {
 
     fn toggle_drawing(&mut self) {
         if self.standalone.is_some() {
-            let choice =
-                if self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified()) { self.ask_close_drawing() } else { DrawingClose::Discard };
+            let choice = if self.drawing_dirty() { self.ask_close_drawing() } else { DrawingClose::Discard };
             self.apply_drawing_close(choice);
         } else {
             self.toggle_drawing_with(DrawingClose::Discard);
@@ -3256,8 +3479,7 @@ impl Viewer {
         if self.standalone.is_none() {
             return true;
         }
-        let choice =
-            if self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified()) { self.ask_close_drawing() } else { DrawingClose::Discard };
+        let choice = if self.drawing_dirty() { self.ask_close_drawing() } else { DrawingClose::Discard };
         self.apply_drawing_close(choice)
     }
 
@@ -3289,14 +3511,19 @@ impl Viewer {
                 return false;
             }
             DrawingClose::Save => {
+                if self.local_sketch_editing() && !self.commit_local_sketch_edit() {
+                    self.restore_drawing_dock();
+                    return false;
+                }
                 if self.standalone.as_mut().is_none_or(|drawing| drawing.save().is_err()) {
                     self.restore_drawing_dock();
                     return false;
                 }
             }
-            DrawingClose::Discard => {}
+            DrawingClose::Discard => self.discard_local_sketch_edit(),
         }
         self.clear_drawing_selection();
+        self.discard_local_sketch_edit();
         self.standalone = None;
         self.focus_model();
         self.drawn = None;
@@ -3326,8 +3553,7 @@ impl Viewer {
         );
         let Some(path) = self.drawings().set_title(title).set_file_name(default_name).save_file() else { return };
         let Some(path) = self.new_drawing_path(path, |path| self.ask_overwrite_drawing(path)) else { return };
-        let choice =
-            if self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified()) { self.ask_close_drawing() } else { DrawingClose::Discard };
+        let choice = if self.drawing_dirty() { self.ask_close_drawing() } else { DrawingClose::Discard };
         if let Err(error) = self.create_drawing_with(ctx, path, model.as_deref(), choice) {
             rfd::MessageDialog::new().set_title("MCADR").set_description(error).show();
         }
@@ -3335,18 +3561,15 @@ impl Viewer {
 
     #[cfg(test)]
     fn create_drawing(&mut self, ctx: &egui::Context, path: PathBuf, model: Option<&Path>) -> Result<(), String> {
-        let choice =
-            if self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified()) { self.ask_close_drawing() } else { DrawingClose::Discard };
+        let choice = if self.drawing_dirty() { self.ask_close_drawing() } else { DrawingClose::Discard };
         self.create_drawing_with(ctx, path, model, choice).map(|_| ())
     }
 
     fn create_drawing_with(&mut self, ctx: &egui::Context, path: PathBuf, model: Option<&Path>, choice: DrawingClose) -> Result<bool, String> {
         let path = normalize_drawing_path(path);
         if matches!(choice, DrawingClose::Save)
-            && self
-                .standalone
-                .as_ref()
-                .is_some_and(|drawing| drawing.is_modified() && Self::drawing_document_key(drawing.path()) == Self::drawing_document_key(&path))
+            && self.drawing_dirty()
+            && self.standalone.as_ref().is_some_and(|drawing| Self::drawing_document_key(drawing.path()) == Self::drawing_document_key(&path))
         {
             return Err(self.i18n.t("drawing-same-path", "Choose a different file to keep the current drawing.").to_owned());
         }
@@ -3508,8 +3731,9 @@ impl Viewer {
     fn export_drawing_pdf(&mut self, path: &Path, options: mcadr_model::drawing::PdfOverrides) -> Result<usize, String> {
         let save_drawing = self.i18n.t("drawing-save-before-pdf", "Save the drawing before exporting PDF").to_owned();
         let save_model = self.i18n.t("drawing-save-model-before-pdf", "Save the modified source model before exporting PDF").to_owned();
+        let dirty = self.drawing_dirty();
         let Some(drawing) = &mut self.standalone else { return Err("the drawing is not open".into()) };
-        if drawing.is_modified() {
+        if dirty {
             drawing.report_error(save_drawing.clone());
             return Err(save_drawing);
         }
@@ -3964,6 +4188,15 @@ impl Viewer {
     /// Saves every changed tab to its file (asking where a new one goes); false if the engineer
     /// cancelled.
     fn save_all(&mut self) -> bool {
+        if self.local_sketch_editing() {
+            if self.local_draft_modified() {
+                if !self.commit_local_sketch_edit() {
+                    return false;
+                }
+            } else {
+                self.discard_local_sketch_edit();
+            }
+        }
         let mut saved = true;
         for i in 0..self.docs.len() {
             if !self.dirty(i) {
@@ -3984,7 +4217,9 @@ impl Viewer {
 
     fn unsaved_names(&self) -> Vec<String> {
         let mut names: Vec<String> = (0..self.docs.len()).filter(|&i| self.dirty(i)).map(|i| self.tab_name(i)).collect();
-        if let Some(drawing) = self.standalone.as_ref().filter(|drawing| drawing.is_modified()) {
+        if self.drawing_dirty()
+            && let Some(drawing) = self.standalone.as_ref()
+        {
             names.push(drawing.path().file_name().map_or_else(|| "drawing".to_string(), |name| name.to_string_lossy().to_string()));
         }
         names
@@ -4059,7 +4294,7 @@ impl Viewer {
                         .path()
                         .file_name()
                         .map_or_else(|| self.i18n.t("tab-untitled", "Untitled").to_string(), |name| name.to_string_lossy().to_string());
-                    let label = if drawing.is_modified() { format!("• {name}") } else { name };
+                    let label = if self.drawing_dirty() { format!("• {name}") } else { name };
                     ui.horizontal(|ui| {
                         let r = ui.selectable_label(self.drawing_active(), label);
                         if r.clicked() {
@@ -5467,6 +5702,28 @@ impl Viewer {
     /// Sends a command to document `i`'s session: its own worker answers, not the active tab's.
     fn send_to(&mut self, i: usize, mut r: Request) {
         if i == self.active
+            && let Some(id) = self.docs.get(i).and_then(|doc| doc.local_sketch.as_ref()).map(|edit| edit.id.clone())
+        {
+            match &r {
+                Request::Command(command, params) if *command == "edit_sketch" => {
+                    let params = params.clone();
+                    self.apply_local_sketch_command(&id, &params);
+                    return;
+                }
+                Request::Command(command, _) if matches!(*command, "rename_in_sketch" | "edit_metadata") => {
+                    let error = format!("`{command}` is not supported on local sketch `{id}`: use `edit_sketch`");
+                    if let Some(sk) = self.docs.get_mut(i).and_then(|doc| doc.sketch.as_mut()) {
+                        sk.notice = Some(error.clone());
+                    }
+                    if let Some(drawing) = self.standalone.as_mut() {
+                        drawing.report_error(error);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if i == self.active
             && let Some(rec) = &mut self.lesson_record
             && let Request::Command("put_library", params) = &r
             && let (Some(level), Some(element)) = (params.get("level").and_then(Json::as_str), params.get("element"))
@@ -5520,6 +5777,10 @@ impl Viewer {
         if let Some(sk) = &self.docs[self.active].sketch {
             self.modes = sk.modes;
         }
+        if self.docs[self.active].local_sketch.is_some() {
+            let _ = self.commit_local_sketch_edit();
+            return;
+        }
         if self.docs[self.active].sketch.is_some() || self.docs[self.active].entering.is_some() {
             self.docs[self.active].sketch = None;
             self.docs[self.active].entering = None;
@@ -5568,6 +5829,9 @@ impl Viewer {
     fn sync_sketch(&mut self, i: usize) {
         let active = i == self.active;
         let d = &mut self.docs[i];
+        if d.local_sketch.is_some() {
+            return;
+        }
         let Some(m) = &d.model else { return };
         let features = m.inspect["features"].as_array().map_or(&[][..], Vec::as_slice);
         let feature = |name: &str| features.iter().find(|f| f["name"] == name);
@@ -6443,7 +6707,8 @@ impl Viewer {
     /// one under another, each as tall as what it holds; the sketch's only while one is edited.
     fn side(&mut self, ui: &mut egui::Ui) {
         use crate::sidebar::{HEADER, Section, header};
-        if self.drawing_active() {
+        let local = self.docs.get(self.active).is_some_and(|doc| doc.local_sketch.is_some());
+        if self.drawing_active() && !local {
             let active = self.active;
             let before = self.standalone.as_ref().and_then(|drawing| drawing.selection());
             if let Some(drawing) = self.standalone.as_mut() {
@@ -6458,10 +6723,15 @@ impl Viewer {
             }
             return;
         }
-        self.status(ui);
-        ui.separator();
-        let list: Vec<Section> =
-            self.side_bar.container.sections().iter().copied().filter(|s| *s != Section::Sketch || self.docs[self.active].sketch.is_some()).collect();
+        if !local {
+            self.status(ui);
+            ui.separator();
+        }
+        let list: Vec<Section> = if local {
+            vec![Section::Sketch]
+        } else {
+            self.side_bar.container.sections().iter().copied().filter(|s| *s != Section::Sketch || self.docs[self.active].sketch.is_some()).collect()
+        };
         for (k, s) in list.iter().enumerate() {
             let hint = match s {
                 Section::Parts => self.i18n.t("levels-hint", LEVELS),
@@ -6587,8 +6857,22 @@ impl Viewer {
     /// The sketch being edited: its state, tools, constraints, groups, Done.
     fn sketch_section(&mut self, ui: &mut egui::Ui) {
         let d = &mut self.docs[self.active];
-        let Some(m) = &d.model else { return };
-        let (mut done, mut pattern) = (false, false);
+        let local = d.local_sketch.is_some();
+        if !local && d.model.is_none() {
+            return;
+        }
+        let errors: Vec<(String, String)> = if local {
+            Vec::new()
+        } else {
+            d.model
+                .as_ref()
+                .and_then(|model| model.inspect["features"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|feature| Some((feature["name"].as_str()?.to_owned(), feature["error"].as_str()?.to_owned())))
+                .collect()
+        };
+        let (mut done, mut cancel_local, mut pattern) = (false, false, false);
         let mut sent = Vec::new();
         if let Some(sk) = &mut d.sketch {
             ui.heading(self.i18n.f("sketch-heading", "Sketch { $name }", &[("name", &sk.feature)]));
@@ -6604,9 +6888,9 @@ impl Viewer {
                 ui.colored_label(ui.visuals().warn_fg_color, n);
             }
             // What the sketch breaks downstream: why the model behind did not change.
-            for f in m.inspect["features"].as_array().into_iter().flatten().filter(|f| f["name"] != sk.feature.as_str()) {
-                if let (Some(name), Some(e)) = (f["name"].as_str(), f["error"].as_str()) {
-                    crate::icons::marked(ui, Icon::Failed, ui.visuals().error_fg_color, &format!("{name}: {e}"));
+            for (name, error) in &errors {
+                if name != &sk.feature {
+                    crate::icons::marked(ui, Icon::Failed, ui.visuals().error_fg_color, &format!("{name}: {error}"));
                 }
             }
             // One under another (D166): what to draw, what to constrain, what to do with the
@@ -6634,6 +6918,7 @@ impl Viewer {
                     let enabled = match act {
                         Act::Mirror => !sk.selected.is_empty(),
                         Act::Polygon => crate::polygon::curve(sk).is_some(),
+                        Act::Project => !local,
                         _ => true,
                     };
                     let r = crate::icons::tile(ui, self.i18n.label(act), &hint, sk.draft.tool == tool, enabled, |p, c, colour| {
@@ -6924,10 +7209,14 @@ impl Viewer {
                 let r = ui.button(self.i18n.t("done", "Done"));
                 self.spots.insert("sketch.done", r.rect);
                 done = r.clicked();
-                if ui
-                    .button(self.i18n.t("sketch-export-dxf", "DXF"))
-                    .on_hover_text(self.i18n.t("sketch-export-dxf-hint", "Export sketch and text splines to DXF R2000"))
-                    .clicked()
+                if local && ui.button(self.i18n.t("cancel", "Cancel")).clicked() {
+                    cancel_local = true;
+                }
+                if !local
+                    && ui
+                        .button(self.i18n.t("sketch-export-dxf", "DXF"))
+                        .on_hover_text(self.i18n.t("sketch-export-dxf-hint", "Export sketch and text splines to DXF R2000"))
+                        .clicked()
                 {
                     export_sketch_dxf = Some((sk.feature.clone(), sk.dxf_opts.clone()));
                 }
@@ -6939,7 +7228,9 @@ impl Viewer {
                 sent.push(Request::Command("__export_sketch_dxf_dialog", json!({"name": sname, "opts": opts})));
             }
         }
-        if done {
+        if cancel_local {
+            self.cancel_local_sketch_edit();
+        } else if done {
             self.leave();
         }
         if pattern {
@@ -11747,6 +12038,9 @@ impl Viewer {
     fn sketch_input(&mut self, ui: &egui::Ui, rect: egui::Rect, r: &egui::Response, offset: Option<(f64, f64)>) {
         let d = &mut self.docs[self.active];
         let Some(sk) = &mut d.sketch else { return };
+        if d.local_sketch.is_some() && matches!(sk.draft.tool, Tool::Project) {
+            sk.draft.press(Tool::Select);
+        }
         let h = f64::from(rect.height());
         let nav = navigation(ui, r, self.touchpad);
         // The tool over: the view is the sketch's again (D248).
@@ -12807,8 +13101,20 @@ impl Viewer {
             match a.act {
                 Act::Save => return self.standalone.as_ref().is_some_and(|drawing| drawing.session().is_some()),
                 Act::SaveAs => return false,
-                Act::Undo => return self.standalone.as_ref().is_some_and(|drawing| drawing.can_undo()),
-                Act::Redo => return self.standalone.as_ref().is_some_and(|drawing| drawing.can_redo()),
+                Act::Undo => {
+                    return if let Some(edit) = self.docs.get(self.active).and_then(|doc| doc.local_sketch.as_ref()) {
+                        edit.session.can_undo()
+                    } else {
+                        self.standalone.as_ref().is_some_and(|drawing| drawing.can_undo())
+                    };
+                }
+                Act::Redo => {
+                    return if let Some(edit) = self.docs.get(self.active).and_then(|doc| doc.local_sketch.as_ref()) {
+                        edit.session.can_redo()
+                    } else {
+                        self.standalone.as_ref().is_some_and(|drawing| drawing.can_redo())
+                    };
+                }
                 Act::Close => return true,
                 Act::NewDrawing => return true,
                 Act::DrawingFromModel => return self.docs[self.active].model.is_some() && self.docs[self.active].path.is_some(),
@@ -12985,7 +13291,9 @@ impl Viewer {
             }
             Act::Save => {
                 if self.drawing_active() {
-                    if let Some(drawing) = &mut self.standalone {
+                    if (!self.local_sketch_editing() || self.commit_local_sketch_edit())
+                        && let Some(drawing) = &mut self.standalone
+                    {
                         let _ = drawing.save();
                     }
                 } else {
@@ -13023,7 +13331,21 @@ impl Viewer {
             Act::OpenProject => self.project_by_dialog(false),
             Act::CloseProject => self.set_project(None),
             Act::Undo => {
-                if self.drawing_active() {
+                if self.local_sketch_editing() {
+                    let result = self.docs[self.active]
+                        .local_sketch
+                        .as_mut()
+                        .map(|edit| edit.session.undo())
+                        .unwrap_or(Err("not editing a local sketch".into()));
+                    match result {
+                        Ok(()) => self.refresh_local_sketch_editor(),
+                        Err(error) => {
+                            if let Some(sk) = self.docs[self.active].sketch.as_mut() {
+                                sk.notice = Some(error);
+                            }
+                        }
+                    }
+                } else if self.drawing_active() {
                     if let Some(drawing) = &mut self.standalone {
                         let _ = drawing.undo();
                     }
@@ -13032,7 +13354,21 @@ impl Viewer {
                 }
             }
             Act::Redo => {
-                if self.drawing_active() {
+                if self.local_sketch_editing() {
+                    let result = self.docs[self.active]
+                        .local_sketch
+                        .as_mut()
+                        .map(|edit| edit.session.redo())
+                        .unwrap_or(Err("not editing a local sketch".into()));
+                    match result {
+                        Ok(()) => self.refresh_local_sketch_editor(),
+                        Err(error) => {
+                            if let Some(sk) = self.docs[self.active].sketch.as_mut() {
+                                sk.notice = Some(error);
+                            }
+                        }
+                    }
+                } else if self.drawing_active() {
                     if let Some(drawing) = &mut self.standalone {
                         let _ = drawing.redo();
                     }
@@ -13645,7 +13981,108 @@ impl Viewer {
         }
     }
 
+    fn drawing_local_fragment_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(drawing) = self.standalone.as_ref() else { return };
+        let Some(doc) = drawing.doc() else { return };
+        let ids: Vec<String> = doc.local_sketches().keys().cloned().collect();
+        let selected = drawing.fragment_selected(doc);
+        let placing = drawing.fragment_placing();
+        let mut chosen = None;
+        let mut create = false;
+        let mut edit = false;
+        let mut place = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(self.i18n.t("drawing-fragment", "Local fragment"))
+                .on_hover_text(self.i18n.t("drawing-fragment-hint", "Create a local sketch of this drawing without a model"))
+                .clicked()
+            {
+                create = true;
+            }
+            if !ids.is_empty() {
+                egui::ComboBox::from_id_salt("drawing-local-fragment").selected_text(selected.as_deref().unwrap_or("—")).show_ui(ui, |ui| {
+                    for id in &ids {
+                        if ui.selectable_label(selected.as_deref() == Some(id.as_str()), id).clicked() {
+                            chosen = Some(id.clone());
+                            ui.close();
+                        }
+                    }
+                });
+                if ui.button(self.i18n.t("drawing-fragment-edit", "Edit fragment")).clicked() {
+                    edit = true;
+                }
+                let label = if placing {
+                    self.i18n.t("drawing-fragment-stop", "Stop placing")
+                } else {
+                    self.i18n.t("drawing-fragment-place", "Place fragment")
+                };
+                if ui
+                    .button(label)
+                    .on_hover_text(
+                        self.i18n.t("drawing-fragment-place-hint", "Click the sheet to place this local sketch; scale comes from the Scale field"),
+                    )
+                    .clicked()
+                {
+                    place = true;
+                }
+            }
+        });
+        if let Some(id) = chosen
+            && let Some(drawing) = self.standalone.as_mut()
+        {
+            drawing.select_fragment(Some(id.clone()));
+            if placing {
+                drawing.toggle_fragment_place(Some(id));
+            }
+        }
+        if create {
+            if let Err(error) = self.create_local_fragment()
+                && let Some(drawing) = self.standalone.as_mut()
+            {
+                drawing.report_error(error);
+            }
+        } else if edit {
+            if let Some(id) = selected
+                && let Err(error) = self.begin_local_sketch_edit(id)
+                && let Some(drawing) = self.standalone.as_mut()
+            {
+                drawing.report_error(error);
+            }
+        } else if place
+            && let Some(id) = selected
+            && let Some(drawing) = self.standalone.as_mut()
+        {
+            let stop = drawing.fragment_placing();
+            drawing.toggle_fragment_place(if stop { None } else { Some(id) });
+        }
+    }
+
+    fn local_sketch_pane(&mut self, ui: &mut egui::Ui) {
+        let (rect, response) = ui.allocate_exact_size(ui.available_size().max(egui::vec2(1.0, 1.0)), egui::Sense::click_and_drag());
+        self.docs[self.active].sketch_rect = rect;
+        let offset =
+            response.hover_pos().or(response.interact_pointer_pos()).map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+        self.sketch_input(ui, rect, &response, offset);
+        self.sketch_menu(ui.ctx());
+        if self.local_sketch_editing() {
+            self.paint_sketch(&painter, rect);
+        }
+    }
+
     fn drawing_pane(&mut self, ui: &mut egui::Ui) {
+        if self.local_sketch_editing() {
+            self.local_sketch_pane(ui);
+            return;
+        }
+        if self.standalone.is_some() {
+            self.drawing_local_fragment_controls(ui);
+            if self.local_sketch_editing() {
+                self.local_sketch_pane(ui);
+                return;
+            }
+        }
         if let Some(drawing) = &mut self.standalone {
             let before = drawing.selection();
             drawing.show(
@@ -13805,7 +14242,9 @@ impl Viewer {
                 self.select_model_object(element, false);
                 self.docs[self.active].drawing_pick = Some(id);
             }
-            Some(crate::drawing::DrawingAction::Create(_)) => unreachable!("standalone view in embedded drawing"),
+            Some(crate::drawing::DrawingAction::Create(_) | crate::drawing::DrawingAction::PlaceFragment(..)) => {
+                unreachable!("standalone view in embedded drawing")
+            }
             Some(crate::drawing::DrawingAction::Views(page, views) | crate::drawing::DrawingAction::Move(page, views)) => {
                 let params = json!({"sheet": page.name, "views": views});
                 self.send(Request::Command("set_drawing_views", params));
@@ -13999,11 +14438,9 @@ impl Viewer {
         self.spots.clear();
         // eframe delivers Close as a new close request, which must pass once exit is confirmed.
         let ready_to_quit = self.quitting == Some(false)
-            || (self.quitting == Some(true)
-                && (0..self.docs.len()).all(|i| !self.docs[i].busy && !self.dirty(i))
-                && self.standalone.as_ref().is_none_or(|drawing| !drawing.is_modified()));
+            || (self.quitting == Some(true) && (0..self.docs.len()).all(|i| !self.docs[i].busy && !self.dirty(i)) && !self.drawing_dirty());
         if ui.input(|i| i.viewport().close_requested()) {
-            let changed = (0..self.docs.len()).any(|i| self.dirty(i)) || self.standalone.as_ref().is_some_and(|drawing| drawing.is_modified());
+            let changed = (0..self.docs.len()).any(|i| self.dirty(i)) || self.drawing_dirty();
             if !ready_to_quit && (changed || self.quitting_dialog || self.quitting.is_some()) {
                 ui.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if changed && self.quitting.is_none() {
@@ -14164,6 +14601,7 @@ mod tests {
             path: None,
             file_state: None,
             sketch: None,
+            local_sketch: None,
             entering: None,
             forming_owner: None,
             menu: None,
@@ -22551,5 +22989,420 @@ mod tests {
         drop(h);
         drop(responder);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_fragment_window_path_creates_places_edits_saves_reopens_and_exports_pdf() {
+        use mcadr_drawing::pdf::Geometry;
+        let dir = std::env::temp_dir().join(format!("mcadr-local-fragment-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("local.drawing.json");
+        let ctx = egui::Context::default();
+        let (mut v, inbox) = viewer("symmetric_plate.json");
+        let model_features = v.docs[v.active].model.as_ref().unwrap().inspect["features"].clone();
+        v.create_drawing(&ctx, path.clone(), None).unwrap();
+        assert!(v.drawing_active());
+        v.standalone.as_mut().unwrap().wait_preview();
+        let _ = inbox.try_iter().count();
+        let sketch_point = |h: &egui_kittest::Harness<'static, Viewer>, q: [f64; 2]| -> egui::Pos2 {
+            let doc = &h.state().docs[h.state().active];
+            let rect = doc.sketch_rect;
+            let sk = doc.sketch.as_ref().unwrap();
+            let (x, y) = sk.camera.offset(q, f64::from(rect.height()));
+            rect.center() + egui::vec2(x as f32, y as f32)
+        };
+        let radii = |v: &Viewer| {
+            let mut radii: Vec<f64> = v.standalone.as_ref().unwrap().pages()[0]
+                .strokes
+                .iter()
+                .filter_map(|stroke| match stroke.geometry {
+                    Geometry::Arc { radius_mm, .. } => Some(radius_mm),
+                    _ => None,
+                })
+                .collect();
+            radii.sort_by(f64::total_cmp);
+            radii
+        };
+        let line_lengths = |v: &Viewer| {
+            let mut lengths: Vec<f64> = v.standalone.as_ref().unwrap().pages()[0]
+                .strokes
+                .iter()
+                .filter_map(|stroke| match stroke.geometry {
+                    Geometry::Line { from, to } => Some(libm::hypot(to[0] - from[0], to[1] - from[1])),
+                    _ => None,
+                })
+                .collect();
+            lengths.sort_by(f64::total_cmp);
+            lengths
+        };
+        let approx =
+            |values: Vec<f64>, expected: &[f64]| values.len() == expected.len() && values.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-3);
+
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
+        h.run();
+        h.get_by_label("Local fragment").click();
+        h.run();
+        assert!(h.state().local_sketch_editing());
+        let active = h.state().active;
+        let id = h.state().docs[active].local_sketch.as_ref().unwrap().id.clone();
+        assert_eq!(id, "fragment1");
+        h.state_mut().docs[active].sketch.as_mut().unwrap().draft.take_up(Tool::Circle);
+        h.run();
+        let (center, rim) = (sketch_point(&h, [0.0, 0.0]), sketch_point(&h, [8.0, 0.0]));
+        click_with(&mut h, center, egui::Modifiers::NONE);
+        click_with(&mut h, rim, egui::Modifiers::NONE);
+        let active = h.state().active;
+        assert!(
+            h.state().docs[active].local_sketch.as_ref().unwrap().session.doc().local_sketch(&id).unwrap().circles.contains_key("c1"),
+            "circle edit reached the scratch session"
+        );
+        assert!(h.state().standalone.as_ref().unwrap().doc().unwrap().local_sketches().is_empty(), "the main drawing is unchanged until Done");
+
+        let v = h.into_state();
+        let mut h = egui_kittest::Harness::builder().with_size([300.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.side(ui), v);
+        h.run();
+        h.get_by_label("Done").click();
+        h.run();
+        let v = h.into_state();
+        assert!(!v.local_sketch_editing());
+        assert!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketch(&id).unwrap().circles.contains_key("c1"));
+
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
+        h.run();
+        h.get_by_label("Place fragment").click();
+        h.run();
+        assert!(h.state().standalone.as_ref().unwrap().fragment_placing());
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!h.state().standalone.as_ref().unwrap().fragment_placing(), "Esc stops placing the fragment");
+        click_with(&mut h, egui::pos2(450.0, 310.0), egui::Modifiers::NONE);
+        h.run();
+        assert!(h.state().standalone.as_ref().unwrap().doc().unwrap().local_fragments(0).unwrap().is_empty(), "no click after Esc places");
+        h.get_by_label("Place fragment").click();
+        h.run();
+        click_with(&mut h, egui::pos2(450.0, 310.0), egui::Modifiers::NONE);
+        h.run();
+        let v = h.into_state();
+        let placed = v.standalone.as_ref().unwrap().doc().unwrap().local_fragments(0).unwrap();
+        assert_eq!(placed.len(), 1);
+        assert_eq!((placed[0].sketch.as_str(), placed[0].scale), (id.as_str(), 1.0));
+        assert!(placed[0].origin.iter().all(|value| value.is_finite()));
+        let first = placed[0].origin;
+
+        let mut h = egui_kittest::Harness::builder().with_size([1600.0, 200.0]).build_ui_state(|ui, v: &mut Viewer| v.top_row(ui), v);
+        h.run();
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
+        h.run();
+        h.get_by_label("1:2").click();
+        h.run();
+        let v = h.into_state();
+        assert_eq!(v.standalone.as_ref().unwrap().view_scale(), Some(2.0));
+
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
+        h.run();
+        click_with(&mut h, egui::pos2(420.0, 260.0), egui::Modifiers::NONE);
+        h.run();
+        let v = h.into_state();
+        let placed = v.standalone.as_ref().unwrap().doc().unwrap().local_fragments(0).unwrap();
+        assert_eq!(placed.len(), 2);
+        assert_eq!(placed[1].scale, 2.0);
+        assert_ne!(placed[1].origin, first);
+
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
+        h.run();
+        let mut v = h.into_state();
+        v.standalone.as_mut().unwrap().wait_preview();
+        assert!(approx(radii(&v), &[4.0, 8.0]));
+
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
+        h.run();
+        h.get_by_label("Edit fragment").click();
+        h.run();
+        assert!(h.state().local_sketch_editing());
+        let active = h.state().active;
+        h.state_mut().docs[active].sketch.as_mut().unwrap().draft.take_up(Tool::Line);
+        h.run();
+        let (a, b) = (sketch_point(&h, [-12.0, -8.0]), sketch_point(&h, [12.0, -8.0]));
+        click_with(&mut h, a, egui::Modifiers::NONE);
+        click_with(&mut h, b, egui::Modifiers::NONE);
+        let mut v = h.into_state();
+        assert_eq!(
+            v.docs[v.active].local_sketch.as_ref().unwrap().session.doc().local_sketch(&id).unwrap().lines.len(),
+            1,
+            "line edit in the scratch session"
+        );
+        assert_eq!(
+            v.standalone.as_ref().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(),
+            0,
+            "main drawing still unchanged while editing"
+        );
+        let before = v.docs[v.active].sketch.as_ref().unwrap().json["sketch"]["lines"].clone();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::Undo));
+        output.textures_delta.clear();
+        assert!(v.local_sketch_editing());
+        assert_eq!(v.docs[v.active].local_sketch.as_ref().unwrap().session.doc().local_sketch(&id).unwrap().lines.len(), 0);
+        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(), 0);
+        assert!(v.docs[v.active].sketch.as_ref().unwrap().json["sketch"]["lines"].as_object().is_none_or(|lines| lines.is_empty()));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::Redo));
+        output.textures_delta.clear();
+        assert_eq!(v.docs[v.active].local_sketch.as_ref().unwrap().session.doc().local_sketch(&id).unwrap().lines.len(), 1);
+        assert_eq!(v.docs[v.active].sketch.as_ref().unwrap().json["sketch"]["lines"], before);
+        let mut h = egui_kittest::Harness::builder().with_size([300.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.side(ui), v);
+        h.run();
+        h.get_by_label("Done").click();
+        h.run();
+        let mut v = h.into_state();
+        assert!(!v.local_sketch_editing());
+        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(), 1);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::Undo));
+        output.textures_delta.clear();
+        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(), 0, "confirm is one history step");
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::Redo));
+        output.textures_delta.clear();
+        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketch(&id).unwrap().lines.len(), 1);
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
+        h.run();
+        let mut v = h.into_state();
+        v.standalone.as_mut().unwrap().wait_preview();
+        assert!(approx(radii(&v), &[4.0, 8.0]));
+        assert!(approx(line_lengths(&v), &[12.0, 24.0]));
+
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| v.run(ui, Act::Save));
+        output.textures_delta.clear();
+        assert!(!v.standalone.as_ref().unwrap().is_modified());
+        assert_eq!(v.docs[v.active].model.as_ref().unwrap().inspect["features"], model_features, "the active part was not touched");
+        assert!(
+            !inbox.try_iter().any(|request| matches!(
+                request,
+                Request::Command("edit_sketch" | "undo" | "redo" | "save" | "add" | "rename_in_sketch" | "edit_metadata", _)
+            )),
+            "local sketch commands never reached the model agent"
+        );
+        let saved: Json = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved["sketches"]["fragment1"]["circles"]["c1"].is_object());
+        assert!(saved["sketches"]["fragment1"]["lines"].as_object().is_some_and(|lines| lines.len() == 1));
+        assert_eq!(saved["sheets"][0]["metadata"][mcadr_model::drawing::FRAGMENTS_KEY].as_array().unwrap().len(), 2);
+
+        let mut reopened = Viewer::new(None, None, ctx.clone());
+        reopened.open_path(&ctx, path.clone());
+        reopened.standalone.as_mut().unwrap().wait_preview();
+        assert!(approx(radii(&reopened), &[4.0, 8.0]));
+        assert!(approx(line_lengths(&reopened), &[12.0, 24.0]));
+
+        let pdf_path = dir.join("local.pdf");
+        mcadr_model::drawing::write_pdf_files([path.as_path()], None, None, &pdf_path, Default::default()).unwrap();
+        assert!(std::fs::read(&pdf_path).unwrap().starts_with(b"%PDF-"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_fragment_cancel_button_restores_the_sketch_as_opened() {
+        let dir = std::env::temp_dir().join(format!("mcadr-local-fragment-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("local.drawing.json");
+        let ctx = egui::Context::default();
+        let mut v = Viewer::new(None, None, ctx.clone());
+        v.create_drawing(&ctx, path, None).unwrap();
+        v.standalone.as_mut().unwrap().wait_preview();
+        v.standalone.as_mut().unwrap().add_sheet("ESKD", "A3").unwrap();
+        v.standalone.as_mut().unwrap().undo().unwrap();
+        assert!(v.standalone.as_ref().unwrap().can_redo(), "a redo step exists before the new fragment");
+        let sheets_before = v.standalone.as_ref().unwrap().doc().unwrap().sheets().to_vec();
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
+        h.run();
+        h.get_by_label("Local fragment").click();
+        h.run();
+        let active = h.state().active;
+        let id = h.state().docs[active].local_sketch.as_ref().unwrap().id.clone();
+        h.state_mut().docs[active].sketch.as_mut().unwrap().draft.take_up(Tool::Circle);
+        h.run();
+        let rect = h.state().docs[active].sketch_rect;
+        let point = |h: &egui_kittest::Harness<'static, Viewer>, q: [f64; 2]| {
+            let sk = h.state().docs[h.state().active].sketch.as_ref().unwrap();
+            let (x, y) = sk.camera.offset(q, f64::from(rect.height()));
+            rect.center() + egui::vec2(x as f32, y as f32)
+        };
+        let center = point(&h, [0.0, 0.0]);
+        let rim = point(&h, [8.0, 0.0]);
+        click_with(&mut h, center, egui::Modifiers::NONE);
+        click_with(&mut h, rim, egui::Modifiers::NONE);
+        assert!(h.state().docs[active].local_sketch.as_ref().unwrap().session.doc().local_sketch(&id).unwrap().circles.contains_key("c1"));
+        assert!(h.state().standalone.as_ref().unwrap().doc().unwrap().local_sketches().is_empty(), "a new fragment stays in the draft");
+        assert_eq!(h.state().standalone.as_ref().unwrap().doc().unwrap().sheets(), sheets_before.as_slice());
+        let v = h.into_state();
+        let mut h = egui_kittest::Harness::builder().with_size([300.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.side(ui), v);
+        h.run();
+        h.get_by_label("Cancel").click();
+        h.run();
+        let mut v = h.into_state();
+        assert!(!v.local_sketch_editing());
+        assert!(v.docs[v.active].sketch.is_none());
+        assert!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketches().is_empty(), "Cancel discards the new sketch completely");
+        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().sheets(), sheets_before.as_slice());
+        assert!(!v.standalone.as_ref().unwrap().can_undo(), "Cancel added no history step");
+        assert!(v.standalone.as_ref().unwrap().can_redo(), "Cancel preserved Redo");
+        v.standalone.as_mut().unwrap().redo().unwrap();
+        assert_eq!(v.standalone.as_ref().unwrap().doc().unwrap().sheets().len(), 2);
+        assert!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketches().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saved_drawing_with_modified_scratch_is_dirty_and_refuses_pdf() {
+        let dir = std::env::temp_dir().join(format!("mcadr-local-fragment-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved.drawing.json");
+        let mut session = mcadr_model::drawing::DrawingSession::new_empty(&path).unwrap();
+        let id = session.create_local_sketch().unwrap();
+        session
+            .edit_local_sketch(&id, json!({"points": {"a": [0, 0], "b": [10, 0]}, "lines": {"l": {"from": "a", "to": "b"}}}).as_object().unwrap())
+            .unwrap();
+        session.save().unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut v = Viewer::new(None, None, ctx.clone());
+        v.open_path(&ctx, path.clone());
+        v.standalone.as_mut().unwrap().wait_preview();
+        assert!(!v.drawing_dirty(), "a freshly opened saved drawing is clean");
+
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
+        h.run();
+        h.get_by_label("Edit fragment").click();
+        h.run();
+        assert!(h.state().local_sketch_editing());
+        assert!(!h.state().drawing_dirty(), "opening a scratch copy unchanged is not dirty");
+        let active = h.state().active;
+        h.state_mut().docs[active]
+            .local_sketch
+            .as_mut()
+            .unwrap()
+            .session
+            .edit_local_sketch(&id, json!({"points": {"o": [0, 0]}, "circles": {"c": {"center": "o", "diameter": 10}}}).as_object().unwrap())
+            .unwrap();
+        let mut v = h.into_state();
+        assert!(!v.standalone.as_ref().unwrap().is_modified(), "the saved drawing itself was not edited");
+        assert!(v.local_draft_modified());
+        assert!(v.drawing_dirty());
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(v.unsaved_names().contains(&name));
+
+        let pdf = dir.join("refused.pdf");
+        assert!(v.export_drawing_pdf(&pdf, mcadr_model::drawing::PdfOverrides::default()).is_err());
+        assert!(!pdf.exists());
+        assert!(!v.drawing_replace_choice(DrawingClose::Cancel));
+        assert!(v.local_sketch_editing());
+        assert!(v.drawing_replace_choice(DrawingClose::Discard));
+        assert!(!v.local_sketch_editing());
+        assert!(!v.drawing_dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn choosing_another_fragment_while_placing_places_the_selected_one() {
+        let dir = std::env::temp_dir().join(format!("mcadr-local-fragment-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("switch.drawing.json");
+        let mut session = mcadr_model::drawing::DrawingSession::new_empty(&path).unwrap();
+        session.add_local_sketch("a", mcadr_sketch::Sketch::default()).unwrap();
+        session.add_local_sketch("b", mcadr_sketch::Sketch::default()).unwrap();
+        session.save().unwrap();
+        let ctx = egui::Context::default();
+        let mut v = Viewer::new(None, None, ctx.clone());
+        v.open_path(&ctx, path);
+        v.standalone.as_mut().unwrap().wait_preview();
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
+        h.run();
+        h.get_by_label("Place fragment").click();
+        h.run();
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
+        h.run();
+        h.get_by_label("b").click();
+        h.run();
+        assert!(h.state().standalone.as_ref().unwrap().fragment_placing());
+        click_with(&mut h, egui::pos2(450.0, 310.0), egui::Modifiers::NONE);
+        h.run();
+        let placed = h.state().standalone.as_ref().unwrap().doc().unwrap().local_fragments(0).unwrap();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].sketch, "b", "the placement follows the newly selected fragment");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_fragment_draft_does_not_cross_drawings_or_survive_close() {
+        let dir = std::env::temp_dir().join(format!("mcadr-local-fragment-isolation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.drawing.json");
+        let b = dir.join("b.drawing.json");
+        mcadr_model::drawing::DrawingSession::new_empty(&a).unwrap().save().unwrap();
+        mcadr_model::drawing::DrawingSession::new_empty(&b).unwrap().save().unwrap();
+        let a_bytes = std::fs::read(&a).unwrap();
+        let b_bytes = std::fs::read(&b).unwrap();
+        let ctx = egui::Context::default();
+        let mut v = Viewer::new(None, None, ctx.clone());
+        v.open_path(&ctx, a.clone());
+        v.standalone.as_mut().unwrap().wait_preview();
+
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
+        h.run();
+        h.get_by_label("Local fragment").click();
+        h.run();
+        let active = h.state().active;
+        let id = h.state().docs[active].local_sketch.as_ref().unwrap().id.clone();
+        h.state_mut().docs[active]
+            .local_sketch
+            .as_mut()
+            .unwrap()
+            .session
+            .edit_local_sketch(&id, json!({"points": {"o": [0, 0]}, "circles": {"c": {"center": "o", "diameter": 20}}}).as_object().unwrap())
+            .unwrap();
+        let mut v = h.into_state();
+        let owner = v.docs[active].local_sketch.as_ref().unwrap().owner.clone();
+        v.docs[active].local_sketch.as_mut().unwrap().owner = b.clone();
+        assert!(!v.commit_local_sketch_edit(), "a draft from another drawing cannot be committed");
+        assert!(v.local_sketch_editing());
+        assert!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketches().is_empty());
+        v.docs[active].local_sketch.as_mut().unwrap().owner = owner;
+
+        assert!(!v.open_drawing_with(&ctx, b.clone(), DrawingClose::Cancel), "Cancel keeps the open editor and drawing");
+        assert_eq!(v.standalone.as_ref().unwrap().path(), a.as_path());
+        assert!(v.local_sketch_editing());
+        assert!(v.docs[active].local_sketch.as_ref().unwrap().session.doc().local_sketch(&id).unwrap().circles.contains_key("c"));
+        assert_eq!(std::fs::read(&b).unwrap(), b_bytes);
+
+        assert!(v.open_drawing_with(&ctx, b.clone(), DrawingClose::Discard));
+        assert_eq!(v.standalone.as_ref().unwrap().path(), b.as_path());
+        assert!(!v.local_sketch_editing());
+        assert!(v.standalone.as_ref().unwrap().doc().unwrap().local_sketches().is_empty());
+        assert!(v.standalone.as_ref().unwrap().doc().unwrap().local_fragments(0).unwrap().is_empty());
+        assert_eq!(std::fs::read(&b).unwrap(), b_bytes);
+        assert_eq!(std::fs::read(&a).unwrap(), a_bytes, "the draft was not written to the other drawing");
+
+        v.open_path(&ctx, a.clone());
+        v.standalone.as_mut().unwrap().wait_preview();
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 600.0]).build_ui_state(|ui, v: &mut Viewer| v.drawing_pane(ui), v);
+        h.run();
+        h.get_by_label("Local fragment").click();
+        h.run();
+        let active = h.state().active;
+        let id = h.state().docs[active].local_sketch.as_ref().unwrap().id.clone();
+        h.state_mut().docs[active]
+            .local_sketch
+            .as_mut()
+            .unwrap()
+            .session
+            .edit_local_sketch(&id, json!({"points": {"o": [0, 0]}, "circles": {"c": {"center": "o", "diameter": 20}}}).as_object().unwrap())
+            .unwrap();
+        let mut v = h.into_state();
+        assert!(v.apply_drawing_close(DrawingClose::Discard));
+        assert!(v.standalone.is_none());
+        assert!(!v.local_sketch_editing());
+        assert_eq!(std::fs::read(&a).unwrap(), a_bytes, "closing discarded the local draft");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
