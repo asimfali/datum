@@ -795,7 +795,11 @@ impl Standalone {
                     .enumerate()
                     .find(|(_, s)| s.get("name").and_then(Value::as_str) == Some(name))
                     .ok_or("missing drawing sheet")?;
-                let metadata = sheet.get_mut("metadata").and_then(Value::as_object_mut).ok_or("missing sheet metadata")?;
+                let metadata = sheet
+                    .entry("metadata")
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()))
+                    .as_object_mut()
+                    .ok_or("invalid sheet metadata")?;
                 metadata
                     .entry(METADATA_KEY)
                     .or_insert_with(|| Value::Array(Vec::new()))
@@ -807,9 +811,6 @@ impl Standalone {
         })?;
         self.selected_sheet = sheet;
         self.view.selected_view = Some((page, key));
-        if !self.view.continuing_series() {
-            self.cancel_command();
-        }
         Ok(())
     }
 

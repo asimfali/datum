@@ -1447,8 +1447,32 @@ fn stamp_dimensions(ui: &mut egui::Ui, keep: &mut Keep, i18n: &crate::i18n::I18n
 /// picture width, height and whether smooth.
 type Drawn = (usize, [f32; 16], [f32; 4], [u32; 3], Option<usize>);
 
+#[derive(Clone, Debug)]
+pub(crate) struct OpenModel {
+    pub(crate) path: PathBuf,
+    key: PathBuf,
+    pub(crate) level: Option<String>,
+    pub(crate) part: Option<String>,
+    pub(crate) output: Option<String>,
+    pub(crate) camera: Camera,
+}
+
+#[cfg(test)]
+pub(crate) struct OpenModelFixture {
+    pub(crate) path: PathBuf,
+    pub(crate) level: Option<String>,
+    pub(crate) part: Option<String>,
+    pub(crate) output: Option<String>,
+    pub(crate) camera: Camera,
+    pub(crate) doc: Option<datum_model::levels::Doc>,
+}
+
 #[derive(Default)]
-pub(crate) struct OpenModels(BTreeMap<PathBuf, SourceTab>);
+pub(crate) struct OpenModels {
+    tabs: BTreeMap<PathBuf, SourceTab>,
+    open: Vec<OpenModel>,
+    default: Option<usize>,
+}
 
 struct SourceTab {
     requests: Sender<Request>,
@@ -1456,21 +1480,79 @@ struct SourceTab {
 }
 
 impl OpenModels {
-    fn capture(docs: &[Document]) -> Self {
+    fn capture(docs: &[Document], active: usize) -> Self {
         let mut sources = Self::default();
-        for doc in docs {
-            if let Some(path) = doc.path.as_deref().filter(|_| doc.model.is_some()) {
-                sources
-                    .0
-                    .entry(Viewer::drawing_document_key(path))
-                    .or_insert_with(|| SourceTab { requests: doc.requests.clone(), snapshot: Default::default() });
+        for (index, doc) in docs.iter().enumerate() {
+            let Some(path) = doc.path.as_deref().filter(|path| !path.as_os_str().is_empty()) else { continue };
+            let Some(model) = doc.model.as_ref().filter(|model| !model.closed) else { continue };
+            let key = Viewer::drawing_document_key(path);
+            if sources.tabs.contains_key(&key) {
+                continue;
             }
+            let level = model.inspect["level"].as_str().map(str::to_owned);
+            let part = match level.as_deref() {
+                Some(name) => model.inspect["levels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|row| row["name"].as_str() == Some(name))
+                    .and_then(|row| row["part"].as_str())
+                    .map(str::to_owned),
+                None => doc.part.clone(),
+            };
+            let output = part.as_deref().and_then(|part| {
+                let at = model.begun.iter().position(|begun| begun == part)?;
+                model.bodies.get(at).cloned()
+            });
+            sources.tabs.insert(key.clone(), SourceTab { requests: doc.requests.clone(), snapshot: Default::default() });
+            sources.open.push(OpenModel { path: path.to_path_buf(), key, level, part, output, camera: doc.camera });
+            if index == active {
+                sources.default = Some(sources.open.len() - 1);
+            }
+        }
+        if sources.default.is_none() && !sources.open.is_empty() {
+            sources.default = Some(sources.open.len() - 1);
         }
         sources
     }
 
+    pub(crate) fn open_models(&self) -> &[OpenModel] {
+        &self.open
+    }
+
+    pub(crate) fn default_model(&self) -> Option<&OpenModel> {
+        self.default.and_then(|index| self.open.get(index))
+    }
+
+    pub(crate) fn find_open(&self, path: &Path) -> Option<&OpenModel> {
+        let key = Viewer::drawing_document_key(path);
+        self.open.iter().find(|model| model.key == key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(open: Vec<OpenModelFixture>, default: Option<usize>) -> Self {
+        let mut sources = Self::default();
+        for fixture in open {
+            let key = Viewer::drawing_document_key(&fixture.path);
+            let (requests, _unused) = channel();
+            let snapshot = std::sync::OnceLock::new();
+            let _ = snapshot.set(fixture.doc);
+            sources.tabs.insert(key.clone(), SourceTab { requests, snapshot });
+            sources.open.push(OpenModel {
+                path: fixture.path,
+                key,
+                level: fixture.level,
+                part: fixture.part,
+                output: fixture.output,
+                camera: fixture.camera,
+            });
+        }
+        sources.default = default.or_else(|| (!sources.open.is_empty()).then_some(sources.open.len() - 1));
+        sources
+    }
+
     pub(crate) fn lookup(&self, path: &Path) -> Option<&datum_model::levels::Doc> {
-        let tab = self.0.get(&Viewer::drawing_document_key(path))?;
+        let tab = self.tabs.get(&Viewer::drawing_document_key(path))?;
         tab.snapshot
             .get_or_init(|| {
                 let (tx, rx) = channel();
@@ -2888,6 +2970,11 @@ fn reopen(found: bool, disk: Option<(SystemTime, u64)>, known: Option<(SystemTim
 }
 
 /// Drawing files always end in `.drawing.json`: `plan` and `plan.json` both become `plan.drawing.json`.
+/// Canonical or absolute key of a drawing or model path, the same on every tab.
+pub(crate) fn drawing_document_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf())
+}
+
 pub(crate) fn normalize_drawing_path(path: PathBuf) -> PathBuf {
     if path.file_name().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().ends_with(".drawing.json")) {
         return path;
@@ -3097,7 +3184,7 @@ impl Viewer {
         if !self.drawing_replace_choice(choice) {
             return false;
         }
-        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs));
+        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             let error = drawing.error_text().unwrap_or_else(|| "cannot open the drawing".into());
             if let Some(current) = &mut self.standalone {
@@ -3258,7 +3345,7 @@ impl Viewer {
             None => datum_model::drawing::DrawingSession::new_empty(&path)?,
         };
         session.save()?;
-        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs));
+        let drawing = crate::drawing::Standalone::open(path, ctx.clone(), OpenModels::capture(&self.docs, self.active));
         if !drawing.is_open() {
             return Err(drawing.error_text().unwrap_or_else(|| "cannot open the new drawing".into()));
         }
@@ -7518,52 +7605,91 @@ impl Viewer {
         let aspect = f64::from(rect.width() / rect.height().max(1.0));
         let selected_edge = self.standalone.as_ref().and_then(|drawing| drawing.selected_edge());
         let picking = self.standalone.as_ref().is_some_and(|drawing| drawing.picking_direction());
+        let work_planes = if picking { self.standalone.as_ref().map(|drawing| drawing.work_planes_3d()).unwrap_or_default() } else { Vec::new() };
+        let mut render = None;
         if let Some(isolated) = self.standalone.as_mut().and_then(|drawing| drawing.visible_output()) {
             if !isolated.fitted || r.double_clicked() {
                 isolated.camera.fit(isolated.scene.bounds, aspect);
                 isolated.fitted = true;
             }
             Self::navigate_camera(&mut isolated.camera, ui, rect, &r, self.touchpad);
-            let (view_projection, eye) = isolated.camera.matrices(isolated.scene.anchor(), aspect, sphere(&isolated.scene).1);
+            let anchor = isolated.scene.anchor();
+            let radius = sphere(&isolated.scene).1;
+            let (view_projection, eye) = isolated.camera.matrices(anchor, aspect, radius);
             let frame = Frame { geometry: isolated.geometry.clone(), highlight: None, view_projection, eye };
             let hint = if picking {
-                self.i18n.t("drawing-pick-cube", "Select a direction on the cube")
+                self.i18n.t("drawing-pick-cube", "Select a direction on the cube, a plane or a planar face")
             } else {
                 self.i18n.t("drawing-isolated", "Isolated view")
             };
             let label = format!("{hint} · {} · Esc", isolated.label);
-            let anchor = isolated.scene.anchor();
-            let highlight = selected_edge.zip(isolated.scene.bodies.first()).map(|(id, mesh)| (id, Arc::clone(mesh)));
+            render = Some((frame, label, anchor, view_projection));
+        }
+        if let Some((frame, label, anchor, view_projection)) = render {
             self.paint_frame(ui, rs, rect, frame);
-            if picking
-                && let Some(drawing) = &mut self.standalone
-                && let Some(isolated) = drawing.visible_output()
-            {
-                match crate::cube::show(ui, rect, &isolated.camera, &self.i18n) {
-                    Some(crate::cube::Ask::Look(d)) => {
-                        drawing.cube_direction(d);
-                        ui.ctx().request_repaint();
+            let mut picked = None;
+            if let Some(isolated) = self.standalone.as_mut().and_then(|drawing| drawing.visible_output()) {
+                if picking {
+                    let size = crate::origin::half(isolated.scene.bounds);
+                    let work_squares: Vec<_> = work_planes.iter().map(|(name, plane)| crate::origin::square(name, plane, anchor)).collect();
+                    let clip = |q: datum_math::Vec3| crate::camera::clip(&view_projection, q - anchor);
+                    let screen = |c| in_rect(c, rect);
+                    let painter = ui.painter().with_clip_rect(rect);
+                    crate::origin::paint(&painter, clip, screen, &work_squares, size, |_| false, true);
+                    crate::origin::paint(&painter, clip, screen, &crate::origin::origin_squares(), size, |_| false, false);
+                    crate::origin::paint_origin(&painter, clip, screen, size);
+                    match crate::cube::show(ui, rect, &isolated.camera, &self.i18n) {
+                        Some(crate::cube::Ask::Look(d)) => {
+                            picked = Some(crate::drawing::DirectionPick::Cube(d));
+                        }
+                        Some(crate::cube::Ask::Home) => {
+                            isolated.camera = Camera::default();
+                            isolated.fitted = false;
+                        }
+                        Some(crate::cube::Ask::Orbit(dx, dy)) => isolated.camera.orbit(dx, dy),
+                        Some(crate::cube::Ask::Roll(q)) => {
+                            let [right, up] = isolated.camera.rolled(q);
+                            isolated.camera.set(right, up);
+                        }
+                        None if r.clicked() => {
+                            if let Some(pointer) = r.interact_pointer_pos().or(r.hover_pos()).filter(|p| !crate::cube::over(rect, *p)) {
+                                let x = f64::from(pointer.x - rect.center().x) / (f64::from(rect.width()) * 0.5);
+                                let y = -f64::from(pointer.y - rect.center().y) / (f64::from(rect.height()) * 0.5);
+                                let radius = sphere(&isolated.scene).1;
+                                let (origin, dir) = isolated.camera.ray(x, y, aspect, anchor, radius);
+                                if let Some(hit) = isolated.scene.pick(origin, dir) {
+                                    picked = Some(crate::drawing::DirectionPick::Face {
+                                        body: String::new(),
+                                        face: hit.face,
+                                        point: origin + dir * hit.distance,
+                                    });
+                                } else {
+                                    let origin_hit = crate::origin::hit(&crate::origin::origin_squares(), origin, dir, size);
+                                    let work_hit = crate::origin::hit(&work_squares, origin, dir, size);
+                                    picked = match (origin_hit, work_hit) {
+                                        (Some((ta, _)), Some((tb, b))) if tb < ta => {
+                                            Some(crate::drawing::DirectionPick::Work(work_planes[b].0.clone()))
+                                        }
+                                        (Some((_, k)), _) => Some(crate::drawing::DirectionPick::Origin(datum_ops::OriginPlane::ALL[k])),
+                                        (None, Some((_, k))) => Some(crate::drawing::DirectionPick::Work(work_planes[k].0.clone())),
+                                        (None, None) => None,
+                                    };
+                                }
+                            }
+                        }
+                        None => {}
                     }
-                    Some(crate::cube::Ask::Home) => {
-                        isolated.camera = Camera::default();
-                        isolated.fitted = false;
-                    }
-                    Some(crate::cube::Ask::Orbit(dx, dy)) => isolated.camera.orbit(dx, dy),
-                    Some(crate::cube::Ask::Roll(q)) => {
-                        let [right, up] = isolated.camera.rolled(q);
-                        isolated.camera.set(right, up);
-                    }
-                    None => {}
                 }
-            }
-            if let Some((id, mesh)) = highlight
-                && let Some(segments) = mesh.edge_segments(id)
-            {
-                let painter = ui.painter_at(rect);
-                let project = |p| on_screen(&view_projection, p - anchor, rect);
-                for &[a, b] in segments {
-                    if let (Some(a), Some(b)) = (project(a), project(b)) {
-                        painter.line_segment([a, b], egui::Stroke::new(3., crate::drawing::SELECTED));
+                if let Some(id) = selected_edge
+                    && let Some(mesh) = isolated.scene.bodies.first()
+                    && let Some(segments) = mesh.edge_segments(id)
+                {
+                    let painter = ui.painter_at(rect);
+                    let project = |p| on_screen(&view_projection, p - anchor, rect);
+                    for &[a, b] in segments {
+                        if let (Some(a), Some(b)) = (project(a), project(b)) {
+                            painter.line_segment([a, b], egui::Stroke::new(3., crate::drawing::SELECTED));
+                        }
                     }
                 }
             }
@@ -7574,8 +7700,22 @@ impl Viewer {
                 egui::FontId::proportional(15.),
                 crate::drawing::SELECTED,
             );
+            if let Some(pick) = picked {
+                if let Some(drawing) = &mut self.standalone {
+                    match pick {
+                        crate::drawing::DirectionPick::Cube(d) => {
+                            drawing.cube_direction(d);
+                        }
+                        pick => {
+                            drawing.pick_direction(pick);
+                        }
+                    }
+                }
+                ui.ctx().request_repaint();
+            }
             return;
         }
+        let standalone_pick = self.standalone_direction_pick();
         let offset = r.hover_pos().or(r.interact_pointer_pos()).map(|p| (f64::from(p.x - rect.center().x), f64::from(p.y - rect.center().y)));
         // A sketch on the blank is edited in the flat pattern pane: here the model stays a model.
         let sketched = self.sketch_in_3d().is_some();
@@ -7828,6 +7968,7 @@ impl Viewer {
         if !sketched {
             let lit = |k| match (self.docs[self.active].picking, self.docs[self.active].under) {
                 (Some(_), Some(Under::Work(under))) => k == under,
+                _ if standalone_pick => matches!(self.docs[self.active].under, Some(Under::Work(under)) if k == under),
                 _ => {
                     selection_hover.iter().chain(selected).any(|s| match s {
                         ModelSelection::Plane(name) => names.get(k) == Some(name),
@@ -7838,13 +7979,21 @@ impl Viewer {
             crate::origin::paint(&painter, clip, screen, &work, size, lit, true);
         }
         if self.docs[self.active].picking.is_some_and(|p| p != Purpose::Flange)
+            || standalone_pick
             || (!sketched && (m.scene.bodies.is_empty() || self.docs[self.active].selection_mode == SelectionMode::Auxiliary))
         {
-            let lit = self.docs[self.active].picking.and_then(|purpose| match self.docs[self.active].under {
-                Some(Under::Origin(k)) => Some(k),
-                Some(_) => None,
-                None => (purpose == Purpose::Sketch).then_some(crate::origin::FIRST),
-            });
+            let lit = if standalone_pick {
+                match self.docs[self.active].under {
+                    Some(Under::Origin(k)) => Some(k),
+                    _ => None,
+                }
+            } else {
+                self.docs[self.active].picking.and_then(|purpose| match self.docs[self.active].under {
+                    Some(Under::Origin(k)) => Some(k),
+                    Some(_) => None,
+                    None => (purpose == Purpose::Sketch).then_some(crate::origin::FIRST),
+                })
+            };
             let lit = |k| lit == Some(k) || selection_hover.iter().chain(selected).any(|s| matches!(s, ModelSelection::Origin(i) if *i == k));
             crate::origin::paint(&painter, clip, screen, &crate::origin::origin_squares(), size, lit, false);
         }
@@ -7938,7 +8087,7 @@ impl Viewer {
             }
         }
         if let Some(Under::Face(f)) = self.docs[self.active].under.filter(|_| !sketched) {
-            if self.docs[self.active].picking == Some(Purpose::Axis) {
+            if self.docs[self.active].picking == Some(Purpose::Axis) || standalone_pick {
                 tint(f.face, f.body, 110);
             }
             for &edge in &self.docs[self.active].contour {
@@ -8011,7 +8160,8 @@ impl Viewer {
         {
             draw_bend_line(line.ends);
         }
-        if let Some(purpose) = self.docs[self.active].picking {
+        let hint_purpose = self.docs[self.active].picking.or(standalone_pick.then_some(Purpose::DrawingDirection));
+        if let Some(purpose) = hint_purpose {
             // A plane through points (D204): those picked, numbered, and the one under the cursor.
             if matches!(purpose, Purpose::Plane | Purpose::Axis) {
                 let orange = egui::Color32::from_rgb(235, 110, 20);
@@ -8125,16 +8275,20 @@ impl Viewer {
     fn pick_input(&mut self, ui: &egui::Ui, rect: egui::Rect, r: &egui::Response, offset: Option<(f64, f64)>) {
         let aspect = f64::from(rect.width() / rect.height().max(1.0));
         self.toggle_uses(ui, rect, r, offset, aspect);
+        let standalone_pick = self.standalone_direction_pick();
         let mut chosen = None;
         let mut drawing_point = None;
         let work = self.work_planes();
         // The extrusion's wait for a sketch also takes an end of sheet metal clicked: a flange.
         let waiting = self.waits_for_sketch();
-        if self.docs[self.active].picking.is_none() && !waiting {
+        if self.docs[self.active].picking.is_none() && !waiting && !standalone_pick {
             self.docs[self.active].under = None;
         }
+        let pointer_over_cube = standalone_pick && r.hover_pos().or(r.interact_pointer_pos()).is_some_and(|p| crate::cube::over(rect, p));
         let d = &mut self.docs[self.active];
-        if let (Some(purpose), Some(m)) = (d.picking.or(waiting.then_some(Purpose::Flange)), &d.model) {
+        if let (Some(purpose), Some(m)) =
+            (d.picking.or(standalone_pick.then_some(Purpose::DrawingDirection)).or(waiting.then_some(Purpose::Flange)), &d.model)
+        {
             let half = (f64::from(rect.width()) * 0.5, f64::from(rect.height()) * 0.5);
             let size = crate::origin::half(m.scene.bounds);
             let squares: Vec<crate::origin::Square> = work.iter().map(|(_, s)| s.clone()).collect();
@@ -8176,6 +8330,9 @@ impl Viewer {
                 _ => None,
             };
             d.under = offset.and_then(|(x, y)| {
+                if pointer_over_cube {
+                    return None;
+                }
                 if let Some(k) = spot {
                     return Some(Under::Spot(k));
                 }
@@ -8272,7 +8429,7 @@ impl Viewer {
                 }
                 _ => Vec::new(),
             };
-            if r.clicked() {
+            if r.clicked() && !pointer_over_cube {
                 chosen = d.under.map(|u| (purpose, u));
             } else if purpose == Purpose::Sketch && (r.secondary_clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                 chosen = Some((purpose, Under::Origin(crate::origin::FIRST)));
@@ -8297,6 +8454,7 @@ impl Viewer {
         // rule, and brings its flat pattern forward (D164).
         if self.docs[self.active].picking.is_none()
             && !waiting
+            && !standalone_pick
             && self.docs[self.active].selection_mode == SelectionMode::Bodies
             && self.sketch_in_3d().is_none()
             && r.clicked()
@@ -8426,7 +8584,13 @@ impl Viewer {
                     }
                     _ => return,
                 };
-                self.drawing_direction(pick);
+                if standalone_pick {
+                    if let Some(drawing) = &mut self.standalone {
+                        drawing.pick_direction(pick);
+                    }
+                } else {
+                    self.drawing_direction(pick);
+                }
             }
             Some((Purpose::Branch, Under::Face(f))) => self.branch_click(f.body),
             Some((Purpose::Branch, _)) => {}
@@ -11153,6 +11317,14 @@ impl Viewer {
         orbited
     }
 
+    /// Whether the model viewport is the open source whose view is being created.
+    fn standalone_direction_pick(&self) -> bool {
+        self.docs[self.active].model.is_some()
+            && self.docs[self.active].sketch.is_none()
+            && self.docs[self.active].picking.is_none()
+            && self.standalone.as_ref().is_some_and(|drawing| drawing.wants_3d_pick(self.docs[self.active].path.as_deref()))
+    }
+
     fn drawing_direction(&mut self, pick: crate::drawing::DirectionPick) {
         let doc = &mut self.docs[self.active];
         let Some(Ok(preview)) = doc.model.as_ref().and_then(|m| m.drawing.as_deref()) else { return };
@@ -11172,7 +11344,13 @@ impl Viewer {
             return;
         }
         let now = ui.input(|i| i.time);
+        let standalone_pick = self.standalone_direction_pick();
         match crate::cube::show(ui, rect, &self.docs[self.active].camera, &self.i18n) {
+            Some(crate::cube::Ask::Look(d)) if standalone_pick => {
+                if let Some(drawing) = &mut self.standalone {
+                    drawing.pick_direction(crate::drawing::DirectionPick::Cube(d));
+                }
+            }
             Some(crate::cube::Ask::Look(d)) if self.docs[self.active].picking == Some(Purpose::DrawingDirection) => {
                 self.drawing_direction(crate::drawing::DirectionPick::Cube(d));
             }
@@ -12680,7 +12858,7 @@ impl Viewer {
                 self.drawn = None;
             }
             Act::DrawingReload => {
-                let sources = OpenModels::capture(&self.docs);
+                let sources = OpenModels::capture(&self.docs, self.active);
                 if let Some(drawing) = &mut self.standalone {
                     drawing.refresh(ui.ctx(), &self.i18n, sources);
                 }
@@ -13291,7 +13469,7 @@ impl Viewer {
     }
 
     fn drawing_document_key(path: &Path) -> PathBuf {
-        std::fs::canonicalize(path).or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf())
+        drawing_document_key(path)
     }
 
     fn keep_drawing(documents: &mut BTreeSet<PathBuf>, path: &Path, open: bool) {
@@ -13346,7 +13524,13 @@ impl Viewer {
     fn drawing_pane(&mut self, ui: &mut egui::Ui) {
         if let Some(drawing) = &mut self.standalone {
             let before = drawing.selection();
-            drawing.show(ui, &self.screen_colors, &self.i18n, |folder| Self::models_in(folder).pick_file(), || OpenModels::capture(&self.docs));
+            drawing.show(
+                ui,
+                &self.screen_colors,
+                &self.i18n,
+                |folder| Self::models_in(folder).pick_file(),
+                || OpenModels::capture(&self.docs, self.active),
+            );
             if before != drawing.selection() {
                 drawing.isolation = drawing.target().and_then(|target| Isolation::for_document(target, &self.docs[self.active]));
                 self.drawn = None;
@@ -21896,5 +22080,229 @@ mod tests {
         assert!(!v.available(Act::DrawingSheetAdd.action()));
         assert!(!v.available(Act::DrawingSheetRemove.action()));
         assert!(!v.available(Act::DrawingReload.action()));
+    }
+
+    #[test]
+    fn open_models_capture_lists_named_tabs_and_defaults_to_active_available() {
+        let a_path = reference_model("symmetric_plate.json");
+        let b_path = reference_model("parametric.json");
+        let (mut a, inbox_a) = document("wall_variants.json");
+        let (mut b, _inbox_b) = document("symmetric_plate.json");
+        let (mut c, _inbox_c) = document("parametric.json");
+        a.path = Some(a_path.clone());
+        b.path = Some(b_path.clone());
+        c.path = Some(PathBuf::new());
+        a.camera = Camera::view("left").unwrap();
+        b.camera = Camera::view("front").unwrap();
+        {
+            let model = a.model.as_mut().unwrap();
+            model.inspect["level"] = json!("2 м");
+            model.begun = vec!["wall".into()];
+            model.bodies = vec!["wall".into()];
+        }
+        let docs = [a, b, c];
+
+        let active_b = OpenModels::capture(&docs, 1);
+        assert_eq!(active_b.open_models().len(), 2, "tabs without a path are not fake sources");
+        assert!(active_b.open_models().iter().all(|model| !model.path.as_os_str().is_empty()));
+        assert_eq!(active_b.default_model().unwrap().path, b_path);
+        let first = active_b.find_open(&a_path).unwrap();
+        assert_eq!(first.level.as_deref(), Some("2 м"));
+        assert_eq!(first.part.as_deref(), Some("wall"));
+        assert_eq!(first.output.as_deref(), Some("wall"));
+        assert_eq!(first.camera, Camera::view("left").unwrap());
+        assert_eq!(active_b.find_open(&b_path).unwrap().camera, Camera::view("front").unwrap());
+        assert!(inbox_a.try_iter().next().is_none(), "capture does not copy models or query snapshots");
+
+        let active_a = OpenModels::capture(&docs, 0);
+        assert_eq!(active_a.default_model().unwrap().path, a_path);
+        let pathless_active = OpenModels::capture(&docs, 2);
+        assert_eq!(pathless_active.default_model().unwrap().path, b_path, "fall back to the last available open model");
+    }
+
+    #[test]
+    fn standalone_views_pick_directions_in_the_open_model_viewport_without_a_button() {
+        use crate::dock::Pane;
+        use datum_model::drawing::{ProjectionDirection, ViewReference};
+        let dir = std::env::temp_dir().join(format!("datum-view-pick-3d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model_path = dir.join("part.json");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/plane_through_line.json"), &model_path).unwrap();
+        let original = std::fs::read(&model_path).unwrap();
+        let drawing_path = dir.join("empty.drawing.json");
+        datum_model::drawing::DrawingSession::new_empty(&drawing_path).unwrap().save().unwrap();
+
+        let (doc, inbox) = document("plane_through_line.json");
+        let mut session = Session::default();
+        session.execute("open", &json!({"path": model_path.display().to_string()})).unwrap();
+        let inspect = session.execute("inspect", &json!({})).unwrap();
+        let snapshot = session.document().clone();
+        let pic = picture(&session, None, None, &mut MeshCache::default());
+        let camera = Camera::default();
+        let expected_default = ProjectionDirection::Inclined { x_axis: camera.right.into(), normal: camera.back().into() };
+        let responder = std::thread::spawn(move || {
+            while let Ok(request) = inbox.recv() {
+                if let Request::DrawingSource(reply) = request {
+                    let _ = reply.send(snapshot.clone());
+                }
+            }
+        });
+
+        let mut doc = doc;
+        doc.path = Some(model_path.clone());
+        doc.camera = camera;
+        doc.fitted = false;
+        doc.geometry = pic.geometry;
+        {
+            let m = doc.model.as_mut().unwrap();
+            m.inspect = inspect;
+            m.scene = pic.scene;
+            m.bodies = pic.bodies;
+            m.begun = pic.begun;
+            m.solids = pic.solids;
+            m.editing = pic.editing;
+            m.spots = pic.spots;
+            m.lines = pic.lines;
+            m.feature_values = pic.feature_values;
+            m.shown_sketches = pic.shown_sketches;
+            m.loft_profiles = pic.loft_profiles;
+            m.ends = pic.ends;
+            m.uses = pic.uses;
+            m.contours = pic.contours;
+        }
+        let (mut v, _old_inbox) = viewer("symmetric_plate.json");
+        v.docs[0] = doc;
+        let ctx = egui::Context::default();
+        let mut drawing = crate::drawing::Standalone::open(drawing_path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        v.standalone = Some(drawing);
+        v.drawing_focus = true;
+        crate::dock::open(&mut v.dock, Pane::Drawing);
+
+        let mut h = egui_kittest::Harness::builder().with_size([1400., 900.]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        h.get_by_label("Create view").click();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            h.step();
+            if h.state().standalone.as_ref().is_some_and(|drawing| drawing.creation_loaded()) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "source did not load");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+        {
+            let drawing = h.state().standalone.as_ref().unwrap();
+            assert_eq!(drawing.creation_direction(), Some(expected_default), "the open model camera gives the start direction");
+            assert_eq!(drawing.creation_draft().expect("default preview").direction, expected_default);
+        }
+
+        // A cube click in the open model's 3D view changes the pending view without turning the camera.
+        let rect = h.state().docs[0].viewport;
+        let camera = h.state().docs[0].camera;
+        assert!(rect.width() > 10.0 && rect.height() > 10.0, "model viewport rect: {rect:?}");
+        let top = crate::cube::face_middle(&camera, rect, datum_math::Vec3::new(0., 0., 1.));
+        let click = |h: &mut egui_kittest::Harness<'_, Viewer>, pos| {
+            h.hover_at(pos);
+            h.run();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE });
+                h.step();
+            }
+            h.run();
+        };
+        click(&mut h, top);
+        assert_eq!(h.state().docs[0].camera, camera, "picking a direction on the cube must not turn the model camera");
+        assert_eq!(h.state().standalone.as_ref().unwrap().creation_direction(), Some(ProjectionDirection::Top));
+
+        let (anchor, radius, aspect) = {
+            let m = h.state().docs[0].model.as_ref().unwrap();
+            let (anchor, radius) = sphere(&m.scene);
+            (anchor, radius, f64::from(rect.width() / rect.height().max(1.0)))
+        };
+        let size = crate::origin::half(h.state().docs[0].model.as_ref().unwrap().scene.bounds);
+        let ray = |p: egui::Pos2| {
+            let x = f64::from(p.x - rect.center().x) / (f64::from(rect.width()) * 0.5);
+            let y = -f64::from(p.y - rect.center().y) / (f64::from(rect.height()) * 0.5);
+            camera.ray(x, y, aspect, anchor, radius)
+        };
+        let mut origin_point = None;
+        let mut face_point = None;
+        let (mut hits, mut faces) = (0usize, 0usize);
+        'scan: for iy in 0..rect.height() as i32 / 4 {
+            for ix in 0..rect.width() as i32 / 4 {
+                let p = egui::pos2(rect.left() + ix as f32 * 4.0, rect.top() + iy as f32 * 4.0);
+                if crate::cube::over(rect, p) {
+                    continue;
+                }
+                let (origin, dir) = ray(p);
+                if let Some(hit) = h.state().docs[0].model.as_ref().unwrap().scene.pick(origin, dir) {
+                    hits += 1;
+                    if face_point.is_none() {
+                        let m = h.state().docs[0].model.as_ref().unwrap();
+                        if let Some(name) = m.bodies.get(hit.body)
+                            && let Some(body) = m.feature_values.get(name).and_then(|value| value.body())
+                            && let Ok(direction) = ViewReference(hit.face).direction(body)
+                            && matches!(direction, ProjectionDirection::Inclined { .. })
+                        {
+                            faces += 1;
+                            face_point = Some((p, hit.face, direction));
+                        }
+                    }
+                } else if origin_point.is_none() {
+                    let origin_hit = crate::origin::hit(&crate::origin::origin_squares(), origin, dir, size);
+                    let work_hit = crate::origin::hit(&h.state().work_planes().iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(), origin, dir, size);
+                    let picked_origin = match (origin_hit, work_hit) {
+                        (Some((ta, k)), Some((tb, _))) if ta < tb => Some(k),
+                        (Some((_, k)), None) => Some(k),
+                        _ => None,
+                    };
+                    if let Some(k) = picked_origin {
+                        origin_point = Some((p, datum_ops::OriginPlane::ALL[k]));
+                    }
+                }
+                if origin_point.is_some() && face_point.is_some() {
+                    break 'scan;
+                }
+            }
+        }
+        assert!(hits > 0 && faces > 0, "body hits {hits}, inclined faces {faces}");
+        let (face_point, _, face_direction) = face_point.expect("visible inclined face");
+        let (origin_point, origin_plane) = origin_point.expect("visible origin plane");
+
+        click(&mut h, face_point);
+        {
+            let drawing = h.state().standalone.as_ref().unwrap();
+            assert_eq!(drawing.creation_direction(), Some(face_direction));
+            let draft = drawing.creation_draft().expect("face preview");
+            assert_eq!(draft.direction, face_direction);
+            assert!(draft.support.is_some());
+        }
+
+        let origin_direction = ProjectionDirection::from_plane(&origin_plane.plane());
+        click(&mut h, origin_point);
+        {
+            let drawing = h.state().standalone.as_ref().unwrap();
+            assert_eq!(drawing.creation_direction(), Some(origin_direction));
+            let draft = drawing.creation_draft().expect("origin plane preview");
+            assert_eq!(draft.direction, origin_direction);
+            assert!(draft.support.is_none() && draft.plane.is_none());
+        }
+
+        // Esc leaves the command and keeps the open 3D layout and document untouched.
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!h.state().standalone.as_ref().unwrap().creation_active());
+        assert!(h.state().docs[0].picking.is_none());
+        assert!(crate::dock::is_open(&h.state().dock, Pane::Drawing));
+        assert!(crate::dock::is_open(&h.state().dock, Pane::Model));
+        assert!(!h.state().standalone.as_ref().unwrap().is_modified());
+        assert!(h.state().standalone.as_ref().unwrap().pages()[0].views.is_empty());
+        assert_eq!(std::fs::read(&model_path).unwrap(), original);
+        drop(h);
+        drop(responder);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

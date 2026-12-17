@@ -323,10 +323,6 @@ impl DrawingView {
         }
     }
 
-    pub(super) fn continuing_series(&self) -> bool {
-        self.dimension.as_ref().is_some_and(|tool| matches!(tool.step, Step::Second { .. }))
-    }
-
     fn dimension_parameters(&mut self, ui: &mut egui::Ui, i18n: &crate::i18n::I18n) {
         if let Some(tool) = &mut self.dimension {
             if let Mode::Slope(format) = tool.mode {
@@ -512,10 +508,49 @@ impl DimensionTool {
         std::mem::replace(&mut self.step, Step::First)
     }
 
+    fn anchor_of(target: Target) -> Option<Anchor> {
+        match target {
+            Target::Anchor(id, kind) => Some(Anchor { id: format!("{id:?}"), kind }),
+            Target::Edge(id) => Some(Anchor { id: format!("{id:?}"), kind: AnchorKind::Edge }),
+            _ => None,
+        }
+    }
+
+    fn edge_of_first(first: Target) -> Option<TopoId> {
+        match first {
+            Target::Edge(id) | Target::Anchor(id, AnchorKind::Middle) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn same_support(first: Target, second: Target) -> bool {
+        match (first, second) {
+            (Target::Edge(a), Target::Edge(b)) => a == b,
+            (Target::Edge(a), Target::Anchor(b, _)) | (Target::Anchor(a, _), Target::Edge(b)) => a == b,
+            (Target::Anchor(a, AnchorKind::Middle), Target::Anchor(b, _)) | (Target::Anchor(a, _), Target::Anchor(b, AnchorKind::Middle)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn edge_span(&self, view: DimensionView, edge: TopoId, placement: [f64; 2]) -> Option<DrawingAnnotation> {
+        let Mode::Linear(direction) = self.mode else { return None };
+        let from_zero = self.series == Series::Ordinate;
+        let placement = self.ordinate_placement.unwrap_or(placement);
+        Some(DrawingAnnotation::Linear(DrawingDimension {
+            view,
+            anchors: [Anchor { id: format!("{edge:?}"), kind: AnchorKind::Start }, Anchor { id: format!("{edge:?}"), kind: AnchorKind::End }],
+            direction,
+            placement,
+            square: self.square && !from_zero,
+            from_zero,
+            reference: self.reference,
+        }))
+    }
+
     fn dimension(&self, view: DimensionView, first: Target, second: Option<Target>, placement: [f64; 2]) -> Option<DrawingAnnotation> {
         match (self.mode, first, second) {
-            (Mode::Linear(direction), Target::Anchor(a, a_kind), Some(Target::Anchor(b, b_kind))) => {
-                let anchors = [Anchor { id: format!("{a:?}"), kind: a_kind }, Anchor { id: format!("{b:?}"), kind: b_kind }];
+            (Mode::Linear(direction), first, Some(second)) => {
+                let anchors = [Self::anchor_of(first)?, Self::anchor_of(second)?];
                 let from_zero = self.series == Series::Ordinate;
                 let placement = self.ordinate_placement.unwrap_or(placement);
                 Some(DrawingAnnotation::Linear(DrawingDimension {
@@ -577,7 +612,7 @@ impl DimensionTool {
             _ => return None,
         };
         let mut nearest = None;
-        let mut score = (true, PICK_RADIUS_SQ);
+        let mut score = (f32::INFINITY, true);
         let placing = matches!(
             self.step,
             Step::Place { .. }
@@ -604,11 +639,15 @@ impl DimensionTool {
             }
 
             if let Some((pointer, _)) = cursor.filter(|_| !placing) {
-                let distance = if is_segment { path_distance_sq(pointer, path) } else { pointer.distance_sq(from) };
-                // Prefer explicit points when a bend line passes near the same point.
-                if distance < PICK_RADIUS_SQ && (is_segment, distance) < score {
-                    score = (is_segment, distance);
-                    nearest = Some((view, target, path.to_vec()));
+                let distance_sq = if is_segment { path_distance_sq(pointer, path) } else { pointer.distance_sq(from) };
+                if distance_sq < PICK_RADIUS_SQ {
+                    let distance = distance_sq.sqrt();
+                    // Prefer an explicit point near the cursor, without hiding a short edge under it.
+                    let rank = if is_segment { distance } else { (distance - 2.0).max(0.0) };
+                    if (rank, is_segment) < score {
+                        score = (rank, is_segment);
+                        nearest = Some((view, target, path.to_vec()));
+                    }
                 }
             }
         };
@@ -617,6 +656,9 @@ impl DimensionTool {
                 Mode::Linear(direction) => {
                     for (id, kind, positions) in geometry.targets(direction) {
                         target_at(view, Target::Anchor(id, kind), &positions.map(&screen));
+                    }
+                    for (id, positions) in geometry.edge_targets() {
+                        target_at(view, Target::Edge(id), &positions.map(&screen));
                     }
                 }
                 Mode::Angular => {
@@ -640,7 +682,7 @@ impl DimensionTool {
                     }
                 }
                 Mode::ArcLength | Mode::Radius(_) | Mode::SharedRadius => {
-                    for (id, arc) in geometry.arc_targets() {
+                    for (id, arc) in geometry.curve_targets() {
                         let target = Target::Arc(id);
                         if placing && !selected.contains(&Some(target)) {
                             continue;
@@ -755,25 +797,54 @@ impl DimensionTool {
                     };
                 }
             }
-            Step::Second { first, .. } if clicked => {
-                let (view, second) = target()?;
-                let second = Some(second);
-                let dimension = self.dimension(view, *first, second, placement)?;
-                let geometry = &page.dimension_views[&view];
-                self.invalid_pair = match &dimension {
-                    DrawingAnnotation::Linear(dimension) => geometry.resolve(dimension).is_none(),
-                    DrawingAnnotation::Angular(dimension) => !geometry.angular_pair(&dimension.edges),
-                    DrawingAnnotation::ArcLength(_)
-                    | DrawingAnnotation::Radius(_)
-                    | DrawingAnnotation::Diameter(_)
-                    | DrawingAnnotation::Slope(_)
-                    | DrawingAnnotation::Chamfer(_)
-                    | DrawingAnnotation::RectSection(_) => return None,
-                };
-                if !self.invalid_pair {
-                    self.step = Step::Place { sheet: page.name.clone(), view, first: *first, second };
-                    return Some(Placement { dimension, confirmed: false });
+            Step::Second { view, first, .. } => {
+                let (view, first) = (*view, *first);
+                let valid = target().filter(|(picked_view, second)| *picked_view == view && !Self::same_support(first, *second));
+                if clicked {
+                    if let Some((picked_view, second)) = valid {
+                        let second = Some(second);
+                        let dimension = self.dimension(picked_view, first, second, placement)?;
+                        let geometry = &page.dimension_views[&picked_view];
+                        self.invalid_pair = match &dimension {
+                            DrawingAnnotation::Linear(dimension) => geometry.resolve(dimension).is_none(),
+                            DrawingAnnotation::Angular(dimension) => !geometry.angular_pair(&dimension.edges),
+                            DrawingAnnotation::ArcLength(_)
+                            | DrawingAnnotation::Radius(_)
+                            | DrawingAnnotation::Diameter(_)
+                            | DrawingAnnotation::Slope(_)
+                            | DrawingAnnotation::Chamfer(_)
+                            | DrawingAnnotation::RectSection(_) => return None,
+                        };
+                        if !self.invalid_pair {
+                            self.step = Step::Place { sheet: page.name.clone(), view: picked_view, first, second };
+                            return Some(Placement { dimension, confirmed: false });
+                        }
+                        return None;
+                    }
+                    if let (Mode::Linear(_), Some(edge)) = (self.mode, Self::edge_of_first(first)) {
+                        let dimension = self.edge_span(view, edge, placement)?;
+                        if matches!(&dimension, DrawingAnnotation::Linear(d) if page.dimension_views.get(&view)?.resolve(d).is_some()) {
+                            return Some(Placement { dimension, confirmed: true });
+                        }
+                    }
+                    return None;
                 }
+                if let Some((picked_view, second)) = valid
+                    && matches!(self.mode, Mode::Linear(_))
+                {
+                    let dimension = self.dimension(picked_view, first, Some(second), placement)?;
+                    if matches!(&dimension, DrawingAnnotation::Linear(d) if page.dimension_views.get(&picked_view)?.resolve(d).is_some()) {
+                        return Some(Placement { dimension, confirmed: false });
+                    }
+                    return None;
+                }
+                if let (Mode::Linear(_), Some(edge)) = (self.mode, Self::edge_of_first(first)) {
+                    let dimension = self.edge_span(view, edge, placement)?;
+                    if matches!(&dimension, DrawingAnnotation::Linear(d) if page.dimension_views.get(&view)?.resolve(d).is_some()) {
+                        return Some(Placement { dimension, confirmed: false });
+                    }
+                }
+                return None;
             }
             Step::PlaceRadius { view, arc, fraction, .. } => {
                 let Mode::Radius(line_style) = self.mode else { return None };
@@ -1489,5 +1560,554 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    use crate::app::OpenModels;
+    use crate::drawing::Standalone;
+    use crate::i18n::I18n;
+    use egui::{Color32, Rect};
+    use egui_kittest::kittest::Queryable;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    fn bushing_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("datum-window-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/revolve.json");
+        std::fs::copy(source, dir.join("bushing.json")).unwrap();
+        let path = dir.join("sheet.drawing.json");
+        let drawing = serde_json::json!({
+            "format": "datum-drawing/1",
+            "source": "bushing.json",
+            "sheets": [{
+                "name": "sheet", "op": "drawing_sheet", "inputs": ["bushing"],
+                "standard": "ESKD", "format": "A4"
+            }]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+        (dir, path)
+    }
+
+    fn paper_rect(h: &egui_kittest::Harness<'_, Standalone>) -> Rect {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == egui::Color32::WHITE && rect.stroke.color == egui::Color32::from_gray(128) && rect.rect.width() > 100. =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.left().total_cmp(&b.left()))
+            .unwrap()
+    }
+
+    fn screen_on(h: &egui_kittest::Harness<'_, Standalone>, paper: [f64; 2]) -> Pos2 {
+        let page = &h.state().pages()[0];
+        let rect = paper_rect(h);
+        let size = page.sheet.size_mm;
+        egui::pos2(rect.left() + (paper[0] / size[0]) as f32 * rect.width(), rect.bottom() - (paper[1] / size[1]) as f32 * rect.height())
+    }
+
+    fn click_at(h: &mut egui_kittest::Harness<'_, Standalone>, pos: Pos2) {
+        h.hover_at(pos);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        h.run();
+    }
+
+    fn settle_preview(h: &mut egui_kittest::Harness<'_, Standalone>) {
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+    }
+
+    fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2, Color32)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_texts(shape, out)),
+            egui::Shape::Text(text) => out.push((text.galley.text().to_owned(), text.pos, text.fallback_color)),
+            _ => {}
+        }
+    }
+
+    fn preview_texts(h: &egui_kittest::Harness<'_, Standalone>) -> Vec<(String, Pos2)> {
+        let mut out = Vec::new();
+        for clipped in &h.output().shapes {
+            let mut texts = Vec::new();
+            collect_texts(&clipped.shape, &mut texts);
+            out.extend(texts.into_iter().filter(|(_, _, color)| *color == SELECTED).map(|(text, pos, _)| (text, pos)));
+        }
+        out
+    }
+
+    fn bushing_window(path: PathBuf) -> egui_kittest::Harness<'static, Standalone> {
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx, OpenModels::default());
+        drawing.wait_preview();
+        let lang = I18n::of("en");
+        egui_kittest::Harness::builder().with_size([1400., 900.]).build_ui_state(
+            move |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                if !drawing.picking_direction() {
+                    drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+                }
+            },
+            drawing,
+        )
+    }
+
+    fn front_top_edge(h: &egui_kittest::Harness<'_, Standalone>) -> ([f64; 2], [f64; 2], TopoId) {
+        let page = &h.state().pages()[0];
+        let geometry = &page.dimension_views[&DimensionView::Front];
+        let mut horizontal: Vec<_> = geometry.edge_targets().filter(|(_, [a, b])| (a[1] - b[1]).abs() < 1e-9 && (a[0] - b[0]).abs() > 1.0).collect();
+        horizontal.sort_by(|a, b| a.1[0][1].total_cmp(&b.1[0][1]));
+        let (id, [a, b]) = *horizontal.last().unwrap();
+        (a, b, id)
+    }
+
+    #[test]
+    fn window_linear_dimension_previews_follows_cursor_and_places_once() {
+        let (dir, path) = bushing_fixture("linear");
+        let mut h = bushing_window(path);
+        h.run();
+        h.get_by_label("Linear dimension").click();
+        h.run();
+        assert!(h.state().view.dimension.is_some());
+
+        let (from, to, edge) = front_top_edge(&h);
+        let point = [from[0] + (to[0] - from[0]) * 0.3, from[1]];
+        let pos = screen_on(&h, point);
+        h.hover_at(pos);
+        h.run();
+        let edge_screen = [screen_on(&h, from), screen_on(&h, to)];
+        assert!(
+            h.output().shapes.iter().any(|clipped| matches!(
+                &clipped.shape,
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == SELECTED && points.iter().all(|p| (p.x - points[0].x).abs() < 100.0)
+                        && points.iter().any(|p| edge_screen.iter().any(|q| p.distance(*q) < 2.0))
+            )),
+            "hovered whole edge is highlighted"
+        );
+
+        click_at(&mut h, pos);
+        assert!(
+            matches!(h.state().view.dimension.as_ref().unwrap().step, Step::Second { first: Target::Edge(id), .. } if id == edge),
+            "clicking the edge body selects the whole edge, not a point"
+        );
+        assert!(!h.state().can_undo());
+
+        let placement = [105.0, 238.0];
+        let placement_pos = screen_on(&h, placement);
+        h.hover_at(placement_pos);
+        h.run();
+        let first = preview_texts(&h);
+        let (first_text, first_pos) = first.iter().find(|(text, _)| text == "6").expect("edge length preview follows the pointer");
+        assert_eq!(first_text, "6");
+        let moved = [118.0, 244.0];
+        h.hover_at(screen_on(&h, moved));
+        h.run();
+        let second = preview_texts(&h);
+        let (_, second_pos) = second.iter().find(|(text, _)| text == "6").expect("edge length preview still follows");
+        assert_ne!(*first_pos, *second_pos, "the preview moves with the cursor");
+        assert!(!h.state().can_undo(), "preview is not a history step");
+
+        let moved_pos = screen_on(&h, moved);
+        click_at(&mut h, moved_pos);
+        settle_preview(&mut h);
+        let tool = h.state().view.dimension.as_ref().expect("the same dimension stays armed for the next one");
+        assert!(matches!(tool.mode, Mode::Linear(LinearDirection::Horizontal)));
+        assert!(matches!(tool.step, Step::First));
+        assert!(h.state().can_undo(), "error: {:?}", h.state().error_text());
+        assert!(h.state().is_modified());
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "6"));
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][datum_model::drawing::dimensions::METADATA_KEY].as_array().unwrap().len(), 1);
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        let page = &h.state().pages()[0];
+        assert!(!page.sheet.texts.iter().any(|text| text.text == "6"));
+        assert!(!h.state().is_modified());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_linear_dimension_escape_removes_the_preview_without_history() {
+        let (dir, path) = bushing_fixture("escape");
+        let mut h = bushing_window(path);
+        h.run();
+        h.get_by_label("Linear dimension").click();
+        h.run();
+        let (from, to, _) = front_top_edge(&h);
+        let point = [from[0] + (to[0] - from[0]) * 0.25, from[1]];
+        let point_pos = screen_on(&h, point);
+        click_at(&mut h, point_pos);
+        h.hover_at(screen_on(&h, [108.0, 240.0]));
+        h.run();
+        assert!(preview_texts(&h).iter().any(|(text, _)| text == "6"), "preview shown before the click");
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().view.dimension.is_none());
+        assert!(!h.state().can_undo());
+        assert!(!h.state().is_modified());
+        assert!(!preview_texts(&h).iter().any(|(text, _)| text == "6"), "preview is gone after Esc");
+        assert!(!h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "6"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_diameter_button_picks_the_outer_circle_and_places() {
+        let (dir, path) = bushing_fixture("diameter");
+        let mut h = bushing_window(path);
+        h.run();
+        h.get_by_label("Diameter").click();
+        h.run();
+        assert!(matches!(h.state().view.dimension.as_ref().unwrap().mode, Mode::Diameter(_)));
+        let (center, radius) = {
+            let page = &h.state().pages()[0];
+            let geometry = &page.dimension_views[&DimensionView::Left];
+            geometry
+                .diameter_targets(DiameterStyle::Inside)
+                .into_iter()
+                .filter_map(|(_, geometry)| match geometry {
+                    Geometry::Arc { center, radius_mm, .. } => Some((center, radius_mm)),
+                    _ => None,
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .expect("a projected circle on the left view")
+        };
+        assert!((radius - 15.0).abs() < 1e-9, "outer radius {radius}");
+        let angle = 0.7_f64;
+        let pick = [center[0] + radius * libm::cos(angle), center[1] + radius * libm::sin(angle)];
+        let pick_pos = screen_on(&h, pick);
+        click_at(&mut h, pick_pos);
+        assert!(matches!(h.state().view.dimension.as_ref().unwrap().step, Step::PlaceDiameter { .. }));
+        let placement = [center[0] + 25.0, center[1] + 20.0];
+        h.hover_at(screen_on(&h, placement));
+        h.run();
+        assert!(preview_texts(&h).iter().any(|(text, _)| text == "⌀30"), "diameter preview: {:?}", preview_texts(&h));
+        assert!(!h.state().can_undo());
+        let placement_pos = screen_on(&h, placement);
+        click_at(&mut h, placement_pos);
+        settle_preview(&mut h);
+        let tool = h.state().view.dimension.as_ref().expect("diameter stays armed");
+        assert!(matches!(tool.mode, Mode::Diameter(_)) && matches!(tool.step, Step::First));
+        assert!(h.state().can_undo(), "error: {:?}", h.state().error_text());
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "⌀30"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn front_edges(h: &egui_kittest::Harness<'_, Standalone>) -> Vec<(TopoId, [[f64; 2]; 2])> {
+        h.state().pages()[0].dimension_views[&DimensionView::Front].edge_targets().collect()
+    }
+
+    #[test]
+    fn window_linear_preview_measures_parallel_edge_bodies() {
+        let (dir, path) = bushing_fixture("parallel");
+        let mut h = bushing_window(path);
+        h.run();
+        h.get_by_label("Linear dimension").click();
+        h.run();
+        let edges = front_edges(&h);
+        let vertical: Vec<_> = edges
+            .iter()
+            .filter(|(_, [a, b])| (a[0] - b[0]).abs() < 1e-9)
+            .filter_map(|(_, [a, b])| {
+                let (lo, hi) = if a[1] <= b[1] { (*a, *b) } else { (*b, *a) };
+                (hi[1] - lo[1] > 20.0 || (lo[0] - 100.0).abs() < 1e-6).then_some((lo, hi))
+            })
+            .collect();
+        let left = vertical.iter().filter(|(lo, _)| lo[0] < 80.0).min_by(|a, b| a.0[0].total_cmp(&b.0[0])).copied().unwrap();
+        let right = vertical.iter().filter(|(lo, _)| lo[0] > 80.0).max_by(|a, b| a.0[0].total_cmp(&b.0[0])).copied().unwrap();
+        let body_point = |(lo, hi): ([f64; 2], [f64; 2]), fraction: f64| [lo[0] + (hi[0] - lo[0]) * fraction, lo[1] + (hi[1] - lo[1]) * fraction];
+        let left_id = edges.iter().find(|(_, [a, b])| (a[0] - left.0[0]).abs() < 1e-9 && (b[0] - left.0[0]).abs() < 1e-9).unwrap().0;
+        let right_id = edges.iter().find(|(_, [a, b])| (a[0] - right.0[0]).abs() < 1e-9 && (b[0] - right.0[0]).abs() < 1e-9).unwrap().0;
+        let first = body_point(left, 0.27);
+        let second = body_point(right, 0.25);
+        assert!((second[0] - first[0] - 30.0).abs() < 1e-9);
+        let first_pos = screen_on(&h, first);
+        click_at(&mut h, first_pos);
+        assert!(
+            matches!(h.state().view.dimension.as_ref().unwrap().step, Step::Second { first: Target::Edge(id), .. } if id == left_id),
+            "first click is on the edge body"
+        );
+        let second_pos = screen_on(&h, second);
+        click_at(&mut h, second_pos);
+        assert!(
+            matches!(
+                h.state().view.dimension.as_ref().unwrap().step,
+                Step::Place { first: Target::Edge(a), second: Some(Target::Edge(b)), .. } if a == left_id && b == right_id
+            ),
+            "second parallel edge body creates the pair preview"
+        );
+        let placement = [85.0, 238.0];
+        h.hover_at(screen_on(&h, placement));
+        h.run();
+        let texts = preview_texts(&h);
+        assert!(texts.iter().any(|(text, _)| text == "30"), "parallel edge distance preview: {texts:?}");
+        assert!(!h.state().can_undo());
+        let placement_pos = screen_on(&h, placement);
+        click_at(&mut h, placement_pos);
+        settle_preview(&mut h);
+        let tool = h.state().view.dimension.as_ref().expect("linear stays armed");
+        assert!(matches!(tool.mode, Mode::Linear(LinearDirection::Horizontal)) && matches!(tool.step, Step::First));
+        assert!(h.state().can_undo());
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "30"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_angular_preview_measures_45_degrees_between_profile_edges() {
+        let (dir, path) = bushing_fixture("angular");
+        let mut h = bushing_window(path);
+        h.run();
+        h.get_by_label("Angular dimension").click();
+        h.run();
+        let edges = front_edges(&h);
+        let flat = edges
+            .iter()
+            .filter(|(_, [a, b])| (a[1] - b[1]).abs() < 1e-9)
+            .max_by(|a, b| a.1[0][0].max(a.1[1][0]).total_cmp(&b.1[0][0].max(b.1[1][0])))
+            .copied()
+            .expect("upper step edge");
+        let slanted = edges
+            .iter()
+            .filter(|(_, [a, b])| (a[0] - b[0]).abs() > 1.0 && (a[1] - b[1]).abs() > 1.0)
+            .max_by(|a, b| a.1[0][1].max(a.1[1][1]).total_cmp(&b.1[0][1].max(b.1[1][1])))
+            .copied()
+            .expect("chamfer silhouette edge");
+        let body_point = |[a, b]: [[f64; 2]; 2], fraction: f64| [a[0] + (b[0] - a[0]) * fraction, a[1] + (b[1] - a[1]) * fraction];
+        let corner = [flat.1[0][0].max(flat.1[1][0]), flat.1[0][1]];
+        let flat_pos = screen_on(&h, body_point(flat.1, 0.35));
+        click_at(&mut h, flat_pos);
+        assert!(
+            matches!(h.state().view.dimension.as_ref().unwrap().step, Step::Second { first: Target::Edge(id), .. } if id == flat.0),
+            "first angular support is the whole edge"
+        );
+        let slanted_pos = screen_on(&h, body_point(slanted.1, 0.35));
+        click_at(&mut h, slanted_pos);
+        assert!(
+            matches!(
+                h.state().view.dimension.as_ref().unwrap().step,
+                Step::Place { first: Target::Edge(a), second: Some(Target::Edge(b)), .. } if a == flat.0 && b == slanted.0
+            ),
+            "two edge bodies create the angular preview"
+        );
+        let placement = [corner[0] + 7.0, corner[1] - 4.0];
+        h.hover_at(screen_on(&h, placement));
+        h.run();
+        let texts = preview_texts(&h);
+        assert!(texts.iter().any(|(text, _)| text == "45°"), "angular preview: {texts:?}");
+        assert!(!h.state().can_undo());
+        let placement_pos = screen_on(&h, placement);
+        click_at(&mut h, placement_pos);
+        settle_preview(&mut h);
+        let tool = h.state().view.dimension.as_ref().expect("angular stays armed");
+        assert!(matches!(tool.mode, Mode::Angular) && matches!(tool.step, Step::First));
+        assert!(h.state().can_undo());
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "45°"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_linear_from_circle_center_to_tangent_uses_characteristic_points() {
+        let (dir, path) = bushing_fixture("center-tangent");
+        let mut h = bushing_window(path);
+        h.run();
+        h.get_by_label("Linear dimension").click();
+        h.run();
+        let (center, tangent) = {
+            let page = &h.state().pages()[0];
+            let geometry = &page.dimension_views[&DimensionView::Left];
+            let targets: Vec<_> = geometry.targets(LinearDirection::Horizontal).collect();
+            let center = targets.iter().find(|(_, kind, _)| *kind == AnchorKind::Center).expect("circle centre").2[0];
+            let tangent = targets
+                .iter()
+                .filter(|(_, kind, _)| *kind == AnchorKind::TangentRight)
+                .map(|(_, _, points)| points[0])
+                .max_by(|a, b| a[0].total_cmp(&b[0]))
+                .expect("outer tangent");
+            (center, tangent)
+        };
+        let horizontal = tangent[0] - center[0];
+        assert!((horizontal - 15.0).abs() < 1e-9, "outer radius tangent {horizontal}");
+        let center_pos = screen_on(&h, center);
+        click_at(&mut h, center_pos);
+        assert!(matches!(h.state().view.dimension.as_ref().unwrap().step, Step::Second { .. }));
+        let tangent_pos = screen_on(&h, tangent);
+        click_at(&mut h, tangent_pos);
+        assert!(matches!(h.state().view.dimension.as_ref().unwrap().step, Step::Place { .. }));
+        let placement = [center[0] - 8.0, center[1] + 16.0];
+        h.hover_at(screen_on(&h, placement));
+        h.run();
+        assert!(preview_texts(&h).iter().any(|(text, _)| text == "15"), "{:?}", preview_texts(&h));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_radius_button_selects_the_projected_circle_curve() {
+        let (dir, path) = bushing_fixture("radius");
+        let mut h = bushing_window(path);
+        h.run();
+        h.get_by_label("Radius").click();
+        h.run();
+        assert!(matches!(h.state().view.dimension.as_ref().unwrap().mode, Mode::Radius(_)));
+        let (center, radius) = {
+            let page = &h.state().pages()[0];
+            let geometry = &page.dimension_views[&DimensionView::Left];
+            geometry
+                .curve_targets()
+                .filter_map(|(_, geometry)| match geometry {
+                    Geometry::Arc { center, radius_mm, .. } => Some((center, radius_mm)),
+                    _ => None,
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .expect("projected circle curve")
+        };
+        assert!((radius - 15.0).abs() < 1e-9);
+        let angle = 0.7_f64;
+        let pick = [center[0] + radius * libm::cos(angle), center[1] + radius * libm::sin(angle)];
+        let pick_pos = screen_on(&h, pick);
+        click_at(&mut h, pick_pos);
+        assert!(matches!(h.state().view.dimension.as_ref().unwrap().step, Step::PlaceRadius { .. }));
+        let placement = [center[0] + 28.0, center[1] + 2.0];
+        h.hover_at(screen_on(&h, placement));
+        h.run();
+        assert!(preview_texts(&h).iter().any(|(text, _)| text == "R15"), "{:?}", preview_texts(&h));
+        let placement_pos = screen_on(&h, placement);
+        click_at(&mut h, placement_pos);
+        settle_preview(&mut h);
+        let tool = h.state().view.dimension.as_ref().expect("radius stays armed");
+        assert!(matches!(tool.mode, Mode::Radius(_)) && matches!(tool.step, Step::First));
+        assert!(h.state().can_undo(), "{:?}", h.state().error_text());
+        assert!(h.state().pages()[0].sheet.texts.iter().any(|text| text.text == "R15"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_two_dimensions_without_repeating_the_button_then_esc_and_independent_undo() {
+        let (dir, path) = bushing_fixture("sequence");
+        let mut h = bushing_window(path);
+        h.run();
+        h.get_by_label("Linear dimension").click();
+        h.run();
+        let edges = front_edges(&h);
+        let mut horizontal: Vec<_> = edges.iter().filter(|(_, [a, b])| (a[1] - b[1]).abs() < 1e-9 && (a[0] - b[0]).abs() > 5.0).collect();
+        horizontal.sort_by(|a, b| a.1[0][1].total_cmp(&b.1[0][1]));
+        let bottom = *horizontal.first().unwrap();
+        let top = *horizontal.last().unwrap();
+        let body_point = |[a, b]: [[f64; 2]; 2]| [a[0] + (b[0] - a[0]) * 0.3, a[1] + (b[1] - a[1]) * 0.3];
+
+        for (edge, placement) in [(top, [105.0, 238.0]), (bottom, [105.0, 172.0])] {
+            let edge_pos = screen_on(&h, body_point(edge.1));
+            click_at(&mut h, edge_pos);
+            assert!(
+                matches!(h.state().view.dimension.as_ref().unwrap().step, Step::Second { first: Target::Edge(id), .. } if id == edge.0),
+                "the next dimension of the same type starts without pressing its button"
+            );
+            h.hover_at(screen_on(&h, placement));
+            h.run();
+            assert!(preview_texts(&h).iter().any(|(text, _)| text == "6"), "edge preview: {:?}", preview_texts(&h));
+            let placement_pos = screen_on(&h, placement);
+            click_at(&mut h, placement_pos);
+            settle_preview(&mut h);
+            let tool = h.state().view.dimension.as_ref().expect("the tool remains armed after each placement");
+            assert!(matches!(tool.mode, Mode::Linear(LinearDirection::Horizontal)) && matches!(tool.step, Step::First));
+        }
+        let count = |h: &egui_kittest::Harness<'_, Standalone>, value: &str| {
+            h.state().pages()[0].sheet.texts.iter().filter(|text| text.text == value).count()
+        };
+        assert_eq!(count(&h, "6"), 2, "two consecutive dimensions without pressing the button again");
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][datum_model::drawing::dimensions::METADATA_KEY].as_array().unwrap().len(), 2);
+        assert!(h.state().can_undo());
+
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().view.dimension.is_none(), "Esc leaves the dimension tool");
+        assert_eq!(count(&h, "6"), 2, "Esc keeps placed dimensions");
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][datum_model::drawing::dimensions::METADATA_KEY].as_array().unwrap().len(), 2);
+        assert!(h.state().can_undo());
+
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(count(&h, "6"), 1, "undo removes only the last dimension");
+        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][datum_model::drawing::dimensions::METADATA_KEY].as_array().unwrap().len(), 1);
+        assert!(h.state().is_modified());
+        h.state_mut().undo().unwrap();
+        h.run();
+        h.state_mut().wait_preview();
+        h.run();
+        assert_eq!(count(&h, "6"), 0);
+        assert!(!h.state().is_modified());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn aligned_edge_distance_is_perpendicular_and_midpoints_stay_points() {
+        let (dir, path) = bushing_fixture("aligned");
+        let mut h = bushing_window(path);
+        h.run();
+        let edges = front_edges(&h);
+        let mut vertical: Vec<_> = edges.iter().filter(|(_, [a, b])| a[0] == b[0]).collect();
+        vertical.sort_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]));
+        let left = *vertical.first().unwrap();
+        let right = *vertical.last().unwrap();
+        let mut horizontal: Vec<_> = edges.iter().filter(|(_, [a, b])| a[1] == b[1]).collect();
+        horizontal.sort_by(|a, b| b.1[0][1].total_cmp(&a.1[0][1]));
+        let top = *horizontal.first().unwrap();
+        let step = *horizontal.get(1).unwrap();
+        let edge = |id: TopoId| Anchor { id: format!("{id:?}"), kind: AnchorKind::Edge };
+        let middle = |id: TopoId| Anchor { id: format!("{id:?}"), kind: AnchorKind::Middle };
+        let dimension = |anchors: [Anchor; 2], direction, placement| DrawingDimension {
+            view: DimensionView::Front,
+            anchors,
+            direction,
+            placement,
+            square: false,
+            from_zero: false,
+            reference: false,
+        };
+        let geometry = &h.state().pages()[0].dimension_views[&DimensionView::Front];
+
+        let aligned = geometry
+            .resolve(&dimension([edge(left.0), edge(right.0)], LinearDirection::Aligned, [85.0, 200.0]))
+            .expect("parallel vertical edge bodies");
+        assert_eq!(aligned.nominal_mm, 30.0, "perpendicular distance, not the shifted-endpoint diagonal");
+        assert!((aligned.anchors[0][1] - aligned.anchors[1][1]).abs() < 1e-9, "extension points stay perpendicular: {:?}", aligned.anchors);
+        assert!((aligned.anchors[1][0] - aligned.anchors[0][0] - 30.0).abs() < 1e-9);
+
+        let across = geometry
+            .resolve(&dimension([edge(top.0), edge(step.0)], LinearDirection::Aligned, [80.0, 220.0]))
+            .expect("parallel horizontal edge bodies");
+        assert_eq!(across.nominal_mm, 6.0, "parallel horizontal edge distance is vertical, not diagonal");
+        assert!((across.anchors[0][0] - across.anchors[1][0]).abs() < 1e-9);
+
+        for direction in [LinearDirection::Aligned, LinearDirection::Horizontal, LinearDirection::Vertical] {
+            assert!(
+                geometry.resolve(&dimension([edge(top.0), edge(left.0)], direction, [85.0, 220.0])).is_none(),
+                "nonparallel whole edges are not a distance pair: {direction:?}"
+            );
+        }
+
+        let midpoint_pair = geometry
+            .resolve(&dimension([middle(top.0), middle(step.0)], LinearDirection::Aligned, [85.0, 220.0]))
+            .expect("midpoint pair remains point-to-point");
+        let midpoint = |[a, b]: [[f64; 2]; 2]| [f64::midpoint(a[0], b[0]), f64::midpoint(a[1], b[1])];
+        let first = midpoint(top.1);
+        let second = midpoint(step.1);
+        let scale = h.state().pages()[0].views.iter().find(|v| v.key() == DimensionView::Front).unwrap().scale;
+        let expected = libm::hypot(second[0] - first[0], second[1] - first[1]) * scale;
+        assert!((midpoint_pair.nominal_mm - expected).abs() < 1e-9, "midpoints measure point-to-point: {}", midpoint_pair.nominal_mm);
+        assert!((midpoint_pair.nominal_mm - 6.0).abs() > 1.0, "midpoint pair must not become an edge support");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

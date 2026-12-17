@@ -10,7 +10,9 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-use super::{DimensionView, DrawingView, STANDARD_KEY, VIEWS_KEY, ViewReference, load_standard, resolve_standard, resolve_view_links};
+use super::{
+    DimensionView, DrawingView, ProjectionDirection, STANDARD_KEY, VIEWS_KEY, ViewReference, load_standard, resolve_standard, resolve_view_links,
+};
 use crate::session::UNDO_DEPTH;
 use crate::{add_feature, build_graph};
 
@@ -34,6 +36,21 @@ pub struct ViewSource {
     pub output: ViewReference,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub occurrences: Vec<ViewReference>,
+}
+
+/// One work plane in an evaluated source configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewChoicePlane {
+    pub name: String,
+    pub reference: ViewReference,
+    pub direction: ProjectionDirection,
+    pub plane: datum_ops::SketchPlane,
+}
+
+/// Body outputs and work planes of one evaluated source configuration.
+pub struct ViewChoices {
+    pub outputs: Vec<(String, ViewSource, datum_graph::ValueRef)>,
+    pub planes: Vec<ViewChoicePlane>,
 }
 
 type Sheet = Map<String, Value>;
@@ -614,30 +631,33 @@ fn model_graph(path: &Path, level: Option<&str>, lookup: &Lookup<'_>) -> Result<
 }
 
 impl ViewSource {
-    /// Evaluate one configuration and offer body outputs in reverse construction order.
-    pub fn choices(
-        drawing: &Path,
-        model: &Path,
-        doc: &crate::levels::Doc,
-        level: Option<&str>,
-    ) -> Result<Vec<(String, Self, datum_graph::ValueRef)>, String> {
+    /// Evaluate one configuration, offering body outputs in reverse construction order and the
+    /// work planes in the same pass.
+    pub fn choices(drawing: &Path, model: &Path, doc: &crate::levels::Doc, level: Option<&str>) -> Result<ViewChoices, String> {
         let document = relative_path(drawing, model)?;
         check_path(drawing, &document)?;
         let graph = crate::build_doc(model, level, doc)?;
         let evaluation = Evaluator::default().evaluate(&graph);
-        Ok(graph
-            .nodes()
-            .iter()
-            .zip(evaluation.results)
-            .rev()
-            .filter_map(|(node, result)| {
-                let value = result.ok()?;
-                value.body()?;
+        let mut outputs = Vec::new();
+        let mut planes = Vec::new();
+        for (node, result) in graph.nodes().iter().zip(evaluation.results) {
+            let Ok(value) = result else { continue };
+            if let Some(plane) = value.plane() {
+                planes.push(ViewChoicePlane {
+                    name: node.name.clone(),
+                    reference: ViewReference(node.id),
+                    direction: ProjectionDirection::from_plane(plane),
+                    plane: *plane,
+                });
+            }
+            if value.body().is_some() {
                 let source =
                     Self { document: document.clone(), level: level.map(str::to_owned), output: ViewReference(node.id), occurrences: Vec::new() };
-                Some((node.name.clone(), source, value))
-            })
-            .collect())
+                outputs.push((node.name.clone(), source, value));
+            }
+        }
+        outputs.reverse();
+        Ok(ViewChoices { outputs, planes })
     }
 
     fn check_pdf(&self, level: Option<&str>) -> Result<(), String> {

@@ -44,6 +44,8 @@ pub enum AnchorKind {
     Center,
     Bend,
     Vertex,
+    Edge,
+    Middle,
     TangentLeft,
     TangentRight,
     TangentBottom,
@@ -575,12 +577,16 @@ impl DimensionGeometry {
     }
 
     pub(super) fn projection_targets(projection: &mut OrthographicProjection) -> std::sync::Arc<ProjectionTargets> {
-        let mut targets: BTreeMap<_, _> = projection
+        let mut straight_edges = std::mem::take(&mut projection.straight_edges);
+        straight_edges.extend(std::mem::take(&mut projection.outline_edges));
+        let line_ends: BTreeSet<[u64; 2]> =
+            straight_edges.values().flat_map(|edge| edge.endpoints).map(|point| [coordinate_key(point.x), coordinate_key(point.y)]).collect();
+        let mut targets: BTreeMap<(TopoId, AnchorKind), [[f64; 2]; 2]> = projection
             .vertices
             .iter()
-            .map(|(id, p)| (id, AnchorKind::Vertex, p))
-            .chain(projection.arc_centers.iter().map(|(id, p)| (id, AnchorKind::Center, p)))
-            .map(|(&id, kind, &point)| ((id, kind), [point.into(); 2]))
+            .filter(|(_, point)| line_ends.contains(&[coordinate_key(point.x), coordinate_key(point.y)]))
+            .map(|(&id, &point)| ((id, AnchorKind::Vertex), [point.into(); 2]))
+            .chain(projection.arc_centers.iter().map(|(&id, &point)| ((id, AnchorKind::Center), [point.into(); 2])))
             .collect();
         for (&id, points) in &projection.arc_tangencies {
             for (kind, point) in TANGENCIES.into_iter().zip(*points) {
@@ -601,18 +607,56 @@ impl DimensionGeometry {
                 }
             }
         }
+        let mut vertex_points: BTreeSet<[u64; 2]> = targets
+            .iter()
+            .filter(|((_, kind), _)| *kind == AnchorKind::Vertex)
+            .map(|(_, [point, _])| [coordinate_key(point[0]), coordinate_key(point[1])])
+            .collect();
+        let mut add_line = |id: TopoId, [start, end]: [Vec2; 2]| {
+            let middle = Vec2::new((start.x + end.x) * 0.5, (start.y + end.y) * 0.5);
+            targets.entry((id, AnchorKind::Start)).or_insert([start.into(); 2]);
+            targets.entry((id, AnchorKind::End)).or_insert([end.into(); 2]);
+            targets.entry((id, AnchorKind::Edge)).or_insert([start.into(), end.into()]);
+            targets.entry((id, AnchorKind::Middle)).or_insert([middle.into(); 2]);
+            for (index, point) in [start, end].into_iter().enumerate() {
+                let key = [coordinate_key(point.x), coordinate_key(point.y)];
+                if vertex_points.insert(key) {
+                    let vertex = TopoId::derive("drawing.vertex").id(id).index(index as u64).finish();
+                    targets.insert((vertex, AnchorKind::Vertex), [point.into(); 2]);
+                }
+            }
+        };
+        for (&id, edge) in &straight_edges {
+            add_line(id, edge.endpoints);
+        }
+        let hole_patterns = HolePatterns::detect(
+            projection.hole_faces.iter().map(|(&id, &face)| {
+                let circle = &projection.projected_circles[&id];
+                (Some(face), id, circle.center, circle.radius)
+            }),
+            &projection.circles,
+        );
+        for (&id, axis) in &hole_patterns.axes {
+            add_line(id, axis.endpoints);
+        }
+        for (&id, circle) in &projection.projected_circles {
+            targets.entry((id, AnchorKind::Center)).or_insert([circle.center.into(); 2]);
+            let cardinals = [
+                (AnchorKind::TangentLeft, Vec2::new(circle.center.x - circle.radius, circle.center.y)),
+                (AnchorKind::TangentRight, Vec2::new(circle.center.x + circle.radius, circle.center.y)),
+                (AnchorKind::TangentBottom, Vec2::new(circle.center.x, circle.center.y - circle.radius)),
+                (AnchorKind::TangentTop, Vec2::new(circle.center.x, circle.center.y + circle.radius)),
+            ];
+            for (kind, point) in cardinals {
+                targets.entry((id, kind)).or_insert([point.into(); 2]);
+            }
+        }
         std::sync::Arc::new(ProjectionTargets {
             targets,
-            straight_edges: std::mem::take(&mut projection.straight_edges),
+            straight_edges,
             arcs: std::mem::take(&mut projection.arcs),
             circles: projection.circles.clone(),
-            hole_patterns: HolePatterns::detect(
-                projection.hole_faces.iter().map(|(&id, &face)| {
-                    let circle = &projection.projected_circles[&id];
-                    (Some(face), id, circle.center, circle.radius)
-                }),
-                &projection.circles,
-            ),
+            hole_patterns,
             projected_circles: std::mem::take(&mut projection.projected_circles),
             cylinders: std::mem::take(&mut projection.cylinders),
             spheres: std::mem::take(&mut projection.spheres),
@@ -757,7 +801,24 @@ impl DimensionGeometry {
     }
 
     pub(super) fn resolve_arc_length(&self, dimension: &ArcLengthDimension) -> Option<ArcLengthLine> {
-        let arc = self.data.arcs.get(&TopoId::parse(&dimension.arc)?)?;
+        use std::f64::consts::TAU;
+        let id = TopoId::parse(&dimension.arc)?;
+        if let Some(circle) = self.data.projected_circles.get(&id)
+            && !self.data.arcs.contains_key(&id)
+        {
+            let center = self.transform.paper(circle.center.into());
+            let [dx, dy] = std::array::from_fn(|i| dimension.placement[i] - center[i]);
+            let radius_mm = libm::hypot(dx, dy);
+            let source_radius_mm = circle.radius / self.transform.scale;
+            let nominal_mm = circle.radius * TAU;
+            if radius_mm == 0.0 || radius_mm == source_radius_mm || !(radius_mm * TAU).is_finite() || nominal_mm <= 0.0 {
+                return None;
+            }
+            let concentric = self.data.arcs.values().any(|other| other.center == circle.center && other.radius != circle.radius)
+                || self.data.circles.iter().any(|&(c, r)| c == circle.center && r != circle.radius);
+            return Some(ArcLengthLine { center, radius_mm, source_radius_mm, start_rad: 0.0, sweep_rad: TAU, nominal_mm, concentric });
+        }
+        let arc = self.data.arcs.get(&id)?;
         let center = self.transform.paper(arc.center.into());
         let [dx, dy] = std::array::from_fn(|i| dimension.placement[i] - center[i]);
         let radius_mm = libm::hypot(dx, dy);
@@ -836,9 +897,7 @@ impl DimensionGeometry {
         if let Some(arc) = self.data.arcs.get(&id) {
             return arc_fraction(arc, local.into());
         }
-        if self.data.spheres.contains(&id)
-            && let Some(circle) = self.data.projected_circles.get(&id)
-        {
+        if let Some(circle) = self.data.projected_circles.get(&id) {
             let (dx, dy) = (local[0] - circle.center.x, local[1] - circle.center.y);
             if dx == 0.0 && dy == 0.0 {
                 return Some(0.0);
@@ -849,7 +908,7 @@ impl DimensionGeometry {
     }
 
     pub fn arc_radius(&self, id: TopoId) -> Option<f64> {
-        self.data.arcs.get(&id).map(|arc| arc.radius)
+        self.data.arcs.get(&id).map(|arc| arc.radius).or_else(|| self.data.projected_circles.get(&id).map(|circle| circle.radius))
     }
 
     pub fn small_fillet_corner(&self, id: TopoId) -> Option<Vec2> {
@@ -865,29 +924,47 @@ impl DimensionGeometry {
         let mut expected_radius = None;
         for anchor in std::iter::once(&primary).chain(&dimension.shared_arcs) {
             let id = TopoId::parse(&anchor.arc)?;
-            let arc = self.data.arcs.get(&id)?;
-            let radius_mm = arc.radius / self.transform.scale;
-            if !(0.0..=1.0).contains(&anchor.fraction) || !(radius_mm.is_finite() && radius_mm > 0.0) {
+            if !(0.0..=1.0).contains(&anchor.fraction) {
                 return None;
             }
-            match expected_radius {
-                None => expected_radius = Some(arc.radius),
-                Some(r0) if (arc.radius - r0).abs() > 1e-6 * r0.max(1.0) => return None,
-                Some(_) => {}
-            }
-            let tip = if let Some(&corner) = self.data.small_fillet_corners.get(&id) {
-                self.transform.paper(corner.into())
-            } else {
-                let angle = arc.start + anchor.fraction * arc.sweep;
-                let (sin, cos) = libm::sincos(angle);
-                let fraction = if arc.visible.is_empty() {
-                    anchor.fraction
+            let tip = if let Some(arc) = self.data.arcs.get(&id) {
+                let radius_mm = arc.radius / self.transform.scale;
+                if !(radius_mm.is_finite() && radius_mm > 0.0) {
+                    return None;
+                }
+                match expected_radius {
+                    None => expected_radius = Some(arc.radius),
+                    Some(r0) if (arc.radius - r0).abs() > 1e-6 * r0.max(1.0) => return None,
+                    Some(_) => {}
+                }
+                if let Some(&corner) = self.data.small_fillet_corners.get(&id) {
+                    self.transform.paper(corner.into())
                 } else {
-                    let source = Vec2::new(arc.center.x + arc.radius * cos, arc.center.y + arc.radius * sin);
-                    arc_fraction(arc, source)?
-                };
-                let (sin, cos) = libm::sincos(arc.start + fraction * arc.sweep);
-                let center = self.transform.paper(arc.center.into());
+                    let angle = arc.start + anchor.fraction * arc.sweep;
+                    let (sin, cos) = libm::sincos(angle);
+                    let fraction = if arc.visible.is_empty() {
+                        anchor.fraction
+                    } else {
+                        let source = Vec2::new(arc.center.x + arc.radius * cos, arc.center.y + arc.radius * sin);
+                        arc_fraction(arc, source)?
+                    };
+                    let (sin, cos) = libm::sincos(arc.start + fraction * arc.sweep);
+                    let center = self.transform.paper(arc.center.into());
+                    [center[0] + cos * radius_mm, center[1] + sin * radius_mm]
+                }
+            } else {
+                let circle = self.data.projected_circles.get(&id)?;
+                let radius_mm = circle.radius / self.transform.scale;
+                if !(radius_mm.is_finite() && radius_mm > 0.0) {
+                    return None;
+                }
+                match expected_radius {
+                    None => expected_radius = Some(circle.radius),
+                    Some(r0) if (circle.radius - r0).abs() > 1e-6 * r0.max(1.0) => return None,
+                    Some(_) => {}
+                }
+                let (sin, cos) = libm::sincos(anchor.fraction * std::f64::consts::TAU);
+                let center = self.transform.paper(circle.center.into());
                 [center[0] + cos * radius_mm, center[1] + sin * radius_mm]
             };
             tips.push(tip);
@@ -903,8 +980,8 @@ impl DimensionGeometry {
             return None;
         }
         let id = TopoId::parse(&dimension.arc)?;
-        if self.data.spheres.contains(&id)
-            && let Some(circle) = self.data.projected_circles.get(&id)
+        if let Some(circle) = self.data.projected_circles.get(&id)
+            && !self.data.arcs.contains_key(&id)
         {
             let radius_mm = circle.radius / self.transform.scale;
             if !(radius_mm.is_finite() && radius_mm > 0.0)
@@ -1196,7 +1273,7 @@ impl DimensionGeometry {
         self.data
             .targets
             .iter()
-            .filter(move |&(&(_, kind), &points)| supports(kind, points, direction))
+            .filter(move |&(&(_, kind), &points)| kind != AnchorKind::Edge && supports(kind, points, direction))
             .map(|(&(id, kind), &points)| (id, kind, points.map(|p| self.transform.paper(p))))
     }
 
@@ -1208,8 +1285,31 @@ impl DimensionGeometry {
         self.edge_segments(&self.data.straight_edges)
     }
 
-    pub fn angular_targets(&self) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
+    pub fn edge_targets(&self) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
         self.straight_targets().chain(self.edge_segments(&self.data.hole_patterns.axes))
+    }
+
+    pub fn angular_targets(&self) -> impl Iterator<Item = (TopoId, [[f64; 2]; 2])> + '_ {
+        self.edge_targets()
+    }
+
+    /// Curves selectable by a radius or arc-length tool: visible arcs and full circles.
+    pub fn curve_targets(&self) -> impl Iterator<Item = (TopoId, Geometry)> + '_ {
+        use std::f64::consts::TAU;
+        let centers = self.data.projected_circles.iter().filter(|(id, _)| !self.data.spheres.contains(id) && !self.data.arcs.contains_key(id)).map(
+            |(&id, circle)| {
+                (
+                    id,
+                    Geometry::Arc {
+                        center: self.transform.paper(circle.center.into()),
+                        radius_mm: circle.radius / self.transform.scale,
+                        start_rad: 0.0,
+                        sweep_rad: TAU,
+                    },
+                )
+            },
+        );
+        self.arc_targets().chain(centers)
     }
 
     fn angular_lines(&self, edges: &[String; 2]) -> Option<[&ProjectedStraightEdge; 2]> {
@@ -1309,24 +1409,60 @@ impl DimensionGeometry {
             supports(anchor.kind, points, dimension.direction).then_some(points)
         });
         let [a, b] = [a?, b?];
-        let anchors = match dimension.direction {
-            LinearDirection::Aligned => [a[0], b[0]],
-            direction => {
-                let across = usize::from(direction == LinearDirection::Horizontal);
-                let offset = self.transform.local(dimension.placement)[across];
-                let pick = |[start, end]: [[f64; 2]; 2]| {
-                    let mut point = start;
-                    point[across] = offset.clamp(start[across].min(end[across]), start[across].max(end[across]));
-                    point
-                };
-                [pick(a), pick(b)]
+        let edge_supports = dimension.anchors.iter().all(|anchor| anchor.kind == AnchorKind::Edge);
+        if edge_supports {
+            let (a0, a1) = (Vec2::from(a[0]), Vec2::from(a[1]));
+            let (b0, b1) = (Vec2::from(b[0]), Vec2::from(b[1]));
+            if a0 == a1 || b0 == b1 || !parallel2d(a0, a1, b0, b1) {
+                return None;
             }
-        };
-        let [from, to] = anchors;
-        let nominal_mm = match dimension.direction {
-            LinearDirection::Horizontal => (to[0] - from[0]).abs(),
-            LinearDirection::Vertical => (to[1] - from[1]).abs(),
-            LinearDirection::Aligned => libm::hypot(to[0] - from[0], to[1] - from[1]),
+        }
+        let (anchors, nominal_mm) = if edge_supports && dimension.direction == LinearDirection::Aligned {
+            let [a0x, a0y] = a[0];
+            let [b0x, b0y] = b[0];
+            let dx = a[1][0] - a0x;
+            let dy = a[1][1] - a0y;
+            let length = libm::hypot(dx, dy);
+            if length == 0.0 || !length.is_finite() {
+                return None;
+            }
+            let (ux, uy) = (dx / length, dy / length);
+            let nominal_mm = (ux * (b0y - a0y) - uy * (b0x - a0x)).abs();
+            if nominal_mm == 0.0 || !nominal_mm.is_finite() {
+                return None;
+            }
+            let a_span: (f64, f64) = (0.0, dx * ux + dy * uy);
+            let b_span = ((b[0][0] - a0x) * ux + (b[0][1] - a0y) * uy, (b[1][0] - a0x) * ux + (b[1][1] - a0y) * uy);
+            let (a_lo, a_hi) = (a_span.0.min(a_span.1), a_span.0.max(a_span.1));
+            let (b_lo, b_hi) = (b_span.0.min(b_span.1), b_span.0.max(b_span.1));
+            let local = self.transform.local(dimension.placement);
+            let desired = (local[0] - a0x) * ux + (local[1] - a0y) * uy;
+            let s = if b_lo <= a_hi && a_lo <= b_hi { desired.clamp(a_lo.max(b_lo), a_hi.min(b_hi)) } else { desired.clamp(a_lo, a_hi) };
+            let from = [a0x + ux * s, a0y + uy * s];
+            let foot = (from[0] - b0x) * ux + (from[1] - b0y) * uy;
+            let to = [b0x + ux * foot, b0y + uy * foot];
+            ([from, to], nominal_mm)
+        } else {
+            let anchors = match dimension.direction {
+                LinearDirection::Aligned => [a[0], b[0]],
+                direction => {
+                    let across = usize::from(direction == LinearDirection::Horizontal);
+                    let offset = self.transform.local(dimension.placement)[across];
+                    let pick = |[start, end]: [[f64; 2]; 2]| {
+                        let delta = end[across] - start[across];
+                        let t = if delta != 0.0 { ((offset - start[across]) / delta).clamp(0.0, 1.0) } else { 0.0 };
+                        std::array::from_fn(|axis| start[axis] + t * (end[axis] - start[axis]))
+                    };
+                    [pick(a), pick(b)]
+                }
+            };
+            let [from, to] = anchors;
+            let nominal_mm = match dimension.direction {
+                LinearDirection::Horizontal => (to[0] - from[0]).abs(),
+                LinearDirection::Vertical => (to[1] - from[1]).abs(),
+                LinearDirection::Aligned => libm::hypot(to[0] - from[0], to[1] - from[1]),
+            };
+            (anchors, nominal_mm)
         };
         if nominal_mm == 0.0 || !nominal_mm.is_finite() {
             return None;
