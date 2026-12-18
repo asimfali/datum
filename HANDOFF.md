@@ -4,15 +4,11 @@
 
 ## Задача
 
-**[В1.5 §4](status/drawing-documents.md), D482.** В `feat/extract-drawing` готов [перенос на копии](architecture/commands.md#перенос-встроенных-листов-d482) через CLI и MCP. Реализация в mcadr-model/src/drawing/document.rs и command.rs. DeepSeek провёл `scripts/check.sh` без OCP. PDF листов и книги совпали побайтно после переноса папки. Листы с правками в levels не поддержаны. Далее приёмка на проекте автора и решение о прекращении записи встроенных листов. Пока запись сохранена.
+**[В1.5 §5](status/drawing-documents.md), D483.** В `feat/extract-drawing` готов кэш проекций в mcadr-model/src/drawing.rs и mcadr-view/src/drawing.rs. DeepSeek провёл `scripts/check.sh` без OCP. Далее параллельный расчёт видов, сверка PDF и Criterion.
 
-**[В1.5 §3](status/drawing-documents.md), D479–D481.** #388 в main. В `feat/linked-sketch-view` — связанный эскиз модели, выборочный расчёт графа, окно и PDF. [Пример](architecture/commands.md#связанный-вид-эскиза-d481). `scripts/check.sh` прошёл (без OCP), PDF совпали на 1/4/16 потоках. Далее ручная приёмка в Windows, затем §4. Состав сборки подключим на этапе сборок.
+**В1.5 §4, D482.** 51f10b6 — [перенос на копии](architecture/commands.md#перенос-встроенных-листов-d482) через CLI и MCP. PDF книги совпал после переноса папки. Листы с правками в levels не поддержаны. Запись встроенных листов сохраняем до приёмки автором.
 
-**D477–D478.** Ребрендинг MCADR, расширения `.mpt/.mdw/.mam` и MSI вошли в main (#382–384). Сухой прогон MSI прошёл.
-
-[DeepSeek](DEEPSEEK.md) — передай шаг плана и дождись отчёта. Тесты запускает DeepSeek. Затем финальное ревью и приёмка автором или доработка.
-
-**[В1.5 §2.2](status/drawing-documents.md#22-общие-команды-и-выпуск).** Автор принял §2.1 (D467–D474). D475 — команда `drawing` для CLI и MCP, общие с окном правки листов и выпуск PDF. См. [пример](architecture/commands.md#самостоятельный-чертёж-d475), datum-model/src/drawing/command.rs и datum-view/src/app.rs.
+**В1.5 §3, D479–D481.** [Связанный эскиз](architecture/commands.md#связанный-вид-эскиза-d481) ждёт ручной приёмки в Windows. Состав сборки отложен до этапа сборок.
 
 **[Типовые центры видов](status/ESKD/views.md), D456.** Реализованы схемы А4–А0 в СТП, создание и смена формата с переносом размеров. Ручная доводка сохраняется до смены формата или ориентации. Тесты в drawing/standard.rs, проверка scripts/check.sh. Осталась ручная приёмка в Windows.
 

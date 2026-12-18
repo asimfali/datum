@@ -1612,6 +1612,117 @@ mod tests {
     }
 
     #[test]
+    fn view_move_label_scale_and_undo_reuse_projection_geometry() {
+        let dir = temp_dir("incremental-view-layout");
+        let model = dir.join("part.json");
+        let model_text = json!({
+            "format": "datum/1",
+            "features": [{"name": "body", "op": "prism", "polygon": [[0, 0], [40, 0], [40, 20], [0, 20]], "z0": 0, "z1": 10}]
+        })
+        .to_string();
+        fs::write(&model, &model_text).unwrap();
+        let path = dir.join("drawing.drawing.json");
+        let drawing = json!({
+            "format": "datum-drawing/1",
+            "source": "part.json",
+            "sheets": [{
+                "name": "sheet", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4",
+                "metadata": {(VIEWS_KEY): [
+                    {"direction": "front", "origin": [50, 200], "scale": 1},
+                    {"direction": "top", "parent": "front", "origin": [50, 130], "scale": 1}
+                ]}
+            }]
+        });
+        fs::write(&path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+        let doc = DrawingDocument::open(&path).unwrap();
+        let mut preview = DrawingPreview::default();
+        let first = preview.render(&doc).unwrap();
+        assert_eq!((first.computed_projections, first.reused_projections), (3, 0));
+
+        let mut moved = doc.clone();
+        {
+            let views = moved.sheets_mut()[0]["metadata"][VIEWS_KEY].as_array_mut().unwrap();
+            views[0]["origin"] = json!([55, 205]);
+            views[1]["origin"] = json!([55, 135]);
+        }
+        let moved_result = preview.render(&moved).unwrap();
+        assert_eq!((moved_result.computed_projections, moved_result.reused_projections), (0, 3), "moving a view re-projects");
+
+        let mut labelled = moved.clone();
+        labelled.sheets_mut()[0].insert("properties".into(), json!({"title": "Новая надпись"}));
+        let labelled_result = preview.render(&labelled).unwrap();
+        assert_eq!((labelled_result.computed_projections, labelled_result.reused_projections), (0, 3), "editing a label re-projects");
+
+        let mut scaled = labelled.clone();
+        for view in scaled.sheets_mut()[0]["metadata"][VIEWS_KEY].as_array_mut().unwrap() {
+            view["scale"] = json!(2.0);
+        }
+        let scaled_result = preview.render(&scaled).unwrap();
+        assert_eq!((scaled_result.computed_projections, scaled_result.reused_projections), (0, 3), "changing a view scale re-projects");
+
+        // Changing the source to another body computes only the views that use it; returning to
+        // the old source (undo) reuses the geometry retained by the content-keyed cache.
+        let mut changed_json: Value = serde_json::from_str(&model_text).unwrap();
+        changed_json["features"][0]["z1"] = json!(15);
+        let changed_doc = crate::parse_doc(&changed_json.to_string()).unwrap();
+        let original_doc = crate::parse_doc(&model_text).unwrap();
+        let changed = preview.render_with(&scaled, &|path| (path == model).then_some(&changed_doc)).unwrap();
+        assert_eq!((changed.computed_projections, changed.reused_projections), (3, 0));
+        let restored = preview.render_with(&scaled, &|path| (path == model).then_some(&original_doc)).unwrap();
+        assert_eq!(
+            (restored.computed_projections, restored.reused_projections),
+            (0, 3),
+            "undoing the source change reuses the previous projection geometry"
+        );
+
+        let mut session = DrawingSession::open(&path).unwrap();
+        session
+            .edit(|doc| {
+                let views = doc.sheets_mut()[0]["metadata"][VIEWS_KEY].as_array_mut().unwrap();
+                views[0]["origin"] = json!([60, 210]);
+                Ok(())
+            })
+            .unwrap();
+        let edited = preview.render(session.doc()).unwrap();
+        assert_eq!((edited.computed_projections, edited.reused_projections), (0, 3));
+        session.undo().unwrap();
+        let undone = preview.render(session.doc()).unwrap();
+        assert_eq!((undone.computed_projections, undone.reused_projections), (0, 3), "drawing undo reuses geometry");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn projection_geometry_reused_between_sheets_and_documents() {
+        let dir = temp_dir("projection-reuse-sheets-documents");
+        fs::write(
+            dir.join("part.json"),
+            json!({"format":"datum/1","features":[{"name":"body","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":5}]}).to_string(),
+        )
+        .unwrap();
+        let drawing = json!({
+            "format": "datum-drawing/1",
+            "source": "part.json",
+            "sheets": [
+                {"name": "first", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4"},
+                {"name": "second", "op": "drawing_sheet", "inputs": ["first", "body"], "standard": "ESKD", "format": "A4"}
+            ]
+        });
+        let first = dir.join("first.drawing.json");
+        let second = dir.join("second.drawing.json");
+        for path in [&first, &second] {
+            fs::write(path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+        }
+        let mut preview = DrawingPreview::default();
+        let doc = DrawingDocument::open(&first).unwrap();
+        let reused = preview.render(&doc).unwrap();
+        assert_eq!((reused.computed_projections, reused.reused_projections), (3, 3), "the second sheet reuses the first sheet's geometry");
+        let other = DrawingDocument::open(&second).unwrap();
+        let shared = preview.render(&other).unwrap();
+        assert_eq!((shared.computed_projections, shared.reused_projections), (0, 6), "another document reuses the same geometry");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn independent_variants_share_one_sheet_and_reuse_models_across_sheets() {
         use super::super::{FontStore, Geometry, layout_sources};
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");

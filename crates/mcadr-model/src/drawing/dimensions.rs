@@ -429,6 +429,7 @@ mod hole_pattern_tests {
 }
 
 // Instances of one projection share model-space references and visible fragments.
+#[derive(Default)]
 pub(super) struct ProjectionTargets {
     targets: BTreeMap<(TopoId, AnchorKind), [[f64; 2]; 2]>,
     straight_edges: BTreeMap<TopoId, ProjectedStraightEdge>,
@@ -440,6 +441,43 @@ pub(super) struct ProjectionTargets {
     spheres: BTreeSet<TopoId>,
     corners: BTreeMap<TopoId, [Vec2; 2]>,
     small_fillet_corners: BTreeMap<TopoId, Vec2>,
+}
+
+impl ProjectionTargets {
+    /// Rough retained size of the dynamic target tables and visible fragments for cache limits.
+    pub(super) fn estimated_bytes(&self) -> usize {
+        let line = std::mem::size_of::<[Vec2; 2]>();
+        let edge_bytes = |edge: &ProjectedStraightEdge| std::mem::size_of::<ProjectedStraightEdge>() + edge.visible.len() * line;
+        let circle_bytes = |circle: &ProjectedCircle| std::mem::size_of::<ProjectedCircle>() + circle.visible.len() * line;
+        let arc_bytes = |arc: &ProjectedArc| std::mem::size_of::<ProjectedArc>() + arc.visible.len() * line;
+        let cylinder_bytes = |cylinder: &ProjectedCylinder| {
+            std::mem::size_of::<ProjectedCylinder>() + cylinder.visible_sides.iter().map(|side| side.len() * line).sum::<usize>()
+        };
+        let mut bytes = std::mem::size_of::<Self>() + 128;
+        bytes += self.targets.len() * (std::mem::size_of::<(TopoId, AnchorKind)>() + std::mem::size_of::<[[f64; 2]; 2]>() + 32);
+        bytes += self.straight_edges.values().map(|edge| edge_bytes(edge) + std::mem::size_of::<TopoId>() + 32).sum::<usize>();
+        bytes += self.arcs.values().map(|arc| arc_bytes(arc) + std::mem::size_of::<TopoId>() + 32).sum::<usize>();
+        bytes += self.circles.len() * std::mem::size_of::<(Vec2, f64)>();
+        bytes += self.projected_circles.values().map(|circle| circle_bytes(circle) + std::mem::size_of::<TopoId>() + 32).sum::<usize>();
+        bytes += self.cylinders.values().map(|cylinder| cylinder_bytes(cylinder) + std::mem::size_of::<TopoId>() + 32).sum::<usize>();
+        bytes += self.spheres.len() * (std::mem::size_of::<TopoId>() + 16);
+        bytes += self.corners.len() * (std::mem::size_of::<TopoId>() + std::mem::size_of::<[Vec2; 2]>() + 32);
+        bytes += self.small_fillet_corners.len() * (std::mem::size_of::<TopoId>() + std::mem::size_of::<Vec2>() + 32);
+        bytes += self.hole_patterns.rings.len() * (std::mem::size_of::<TopoId>() + std::mem::size_of::<PitchCircle>() + 32)
+            + self.hole_patterns.rings.values().map(|ring| ring.angles.len() * std::mem::size_of::<f64>()).sum::<usize>();
+        bytes += self.hole_patterns.axes.values().map(|edge| edge_bytes(edge) + std::mem::size_of::<TopoId>() + 32).sum::<usize>();
+        bytes += self.hole_patterns.radial.len() * (std::mem::size_of::<[u64; 2]>() + std::mem::size_of::<f64>() + 32);
+        bytes += self.hole_patterns.counts.len() * (std::mem::size_of::<TopoId>() + std::mem::size_of::<u32>() + 32);
+        bytes += self.hole_patterns.centers.len() * (std::mem::size_of::<[u64; 2]>() + std::mem::size_of::<Option<usize>>() + 32);
+        bytes += self.hole_patterns.grids.len() * std::mem::size_of::<[Vec<f64>; 2]>()
+            + self
+                .hole_patterns
+                .grids
+                .iter()
+                .map(|grid| grid.iter().map(|axis| axis.len() * std::mem::size_of::<f64>()).sum::<usize>())
+                .sum::<usize>();
+        bytes
+    }
 }
 
 /// Selectable points and straight bend axes. Positions are in model or blank millimetres.

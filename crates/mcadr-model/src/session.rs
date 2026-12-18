@@ -1,6 +1,7 @@
 //! An editing session and the command registry (ARCHITECTURE §6.1): one table of commands with
 //! JSON parameters, used by MCP and any other front end.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,6 +55,8 @@ pub struct Session {
     /// Bodies laid flat (D164), by the body's hash and the settings: a perforated sheet is not
     /// unfolded again for an edit that leaves it as it was.
     flat_memo: BTreeMap<[u8; 32], Arc<Result<Flat, String>>>,
+    /// Body drawing projections reused across previews and edits (В1.5 §5, D452).
+    drawing_cache: RefCell<crate::drawing::ProjectionCache>,
 }
 
 /// A moment of a session to come back to.
@@ -91,6 +94,7 @@ impl Default for Session {
             undo: Vec::new(),
             redo: Vec::new(),
             flat_memo: BTreeMap::new(),
+            drawing_cache: RefCell::new(crate::drawing::ProjectionCache::default()),
         }
     }
 }
@@ -2312,10 +2316,19 @@ impl Session {
         Ok(())
     }
 
+    /// Projection counts of the latest drawing preview: `(computed, reused)`.
+    pub fn drawing_projection_counts(&self) -> (usize, usize) {
+        self.drawing_cache.borrow().counts()
+    }
+
     /// Drawing sheets and their fonts for a preview of the current document level.
     pub fn drawing_pages(&self) -> Result<(Vec<crate::drawing::DrawingPage>, mcadr_drawing::font::FontStore), String> {
         let project = self.project();
-        let (mut pages, fonts) = crate::drawing::document_pages(&self.graph, &self.last, project.as_deref())?;
+        let (mut pages, fonts) = {
+            let mut cache = self.drawing_cache.borrow_mut();
+            cache.reset_counts();
+            crate::drawing::document_pages_with_cache(&self.graph, &self.last, project.as_deref(), &mut cache)?
+        };
         if !pages.is_empty() {
             let lib = library::load("drawing", project.as_deref());
             let names: Arc<[String]> = lib.entries.iter().map(|entry| entry.name().to_owned()).collect();
