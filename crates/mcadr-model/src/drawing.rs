@@ -1823,32 +1823,81 @@ fn bodies_bounds(bodies: &[ViewBody<'_>]) -> Option<(Vec3, Vec3)> {
 const PROJECTION_CACHE_ENTRIES: usize = 64;
 const PROJECTION_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
-struct ProjectionCacheEntry {
-    geometry: Arc<ProjectionGeometry>,
+struct CacheSlot<T> {
+    value: Arc<T>,
     bytes: usize,
     used: u64,
 }
 
-pub(crate) struct ProjectionCache {
-    entries: BTreeMap<[u8; 32], ProjectionCacheEntry>,
+/// Bounded least-recently-used store shared by projection geometry and cut-plane contours.
+struct LruCache<K, T> {
+    entries: BTreeMap<K, CacheSlot<T>>,
     bytes: usize,
     clock: u64,
     max_entries: usize,
     max_bytes: usize,
+}
+
+impl<K: Ord + Copy, T> LruCache<K, T> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self { entries: BTreeMap::new(), bytes: 0, clock: 0, max_entries, max_bytes }
+    }
+
+    fn lookup(&mut self, key: &K) -> Option<Arc<T>> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.used = self.clock;
+        Some(Arc::clone(&entry.value))
+    }
+
+    fn insert(&mut self, key: K, value: Arc<T>, bytes: usize) {
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.bytes += bytes;
+        self.entries.insert(key, CacheSlot { value, bytes, used: self.clock });
+        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, entry)| entry.used).map(|(key, _)| *key) else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+}
+
+/// Cut-plane contour cache key: body content hash and the resolved plane offset bits.
+type SectionKey = ([u8; 32], u64);
+
+fn section_contours_bytes(contours: &[Vec<Vec2>]) -> usize {
+    std::mem::size_of::<Vec<Vec2>>()
+        + contours.iter().map(|ring| std::mem::size_of::<Vec<Vec2>>() + ring.len() * std::mem::size_of::<Vec2>()).sum::<usize>()
+}
+
+pub(crate) struct ProjectionCache {
+    projections: LruCache<[u8; 32], ProjectionGeometry>,
+    /// Contours where the body meets z = offset in model XY; not a section view or hatching.
+    sections: LruCache<SectionKey, Vec<Vec<Vec2>>>,
     computed: usize,
     reused: usize,
+    section_computed: usize,
+    section_reused: usize,
 }
 
 impl Default for ProjectionCache {
     fn default() -> Self {
         Self {
-            entries: BTreeMap::new(),
-            bytes: 0,
-            clock: 0,
-            max_entries: PROJECTION_CACHE_ENTRIES,
-            max_bytes: PROJECTION_CACHE_BYTES,
+            projections: LruCache::new(PROJECTION_CACHE_ENTRIES, PROJECTION_CACHE_BYTES),
+            sections: LruCache::new(PROJECTION_CACHE_ENTRIES, PROJECTION_CACHE_BYTES),
             computed: 0,
             reused: 0,
+            section_computed: 0,
+            section_reused: 0,
         }
     }
 }
@@ -1863,37 +1912,45 @@ impl ProjectionCache {
         (self.computed, self.reused)
     }
 
+    pub(crate) fn section_counts(&self) -> (usize, usize) {
+        (self.section_computed, self.section_reused)
+    }
+
     #[cfg(test)]
     fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
-        Self { max_entries, max_bytes, ..Self::default() }
+        Self { projections: LruCache::new(max_entries, max_bytes), ..Self::default() }
+    }
+
+    #[cfg(test)]
+    fn with_section_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self { sections: LruCache::new(max_entries, max_bytes), ..Self::default() }
     }
 
     fn lookup(&mut self, key: &[u8; 32]) -> Option<Arc<ProjectionGeometry>> {
-        let entry = self.entries.get_mut(key)?;
-        self.clock = self.clock.wrapping_add(1);
-        entry.used = self.clock;
-        Some(Arc::clone(&entry.geometry))
+        self.projections.lookup(key)
     }
 
     fn insert(&mut self, key: [u8; 32], geometry: Arc<ProjectionGeometry>) {
         let bytes = geometry.estimated_bytes();
-        if bytes > self.max_bytes {
-            return;
+        self.projections.insert(key, geometry, bytes);
+    }
+
+    /// Intersect a body with z = offset and cache the plane contours by body content and offset
+    /// bits. These are only intersection rings in the cutting plane, not a section view,
+    /// hidden-line removal or hatching; direction, side, paper layout, scale and IDs do not
+    /// enter the key. Kernel errors, including tangencies, are returned and never cached.
+    pub(crate) fn section_contours(&mut self, body: &Body, offset: f64) -> Result<Arc<Vec<Vec<Vec2>>>, String> {
+        let offset = if offset == 0.0 { 0.0 } else { offset };
+        let key = (body.hash(), offset.to_bits());
+        if let Some(contours) = self.sections.lookup(&key) {
+            self.section_reused += 1;
+            return Ok(contours);
         }
-        if let Some(old) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(old.bytes);
-        }
-        self.clock = self.clock.wrapping_add(1);
-        self.bytes += bytes;
-        self.entries.insert(key, ProjectionCacheEntry { geometry, bytes, used: self.clock });
-        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
-            let Some(oldest) = self.entries.iter().min_by_key(|(_, entry)| entry.used).map(|(key, _)| *key) else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(removed.bytes);
-            }
-        }
+        let contours = Arc::new(body.cylindrical_section_xy(offset).map_err(|e| e.to_string())?);
+        let bytes = section_contours_bytes(&contours);
+        self.sections.insert(key, Arc::clone(&contours), bytes);
+        self.section_computed += 1;
+        Ok(contours)
     }
 
     fn prepare(&mut self, bodies: &[ProjectionBody<'_>], directions: &[ProjectionDirection]) -> Result<Vec<Arc<ProjectionGeometry>>, String> {
@@ -3094,12 +3151,12 @@ mod tests {
         let directions = [ProjectionDirection::Front, ProjectionDirection::Top, ProjectionDirection::Left];
         limited.prepare(&[ProjectionBody::single(&first_value)], &directions).unwrap();
         assert_eq!(limited.computed, 3);
-        assert_eq!(limited.entries.len(), 2, "the cache evicts old entries");
+        assert_eq!(limited.projections.entries.len(), 2, "the cache evicts old entries");
         let _ = limited.prepare(&[ProjectionBody::single(&first_value)], &[ProjectionDirection::Front]).unwrap();
         assert_eq!(limited.computed, 4, "the evicted entry is recomputed");
         let mut tiny = ProjectionCache::with_limits(100, 1);
         tiny.prepare(&[ProjectionBody::single(&first_value)], &[ProjectionDirection::Front]).unwrap();
-        assert!(tiny.entries.is_empty(), "an entry over the byte budget is not retained");
+        assert!(tiny.projections.entries.is_empty(), "an entry over the byte budget is not retained");
         tiny.prepare(&[ProjectionBody::single(&first_value)], &[ProjectionDirection::Front]).unwrap();
         assert_eq!(tiny.computed, 2);
 
@@ -3110,10 +3167,10 @@ mod tests {
         assert!(total > target_bytes, "the geometry estimate includes the targets");
         let mut below = ProjectionCache::with_limits(100, total - 1);
         below.prepare(&[ProjectionBody::single(&first_value)], &directions).unwrap();
-        assert!(below.entries.is_empty(), "a budget below lines+targets does not retain the geometry");
+        assert!(below.projections.entries.is_empty(), "a budget below lines+targets does not retain the geometry");
         let mut exact = ProjectionCache::with_limits(100, total);
         exact.prepare(&[ProjectionBody::single(&first_value)], &directions).unwrap();
-        assert_eq!(exact.entries.len(), 1, "the exact line+targets budget retains the geometry");
+        assert_eq!(exact.projections.entries.len(), 1, "the exact line+targets budget retains the geometry");
     }
 
     #[test]
@@ -3671,6 +3728,10 @@ mod tests {
         (graph, eval)
     }
 
+    fn contour_bits(contours: &[Vec<Vec2>]) -> Vec<Vec<[u64; 2]>> {
+        contours.iter().map(|ring| ring.iter().map(|p| [p.x.to_bits(), p.y.to_bits()]).collect()).collect()
+    }
+
     #[test]
     fn flange_section_xy() {
         let (graph, eval) = drawing_flange();
@@ -3695,6 +3756,197 @@ mod tests {
         }
         assert!(body.cylindrical_section_xy(36.).unwrap().is_empty());
         assert_eq!(body.hash(), hash);
+    }
+
+    #[test]
+    fn section_cache_tracks_each_cut_trace_and_reuses_unchanged() {
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let hash = body.hash();
+        let mut cache = ProjectionCache::default();
+        let at_zero = cache.section_contours(body, 0.).unwrap();
+        let at_minus_three = cache.section_contours(body, -3.).unwrap();
+        assert_eq!(cache.section_counts(), (2, 0));
+        assert_eq!(cache.sections.entries.len(), 2);
+        assert!(!Arc::ptr_eq(&at_zero, &at_minus_three));
+        assert_ne!(contour_bits(&at_zero), contour_bits(&at_minus_three));
+        let repeated = cache.section_contours(body, 0.).unwrap();
+        assert!(Arc::ptr_eq(&at_zero, &repeated));
+        assert_eq!(cache.section_counts(), (2, 1));
+
+        // Moving one trace to another offset computes only the new contour; the other stays cached.
+        let moved = cache.section_contours(body, 3.).unwrap();
+        assert_eq!(cache.section_counts(), (3, 1));
+        assert_eq!(cache.sections.entries.len(), 3);
+        assert!(!Arc::ptr_eq(&at_zero, &moved));
+        assert_ne!(contour_bits(&at_zero), contour_bits(&moved));
+        let still_cached = cache.section_contours(body, -3.).unwrap();
+        assert!(Arc::ptr_eq(&at_minus_three, &still_cached));
+        assert_eq!(cache.section_counts(), (3, 2));
+        assert_eq!(body.hash(), hash);
+    }
+
+    #[test]
+    fn section_cache_ignores_view_direction_and_layout_edits() {
+        use serde_json::json;
+
+        let (graph, eval) = drawing_flange();
+        let source = graph.find("drill").unwrap();
+        let value = eval.results[source as usize].as_ref().unwrap().clone();
+        let body = value.body().unwrap();
+        let mut cache = ProjectionCache::default();
+        let first = cache.section_contours(body, 0.).unwrap();
+        // The key has no view direction, side, placement, scale or view/sheet identity.
+        let _ = cache.prepare(&[ProjectionBody::single(&value)], &[ProjectionDirection::Front, ProjectionDirection::Back]).unwrap();
+        assert_eq!(cache.computed, 2);
+        let after_directions = cache.section_contours(body, 0.).unwrap();
+        assert!(Arc::ptr_eq(&first, &after_directions));
+        assert_eq!(cache.section_counts(), (1, 1));
+
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("tests/models/drawing-flange.json");
+        let mut session = crate::Session::default();
+        session.execute("open", &json!({"path": path.display().to_string()})).unwrap();
+        let initial = session.drawing_section_contours("drill", 0.).unwrap();
+        assert_eq!(session.drawing_section_counts(), (1, 0));
+        let (pages, _) = session.drawing_pages().unwrap();
+        let mut views = pages[0].views.clone();
+        for view in &mut views {
+            view.origin[0] += 1.0;
+        }
+        session.execute("set_drawing_views", &json!({"sheet": "drawing", "views": serde_json::to_value(&views).unwrap()})).unwrap();
+        let _ = session.drawing_pages().unwrap();
+        let after_layout = session.drawing_section_contours("drill", 0.).unwrap();
+        assert!(Arc::ptr_eq(&initial, &after_layout));
+        assert_eq!(session.drawing_section_counts(), (1, 1));
+    }
+
+    #[test]
+    fn section_cache_invalidates_when_the_body_changes() {
+        let (graph, eval) = drawing_flange();
+        let drill = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let flange = eval.results[graph.find("flange").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let mut cache = ProjectionCache::default();
+        let drilled = cache.section_contours(drill, 0.).unwrap();
+        let without_holes = cache.section_contours(flange, 0.).unwrap();
+        assert_eq!(cache.section_counts(), (2, 0));
+        assert_ne!(drill.hash(), flange.hash());
+        assert_ne!(contour_bits(&drilled), contour_bits(&without_holes));
+        let drilled_again = cache.section_contours(drill, 0.).unwrap();
+        assert!(Arc::ptr_eq(&drilled, &drilled_again));
+        assert_eq!(cache.section_counts(), (2, 1));
+    }
+
+    #[test]
+    fn section_cache_does_not_store_tangent_errors() {
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let mut cache = ProjectionCache::default();
+        let ok = cache.section_contours(body, 0.).unwrap();
+        let counts = cache.section_counts();
+        let entries = cache.sections.entries.len();
+        let first = cache.section_contours(body, 5.0).unwrap_err();
+        assert!(first.contains("degenerate") && first.contains("ambiguous"), "{first}");
+        assert_eq!(cache.section_counts(), counts);
+        assert_eq!(cache.sections.entries.len(), entries);
+        assert!(!cache.sections.entries.contains_key(&(body.hash(), 5.0_f64.to_bits())));
+        let second = cache.section_contours(body, 5.0).unwrap_err();
+        assert_eq!(second, first);
+        assert_eq!(cache.section_counts(), counts);
+        assert_eq!(cache.sections.entries.len(), entries);
+        let ok_again = cache.section_contours(body, 0.).unwrap();
+        assert!(Arc::ptr_eq(&ok, &ok_again));
+        assert_eq!(cache.section_counts(), (counts.0, counts.1 + 1));
+    }
+
+    #[test]
+    fn section_contours_are_bitwise_stable_across_thread_pools() {
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let hash = body.hash();
+        let offsets = [0., 3.];
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let direct: Vec<_> = offsets.iter().map(|&z| contour_bits(&body.cylindrical_section_xy(z).unwrap())).collect();
+                let mut cache = ProjectionCache::default();
+                let cached: Vec<_> = offsets.iter().map(|&z| contour_bits(&cache.section_contours(body, z).unwrap())).collect();
+                let again: Vec<_> = offsets
+                    .iter()
+                    .map(|&z| {
+                        let before = cache.section_contours(body, z).unwrap();
+                        let after = cache.section_contours(body, z).unwrap();
+                        assert!(Arc::ptr_eq(&before, &after));
+                        contour_bits(&before)
+                    })
+                    .collect();
+                assert_eq!(cache.section_counts(), (2, 4));
+                (direct, cached, again)
+            })
+        };
+        let expected = run(1);
+        assert_eq!(expected.0, expected.1);
+        assert_eq!(expected.0, expected.2);
+        for threads in [4, 16] {
+            assert_eq!(run(threads), expected, "{threads} threads");
+        }
+        assert_eq!(body.hash(), hash);
+    }
+
+    #[test]
+    fn section_cache_limits_entries_and_bytes() {
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let reference = body.cylindrical_section_xy(0.).unwrap();
+        let bytes = section_contours_bytes(&reference);
+        let hash = body.hash();
+
+        let mut two = ProjectionCache::with_section_limits(2, usize::MAX);
+        let _ = two.section_contours(body, 0.).unwrap();
+        let _ = two.section_contours(body, 3.).unwrap();
+        let _ = two.section_contours(body, 0.).unwrap();
+        let _ = two.section_contours(body, 1.).unwrap();
+        assert_eq!(two.sections.entries.len(), 2);
+        assert!(two.sections.entries.contains_key(&(hash, 0.0_f64.to_bits())));
+        assert!(two.sections.entries.contains_key(&(hash, 1.0_f64.to_bits())));
+        assert!(!two.sections.entries.contains_key(&(hash, 3.0_f64.to_bits())), "the least recently used entry is evicted");
+        assert_eq!(two.section_counts(), (3, 1));
+
+        let mut one = ProjectionCache::with_section_limits(1, usize::MAX);
+        let _ = one.section_contours(body, 0.).unwrap();
+        let _ = one.section_contours(body, 3.).unwrap();
+        assert_eq!(one.sections.entries.len(), 1);
+        assert!(!one.sections.entries.contains_key(&(hash, 0.0_f64.to_bits())));
+        assert_eq!(one.section_counts(), (2, 0));
+        let _ = one.section_contours(body, 0.).unwrap();
+        assert_eq!(one.section_counts(), (3, 0));
+
+        let mut tiny = ProjectionCache::with_section_limits(100, bytes - 1);
+        let _ = tiny.section_contours(body, 0.).unwrap();
+        assert!(tiny.sections.entries.is_empty(), "a contour larger than the byte budget is not retained");
+        let _ = tiny.section_contours(body, 0.).unwrap();
+        assert_eq!(tiny.section_counts(), (2, 0));
+
+        let mut exact = ProjectionCache::with_section_limits(100, bytes);
+        let first = exact.section_contours(body, 0.).unwrap();
+        assert_eq!(exact.sections.entries.len(), 1);
+        let again = exact.section_contours(body, 0.).unwrap();
+        assert_eq!(exact.section_counts(), (1, 1));
+        assert!(Arc::ptr_eq(&first, &again));
+    }
+
+    #[test]
+    fn section_cache_normalizes_negative_zero_offset() {
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let mut cache = ProjectionCache::default();
+        let negative_zero = cache.section_contours(body, -0.0).unwrap();
+        let positive_zero = cache.section_contours(body, 0.0).unwrap();
+        assert!(Arc::ptr_eq(&negative_zero, &positive_zero));
+        assert_eq!(cache.section_counts(), (1, 1));
+        assert_eq!(cache.sections.entries.len(), 1);
+        assert!(cache.sections.entries.contains_key(&(body.hash(), 0.0_f64.to_bits())));
+        let expected = body.cylindrical_section_xy(0.0).unwrap();
+        assert_eq!(contour_bits(&negative_zero), contour_bits(&expected));
+        assert_eq!(negative_zero.len(), 4);
     }
 
     #[test]

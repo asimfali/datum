@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use mcadr_brep::{Body, Curve, Ix, Surface, TopoId};
 use mcadr_graph::{Evaluation, Evaluator, Graph, NodeIx, Op, Value as Feature, ValueRef};
-use mcadr_math::Vec3;
 use mcadr_math::expr::{ExprError, Num, parameter_values};
+use mcadr_math::{Vec2, Vec3};
 use mcadr_ops::{Flat, PartDef, PatternInstance, Placed, Placement};
 use serde_json::{Map, Value, json};
 
@@ -2319,6 +2319,21 @@ impl Session {
     /// Projection counts of the latest drawing preview: `(computed, reused)`.
     pub fn drawing_projection_counts(&self) -> (usize, usize) {
         self.drawing_cache.borrow().counts()
+    }
+
+    /// Cut-plane contours of body feature `name` at z = `offset`, in model XY.
+    ///
+    /// Only the closed intersection rings in the cutting plane are returned, not a section
+    /// view, hidden-line removal or hatching. The cache key is the body content hash and the
+    /// offset bits; view direction, side, layout, scale and IDs are irrelevant.
+    pub fn drawing_section_contours(&self, name: &str, offset: f64) -> Result<Arc<Vec<Vec<Vec2>>>, String> {
+        let body = self.body(name)?;
+        self.drawing_cache.borrow_mut().section_contours(body, offset)
+    }
+
+    /// Cut-plane contour cache counts: `(computed, reused)`.
+    pub fn drawing_section_counts(&self) -> (usize, usize) {
+        self.drawing_cache.borrow().section_counts()
     }
 
     /// Drawing sheets and their fonts for a preview of the current document level.

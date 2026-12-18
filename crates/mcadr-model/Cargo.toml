@@ -30,3 +30,7 @@ rayon = { workspace = true }
 name = "drawing"
 harness = false
 
+[[bench]]
+name = "section"
+harness = false
+

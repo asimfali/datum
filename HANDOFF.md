@@ -4,7 +4,9 @@
 
 ## Задача
 
-**[В1.5 §5](status/drawing-documents.md), D486.** В `feat/drawing-top-overflow` после 0c1cd27 кэш в mcadr-model/src/drawing.rs объединяет повторные направления перед параллельным расчётом ядра. DeepSeek провёл ревью, scripts/check.sh и Criterion (mcadr-model/benches/drawing.rs, результаты в плане). Линии и PDF совпали на 1/4/16 потоках. Далее [В2](status/ESKD/views.md), ключи следов разрезов и замер пространственного отбора на 10 000 отверстий.
+**[В1.5 §5](status/drawing-documents.md) → [В2](status/ESKD/views.md), D487.** В `feat/drawing-top-overflow` после 53fc5ba реализован кэш контуров фланца в mcadr-model/src/drawing.rs и session.rs. В benches/section.rs сравнили три способа отбора граней на 10 000 отверстий. Индекс остался в прототипе. DeepSeek провёл ревью, scripts/check.sh и Criterion. Далее В2 по D451 — записать зависимый вид с опорами следа на родителе, разрешить плоскость и сторону для фланца. Видимость за плоскостью и штриховка ещё впереди.
+
+**В1.5 §5, D486.** 53fc5ba — объединение повторных направлений до параллельного расчёта. Линии и PDF совпали на 1/4/16 потоках. Замеры Criterion в плане.
 
 **[В1.5 §5](status/drawing-documents.md), D485.** После #391 в ветке `feat/drawing-top-overflow` разрешён вынос вида и подписи вверх. В mcadr-model и mcadr-view изменены drawing.rs, тесты в drawing/document.rs и drawing/creation.rs. DeepSeek провёл ревью и scripts/check.sh. В Windows проверить выбор и перенос за верхней кромкой и приёмку проекций D483–D484 на копии drawing.mdw с test25.json. В PDF видна только часть на бумаге.
 

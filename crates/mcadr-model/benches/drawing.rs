@@ -4,29 +4,19 @@
 #![allow(clippy::expect_used)]
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+
+#[path = "support/mod.rs"]
+mod support;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use mcadr_drawing::font::FontStore;
 use mcadr_graph::Evaluator;
 use mcadr_model::Session;
 use mcadr_model::drawing::{DrawingView, layout_graph_sheets};
-use rayon::ThreadPool;
 use serde_json::{Value, json};
+use support::{pools, repo_root};
 
 const MODELS: [(&str, &str, &str); 2] = [("flange", "flange.json", "flange"), ("perforated", "perforation.json", "perforated")];
-
-fn pools() -> Vec<(String, ThreadPool)> {
-    let all = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let mut threads = vec![1, all];
-    threads.sort_unstable();
-    threads.dedup();
-    threads.into_iter().map(|n| (format!("threads={n}"), rayon::ThreadPoolBuilder::new().num_threads(n).build().expect("thread pool"))).collect()
-}
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).expect("workspace root").to_path_buf()
-}
 
 fn fonts() -> FontStore {
     FontStore::load_dirs(&[repo_root().join("fonts")]).expect("fonts")
