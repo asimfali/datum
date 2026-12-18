@@ -7,17 +7,21 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use mcadr_brep::orthographic_views;
-use mcadr_brep::{Body, BrepError, STANDARD_FRAMES, TopoId, ViewBody, projections_of_bodies_in_frames, section_projection};
+use mcadr_brep::{
+    Body, BrepError, STANDARD_FRAMES, SectionRegion, TopoId, ViewBody, classify_section_regions, projections_of_bodies_in_frames,
+    section_projection_regions,
+};
 use mcadr_drawing::dimension::{
     AngularLine, ArcLengthLine, ArrowClearance, ChamferCallout, DiameterLine, DimensionLayout, LinearDimension, LinearDirection, LinearMark,
     RadiusLine, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, break_around_arrows, break_centerline, stroke_inside_rect,
     stroke_intersects_rect, text_clearances,
 };
 use mcadr_drawing::font::{FontFace, FontStore, TextStyle};
+use mcadr_drawing::hatch::{HatchRegion, hatch_regions, text_masks};
 use mcadr_drawing::pdf::{Geometry, Stroke};
 use mcadr_drawing::sheet::{
-    Align, DrawingElement, Orientation, PlacedText, ResolvedLayer, SheetLayout, SheetRect, SheetSpec, StandardTemplate, ViewCenters, layout_sheet,
-    layout_technical_requirements, merge_properties, reserved_rects, view_area,
+    Align, DrawingElement, HatchStyle, Orientation, PlacedText, ResolvedLayer, SheetLayout, SheetRect, SheetSpec, StandardTemplate, ViewCenters,
+    layout_sheet, layout_technical_requirements, merge_properties, reserved_rects, view_area,
 };
 use mcadr_graph::{Evaluation, Graph};
 use mcadr_math::expr::{ExprError, parameter_values};
@@ -130,6 +134,8 @@ pub struct DrawingPage {
     pub standard_tables: Arc<BTreeMap<String, TableTemplate>>,
     pub linked_table: Option<LinkedTable>,
     pub table_rows: Vec<TableRow>,
+    /// Hatch style of the sheet standard, reused by draft previews on screen.
+    pub hatch: HatchStyle,
     dimensions: DimensionLayers,
     pub name: String,
     pub sheet: SheetLayout,
@@ -155,6 +161,7 @@ struct DimensionLayers {
     contours: Vec<(Stroke<'static>, Option<TopoId>)>,
     contour_views: Vec<(DimensionView, std::ops::Range<usize>)>,
     masked_lines: Vec<(Stroke<'static>, Option<TopoId>)>,
+    hatch: std::ops::Range<usize>,
     legend: std::ops::Range<usize>,
     tech_req_texts: std::ops::Range<usize>,
     texts_at: usize,
@@ -755,12 +762,14 @@ impl DrawingPage {
     pub fn preview_strokes<'a>(&'a self, preview: &'a DimensionOverlay) -> impl Iterator<Item = (Stroke<'static>, Option<TopoId>, bool)> + 'a {
         let layers = &self.dimensions;
         let legend = layers.legend.clone();
+        let hatch = layers.hatch.clone();
         preview
             .contour
             .iter()
             .copied()
             .zip(preview.contour_sources.iter().copied())
             .chain(preview.masked_lines.iter().copied())
+            .chain(self.strokes[hatch.clone()].iter().copied().zip(self.sources[hatch].iter().copied()))
             .chain(self.strokes[legend.clone()].iter().copied().zip(self.sources[legend].iter().copied()))
             .map(|(stroke, source)| (stroke, source, false))
             .chain(
@@ -962,6 +971,7 @@ fn layout_sources(
             standard_tables: Arc::clone(standard_tables),
             linked_table,
             table_rows,
+            hatch: template.hatch,
             dimensions: DimensionLayers::default(),
             name: node.name.clone(),
             sheet: laid,
@@ -1130,6 +1140,12 @@ fn layout_sources(
             page.strokes.push(stroke);
             page.sources.push(source);
         }
+        page.sheet.append_texts(texts);
+        let masks = text_masks(page.sheet.texts.iter(), fonts);
+        let hatch_strokes = section_hatch_strokes(&page, template, &masks);
+        let hatch_start = page.strokes.len();
+        push_flat_strokes(&mut page, hatch_strokes);
+        page.dimensions.hatch = hatch_start..page.strokes.len();
         if let Some(value) = node.metadata.get(FRAGMENTS_KEY) {
             let layer = template.resolved_layer(DrawingElement::Contour);
             push_flat_strokes(&mut page, local_fragment_strokes(value, &models.sketches, &node.name, &layer)?);
@@ -1149,12 +1165,49 @@ fn layout_sources(
         page.strokes.extend(legend);
         page.dimensions.legend = legend_start..page.strokes.len();
         page.strokes.extend(strokes);
-        page.sheet.append_texts(texts);
         page.sources.resize(page.strokes.len(), None);
         page.dimensions.blocked = blocked;
         out.push(page);
     }
     Ok(out)
+}
+
+/// Hatch lines and narrow-wall fills for every resolved section view, using one sheet-wide text
+/// mask list and the sheet standard's [`HatchStyle`]. Text masks are padded by half the thin line
+/// width so round caps stay clear of the text even when `text_gap_mm` is zero.
+fn section_hatch_strokes(page: &DrawingPage, template: &StandardTemplate, masks: &[[f64; 4]]) -> Vec<Stroke<'static>> {
+    let thin = template.resolved_layer(DrawingElement::Thin);
+    let fill = template.resolved_layer(DrawingElement::Contour);
+    let half_line = thin.width_mm * 0.5;
+    let padded_masks: Vec<[f64; 4]> =
+        masks.iter().map(|&[min_x, min_y, max_x, max_y]| [min_x - half_line, min_y - half_line, max_x + half_line, max_y + half_line]).collect();
+    let mut strokes = Vec::new();
+    for (key, preview) in &page.sections {
+        let Some(view) = page.views.iter().find(|view| view.key() == *key) else { continue };
+        let regions = preview.hatch_regions(view);
+        for geometry in hatch_regions(&regions, &template.hatch, &padded_masks) {
+            match geometry {
+                Geometry::Line { from, to } => strokes.push(Stroke {
+                    element: DrawingElement::Thin,
+                    geometry: Geometry::Line { from, to },
+                    width_mm: thin.width_mm,
+                    dash_mm: &[],
+                    dash_phase_mm: 0.0,
+                    round_caps: true,
+                }),
+                Geometry::Triangle { points } => strokes.push(Stroke {
+                    element: DrawingElement::Contour,
+                    geometry: Geometry::Triangle { points },
+                    width_mm: fill.width_mm,
+                    dash_mm: &[],
+                    dash_phase_mm: 0.0,
+                    round_caps: false,
+                }),
+                Geometry::Arc { .. } => {}
+            }
+        }
+    }
+    strokes
 }
 
 fn push_flat_strokes(page: &mut DrawingPage, strokes: impl IntoIterator<Item = Stroke<'static>>) {
@@ -1846,6 +1899,7 @@ struct SectionGeometry {
     minimum: [f64; 2],
     size: [f64; 2],
     lines: Arc<Vec<[Vec2; 2]>>,
+    regions: Arc<Vec<SectionRegion>>,
 }
 
 fn section_frame(direction: ProjectionDirection) -> Result<[Vec3; 3], SupportError> {
@@ -1997,10 +2051,8 @@ fn compute_section_geometry(
     }
     let [right, up, _] = frame;
     let mut contour_lines = Vec::new();
+    let mut view_rings = Vec::with_capacity(contours.len());
     for ring in contours {
-        if ring.len() < 2 {
-            continue;
-        }
         let ring: Vec<Vec2> = ring
             .iter()
             .map(|&p| {
@@ -2015,11 +2067,13 @@ fn compute_section_geometry(
                 contour_lines.push([from, to]);
             }
         }
+        view_rings.push(ring);
     }
     if contour_lines.is_empty() {
         return Err(SupportError::EmptySection);
     }
-    let projection = section_projection(body, frame, plane_z, contours).map_err(section_error)?;
+    let regions = Arc::new(classify_section_regions(&view_rings).map_err(section_error)?);
+    let projection = section_projection_regions(body, frame, plane_z, &regions).map_err(section_error)?;
     let scale =
         contour_lines.iter().chain(projection.lines.iter()).flat_map(|line| line.iter()).map(|p| p.x.abs().max(p.y.abs())).fold(0.0, f64::max);
     let mut lines = contour_lines;
@@ -2041,7 +2095,7 @@ fn compute_section_geometry(
     if lines.is_empty() || !size.iter().all(|v| v.is_finite()) || size.iter().any(|v| *v < 0.0) {
         return Err(SupportError::EmptySection);
     }
-    Ok(SectionGeometry { minimum, size, lines: Arc::new(lines) })
+    Ok(SectionGeometry { minimum, size, lines: Arc::new(lines), regions })
 }
 
 /// Section geometry for one view direction: shared from the layout cache, or computed by the
@@ -2125,6 +2179,33 @@ impl SectionPreview {
     pub fn view_lines(&self, view: &DrawingView) -> impl Iterator<Item = [[f64; 2]; 2]> {
         let transform = self.transform(view);
         self.geometry.lines.iter().map(move |line| line.map(|p| transform.paper(p.into())))
+    }
+
+    /// Material regions of the cut in the view frame's model coordinates.
+    pub fn material_regions(&self) -> &[SectionRegion] {
+        &self.geometry.regions
+    }
+
+    /// Material regions mapped to sheet millimetres by the view's placement and scale.
+    pub fn view_regions(&self, view: &DrawingView) -> Vec<SectionRegion> {
+        let transform = self.transform(view);
+        let map = |ring: &[Vec2]| -> Vec<Vec2> { ring.iter().map(|p| Vec2::from(transform.paper([p.x, p.y]))).collect() };
+        self.geometry
+            .regions
+            .iter()
+            .map(|region| SectionRegion { outer: map(&region.outer), holes: region.holes.iter().map(|hole| map(hole)).collect() })
+            .collect()
+    }
+
+    /// Material regions in paper coordinates as generic hatch polygons.
+    pub fn hatch_regions(&self, view: &DrawingView) -> Vec<HatchRegion> {
+        self.view_regions(view)
+            .into_iter()
+            .map(|region| HatchRegion {
+                outer: region.outer.into_iter().map(|p| [p.x, p.y]).collect(),
+                holes: region.holes.into_iter().map(|hole| hole.into_iter().map(|p| [p.x, p.y]).collect()).collect(),
+            })
+            .collect()
     }
 }
 
@@ -2314,7 +2395,16 @@ fn section_contours_bytes(contours: &[Vec<Vec2>]) -> usize {
 }
 
 fn section_geometry_bytes(geometry: &SectionGeometry) -> usize {
-    std::mem::size_of::<SectionGeometry>() + geometry.lines.len() * std::mem::size_of::<[Vec2; 2]>()
+    let regions = geometry
+        .regions
+        .iter()
+        .map(|region| {
+            std::mem::size_of::<SectionRegion>()
+                + region.outer.len() * std::mem::size_of::<Vec2>()
+                + region.holes.iter().map(|hole| std::mem::size_of::<Vec<Vec2>>() + hole.len() * std::mem::size_of::<Vec2>()).sum::<usize>()
+        })
+        .sum::<usize>();
+    std::mem::size_of::<SectionGeometry>() + geometry.lines.len() * std::mem::size_of::<[Vec2; 2]>() + regions
 }
 
 pub(crate) struct ProjectionCache {
@@ -4455,6 +4545,128 @@ mod tests {
         lines.into_iter().map(|[a, b]| [a[0].to_bits(), a[1].to_bits(), b[0].to_bits(), b[1].to_bits()]).collect()
     }
 
+    type RingBits = Vec<[u64; 2]>;
+    type RegionBits = (RingBits, Vec<RingBits>);
+
+    fn section_regions_bits(regions: &[SectionRegion]) -> Vec<RegionBits> {
+        regions
+            .iter()
+            .map(|region| {
+                let bits = |ring: &[Vec2]| ring.iter().map(|p| [p.x.to_bits(), p.y.to_bits()]).collect::<Vec<_>>();
+                (bits(&region.outer), region.holes.iter().map(|hole| bits(hole)).collect())
+            })
+            .collect()
+    }
+
+    fn ring_signed_area(ring: &[Vec2]) -> f64 {
+        let n = ring.len();
+        (0..n)
+            .map(|k| {
+                let (a, b) = (ring[k], ring[(k + 1) % n]);
+                a.x * b.y - b.x * a.y
+            })
+            .sum::<f64>()
+            * 0.5
+    }
+
+    fn ring_winding(ring: &[Vec2], point: Vec2) -> i32 {
+        let mut winding = 0;
+        for k in 0..ring.len() {
+            let (a, b) = (ring[k], ring[(k + 1) % ring.len()]);
+            if a.y <= point.y && b.y > point.y && orient2d(a, b, point) == Sign::Positive {
+                winding += 1;
+            } else if a.y > point.y && b.y <= point.y && orient2d(a, b, point) == Sign::Negative {
+                winding -= 1;
+            }
+        }
+        winding
+    }
+
+    fn region_material_contains(regions: &[SectionRegion], point: Vec2) -> bool {
+        regions.iter().any(|region| ring_winding(&region.outer, point) != 0 && region.holes.iter().all(|hole| ring_winding(hole, point) == 0))
+    }
+
+    fn material_center(regions: &[SectionRegion]) -> [f64; 2] {
+        regions
+            .iter()
+            .filter_map(|region| {
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for point in &region.outer {
+                    min_x = min_x.min(point.x);
+                    min_y = min_y.min(point.y);
+                    max_x = max_x.max(point.x);
+                    max_y = max_y.max(point.y);
+                }
+                let center = [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5];
+                (region_material_contains(regions, Vec2::new(center[0], center[1]))).then_some(((max_x - min_x) * (max_y - min_y), center))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, center)| center)
+            .expect("a material region has an interior point")
+    }
+
+    fn segment_enters_rect(segment: [[f64; 2]; 2], [min_x, min_y, max_x, max_y]: [f64; 4]) -> bool {
+        let [a, b] = segment;
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let mut t0: f64 = 0.0;
+        let mut t1: f64 = 1.0;
+        for (p, q) in [(-dx, a[0] - min_x), (dx, max_x - a[0]), (-dy, a[1] - min_y), (dy, max_y - a[1])] {
+            if p == 0.0 {
+                if q < 0.0 {
+                    return false;
+                }
+                continue;
+            }
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+        if t0.total_cmp(&t1) != std::cmp::Ordering::Less {
+            return false;
+        }
+        let t = f64::midpoint(t0, t1);
+        let x = a[0] + dx * t;
+        let y = a[1] + dy * t;
+        x > min_x && x < max_x && y > min_y && y < max_y
+    }
+
+    fn stroke_line_bits(strokes: &[Stroke<'_>]) -> Vec<[u64; 4]> {
+        strokes
+            .iter()
+            .filter_map(|stroke| match stroke.geometry {
+                Geometry::Line { from, to } => Some([from[0].to_bits(), from[1].to_bits(), to[0].to_bits(), to[1].to_bits()]),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn proper_crossing(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+        let (d1, d2) = (orient2d(a, b, c), orient2d(a, b, d));
+        let (d3, d4) = (orient2d(c, d, a), orient2d(c, d, b));
+        d1 != Sign::Zero && d2 != Sign::Zero && d1 != d2 && d3 != Sign::Zero && d4 != Sign::Zero && d3 != d4
+    }
+
+    fn segment_matches(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+        (a == c && b == d) || (a == d && b == c)
+    }
+
     fn assert_section_contours_present(preview: &SectionPreview, view: &DrawingView, body: &Body, direction: ProjectionDirection, offset: f64) {
         let [right, up, _] = direction.frame().unwrap();
         let transform = preview.transform(view);
@@ -4822,6 +5034,341 @@ mod tests {
         assert!(!saved.to_string().contains("contour"));
     }
 
+    fn section_hatch_levels(page: &DrawingPage) -> Vec<f64> {
+        let range = page.dimensions.hatch.clone();
+        let angle = page.hatch.angle_deg * std::f64::consts::PI / 180.0;
+        let (sin, cos) = libm::sincos(angle);
+        let normal = [-sin, cos];
+        let mut levels: Vec<f64> = page.strokes[range]
+            .iter()
+            .filter_map(|stroke| match stroke.geometry {
+                Geometry::Line { from, .. } => Some(from[0] * normal[0] + from[1] * normal[1]),
+                _ => None,
+            })
+            .collect();
+        levels.sort_by(f64::total_cmp);
+        levels.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        levels
+    }
+
+    fn assert_hatch_spacing(page: &DrawingPage, step: f64) {
+        let levels = section_hatch_levels(page);
+        assert!(levels.len() >= 2, "hatch lines must have several levels");
+        let mut saw_step = false;
+        for pair in levels.windows(2) {
+            let delta = pair[1] - pair[0];
+            assert!(delta > 0.0);
+            let k = delta / step;
+            assert!((k - k.round()).abs() < 1e-7, "spacing {delta} is not a multiple of {step}");
+            if (delta - step).abs() < 1e-7 {
+                saw_step = true;
+            }
+        }
+        assert!(saw_step, "adjacent hatch lines at {step} mm were not observed: {levels:?}");
+    }
+
+    #[test]
+    fn section_hatch_follows_material_and_exports_deterministic_pdf() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let template = load_standard("ESKD", None).unwrap();
+        let views = json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            {"direction":"top","id":2,"parent":{"instance":1},"origin":[110.,140.],"scale":2.,
+             "section":{"supports":{"kind":"anchors","anchors":[section_anchor(SECTION_ANCHOR_A), section_anchor(SECTION_ANCHOR_B)]},"offset":0.}}
+        ]);
+        let (graph, eval) = flange_with_views(views);
+        let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+        assert_eq!(page.hatch, template.hatch);
+        let section = page.views.iter().find(|view| view.is_section()).unwrap().clone();
+        let preview = page.section_preview(&section).unwrap();
+        let hatch_range = page.dimensions.hatch.clone();
+        assert!(!hatch_range.is_empty(), "section view must have hatch strokes");
+        assert!(page.sources[hatch_range.clone()].iter().all(Option::is_none));
+        for stroke in &page.strokes[hatch_range.clone()] {
+            assert_eq!(stroke.element, DrawingElement::Thin);
+            assert_eq!(stroke.width_mm, template.strokes_mm.thin);
+            assert!(stroke.dash_mm.is_empty() && stroke.round_caps);
+            assert!(matches!(stroke.geometry, Geometry::Line { .. }), "flange sections are wider than the narrow threshold");
+        }
+
+        // Section contours and hatch strokes stay separate: dimensions.contours only holds contours.
+        let contour_range = page.dimensions.contour_views.iter().find(|(view, _)| *view == section.key()).unwrap().1.clone();
+        let view_lines = preview.view_lines(&section).collect::<Vec<_>>();
+        assert_eq!(contour_range.len(), view_lines.len());
+        assert!(
+            page.dimensions.contours[contour_range.clone()]
+                .iter()
+                .all(|(stroke, _)| { stroke.element == DrawingElement::Contour && matches!(stroke.geometry, Geometry::Line { .. }) })
+        );
+        assert!(!page.dimensions.contours.iter().any(|(stroke, _)| stroke.element == DrawingElement::Thin));
+        assert_eq!(section_line_bits(preview.view_lines(&section)), section_line_bits(view_lines));
+
+        // Every hatch sample lies in the paper material, never in holes or between regions.
+        let paper_regions = preview.view_regions(&section);
+        let mut hatch_lines = 0;
+        for stroke in &page.strokes[hatch_range.clone()] {
+            let Geometry::Line { from, to } = stroke.geometry else { continue };
+            hatch_lines += 1;
+            for t in [0.05, 0.25, 0.5, 0.75, 0.95] {
+                let point = Vec2::new(from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t);
+                assert!(region_material_contains(&paper_regions, point), "hatch point {point:?} is outside material: {from:?}->{to:?}");
+            }
+        }
+        assert!(hatch_lines > 10, "hatch must contain many clipped lines");
+        // The central channel and bolt openings remain clear of hatch.
+        let transform = preview.transform(&section);
+        for point in [[0.0, 1.0], [0.0, 7.5], [0.0, 34.8], [-24.0, 7.5], [24.0, 7.5]] {
+            let paper = transform.paper(point);
+            assert!(!region_material_contains(&paper_regions, Vec2::new(paper[0], paper[1])), "opening point {point:?} must not be material");
+            for stroke in &page.strokes[hatch_range.clone()] {
+                let Geometry::Line { from, to } = stroke.geometry else { continue };
+                let dx = to[0] - from[0];
+                let dy = to[1] - from[1];
+                let len_sq = dx * dx + dy * dy;
+                let t = if len_sq == 0.0 { 0.0 } else { (((paper[0] - from[0]) * dx + (paper[1] - from[1]) * dy) / len_sq).clamp(0.0, 1.0) };
+                let distance = libm::hypot(paper[0] - (from[0] + t * dx), paper[1] - (from[1] + t * dy));
+                assert!(distance > 1e-6, "hatch line passes through opening point {point:?}: {from:?}->{to:?}");
+            }
+        }
+
+        let export =
+            |strokes: &[Stroke<'static>]| mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes }], &fonts).unwrap();
+        let pdf = export(&page.strokes);
+        assert!(pdf.starts_with(b"%PDF-") && pdf.len() > 1000);
+        let without_hatch: Vec<_> =
+            page.strokes.iter().enumerate().filter(|(index, _)| !hatch_range.contains(index)).map(|(_, &stroke)| stroke).collect();
+        assert_ne!(export(&without_hatch), pdf, "hatch strokes must be present in the PDF");
+
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let views = json!([
+                    {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+                    {"direction":"top","id":2,"parent":{"instance":1},"origin":[110.,140.],"scale":2.,
+                     "section":{"supports":{"kind":"anchors","anchors":[section_anchor(SECTION_ANCHOR_A), section_anchor(SECTION_ANCHOR_B)]},"offset":0.}}
+                ]);
+                let (graph, eval) = flange_with_views(views);
+                let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+                let hatch_bits: Vec<[u64; 4]> = page.strokes[page.dimensions.hatch.clone()]
+                    .iter()
+                    .filter_map(|stroke| match stroke.geometry {
+                        Geometry::Line { from, to } => Some([from[0].to_bits(), from[1].to_bits(), to[0].to_bits(), to[1].to_bits()]),
+                        _ => None,
+                    })
+                    .collect();
+                let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+                (hatch_bits, pdf)
+            })
+        };
+        let expected = run(1);
+        for threads in [4, 16] {
+            assert_eq!(run(threads), expected, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn section_hatch_step_stays_on_paper_across_scales_and_parameters() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let style = load_standard("ESKD", None).unwrap().hatch;
+        let layout = |scale: f64, front_origin: [f64; 2], origin: [f64; 2], standard: Option<Value>| {
+            let views = json!([
+                {"direction":"front","id":1,"origin":front_origin,"scale":scale},
+                {"direction":"top","id":2,"parent":{"instance":1},"origin":origin,"scale":scale,
+                 "section":{"supports":{"kind":"axis"},"offset":0.}}
+            ]);
+            let mut graph = crate::parse(include_str!("../../../tests/models/drawing-flange.json")).unwrap();
+            let sheet = graph.find("drawing").unwrap();
+            let mut metadata = BTreeMap::from([(VIEWS_KEY.to_owned(), views)]);
+            if let Some(standard) = standard {
+                metadata.insert(STANDARD_KEY.to_owned(), standard);
+            }
+            graph.set_metadata(sheet, metadata);
+            let eval = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let one = layout(1.0, [30.0, 100.0], [120.0, 100.0], None);
+        assert_hatch_spacing(&one, style.step_mm);
+        let two = layout(0.5, [20.0, 120.0], [20.0, 20.0], None);
+        assert_hatch_spacing(&two, style.step_mm);
+        assert!(two.dimensions.hatch.len() > one.dimensions.hatch.len(), "the enlarged view has more hatch lines");
+
+        // Changing the hatch step changes only the hatch, never the section contours.
+        let mut changed = load_standard("ESKD", None).unwrap();
+        changed.hatch.step_mm = 5.0;
+        let three = layout(1.0, [30.0, 100.0], [120.0, 100.0], Some(serde_json::to_value(&changed).unwrap()));
+        assert_eq!(three.hatch.step_mm, 5.0);
+        assert_hatch_spacing(&three, 5.0);
+        let one_section = one.views.iter().find(|view| view.is_section()).unwrap();
+        let three_section = three.views.iter().find(|view| view.is_section()).unwrap();
+        assert_eq!(
+            section_line_bits(one.section_preview(one_section).unwrap().view_lines(one_section)),
+            section_line_bits(three.section_preview(three_section).unwrap().view_lines(three_section))
+        );
+        let one_hatch = section_hatch_levels(&one);
+        let three_hatch = section_hatch_levels(&three);
+        assert_ne!(one_hatch.len(), three_hatch.len());
+    }
+
+    #[test]
+    fn section_hatch_is_broken_around_real_dimension_text_mask() {
+        use dimensions::Anchor;
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let views = json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            {"direction":"top","id":2,"parent":{"instance":1},"origin":[110.,140.],"scale":2.,
+             "section":{"supports":{"kind":"axis"},"offset":0.}}
+        ]);
+        let (graph0, eval0) = flange_with_views(views.clone());
+        let page0 = layout_graph_sheets(&graph0, &eval0, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+        let geometry = &page0.dimension_views[&DimensionView::Instance(1)];
+        let targets: Vec<_> = geometry.targets(LinearDirection::Horizontal).collect();
+        let mut dimension = None;
+        'search: for (index, (id_a, kind_a, points_a)) in targets.iter().enumerate() {
+            for (id_b, kind_b, points_b) in targets.iter().skip(index + 1) {
+                if points_a[0][1] != points_b[0][1] || points_a[0][0] == points_b[0][0] {
+                    continue;
+                }
+                let x = f64::midpoint(points_a[0][0], points_b[0][0]);
+                let y = points_a[0][1] + 12.0;
+                let candidate = dimensions::DrawingDimension {
+                    view: DimensionView::Instance(1),
+                    anchors: [Anchor { id: format!("{id_a:?}"), kind: *kind_a }, Anchor { id: format!("{id_b:?}"), kind: *kind_b }],
+                    direction: LinearDirection::Horizontal,
+                    placement: [x, y],
+                    from_zero: false,
+                    square: false,
+                    reference: false,
+                };
+                if geometry.resolve(&candidate).is_some() {
+                    dimension = Some(candidate);
+                    break 'search;
+                }
+            }
+        }
+        let dimension = dimension.expect("flange front view has a horizontal linear dimension target");
+        let mut graph = crate::parse(include_str!("../../../tests/models/drawing-flange.json")).unwrap();
+        let sheet = graph.find("drawing").unwrap();
+        graph.set_metadata(
+            sheet,
+            BTreeMap::from([(VIEWS_KEY.to_owned(), views), (METADATA_KEY.to_owned(), serde_json::to_value([&dimension]).unwrap())]),
+        );
+        let eval = Evaluator::default().evaluate(&graph);
+        let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+        let template = load_standard("ESKD", None).unwrap();
+        let text = page.sheet.texts.iter().find(|text| text.element == DrawingElement::DimensionText).expect("dimension number is placed").clone();
+        assert_eq!(text.element, DrawingElement::DimensionText);
+        let local_mask = text_masks([&text], &fonts);
+        assert_eq!(local_mask.len(), 1);
+        let section = page.views.iter().find(|view| view.is_section()).expect("section view").clone();
+        let preview = page.section_preview(&section).expect("section geometry");
+        let paper_regions = preview.view_regions(&section);
+        let material = material_center(&paper_regions);
+        let ink = local_mask[0];
+        let ink_offset = [ink[0] - text.anchor[0], ink[1] - text.anchor[1]];
+        let ink_size = [ink[2] - ink[0], ink[3] - ink[1]];
+        let mut placed = text;
+        placed.anchor = [material[0] - ink_offset[0] - ink_size[0] * 0.5, material[1] - ink_offset[1] - ink_size[1] * 0.5];
+        let placed_mask = text_masks([&placed], &fonts);
+        assert_eq!(placed_mask.len(), 1);
+        let mask = placed_mask[0];
+        let center = [(mask[0] + mask[2]) * 0.5, (mask[1] + mask[3]) * 0.5];
+        assert!((center[0] - material[0]).abs() < 1e-9 && (center[1] - material[1]).abs() < 1e-9, "{center:?} != {material:?}");
+        let mut texts = page.sheet.texts.clone();
+        texts.push(placed);
+        let masks = text_masks(texts.iter(), &fonts);
+        assert!(masks.contains(&mask), "real DimensionText mask must reach section_hatch_strokes");
+
+        let half = template.resolved_layer(DrawingElement::Thin).width_mm * 0.5;
+        let gap = template.hatch.text_gap_mm;
+        let expanded = [mask[0] - (gap + half), mask[1] - (gap + half), mask[2] + (gap + half), mask[3] + (gap + half)];
+        let with_masks = section_hatch_strokes(&page, &template, &masks);
+        let without_masks = section_hatch_strokes(&page, &template, &[]);
+        assert!(!with_masks.is_empty() && !without_masks.is_empty());
+        assert_ne!(stroke_line_bits(&with_masks), stroke_line_bits(&without_masks), "masks must change section_hatch_strokes");
+        for stroke in &with_masks {
+            if let Geometry::Line { from, to } = stroke.geometry {
+                assert!(!segment_enters_rect([from, to], expanded), "hatch line enters expanded dimension text mask: {from:?}->{to:?}");
+            }
+        }
+        assert!(
+            without_masks
+                .iter()
+                .any(|stroke| { matches!(stroke.geometry, Geometry::Line { from, to } if segment_enters_rect([from, to], expanded)) }),
+            "without masks the hatch must cross the effective text mask"
+        );
+        assert!(
+            with_masks.iter().any(|stroke| match stroke.geometry {
+                Geometry::Line { from, to } => {
+                    let mid = [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5];
+                    mid[0] < expanded[0] || mid[0] > expanded[2] || mid[1] < expanded[1] || mid[1] > expanded[3]
+                }
+                _ => false,
+            }),
+            "hatch must remain outside the expanded dimension text mask"
+        );
+
+        // A dimension annotation preview includes the sheet's hatch strokes.
+        let annotation_preview = page.preview_dimension(&dimension, &fonts).expect("dimension preview");
+        let preview_lines: Vec<[u64; 4]> = page
+            .preview_strokes(&annotation_preview)
+            .filter_map(|(stroke, _, _)| match stroke.geometry {
+                Geometry::Line { from, to } => Some([from[0].to_bits(), from[1].to_bits(), to[0].to_bits(), to[1].to_bits()]),
+                _ => None,
+            })
+            .collect();
+        let hatch_lines = stroke_line_bits(&page.strokes[page.dimensions.hatch.clone()]);
+        assert!(!hatch_lines.is_empty());
+        for line in hatch_lines {
+            assert!(preview_lines.contains(&line), "preview_strokes is missing hatch line {line:?}");
+        }
+    }
+
+    #[test]
+    fn section_hatch_pads_text_masks_by_half_thin_width_with_zero_gap() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let views = json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            {"direction":"top","id":2,"parent":{"instance":1},"origin":[110.,140.],"scale":2.,
+             "section":{"supports":{"kind":"axis"},"offset":0.}}
+        ]);
+        let (graph, eval) = flange_with_views(views);
+        let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+        let mut template = load_standard("ESKD", None).unwrap();
+        template.hatch.text_gap_mm = 0.0;
+        let section = page.views.iter().find(|view| view.is_section()).expect("section view").clone();
+        let preview = page.section_preview(&section).expect("section geometry");
+        let paper_regions = preview.view_regions(&section);
+        let material = material_center(&paper_regions);
+        let mask = [material[0] - 2.0, material[1] - 1.5, material[0] + 2.0, material[1] + 1.5];
+        let half = template.resolved_layer(DrawingElement::Thin).width_mm * 0.5;
+        let expanded = [mask[0] - half, mask[1] - half, mask[2] + half, mask[3] + half];
+        let padded = section_hatch_strokes(&page, &template, &[mask]);
+        assert!(!padded.is_empty());
+        for stroke in &padded {
+            if let Geometry::Line { from, to } = stroke.geometry {
+                assert!(
+                    !segment_enters_rect([from, to], expanded),
+                    "hatch with zero gap enters the half-line-width padded text mask: {from:?}->{to:?}"
+                );
+            }
+        }
+        let raw = hatch_regions(&preview.hatch_regions(&section), &template.hatch, &[mask]);
+        assert!(
+            raw.iter().any(|geometry| match *geometry {
+                Geometry::Line { from, to } => segment_enters_rect([from, to], expanded),
+                _ => false,
+            }),
+            "un-padded masks would let the hatch enter the half-line-width band"
+        );
+    }
+
     #[test]
     fn section_session_edits_undo_save_reopen_and_errors() {
         let dir = std::env::temp_dir().join(format!("mcadr-section-session-{}", std::process::id()));
@@ -5117,7 +5664,7 @@ mod tests {
             assert_eq!(shifted[2][0].x, 4.);
             assert_eq!(shifted[2][1].x, 20.);
         }
-        for z in [5., -12.5, 35.] {
+        for z in [5., -5., 12.5, -12.5, 35., -35.] {
             assert!(matches!(body.cylindrical_section_xy(z), Err(mcadr_brep::BrepError::Degenerate(_))));
         }
         assert!(body.cylindrical_section_xy(36.).unwrap().is_empty());
@@ -8403,6 +8950,327 @@ mod tests {
     }
 
     #[test]
+    fn section_flange_regions_separate_material_and_openings() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let (flange_graph, flange_eval) = drawing_flange();
+        let body = flange_eval.results[flange_graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let near = |actual: f64, expected: f64| actual == expected || mcadr_ops::within_rounding(actual - expected, expected.abs().max(35.0));
+        let assert_ring = |actual: &[Vec2], expected: &[(f64, f64)]| {
+            assert_eq!(actual.len(), expected.len(), "{actual:?} != {expected:?}");
+            for (point, &(x, y)) in actual.iter().zip(expected) {
+                assert!(near(point.x, x) && near(point.y, y), "{point:?} != ({x}, {y})");
+            }
+        };
+        for (direction, offset) in [("top", 0.0), ("top", 3.0), ("bottom", 0.0), ("bottom", 3.0)] {
+            let projection = if direction == "top" { ProjectionDirection::Top } else { ProjectionDirection::Bottom };
+            let top = projection == ProjectionDirection::Top;
+            let views = json!([
+                {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+                {"direction":direction,"id":2,"parent":{"instance":1},"origin":[110.,140.],"scale":2.,
+                 "section":{"supports":{"kind":"axis"},"offset":offset}}
+            ]);
+            let (graph, eval) = flange_with_views(views);
+            let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+            assert!(page.lost_supports.is_empty(), "{direction} {offset}: {:?}", page.lost_supports);
+            let view = page.views.iter().find(|view| view.is_section()).unwrap().clone();
+            let preview = page.section_preview(&view).unwrap();
+            let regions = preview.material_regions();
+            assert_eq!(regions.len(), 4, "{direction} {offset}: separated material regions");
+            assert!(regions.iter().all(|region| region.holes.is_empty()), "{direction} {offset}: no enclosed holes");
+            let r35 = libm::sqrt((35.0 - offset) * (35.0 + offset));
+            let r5 = libm::sqrt((5.0 - offset) * (5.0 + offset));
+            let r12 = libm::sqrt((12.5 - offset) * (12.5 + offset));
+            let expected_outer: Vec<Vec<(f64, f64)>> = if top {
+                vec![
+                    vec![(-r35, 0.0), (-(24.0 + r5), 0.0), (-(24.0 + r5), 15.0), (-r35, 15.0)],
+                    vec![(-(24.0 - r5), 0.0), (-r5, 0.0), (-r5, 35.0), (-r12, 35.0), (-r12, 15.0), (-(24.0 - r5), 15.0)],
+                    vec![(r5, 0.0), (24.0 - r5, 0.0), (24.0 - r5, 15.0), (r12, 15.0), (r12, 35.0), (r5, 35.0)],
+                    vec![(24.0 + r5, 0.0), (r35, 0.0), (r35, 15.0), (24.0 + r5, 15.0)],
+                ]
+            } else {
+                vec![
+                    vec![(-r35, -15.0), (-(24.0 + r5), -15.0), (-(24.0 + r5), 0.0), (-r35, 0.0)],
+                    vec![(-(24.0 - r5), -15.0), (-r12, -15.0), (-r12, -35.0), (-r5, -35.0), (-r5, 0.0), (-(24.0 - r5), 0.0)],
+                    vec![(r5, -35.0), (r12, -35.0), (r12, -15.0), (24.0 - r5, -15.0), (24.0 - r5, 0.0), (r5, 0.0)],
+                    vec![(24.0 + r5, -15.0), (r35, -15.0), (r35, 0.0), (24.0 + r5, 0.0)],
+                ]
+            };
+            for (region, expected) in regions.iter().zip(&expected_outer) {
+                assert_ring(&region.outer, expected);
+                assert!(ring_signed_area(&region.outer) > 0.0, "{direction} {offset}: outer is counterclockwise");
+            }
+            let total_area: f64 = regions
+                .iter()
+                .map(|region| ring_signed_area(&region.outer) + region.holes.iter().map(|hole| ring_signed_area(hole)).sum::<f64>())
+                .sum();
+            let expected_area = 2.0 * r35 * 15.0 + 2.0 * r12 * 20.0 - 2.0 * r5 * 35.0 - 2.0 * (2.0 * r5) * 15.0;
+            assert!(
+                total_area == expected_area || mcadr_ops::within_rounding(total_area - expected_area, expected_area),
+                "{direction} {offset}: area {total_area} != {expected_area}"
+            );
+            for region in regions {
+                for ring in std::iter::once(&region.outer).chain(region.holes.iter()) {
+                    assert!(ring.len() >= 3);
+                    let area = ring_signed_area(ring);
+                    assert!(area.is_finite() && area != 0.0);
+                    for index in 0..ring.len() {
+                        assert_ne!(ring[index], ring[(index + 1) % ring.len()], "closed ring has no zero-length edge");
+                    }
+                }
+            }
+
+            let sign = if top { 1.0 } else { -1.0 };
+            let mut openings = vec![[0.0, sign * 1.0], [0.0, sign * 17.5], [0.0, sign * 34.0]];
+            for x in [-24.0, 24.0] {
+                for y in [1.0, 7.5, 14.0] {
+                    openings.push([x, sign * y]);
+                }
+                openings.push([x - r5 * 0.5, sign * 7.5]);
+                openings.push([x + r5 * 0.5, sign * 7.5]);
+            }
+            for [x, y] in openings {
+                let point = Vec2::new(x, y);
+                assert!(!region_material_contains(regions, point), "{direction} {offset}: opening point {point:?} is covered by material");
+            }
+            for (x, y) in [
+                (8.0, sign * 7.5),
+                (-8.0, sign * 7.5),
+                (32.0, sign * 7.5),
+                (-32.0, sign * 7.5),
+                (0.75 * r12, sign * 25.0),
+                (-0.75 * r12, sign * 25.0),
+            ] {
+                let point = Vec2::new(x, y);
+                let count = regions
+                    .iter()
+                    .filter(|region| ring_winding(&region.outer, point) != 0 && region.holes.iter().all(|hole| ring_winding(hole, point) == 0))
+                    .count();
+                assert_eq!(count, 1, "{direction} {offset}: material point {point:?} lies in exactly one region");
+            }
+
+            assert_section_contours_present(preview, &view, body, projection, offset);
+            let [right, up, _] = projection.frame().unwrap();
+            let to_view = |p: Vec2| {
+                let world = Vec3::new(p.x, p.y, offset);
+                Vec2::new(world.dot(right), world.dot(up))
+            };
+            let mut contour_segments = Vec::new();
+            for ring in body.cylindrical_section_xy(offset).unwrap() {
+                let ring: Vec<Vec2> = ring.into_iter().map(to_view).collect();
+                for index in 0..ring.len() {
+                    let (a, b) = (ring[index], ring[(index + 1) % ring.len()]);
+                    if a != b {
+                        contour_segments.push([a, b]);
+                    }
+                }
+            }
+            let mut region_segments = Vec::new();
+            for region in regions {
+                for ring in std::iter::once(&region.outer).chain(region.holes.iter()) {
+                    for index in 0..ring.len() {
+                        let (a, b) = (ring[index], ring[(index + 1) % ring.len()]);
+                        if a != b {
+                            region_segments.push([a, b]);
+                        }
+                    }
+                }
+            }
+            assert_eq!(region_segments.len(), contour_segments.len(), "{direction} {offset}");
+            for &[a, b] in &contour_segments {
+                assert!(
+                    region_segments.iter().any(|&[c, d]| segment_matches(a, b, c, d)),
+                    "{direction} {offset}: contour segment {a:?}->{b:?} is missing from material boundaries"
+                );
+            }
+            for &[a, b] in &region_segments {
+                assert!(
+                    contour_segments.iter().any(|&[c, d]| segment_matches(a, b, c, d)),
+                    "{direction} {offset}: region boundary {a:?}->{b:?} is not a section contour"
+                );
+            }
+
+            let paper_lines: Vec<_> = preview.view_lines(&view).collect();
+            let paper_regions = preview.view_regions(&view);
+            assert_eq!(paper_regions.len(), regions.len());
+            let transform = preview.transform(&view);
+            for (paper_region, model_region) in paper_regions.iter().zip(regions) {
+                let expected_outer: Vec<Vec2> = model_region.outer.iter().map(|p| Vec2::from(transform.paper([p.x, p.y]))).collect();
+                assert_eq!(paper_region.outer, expected_outer);
+                assert!(ring_signed_area(&paper_region.outer) > 0.0);
+                assert!(paper_region.holes.is_empty());
+                for ring in std::iter::once(&paper_region.outer).chain(paper_region.holes.iter()) {
+                    for index in 0..ring.len() {
+                        let (a, b) = (ring[index], ring[(index + 1) % ring.len()]);
+                        let segment = [[a.x, a.y], [b.x, b.y]];
+                        assert!(
+                            paper_lines.iter().any(|line| *line == segment || *line == [segment[1], segment[0]]),
+                            "{direction} {offset}: paper region boundary {segment:?} is not drawn"
+                        );
+                    }
+                }
+            }
+
+            let is_contour = |line: [Vec2; 2]| contour_segments.iter().any(|&[c, d]| segment_matches(line[0], line[1], c, d));
+            let visible: Vec<_> = preview.geometry.lines.iter().copied().filter(|&line| !is_contour(line)).collect();
+            assert!(!visible.is_empty(), "{direction} {offset}: visible edges behind the cut are present");
+            assert!(visible.len() < preview.geometry.lines.len(), "{direction} {offset}: visible edges differ from contours");
+            for &[a, b] in &visible {
+                for region in regions {
+                    for ring in std::iter::once(&region.outer).chain(region.holes.iter()) {
+                        for index in 0..ring.len() {
+                            let (c, d) = (ring[index], ring[(index + 1) % ring.len()]);
+                            assert!(
+                                !proper_crossing(a, b, c, d),
+                                "{direction} {offset}: visible edge {a:?}->{b:?} crosses material boundary {c:?}->{d:?}"
+                            );
+                        }
+                    }
+                }
+                for t in [0.25, 0.5, 0.75] {
+                    let point = Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+                    assert!(
+                        !region_material_contains(regions, point),
+                        "{direction} {offset}: visible edge {a:?}->{b:?} passes through material at {point:?}"
+                    );
+                }
+            }
+            let inside = |value: f64, lo: f64, hi: f64| {
+                (value >= lo || mcadr_ops::within_rounding(value - lo, 35.0)) && (value <= hi || mcadr_ops::within_rounding(value - hi, 35.0))
+            };
+            let in_box = |line: [Vec2; 2], x0: f64, x1: f64, y0: f64, y1: f64| line.iter().all(|p| inside(p.x, x0, x1) && inside(p.y, y0, y1));
+            let (bolt_y0, bolt_y1) = if top { (0.0, 15.0) } else { (-15.0, 0.0) };
+            let (channel_y0, channel_y1) = if top { (0.0, 35.0) } else { (-35.0, 0.0) };
+            for (name, x0, x1, y0, y1) in [
+                ("central channel", -r5, r5, channel_y0, channel_y1),
+                ("left bolt opening", -24.0 - r5, -24.0 + r5, bolt_y0, bolt_y1),
+                ("right bolt opening", 24.0 - r5, 24.0 + r5, bolt_y0, bolt_y1),
+            ] {
+                assert!(visible.iter().any(|&line| in_box(line, x0, x1, y0, y1)), "{direction} {offset}: no visible edge through {name}");
+            }
+            if projection == ProjectionDirection::Top && offset == 0.0 {
+                let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+                assert!(pdf.starts_with(b"%PDF-") && pdf.len() > 1000);
+            }
+        }
+    }
+
+    #[test]
+    fn section_regions_are_bitwise_stable_across_thread_pools() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let cases = [
+            (ProjectionDirection::Top, 0.0),
+            (ProjectionDirection::Bottom, 0.0),
+            (ProjectionDirection::Top, 3.0),
+            (ProjectionDirection::Bottom, 3.0),
+        ];
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let classified: Vec<_> = [0.0, 3.0]
+                    .iter()
+                    .map(|&offset| {
+                        let rings = body.cylindrical_section_xy(offset).unwrap();
+                        let regions = classify_section_regions(&rings).unwrap();
+                        section_regions_bits(&regions)
+                    })
+                    .collect();
+                let mut cache = ProjectionCache::default();
+                let geometries: Vec<_> = cases
+                    .iter()
+                    .map(|&(direction, offset)| {
+                        let geometry = cache.section_geometry(body, direction, offset).unwrap();
+                        (
+                            section_regions_bits(&geometry.regions),
+                            line_bits(&geometry.lines),
+                            geometry.minimum.map(f64::to_bits),
+                            geometry.size.map(f64::to_bits),
+                        )
+                    })
+                    .collect();
+                assert_eq!(cache.section_geometry_counts(), (4, 0));
+                let preview_regions: Vec<_> = cases
+                    .iter()
+                    .map(|&(direction, offset)| {
+                        let direction = if direction == ProjectionDirection::Top { "top" } else { "bottom" };
+                        let views = json!([
+                            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+                            {"direction":direction,"id":2,"parent":{"instance":1},"origin":[110.,140.],"scale":2.,
+                             "section":{"supports":{"kind":"axis"},"offset":offset}}
+                        ]);
+                        let (graph, eval) = flange_with_views(views);
+                        let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+                        let view = page.views.iter().find(|view| view.is_section()).unwrap();
+                        let preview = page.section_preview(view).unwrap();
+                        section_regions_bits(preview.material_regions())
+                    })
+                    .collect();
+                for (index, geometry) in geometries.iter().enumerate() {
+                    assert_eq!(geometry.0, preview_regions[index], "material_regions matches cached geometry");
+                }
+                (classified, geometries, preview_regions)
+            })
+        };
+        let expected = run(1);
+        for threads in [4, 16] {
+            assert_eq!(run(threads), expected, "{threads} threads");
+        }
+        let direct = section_regions_bits(&classify_section_regions(&body.cylindrical_section_xy(0.0).unwrap()).unwrap());
+        assert_eq!(direct, expected.0[0], "Top view frame preserves the model coordinates of material regions");
+    }
+
+    #[test]
+    fn section_geometry_bytes_counts_material_regions_outer_and_holes() {
+        let geometry = |regions: Vec<SectionRegion>| SectionGeometry {
+            minimum: [0.0, 0.0],
+            size: [10.0, 10.0],
+            lines: Arc::new(vec![[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)]]),
+            regions: Arc::new(regions),
+        };
+        let outer = vec![Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)];
+        let hole = vec![Vec2::new(2.0, 2.0), Vec2::new(2.0, 4.0), Vec2::new(4.0, 4.0), Vec2::new(4.0, 2.0)];
+        let empty = section_geometry_bytes(&geometry(Vec::new()));
+        let with_outer = section_geometry_bytes(&geometry(vec![SectionRegion { outer: outer.clone(), holes: Vec::new() }]));
+        let with_hole = section_geometry_bytes(&geometry(vec![SectionRegion { outer, holes: vec![hole.clone()] }]));
+        assert_eq!(with_outer - empty, std::mem::size_of::<SectionRegion>() + 4 * std::mem::size_of::<Vec2>());
+        assert_eq!(with_hole - with_outer, std::mem::size_of::<Vec<Vec2>>() + hole.len() * std::mem::size_of::<Vec2>());
+        assert!(with_hole > with_outer && with_outer > empty);
+    }
+
+    #[test]
+    fn section_view_regions_maps_outer_and_holes_to_paper() {
+        let outer = vec![Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)];
+        let hole = vec![Vec2::new(2.0, 2.0), Vec2::new(2.0, 4.0), Vec2::new(4.0, 4.0), Vec2::new(4.0, 2.0)];
+        let region = SectionRegion { outer, holes: vec![hole] };
+        let geometry =
+            SectionGeometry { minimum: [-1.0, -2.0], size: [12.0, 14.0], lines: Arc::new(Vec::new()), regions: Arc::new(vec![region.clone()]) };
+        let preview = SectionPreview::new(Arc::new(geometry), SectionPlane { z: 0.0, trace: [[0.0, 0.0]; 2] }, 0.0, TextStyle::gost(2.5), None);
+        let view = DrawingView {
+            support: None,
+            plane: None,
+            parent: None,
+            section: None,
+            side: None,
+            legacy_key: None,
+            detached: false,
+            id: Some(2),
+            direction: ProjectionDirection::Top,
+            origin: [100.0, 50.0],
+            scale: 2.0,
+        };
+        assert_eq!(preview.material_regions(), std::slice::from_ref(&region));
+        let expected = SectionRegion {
+            outer: vec![Vec2::new(100.5, 51.0), Vec2::new(105.5, 51.0), Vec2::new(105.5, 56.0), Vec2::new(100.5, 56.0)],
+            holes: vec![vec![Vec2::new(101.5, 52.0), Vec2::new(101.5, 53.0), Vec2::new(102.5, 53.0), Vec2::new(102.5, 52.0)]],
+        };
+        assert_eq!(preview.view_regions(&view), vec![expected]);
+    }
+
+    #[test]
     fn section_view_lines_are_exact_model_transform() {
         use serde_json::json;
 
@@ -8440,19 +9308,25 @@ mod tests {
             {"name":"block","op":"prism","polygon":[[0,0],[20,0],[20,10],[0,10]],"z0":0,"z1":8},
             {"name":"drawing","op":"drawing_sheet","inputs":["block"],"standard":"ESKD","format":"A4"}
         ]}"#;
-        let views = json!([
-            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
-            {"direction":"top","id":2,"parent":{"instance":1},"origin":[110.,140.],"scale":2.,
-             "section":{"supports":{"kind":"axis"},"offset":0.0}}
-        ]);
-        let mut graph = crate::parse(block).unwrap();
-        let sheet = graph.find("drawing").unwrap();
-        graph.set_metadata(sheet, BTreeMap::from([(VIEWS_KEY.to_owned(), views)]));
-        let eval = Evaluator::default().evaluate(&graph);
-        let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
-        let section = page.views.iter().find(|view| view.is_section()).unwrap().clone();
-        assert_eq!(page.lost_supports.get(&section.key()), Some(&SupportError::UnsupportedSectionBody));
-        assert!(page.section_preview(&section).is_none());
+        let block_layout = |offset: f64| {
+            let views = json!([
+                {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+                {"direction":"top","id":2,"parent":{"instance":1},"origin":[110.,140.],"scale":2.,
+                 "section":{"supports":{"kind":"axis"},"offset":offset}}
+            ]);
+            let mut graph = crate::parse(block).unwrap();
+            let sheet = graph.find("drawing").unwrap();
+            graph.set_metadata(sheet, BTreeMap::from([(VIEWS_KEY.to_owned(), views)]));
+            let eval = Evaluator::default().evaluate(&graph);
+            let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+            let section = page.views.iter().find(|view| view.is_section()).unwrap().clone();
+            (page, section)
+        };
+        for offset in [0.0, 4.0, 8.0] {
+            let (page, section) = block_layout(offset);
+            assert_eq!(page.lost_supports.get(&section.key()), Some(&SupportError::UnsupportedSectionBody), "{offset}");
+            assert!(page.section_preview(&section).is_none(), "{offset}");
+        }
 
         let layout = |offset: f64| {
             let views = json!([
@@ -8465,10 +9339,10 @@ mod tests {
             let section = page.views.iter().find(|view| view.is_section()).unwrap().clone();
             (page, section)
         };
-        for offset in [5.0, -12.5, 35.0] {
+        for offset in [5.0, -5.0, 12.5, -12.5, 35.0, -35.0] {
             let (page, section) = layout(offset);
             assert_eq!(page.lost_supports.get(&section.key()), Some(&SupportError::TangentSection), "{offset}");
-            assert!(page.section_preview(&section).is_none());
+            assert!(page.section_preview(&section).is_none(), "{offset}");
         }
         let (page, section) = layout(36.0);
         assert_eq!(page.lost_supports.get(&section.key()), Some(&SupportError::EmptySection));

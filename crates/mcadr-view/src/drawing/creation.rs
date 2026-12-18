@@ -4,6 +4,7 @@ use crate::app::OpenModel;
 use crate::camera::Camera;
 use crate::i18n::I18n;
 use mcadr_drawing::dimension::LinearDirection;
+use mcadr_drawing::hatch::{hatch_regions, nominal_text_masks};
 #[cfg(test)]
 use mcadr_math::Vec3;
 use mcadr_model::drawing::ProjectionSide as Side;
@@ -581,7 +582,10 @@ impl Command {
         let Some(state) = self.section.as_mut() else { return };
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            lang.t("drawing-section-limited", "Section contours and visible edges behind the plane are shown. Hatching is not displayed yet."),
+            lang.t(
+                "drawing-section-limited",
+                "Section contours, visible edges behind the plane and hatching are shown. The section mark А–А and arrows are not shown in the PDF yet.",
+            ),
         );
         let Some(parent) = parent else {
             ui.label(lang.t("drawing-section-parent", "Select a parent view on the sheet"));
@@ -775,6 +779,19 @@ impl Command {
             let stroke = placement::preview_stroke(valid);
             for line in draft.preview.view_lines(&view) {
                 painter.line_segment(line.map(&point), stroke);
+            }
+            let regions = draft.preview.hatch_regions(&view);
+            let masks = nominal_text_masks(page.sheet.texts.iter());
+            for geometry in hatch_regions(&regions, &page.hatch, &masks) {
+                match geometry {
+                    Geometry::Line { from, to } => {
+                        painter.line_segment([point(from), point(to)], stroke);
+                    }
+                    Geometry::Triangle { points } => {
+                        painter.add(egui::Shape::convex_polygon(points.map(&point).to_vec(), stroke.color, egui::Stroke::NONE));
+                    }
+                    Geometry::Arc { .. } => {}
+                }
             }
             return valid.then_some(view);
         }
@@ -993,7 +1010,10 @@ impl Standalone {
         let active = self.view.creation.as_ref().is_some_and(|cmd| cmd.section.is_some());
         let enabled = self.preview_ready() && self.doc().is_some() && self.pages().iter().any(|p| !p.views.is_empty() || p.body_name.is_some());
         let name = lang.t("drawing-section-tool", "Section contours");
-        let hint = lang.t("drawing-section-limited", "Section contours and visible edges behind the plane are shown. Hatching is not displayed yet.");
+        let hint = lang.t(
+            "drawing-section-limited",
+            "Section contours, visible edges behind the plane and hatching are shown. The section mark А–А and arrows are not shown in the PDF yet.",
+        );
         if crate::icons::tile(ui, name, hint, active, enabled, |p, c, color| {
             let stroke = Stroke::new(1.4, color);
             p.line_segment([c + egui::vec2(-8., 4.), c + egui::vec2(8., 4.)], stroke);
@@ -1172,7 +1192,10 @@ impl Standalone {
         egui::CollapsingHeader::new(lang.t("drawing-section-title", "Section contours")).default_open(true).show(ui, |ui| {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                lang.t("drawing-section-limited", "Section contours and visible edges behind the plane are shown. Hatching is not displayed yet."),
+                lang.t(
+                    "drawing-section-limited",
+                    "Section contours, visible edges behind the plane and hatching are shown. The section mark А–А and arrows are not shown in the PDF yet.",
+                ),
             );
             if let Some(reason) = lost {
                 ui.colored_label(ui.visuals().error_fg_color, placement::support_error(lang, reason));
@@ -1629,7 +1652,7 @@ mod tests {
         h.query_all_by_label("Section contours").next().unwrap().click();
         h.run();
         assert!(h.state().view.creation.as_ref().is_some_and(|cmd| cmd.section.is_some()));
-        assert!(h.query_by_label("Section contours and visible edges behind the plane are shown. Hatching is not displayed yet.").is_some());
+        assert!(h.query_by_label("Section contours, visible edges behind the plane and hatching are shown. The section mark А–А and arrows are not shown in the PDF yet.").is_some());
         assert!(h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap().draft.is_some());
         h.get_by_label("From −Z").click();
         h.run();
@@ -1637,9 +1660,34 @@ mod tests {
         assert_eq!(draft.direction, ProjectionDirection::Bottom);
         assert_eq!(draft.section.as_ref().unwrap().supports, SectionSupports::Axis);
         let sheet_size = h.state().pages()[0].sheet.size_mm;
-        let at = sheet_screen(paper_rect(&h, 0), sheet_size, [200., 100.]);
+        let paper = paper_rect(&h, 0);
+        let at = sheet_screen(paper, sheet_size, [200., 100.]);
         hover_at(&mut h, at);
         assert!(!preview_segments(&h).is_empty(), "section contours must show a valid preview");
+        let page = &h.state().pages()[0];
+        let draft_state = h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap().draft.as_ref().unwrap();
+        let mut placed = draft_state.view.clone();
+        draft_state.preview.center_on(&mut placed, sheet_local(paper, sheet_size, at));
+        let regions = draft_state.preview.hatch_regions(&placed);
+        let masks = nominal_text_masks(page.sheet.texts.iter());
+        let expected_hatch: Vec<_> = hatch_regions(&regions, &page.hatch, &masks)
+            .into_iter()
+            .filter_map(|geometry| match geometry {
+                Geometry::Line { from, to } => Some([from, to]),
+                _ => None,
+            })
+            .collect();
+        assert!(expected_hatch.len() > 5, "the draft section must hatch");
+        let segments = preview_segments(&h);
+        let close = |a: egui::Pos2, b: egui::Pos2| (a.x - b.x).abs() < 1.5 && (a.y - b.y).abs() < 1.5;
+        for [from, to] in &expected_hatch {
+            let a = sheet_screen(paper, sheet_size, *from);
+            let b = sheet_screen(paper, sheet_size, *to);
+            assert!(
+                segments.iter().any(|[p, q]| (close(*p, a) && close(*q, b)) || (close(*p, b) && close(*q, a))),
+                "draft preview is missing hatch line {from:?}->{to:?}"
+            );
+        }
         click_at(&mut h, at);
         wait_ready(&mut h);
         assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
