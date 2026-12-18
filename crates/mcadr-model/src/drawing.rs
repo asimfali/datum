@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use mcadr_brep::orthographic_views;
-use mcadr_brep::{Body, STANDARD_FRAMES, TopoId, ViewBody, projections_of_bodies_in_frames};
+use mcadr_brep::{Body, BrepError, STANDARD_FRAMES, TopoId, ViewBody, projections_of_bodies_in_frames};
 use mcadr_drawing::dimension::{
     AngularLine, ArcLengthLine, ArrowClearance, ChamferCallout, DiameterLine, DimensionLayout, LinearDimension, LinearDirection, LinearMark,
     RadiusLine, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, break_around_arrows, break_centerline, stroke_inside_rect,
@@ -33,13 +33,14 @@ pub mod dimensions;
 mod document;
 pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_extract_drawing};
 pub use document::{
-    DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, LocalFragment, PreviewResult, SketchChoice, SketchView, ViewChoicePlane,
-    ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
+    DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, LocalFragment, Lookup, PreviewResult, SketchChoice, SketchView,
+    ViewChoicePlane, ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
 };
 mod linked;
 mod standard;
 use dimensions::{
-    DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY, chain_ends, stagger_sides,
+    Anchor, DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY, chain_ends,
+    stagger_sides,
 };
 pub use linked::TABLE_KEY;
 pub use linked::{LinkedTable, TableRow, TableSource};
@@ -116,6 +117,7 @@ pub struct DrawingPage {
     pub centers: Option<ViewCenters>,
     view_area: SheetRect,
     projections: Vec<Arc<ProjectionPreview>>,
+    sections: BTreeMap<DimensionView, Arc<SectionPreview>>,
     label_margin: f64,
     label_style: TextStyle,
     label_face: Option<FontFace>,
@@ -947,6 +949,7 @@ fn layout_sources(
             lost_supports: BTreeMap::new(),
             views: Vec::new(),
             projections: Vec::new(),
+            sections: BTreeMap::new(),
             label_margin,
             label_style,
             label_face,
@@ -1017,7 +1020,10 @@ fn layout_sources(
             };
             result.map_err(|e| format!("sheet `{}`: {e}", node.name))?;
             if let Some((document, level)) = model {
-                for &view in &page.views {
+                for view in &page.views {
+                    if view.is_section() {
+                        continue;
+                    }
                     let projection = page.projection(view.direction).ok_or("missing view projection")?.clone();
                     let size = projection.view_size(view);
                     page.targets.insert(
@@ -1455,6 +1461,17 @@ pub enum SupportError {
     NotPlanar,
     UnsupportedDirection,
     DirectionChanged,
+    MissingParent,
+    ParentSupportLost,
+    UnsupportedParent,
+    UnsupportedSectionDirection,
+    MissingAnchor,
+    AnchorsMismatch,
+    InvalidOffset,
+    UnsupportedSectionBody,
+    MissingSectionBody,
+    TangentSection,
+    EmptySection,
 }
 
 impl ViewReference {
@@ -1511,7 +1528,29 @@ impl ProjectionSide {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+/// Cutting-plane trace on the parent view. Only anchors or the horizontal view axis are stored;
+/// contours are derived from the body for the current plane and never serialized.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SectionView {
+    pub supports: SectionSupports,
+    /// Offset along +Z in model millimetres from the trace plane.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: f64,
+}
+
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SectionSupports {
+    Axis,
+    Anchors { anchors: [Anchor; 2] },
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DrawingView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1520,6 +1559,9 @@ pub struct DrawingView {
     pub plane: Option<ViewReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<DimensionView>,
+    /// Section contours derive their plane from the parent view, not from a fake projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<SectionView>,
     /// Authoritative for linked views. Older files specify only the resulting direction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side: Option<ProjectionSide>,
@@ -1546,13 +1588,17 @@ impl DrawingView {
         self.direction = direction;
     }
 
-    pub fn key(self) -> DimensionView {
+    pub fn key(&self) -> DimensionView {
         self.id.map(DimensionView::Instance).or(self.legacy_key).unwrap_or(match self.direction {
             ProjectionDirection::Front => DimensionView::Front,
             ProjectionDirection::Top => DimensionView::Top,
             ProjectionDirection::Left => DimensionView::Left,
             _ => DimensionView::Flat, // Rejected by resolve_view_links before layout.
         })
+    }
+
+    pub fn is_section(&self) -> bool {
+        self.section.is_some()
     }
 }
 
@@ -1626,16 +1672,37 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
         if v.support.is_some() && v.plane.is_some() {
             return Err("choose either a plane or a face".into());
         }
+        if v.section.is_some() {
+            if v.id.is_none() {
+                return Err("section contours require an instance ID".into());
+            }
+            if v.side.is_some() {
+                return Err("section contours cannot have a projection side".into());
+            }
+            if v.parent.is_none() {
+                return Err("section contours require a parent view".into());
+            }
+        }
         if let Some(parent) = v.parent {
             if v.support.is_some() || v.plane.is_some() {
                 return Err("only root views can reference a face or plane".into());
             }
-            let &j = indices.get(&parent).ok_or_else(|| format!("missing parent {parent:?}"))?;
-            let side = v.side.or_else(|| views[j].direction.side_of(v.direction)).ok_or("incompatible projection directions")?;
-            if !v.detached && v.scale != views[j].scale {
-                return Err("aligned views require equal scales".into());
+            let Some(&j) = indices.get(&parent) else {
+                if v.section.is_some() {
+                    ready.push(i);
+                    continue;
+                }
+                return Err(format!("missing parent {parent:?}"));
+            };
+            if v.section.is_some() {
+                children[j].push((i, None));
+            } else {
+                let side = v.side.or_else(|| views[j].direction.side_of(v.direction)).ok_or("incompatible projection directions")?;
+                if !v.detached && v.scale != views[j].scale {
+                    return Err("aligned views require equal scales".into());
+                }
+                children[j].push((i, Some(side)));
             }
-            children[j].push((i, side));
         } else if v.side.is_some() {
             return Err("projection side requires a parent".into());
         } else if v.detached {
@@ -1648,6 +1715,11 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
     while let Some(i) = ready.pop() {
         count += 1;
         for &(j, side) in &children[i] {
+            if views[j].section.is_some() {
+                ready.push(j);
+                continue;
+            }
+            let side = side.ok_or("incompatible projection directions")?;
             let direction = views[i].direction.projected(side)?;
             views[j].side = Some(side);
             views[j].reorient(direction);
@@ -1752,6 +1824,212 @@ impl ProjectionGeometry {
     }
 }
 
+fn section_error(error: BrepError) -> SupportError {
+    match error {
+        BrepError::Degenerate(_) => SupportError::TangentSection,
+        _ => SupportError::UnsupportedSectionBody,
+    }
+}
+
+/// Cutting-plane height and horizontal trace segment in the parent projection's frame
+/// coordinates (model millimetres before the parent's paper placement transform).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SectionPlane {
+    z: f64,
+    trace: [[f64; 2]; 2],
+}
+
+/// Oriented cut-plane contours for one view direction. Paper placement is applied in
+/// [`ViewTransform`], so moving, scaling or flipping the side never recomputes geometry.
+pub struct SectionPreview {
+    minimum: [f64; 2],
+    size: [f64; 2],
+    lines: Arc<Vec<[Vec2; 2]>>,
+    plane_z: f64,
+    trace: [[f64; 2]; 2],
+    label_margin: f64,
+    label_style: TextStyle,
+    label_face: Option<FontFace>,
+}
+
+impl SectionPreview {
+    fn new(
+        direction: ProjectionDirection,
+        contours: Arc<Vec<Vec<Vec2>>>,
+        plane: SectionPlane,
+        label_margin: f64,
+        label_style: TextStyle,
+        label_face: Option<FontFace>,
+    ) -> Result<Self, SupportError> {
+        let [x, y, _] = match direction {
+            ProjectionDirection::Top | ProjectionDirection::Bottom => direction.frame().map_err(|_| SupportError::UnsupportedSectionDirection)?,
+            _ => return Err(SupportError::UnsupportedSectionDirection),
+        };
+        let oriented: Vec<Vec<Vec2>> = contours
+            .iter()
+            .map(|ring| {
+                ring.iter()
+                    .map(|p| {
+                        let world = Vec3::new(p.x, p.y, 0.0);
+                        Vec2::new(x.dot(world), y.dot(world))
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut minimum = [f64::INFINITY; 2];
+        let mut maximum = [f64::NEG_INFINITY; 2];
+        for point in oriented.iter().flatten() {
+            for (axis, value) in [point.x, point.y].into_iter().enumerate() {
+                minimum[axis] = minimum[axis].min(value);
+                maximum[axis] = maximum[axis].max(value);
+            }
+        }
+        let size = [maximum[0] - minimum[0], maximum[1] - minimum[1]];
+        if !size.iter().all(|v| v.is_finite()) || size.iter().any(|v| *v < 0.0) {
+            return Err(SupportError::EmptySection);
+        }
+        let mut lines = Vec::new();
+        for ring in &oriented {
+            if ring.len() < 2 {
+                continue;
+            }
+            for index in 0..ring.len() {
+                let from = ring[index];
+                let to = ring[(index + 1) % ring.len()];
+                if from != to {
+                    lines.push([from, to]);
+                }
+            }
+        }
+        if lines.is_empty() {
+            return Err(SupportError::EmptySection);
+        }
+        Ok(Self { minimum, size, lines: Arc::new(lines), plane_z: plane.z, trace: plane.trace, label_margin, label_style, label_face })
+    }
+
+    /// Height of the cutting plane in model millimetres.
+    pub fn plane_z(&self) -> f64 {
+        self.plane_z
+    }
+
+    /// Horizontal black trace endpoints in the parent projection's model frame coordinates.
+    pub fn trace(&self) -> [[f64; 2]; 2] {
+        self.trace
+    }
+
+    fn transform(&self, view: &DrawingView) -> ViewTransform {
+        ViewTransform { origin: view.origin, minimum: self.minimum, scale: view.scale }
+    }
+
+    pub fn view_size(&self, view: &DrawingView) -> [f64; 2] {
+        self.size.map(|value| value / view.scale)
+    }
+
+    pub fn view_center(&self, view: &DrawingView) -> [f64; 2] {
+        let [w, h] = self.view_size(view);
+        [view.origin[0] + w / 2., view.origin[1] + h / 2.]
+    }
+
+    pub fn center_on(&self, view: &mut DrawingView, center: [f64; 2]) {
+        let size = self.view_size(view);
+        view.origin = std::array::from_fn(|i| center[i] - size[i] / 2.);
+    }
+
+    pub fn scale_label_text(&self, view: &DrawingView) -> Option<(String, [f64; 2], f64)> {
+        preview_label_text(self.label_face.as_ref(), &self.label_style, view, self.view_size(view))
+    }
+
+    pub fn label_bounds(&self, view: &DrawingView) -> Option<[f64; 4]> {
+        preview_label_bounds(self.label_face.as_ref(), &self.label_style, view, self.view_size(view))
+    }
+
+    pub fn initial_scale(&self, page: &DrawingPage) -> f64 {
+        let [w, h] = self.size;
+        let [width, height] = page.sheet.size_mm;
+        page.views
+            .first()
+            .map(|v| v.scale)
+            .into_iter()
+            .chain(SCALE_DENOMINATORS)
+            .find(|&s| w / s <= width && h / s + self.label_margin <= height)
+            .unwrap_or(1.)
+    }
+
+    pub fn fits(&self, page: &DrawingPage, view: &DrawingView) -> bool {
+        preview_fits(page, view, self.view_size(view))
+    }
+
+    pub fn fits_sheet(&self, page: &DrawingPage, view: &DrawingView) -> bool {
+        let size = self.view_size(view);
+        preview_fits_sheet(page, view, size, self.label_bounds(view))
+    }
+
+    pub fn fits_placement(&self, page: &DrawingPage, view: &DrawingView) -> bool {
+        let size = self.view_size(view);
+        preview_fits_placement(page, view, size, self.label_bounds(view), self.label_margin)
+    }
+
+    pub fn view_lines(&self, view: &DrawingView) -> impl Iterator<Item = [[f64; 2]; 2]> {
+        let transform = self.transform(view);
+        self.lines.iter().map(move |line| line.map(|p| transform.paper(p.into())))
+    }
+}
+
+fn preview_label_text(face: Option<&FontFace>, style: &TextStyle, view: &DrawingView, size: [f64; 2]) -> Option<(String, [f64; 2], f64)> {
+    let face = face?;
+    let text = scale_label(view.scale);
+    let width_mm = face.measure_width_mm(&text, style.height_mm, style.width_factor);
+    let [w, h] = size;
+    let [x, y] = view.origin;
+    let anchor = [x + (w - width_mm) / 2.0, y + h + style.height_mm];
+    Some((text, anchor, width_mm))
+}
+
+fn preview_label_bounds(face: Option<&FontFace>, style: &TextStyle, view: &DrawingView, size: [f64; 2]) -> Option<[f64; 4]> {
+    let (_, anchor, width_mm) = preview_label_text(face, style, view, size)?;
+    let height = style.height_mm;
+    Some([anchor[0], anchor[1], anchor[0] + width_mm, anchor[1] + height])
+}
+
+fn preview_fits(page: &DrawingPage, view: &DrawingView, size: [f64; 2]) -> bool {
+    let [w, _] = size;
+    let [x, y] = view.origin;
+    x >= 0. && y >= 0. && x + w <= page.sheet.size_mm[0]
+}
+
+fn preview_fits_sheet(page: &DrawingPage, view: &DrawingView, size: [f64; 2], label: Option<[f64; 4]>) -> bool {
+    if !preview_fits(page, view, size) {
+        return false;
+    }
+    let Some(label) = label else { return true };
+    let [width, _] = page.sheet.size_mm;
+    label[0] >= 0.0 && label[1] >= 0.0 && label[2] <= width
+}
+
+fn preview_fits_placement(page: &DrawingPage, view: &DrawingView, size: [f64; 2], new_label: Option<[f64; 4]>, label_margin: f64) -> bool {
+    if !preview_fits_sheet(page, view, size, new_label) {
+        return false;
+    }
+    let [w, h] = size;
+    let [x, y] = view.origin;
+    let new_contour = [x, y, x + w, y + h];
+    page.views.iter().filter(|other| other.key() != view.key()).all(|other| {
+        let Some([width, height]) = page.view_size(other) else { return true };
+        let [a, b] = other.origin;
+        let existing_contour = [a, b, a + width, b + height];
+        let existing_label = page.view_label_bounds(other);
+        let (Some(new_label), Some(existing_label)) = (new_label, existing_label) else {
+            let right = x + w;
+            let upper = y + h + label_margin;
+            return right <= a || upper <= b || a + width <= x || b + height + label_margin <= y;
+        };
+        !rects_overlap(new_contour, existing_contour)
+            && !rects_overlap(new_contour, existing_label)
+            && !rects_overlap(new_label, existing_contour)
+            && !rects_overlap(new_label, existing_label)
+    })
+}
+
 fn hash_direction(hasher: &mut blake3::Hasher, direction: ProjectionDirection) {
     use ProjectionDirection::{Back, Bottom, Front, Inclined, Left, Right, Top};
     hasher.update(&[match direction {
@@ -1823,32 +2101,81 @@ fn bodies_bounds(bodies: &[ViewBody<'_>]) -> Option<(Vec3, Vec3)> {
 const PROJECTION_CACHE_ENTRIES: usize = 64;
 const PROJECTION_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
-struct ProjectionCacheEntry {
-    geometry: Arc<ProjectionGeometry>,
+struct CacheSlot<T> {
+    value: Arc<T>,
     bytes: usize,
     used: u64,
 }
 
-pub(crate) struct ProjectionCache {
-    entries: BTreeMap<[u8; 32], ProjectionCacheEntry>,
+/// Bounded least-recently-used store shared by projection geometry and cut-plane contours.
+struct LruCache<K, T> {
+    entries: BTreeMap<K, CacheSlot<T>>,
     bytes: usize,
     clock: u64,
     max_entries: usize,
     max_bytes: usize,
+}
+
+impl<K: Ord + Copy, T> LruCache<K, T> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self { entries: BTreeMap::new(), bytes: 0, clock: 0, max_entries, max_bytes }
+    }
+
+    fn lookup(&mut self, key: &K) -> Option<Arc<T>> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.used = self.clock;
+        Some(Arc::clone(&entry.value))
+    }
+
+    fn insert(&mut self, key: K, value: Arc<T>, bytes: usize) {
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.bytes += bytes;
+        self.entries.insert(key, CacheSlot { value, bytes, used: self.clock });
+        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, entry)| entry.used).map(|(key, _)| *key) else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+}
+
+/// Cut-plane contour cache key: body content hash and the resolved plane offset bits.
+type SectionKey = ([u8; 32], u64);
+
+fn section_contours_bytes(contours: &[Vec<Vec2>]) -> usize {
+    std::mem::size_of::<Vec<Vec2>>()
+        + contours.iter().map(|ring| std::mem::size_of::<Vec<Vec2>>() + ring.len() * std::mem::size_of::<Vec2>()).sum::<usize>()
+}
+
+pub(crate) struct ProjectionCache {
+    projections: LruCache<[u8; 32], ProjectionGeometry>,
+    /// Contours where the body meets z = offset in model XY; not a section view or hatching.
+    sections: LruCache<SectionKey, Vec<Vec<Vec2>>>,
     computed: usize,
     reused: usize,
+    section_computed: usize,
+    section_reused: usize,
 }
 
 impl Default for ProjectionCache {
     fn default() -> Self {
         Self {
-            entries: BTreeMap::new(),
-            bytes: 0,
-            clock: 0,
-            max_entries: PROJECTION_CACHE_ENTRIES,
-            max_bytes: PROJECTION_CACHE_BYTES,
+            projections: LruCache::new(PROJECTION_CACHE_ENTRIES, PROJECTION_CACHE_BYTES),
+            sections: LruCache::new(PROJECTION_CACHE_ENTRIES, PROJECTION_CACHE_BYTES),
             computed: 0,
             reused: 0,
+            section_computed: 0,
+            section_reused: 0,
         }
     }
 }
@@ -1863,73 +2190,107 @@ impl ProjectionCache {
         (self.computed, self.reused)
     }
 
+    pub(crate) fn section_counts(&self) -> (usize, usize) {
+        (self.section_computed, self.section_reused)
+    }
+
     #[cfg(test)]
     fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
-        Self { max_entries, max_bytes, ..Self::default() }
+        Self { projections: LruCache::new(max_entries, max_bytes), ..Self::default() }
+    }
+
+    #[cfg(test)]
+    fn with_section_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self { sections: LruCache::new(max_entries, max_bytes), ..Self::default() }
     }
 
     fn lookup(&mut self, key: &[u8; 32]) -> Option<Arc<ProjectionGeometry>> {
-        let entry = self.entries.get_mut(key)?;
-        self.clock = self.clock.wrapping_add(1);
-        entry.used = self.clock;
-        Some(Arc::clone(&entry.geometry))
+        self.projections.lookup(key)
     }
 
     fn insert(&mut self, key: [u8; 32], geometry: Arc<ProjectionGeometry>) {
         let bytes = geometry.estimated_bytes();
-        if bytes > self.max_bytes {
-            return;
+        self.projections.insert(key, geometry, bytes);
+    }
+
+    /// Intersect a body with z = offset and cache the plane contours by body content and offset
+    /// bits. These are only intersection rings in the cutting plane, not a section view,
+    /// hidden-line removal or hatching; direction, side, paper layout, scale and IDs do not
+    /// enter the key. Kernel errors, including tangencies, are returned and never cached.
+    pub(crate) fn section_contours(&mut self, body: &Body, offset: f64) -> Result<Arc<Vec<Vec<Vec2>>>, String> {
+        self.section_contours_brep(body, offset).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn section_contours_brep(&mut self, body: &Body, offset: f64) -> Result<Arc<Vec<Vec<Vec2>>>, BrepError> {
+        let offset = if offset == 0.0 { 0.0 } else { offset };
+        let key = (body.hash(), offset.to_bits());
+        if let Some(contours) = self.sections.lookup(&key) {
+            self.section_reused += 1;
+            return Ok(contours);
         }
-        if let Some(old) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(old.bytes);
-        }
-        self.clock = self.clock.wrapping_add(1);
-        self.bytes += bytes;
-        self.entries.insert(key, ProjectionCacheEntry { geometry, bytes, used: self.clock });
-        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
-            let Some(oldest) = self.entries.iter().min_by_key(|(_, entry)| entry.used).map(|(key, _)| *key) else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(removed.bytes);
-            }
-        }
+        let contours = Arc::new(body.cylindrical_section_xy(offset)?);
+        let bytes = section_contours_bytes(&contours);
+        self.sections.insert(key, Arc::clone(&contours), bytes);
+        self.section_computed += 1;
+        Ok(contours)
     }
 
     fn prepare(&mut self, bodies: &[ProjectionBody<'_>], directions: &[ProjectionDirection]) -> Result<Vec<Arc<ProjectionGeometry>>, String> {
         if directions.is_empty() {
             return Ok(Vec::new());
         }
-        let mut ready = Vec::with_capacity(directions.len());
-        let mut missing = Vec::new();
+        enum Slot {
+            Ready(Arc<ProjectionGeometry>),
+            Missing(usize),
+        }
         let bodies_hasher = projection_hasher(bodies);
-        for (slot, &direction) in directions.iter().enumerate() {
+        let mut slots = Vec::with_capacity(directions.len());
+        let mut misses: Vec<([u8; 32], ProjectionDirection)> = Vec::new();
+        let mut miss_by_key: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+        for &direction in directions {
             let mut hasher = bodies_hasher.clone();
             hash_direction(&mut hasher, direction);
             let key = *hasher.finalize().as_bytes();
             if let Some(geometry) = self.lookup(&key) {
-                ready.push(Some(geometry));
+                slots.push(Slot::Ready(geometry));
+            } else if let Some(&index) = miss_by_key.get(&key) {
+                slots.push(Slot::Missing(index));
             } else {
-                ready.push(None);
-                missing.push((slot, key, direction));
+                let index = misses.len();
+                miss_by_key.insert(key, index);
+                misses.push((key, direction));
+                slots.push(Slot::Missing(index));
             }
         }
-        if missing.is_empty() {
+        if misses.is_empty() {
             self.reused += directions.len();
-            return ready.into_iter().map(|p| p.ok_or_else(|| "missing drawing projection".to_owned())).collect();
+            return slots
+                .into_iter()
+                .map(|slot| match slot {
+                    Slot::Ready(geometry) => Ok(geometry),
+                    Slot::Missing(_) => Err("missing drawing projection".to_owned()),
+                })
+                .collect();
         }
         let views: Vec<ViewBody<'_>> = bodies.iter().map(|body| body.view()).collect::<Result<_, _>>()?;
         let bounds = bodies_bounds(&views).ok_or("missing drawing body")?;
-        let frames = missing.iter().map(|(_, _, direction)| direction.frame()).collect::<Result<Vec<_>, _>>()?;
+        let frames = misses.iter().map(|(_, direction)| direction.frame()).collect::<Result<Vec<_>, _>>()?;
         let projections = projections_of_bodies_in_frames(&views, &frames).map_err(|e| e.to_string())?;
-        self.computed += missing.len();
-        self.reused += directions.len() - missing.len();
-        for (((slot, key, direction), frame), projection) in missing.into_iter().zip(frames).zip(projections) {
-            let geometry = Arc::new(ProjectionGeometry::new(direction, frame, bounds, projection, true));
+        let mut unique = Vec::with_capacity(misses.len());
+        for (index, ((key, direction), projection)) in misses.into_iter().zip(projections).enumerate() {
+            let geometry = Arc::new(ProjectionGeometry::new(direction, frames[index], bounds, projection, true));
             self.insert(key, Arc::clone(&geometry));
-            ready[slot] = Some(geometry);
+            unique.push(geometry);
         }
-        ready.into_iter().map(|p| p.ok_or_else(|| "missing drawing projection".to_owned())).collect()
+        self.computed += unique.len();
+        self.reused += directions.len() - unique.len();
+        slots
+            .into_iter()
+            .map(|slot| match slot {
+                Slot::Ready(geometry) => Ok(geometry),
+                Slot::Missing(index) => Ok(Arc::clone(&unique[index])),
+            })
+            .collect()
     }
 }
 
@@ -1946,11 +2307,11 @@ impl DrawingPage {
     /// Return the fixed layout for one projection family, independent of storage order.
     /// Extra views and unrelated families keep their manual layout.
     pub fn centered_views(&self, views: &[DrawingView], centers: ViewCenters) -> Option<Vec<DrawingView>> {
-        if !(1..=3).contains(&views.len()) {
+        if !(1..=3).contains(&views.len()) || views.iter().any(DrawingView::is_section) {
             return None;
         }
         let root = views.iter().position(|v| v.parent.is_none())?;
-        let main = views[root];
+        let main = &views[root];
         let mut side = None;
         let mut top = None;
         for (i, view) in views.iter().enumerate() {
@@ -2017,7 +2378,7 @@ impl DrawingPage {
             if placed.iter().enumerate().all(|(i, v)| {
                 let Some(projection) = self.projection(v.direction) else { return false };
                 let [x, y] = v.origin;
-                let [w, h] = projection.view_size(*v);
+                let [w, h] = projection.view_size(v);
                 let right = x + w;
                 let upper = y + h + projection.label_margin;
                 x >= area.x
@@ -2027,7 +2388,7 @@ impl DrawingPage {
                     && placed[..i].iter().all(|other| {
                         let Some(p) = self.projection(other.direction) else { return false };
                         let [a, b] = other.origin;
-                        let [width, height] = p.view_size(*other);
+                        let [width, height] = p.view_size(other);
                         right < a || upper < b || a + width < x || b + height + p.label_margin < y
                     })
             }) {
@@ -2046,9 +2407,180 @@ impl DrawingPage {
     }
 
     /// The exact projection of a placed view, falling back to the sheet-wide direction
-    /// for legacy drawings without per-view targets.
-    pub fn view_projection(&self, view: DrawingView) -> Option<&Arc<ProjectionPreview>> {
+    /// for legacy drawings without per-view targets. Section contours use their own geometry.
+    pub fn view_projection(&self, view: impl std::borrow::Borrow<DrawingView>) -> Option<&Arc<ProjectionPreview>> {
+        let view = view.borrow();
+        if view.is_section() {
+            return None;
+        }
         self.targets.get(&view.key()).map(|target| &target.projection).or_else(|| self.projection(view.direction))
+    }
+
+    pub fn section_preview(&self, view: impl std::borrow::Borrow<DrawingView>) -> Option<&Arc<SectionPreview>> {
+        let view = view.borrow();
+        self.sections.get(&view.key())
+    }
+
+    pub fn view_size(&self, view: impl std::borrow::Borrow<DrawingView>) -> Option<[f64; 2]> {
+        let view = view.borrow();
+        if view.is_section() {
+            return self.sections.get(&view.key()).map(|preview| preview.view_size(view));
+        }
+        self.view_projection(view).map(|projection| projection.view_size(view)).or_else(|| self.targets.get(&view.key()).map(|target| target.size))
+    }
+
+    pub fn view_label_bounds(&self, view: impl std::borrow::Borrow<DrawingView>) -> Option<[f64; 4]> {
+        let view = view.borrow();
+        if view.is_section() {
+            self.sections.get(&view.key()).and_then(|preview| preview.label_bounds(view))
+        } else {
+            self.view_projection(view).and_then(|projection| projection.label_bounds(view))
+        }
+    }
+
+    pub fn view_center(&self, view: impl std::borrow::Borrow<DrawingView>) -> Option<[f64; 2]> {
+        let view = view.borrow();
+        let [w, h] = self.view_size(view)?;
+        Some([view.origin[0] + w / 2., view.origin[1] + h / 2.])
+    }
+
+    pub fn center_view(&self, view: &mut DrawingView, center: [f64; 2]) -> bool {
+        let Some([w, h]) = self.view_size(&*view) else { return false };
+        view.origin = [center[0] - w / 2., center[1] - h / 2.];
+        true
+    }
+
+    pub fn for_each_view_segment(&self, view: impl std::borrow::Borrow<DrawingView>, mut visit: impl FnMut([[f64; 2]; 2])) {
+        let view = view.borrow();
+        if view.is_section() {
+            if let Some(preview) = self.sections.get(&view.key()) {
+                for line in preview.view_lines(view) {
+                    visit(line);
+                }
+            }
+        } else if let Some(projection) = self.view_projection(view) {
+            for line in projection.view_lines(view) {
+                visit(line);
+            }
+        }
+    }
+
+    pub fn view_fits(&self, view: impl std::borrow::Borrow<DrawingView>) -> bool {
+        let view = view.borrow();
+        if view.is_section() {
+            self.sections.get(&view.key()).is_some_and(|preview| preview.fits(self, view))
+        } else {
+            self.view_projection(view).is_some_and(|projection| projection.fits(self, view))
+        }
+    }
+
+    pub fn view_fits_sheet(&self, view: impl std::borrow::Borrow<DrawingView>) -> bool {
+        let view = view.borrow();
+        if view.is_section() {
+            self.sections.get(&view.key()).is_some_and(|preview| preview.fits_sheet(self, view))
+        } else {
+            self.view_projection(view).is_some_and(|projection| projection.fits_sheet(self, view))
+        }
+    }
+
+    pub fn view_fits_placement(&self, view: impl std::borrow::Borrow<DrawingView>) -> bool {
+        let view = view.borrow();
+        if view.is_section() {
+            self.sections.get(&view.key()).is_some_and(|preview| preview.fits_placement(self, view))
+        } else {
+            self.view_projection(view).is_some_and(|projection| projection.fits_placement(self, view))
+        }
+    }
+
+    fn section_body(&self, parent: &DrawingView) -> Result<&Body, SupportError> {
+        if let Some(target) = self.targets.get(&parent.key()) {
+            return target.value.body().ok_or(SupportError::MissingSectionBody);
+        }
+        if self.body_name.is_some()
+            && let Some(body) = self.source_body.as_ref().and_then(|value| value.body())
+        {
+            return Ok(body);
+        }
+        Err(SupportError::MissingSectionBody)
+    }
+
+    /// Resolve the cutting plane and its parent trace once for both layout and UI preview.
+    fn section_plane(&self, parent: &DrawingView, section: &SectionView, body: &Body) -> Result<SectionPlane, SupportError> {
+        if !section.offset.is_finite() {
+            return Err(SupportError::InvalidOffset);
+        }
+        if parent.is_section()
+            || !matches!(
+                parent.direction,
+                ProjectionDirection::Front | ProjectionDirection::Back | ProjectionDirection::Left | ProjectionDirection::Right
+            )
+        {
+            return Err(SupportError::UnsupportedParent);
+        }
+        if self.lost_supports.contains_key(&parent.key()) {
+            return Err(SupportError::ParentSupportLost);
+        }
+        if !self.views.iter().any(|view| view.key() == parent.key()) {
+            return Err(SupportError::MissingParent);
+        }
+        let base = match &section.supports {
+            SectionSupports::Axis => {
+                let (lo, hi) = body.bounds();
+                f64::midpoint(lo.z, hi.z)
+            }
+            SectionSupports::Anchors { anchors } => {
+                let geometry = self.dimension_views.get(&parent.key()).ok_or(SupportError::MissingParent)?;
+                let first = geometry.anchor_point(&anchors[0]).ok_or(SupportError::MissingAnchor)?;
+                let second = geometry.anchor_point(&anchors[1]).ok_or(SupportError::MissingAnchor)?;
+                let scale = first[0].abs().max(first[1].abs()).max(second[0].abs()).max(second[1].abs());
+                if !mcadr_ops::within_rounding(first[1] - second[1], scale) {
+                    return Err(SupportError::AnchorsMismatch);
+                }
+                if mcadr_ops::within_rounding(first[0] - second[0], scale) {
+                    return Err(SupportError::AnchorsMismatch);
+                }
+                first[1]
+            }
+        };
+        if !base.is_finite() {
+            return Err(SupportError::InvalidOffset);
+        }
+        let plane = base + section.offset;
+        if !plane.is_finite() {
+            return Err(SupportError::InvalidOffset);
+        }
+        let [x_axis, y_axis, _] = parent.direction.frame().map_err(|_| SupportError::UnsupportedParent)?;
+        let (lo, hi) = body.bounds();
+        let x0 = x_axis.dot(lo).min(x_axis.dot(hi));
+        let x1 = x_axis.dot(lo).max(x_axis.dot(hi));
+        let pad = (x1 - x0) * 0.05;
+        let trace_y = y_axis.dot(Vec3::new(0.0, 0.0, plane));
+        if !trace_y.is_finite() || !x0.is_finite() || !x1.is_finite() {
+            return Err(SupportError::InvalidOffset);
+        }
+        Ok(SectionPlane { z: plane, trace: [[x0 - pad, trace_y], [x1 + pad, trace_y]] })
+    }
+
+    /// Preview cut-plane contours for a section view being placed or edited, without caching
+    /// projections or changing the document.
+    pub fn prepare_section(
+        &self,
+        parent: &DrawingView,
+        section: &SectionView,
+        direction: ProjectionDirection,
+    ) -> Result<Arc<SectionPreview>, SupportError> {
+        if !matches!(direction, ProjectionDirection::Top | ProjectionDirection::Bottom) {
+            return Err(SupportError::UnsupportedSectionDirection);
+        }
+        let body = self.section_body(parent)?;
+        let plane = self.section_plane(parent, section, body)?;
+        let contours = body.cylindrical_section_xy(plane.z).map_err(section_error)?;
+        if contours.is_empty() {
+            return Err(SupportError::EmptySection);
+        }
+        let preview =
+            SectionPreview::new(direction, Arc::new(contours), plane, self.label_margin, self.label_style.clone(), self.label_face.clone())?;
+        Ok(Arc::new(preview))
     }
 
     pub fn prepare_projection(&self, direction: ProjectionDirection) -> Result<Arc<ProjectionPreview>, String> {
@@ -2075,35 +2607,31 @@ impl ProjectionPreview {
     }
 
     /// Scale inscription text, its baseline anchor and measured width in sheet millimetres.
-    pub fn scale_label_text(&self, view: DrawingView) -> Option<(String, [f64; 2], f64)> {
-        let face = self.label_face.as_ref()?;
-        let text = scale_label(view.scale);
-        let width_mm = face.measure_width_mm(&text, self.label_style.height_mm, self.label_style.width_factor);
-        let [w, h] = self.view_size(view);
-        let [x, y] = view.origin;
-        let anchor = [x + (w - width_mm) / 2.0, y + h + self.label_style.height_mm];
-        Some((text, anchor, width_mm))
+    pub fn scale_label_text(&self, view: impl std::borrow::Borrow<DrawingView>) -> Option<(String, [f64; 2], f64)> {
+        let view = view.borrow();
+        preview_label_text(self.label_face.as_ref(), &self.label_style, view, self.view_size(view))
     }
 
     /// Scale label bounds as `[left, baseline, right, top]` in sheet millimetres.
-    pub fn label_bounds(&self, view: DrawingView) -> Option<[f64; 4]> {
-        let (_, anchor, width_mm) = self.scale_label_text(view)?;
-        let height = self.label_style.height_mm;
-        Some([anchor[0], anchor[1], anchor[0] + width_mm, anchor[1] + height])
+    pub fn label_bounds(&self, view: impl std::borrow::Borrow<DrawingView>) -> Option<[f64; 4]> {
+        let view = view.borrow();
+        preview_label_bounds(self.label_face.as_ref(), &self.label_style, view, self.view_size(view))
     }
 
     /// Centre of the projected frame, without its scale label, in sheet millimetres.
-    pub fn view_center(&self, view: DrawingView) -> [f64; 2] {
+    pub fn view_center(&self, view: impl std::borrow::Borrow<DrawingView>) -> [f64; 2] {
+        let view = view.borrow();
         let [w, h] = self.view_size(view);
         [view.origin[0] + w / 2., view.origin[1] + h / 2.]
     }
 
     pub fn center_on(&self, view: &mut DrawingView, center: [f64; 2]) {
-        let size = self.view_size(*view);
+        let size = self.view_size(&*view);
         view.origin = std::array::from_fn(|i| center[i] - size[i] / 2.);
     }
 
-    pub fn view_size(&self, view: DrawingView) -> [f64; 2] {
+    pub fn view_size(&self, view: impl std::borrow::Borrow<DrawingView>) -> [f64; 2] {
+        let view = view.borrow();
         self.geometry.size.map(|v| v / view.scale)
     }
 
@@ -2119,66 +2647,49 @@ impl ProjectionPreview {
             .unwrap_or(1.)
     }
 
-    pub fn fits(&self, page: &DrawingPage, view: DrawingView) -> bool {
-        let [w, h] = self.view_size(view);
-        let [x, y] = view.origin;
-        x >= 0. && y >= 0. && x + w <= page.sheet.size_mm[0] && y + h + self.label_margin <= page.sheet.size_mm[1]
+    /// The contour fits between the left, right and bottom sheet edges; its top may cross the sheet.
+    pub fn fits(&self, page: &DrawingPage, view: impl std::borrow::Borrow<DrawingView>) -> bool {
+        let view = view.borrow();
+        preview_fits(page, view, self.view_size(view))
     }
 
-    /// The contour and its actual scale label fit within the sheet, without checking neighbours.
-    pub fn fits_sheet(&self, page: &DrawingPage, view: DrawingView) -> bool {
-        if !self.fits(page, view) {
-            return false;
-        }
-        let Some(label) = self.label_bounds(view) else { return true };
-        let [width, height] = page.sheet.size_mm;
-        label[0] >= 0.0 && label[1] >= 0.0 && label[2] <= width && label[3] <= height
+    /// The contour and its actual scale label fit between the left, right and bottom sheet edges;
+    /// their top may cross the sheet.
+    pub fn fits_sheet(&self, page: &DrawingPage, view: impl std::borrow::Borrow<DrawingView>) -> bool {
+        let view = view.borrow();
+        let size = self.view_size(view);
+        preview_fits_sheet(page, view, size, self.label_bounds(view))
     }
 
     /// Fits the sheet and does not overlap any already placed view or its label.
-    pub fn fits_placement(&self, page: &DrawingPage, view: DrawingView) -> bool {
-        if !self.fits_sheet(page, view) {
-            return false;
-        }
-        let [w, h] = self.view_size(view);
-        let [x, y] = view.origin;
-        let new_contour = [x, y, x + w, y + h];
-        let new_label = self.label_bounds(view);
-        page.views.iter().filter(|other| other.key() != view.key()).all(|other| {
-            let projection = page.view_projection(*other);
-            let size = page.targets.get(&other.key()).map(|target| target.size).or_else(|| projection.map(|projection| projection.view_size(*other)));
-            let Some([width, height]) = size else { return true };
-            let [a, b] = other.origin;
-            let existing_contour = [a, b, a + width, b + height];
-            let existing_label = projection.and_then(|projection| projection.label_bounds(*other));
-            let (Some(new_label), Some(existing_label)) = (new_label, existing_label) else {
-                // Without label metrics both views keep the outline plus label margin.
-                let right = x + w;
-                let upper = y + h + self.label_margin;
-                return right <= a || upper <= b || a + width <= x || b + height + self.label_margin <= y;
-            };
-            !rects_overlap(new_contour, existing_contour)
-                && !rects_overlap(new_contour, existing_label)
-                && !rects_overlap(new_label, existing_contour)
-                && !rects_overlap(new_label, existing_label)
-        })
+    pub fn fits_placement(&self, page: &DrawingPage, view: impl std::borrow::Borrow<DrawingView>) -> bool {
+        let view = view.borrow();
+        let size = self.view_size(view);
+        preview_fits_placement(page, view, size, self.label_bounds(view), self.label_margin)
     }
 
-    fn transform(&self, view: DrawingView) -> ViewTransform {
+    fn transform(&self, view: impl std::borrow::Borrow<DrawingView>) -> ViewTransform {
+        let view = view.borrow();
         ViewTransform { origin: view.origin, minimum: self.geometry.minimum, scale: view.scale }
     }
 
-    pub fn project_point(&self, view: DrawingView, world: Vec3) -> [f64; 2] {
+    pub fn project_point(&self, view: impl std::borrow::Borrow<DrawingView>, world: Vec3) -> [f64; 2] {
+        let view = view.borrow();
         let [x, y, _] = self.geometry.frame;
         self.transform(view).paper([world.dot(x), world.dot(y)])
     }
 
-    pub fn view_coordinates(&self, view: DrawingView, paper: [f64; 2]) -> [f64; 2] {
+    /// Map a point in the projection frame's model coordinates to sheet millimetres.
+    pub fn project_frame_point(&self, view: impl std::borrow::Borrow<DrawingView>, point: [f64; 2]) -> [f64; 2] {
+        self.transform(view.borrow()).paper(point)
+    }
+
+    pub fn view_coordinates(&self, view: impl std::borrow::Borrow<DrawingView>, paper: [f64; 2]) -> [f64; 2] {
         self.transform(view).local(paper)
     }
 
-    pub fn view_lines(&self, view: DrawingView) -> impl Iterator<Item = [[f64; 2]; 2]> {
-        let transform = self.transform(view);
+    pub fn view_lines(&self, view: impl std::borrow::Borrow<DrawingView>) -> impl Iterator<Item = [[f64; 2]; 2]> {
+        let transform = self.transform(view.borrow());
         self.geometry.lines.iter().map(move |line| line.map(|p| transform.paper(p.into())))
     }
 }
@@ -2211,6 +2722,7 @@ fn automatic_views(size: mcadr_math::Vec3, area: SheetRect, style: &TextStyle) -
             support: None,
             plane: None,
             parent: (i != 0).then_some(DimensionView::Front),
+            section: None,
             legacy_key: None,
             side: [None, Some(ProjectionSide::Below), Some(ProjectionSide::Right)][i],
             detached: false,
@@ -2272,6 +2784,9 @@ fn layout_body(
     let centerline_layer = template.resolved_layer(DrawingElement::Centerline);
     let mut directions = if editing { ProjectionDirection::STANDARD[..3].to_vec() } else { Vec::new() };
     for v in &placements {
+        if v.is_section() {
+            continue;
+        }
         if !directions.contains(&v.direction) {
             directions.push(v.direction);
         }
@@ -2284,7 +2799,11 @@ fn layout_body(
         .map(|geometry| Arc::new(ProjectionPreview::new(Arc::clone(geometry), page.label_margin, label_style.clone(), label_face.clone())))
         .collect();
     page.views = placements;
-    for &placement in &page.views {
+    for i in 0..page.views.len() {
+        let placement = page.views[i].clone();
+        if placement.is_section() {
+            continue;
+        }
         let view = placement.key();
         if let Some(face) = placement.support {
             match face.direction(body) {
@@ -2294,13 +2813,13 @@ fn layout_body(
                 }
             }
         }
-        let DrawingView { direction, scale, .. } = placement;
+        let (direction, scale) = (placement.direction, placement.scale);
         let index = directions.iter().position(|&d| d == direction).ok_or("missing drawing direction")?;
-        if data.is_some() && !page.projections[index].fits(page, placement) {
+        if data.is_some() && !page.projections[index].fits(page, &placement) {
             return Err(format!("view {view:?} lies outside the sheet"));
         }
         let projection = &views[index];
-        let transform = page.projections[index].transform(placement);
+        let transform = page.projections[index].transform(&placement);
         let point = |p: Vec2| transform.paper(p.into());
         let mid = f64::midpoint(lo.x, hi.x);
         let geometry = DimensionGeometry::orthographic(Arc::clone(&projection.targets), transform, template, style.clone());
@@ -2331,10 +2850,91 @@ fn layout_body(
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
         if data.is_some() || view == DimensionView::Left {
             let (text, mut anchor, width_mm) =
-                page.projections[index].scale_label_text(placement).ok_or_else(|| format!("missing scale label font for {view:?}"))?;
+                page.projections[index].scale_label_text(&placement).ok_or_else(|| format!("missing scale label font for {view:?}"))?;
             if let Some(y) = automatic_y {
                 anchor[1] = y;
             }
+            page.sheet.texts.push(PlacedText {
+                element: DrawingElement::Text,
+                text,
+                anchor,
+                width_mm,
+                style: style.clone(),
+                align: Align::Center,
+                compressed: false,
+            });
+        }
+    }
+    for i in 0..page.views.len() {
+        let placement = page.views[i].clone();
+        if !placement.is_section() {
+            continue;
+        }
+        let view = placement.key();
+        let Some(section) = placement.section.clone() else { continue };
+        if !matches!(placement.direction, ProjectionDirection::Top | ProjectionDirection::Bottom) {
+            page.lost_supports.insert(view, SupportError::UnsupportedSectionDirection);
+            continue;
+        }
+        let Some(parent_key) = placement.parent else {
+            page.lost_supports.insert(view, SupportError::MissingParent);
+            continue;
+        };
+        let Some(parent) = page.views.iter().find(|candidate| candidate.key() == parent_key).cloned() else {
+            page.lost_supports.insert(view, SupportError::MissingParent);
+            continue;
+        };
+        if parent.is_section() {
+            page.lost_supports.insert(view, SupportError::UnsupportedParent);
+            continue;
+        }
+        let plane = match page.section_plane(&parent, &section, body) {
+            Ok(plane) => plane,
+            Err(reason) => {
+                page.lost_supports.insert(view, reason);
+                continue;
+            }
+        };
+        let contours = match cache.section_contours_brep(body, plane.z) {
+            Ok(contours) => contours,
+            Err(error) => {
+                page.lost_supports.insert(view, section_error(error));
+                continue;
+            }
+        };
+        if contours.is_empty() {
+            page.lost_supports.insert(view, SupportError::EmptySection);
+            continue;
+        }
+        let preview =
+            match SectionPreview::new(placement.direction, contours, plane, page.label_margin, page.label_style.clone(), page.label_face.clone()) {
+                Ok(preview) => Arc::new(preview),
+                Err(reason) => {
+                    page.lost_supports.insert(view, reason);
+                    continue;
+                }
+            };
+        if data.is_some() && !preview.fits(page, &placement) {
+            return Err(format!("view {view:?} lies outside the sheet"));
+        }
+        page.sections.insert(view, Arc::clone(&preview));
+        let start = page.dimensions.contours.len();
+        for [from, to] in preview.view_lines(&placement) {
+            page.dimensions.contours.push((
+                Stroke {
+                    element: DrawingElement::Contour,
+                    geometry: Geometry::Line { from, to },
+                    width_mm: contour.width_mm,
+                    dash_mm: contour.dash_mm,
+                    dash_phase_mm: 0.0,
+                    round_caps: contour.dash_mm.is_empty(),
+                },
+                None,
+            ));
+        }
+        page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
+        if data.is_some() {
+            let (text, anchor, width_mm) = preview.scale_label_text(&placement).ok_or_else(|| format!("missing scale label font for {view:?}"))?;
             page.sheet.texts.push(PlacedText {
                 element: DrawingElement::Text,
                 text,
@@ -2877,6 +3477,24 @@ mod tests {
         FontStore::load_dirs(&[root.join("fonts")]).unwrap()
     }
 
+    fn line_bits(lines: &[[Vec2; 2]]) -> Vec<[u64; 4]> {
+        lines.iter().map(|[a, b]| [a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()]).collect()
+    }
+
+    fn layout_narrow_a4_views(fonts: &FontStore, views: Value) -> Result<Vec<DrawingPage>, String> {
+        let source = r#"{
+            "format":"datum/1",
+            "features":[
+                {"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30},
+                {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"portrait"}
+            ]
+        }"#;
+        let mut graph = crate::parse(source).unwrap();
+        graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(VIEWS_KEY.to_owned(), views)]));
+        let evaluation = Evaluator::default().evaluate(&graph);
+        layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), fonts)
+    }
+
     #[test]
     fn gost_scales_carry_their_inscriptions_and_the_automatic_reductions() {
         for &(scale, label) in &DRAWING_SCALES {
@@ -3052,12 +3670,12 @@ mod tests {
         let directions = [ProjectionDirection::Front, ProjectionDirection::Top, ProjectionDirection::Left];
         limited.prepare(&[ProjectionBody::single(&first_value)], &directions).unwrap();
         assert_eq!(limited.computed, 3);
-        assert_eq!(limited.entries.len(), 2, "the cache evicts old entries");
+        assert_eq!(limited.projections.entries.len(), 2, "the cache evicts old entries");
         let _ = limited.prepare(&[ProjectionBody::single(&first_value)], &[ProjectionDirection::Front]).unwrap();
         assert_eq!(limited.computed, 4, "the evicted entry is recomputed");
         let mut tiny = ProjectionCache::with_limits(100, 1);
         tiny.prepare(&[ProjectionBody::single(&first_value)], &[ProjectionDirection::Front]).unwrap();
-        assert!(tiny.entries.is_empty(), "an entry over the byte budget is not retained");
+        assert!(tiny.projections.entries.is_empty(), "an entry over the byte budget is not retained");
         tiny.prepare(&[ProjectionBody::single(&first_value)], &[ProjectionDirection::Front]).unwrap();
         assert_eq!(tiny.computed, 2);
 
@@ -3068,10 +3686,10 @@ mod tests {
         assert!(total > target_bytes, "the geometry estimate includes the targets");
         let mut below = ProjectionCache::with_limits(100, total - 1);
         below.prepare(&[ProjectionBody::single(&first_value)], &directions).unwrap();
-        assert!(below.entries.is_empty(), "a budget below lines+targets does not retain the geometry");
+        assert!(below.projections.entries.is_empty(), "a budget below lines+targets does not retain the geometry");
         let mut exact = ProjectionCache::with_limits(100, total);
         exact.prepare(&[ProjectionBody::single(&first_value)], &directions).unwrap();
-        assert_eq!(exact.entries.len(), 1, "the exact line+targets budget retains the geometry");
+        assert_eq!(exact.projections.entries.len(), 1, "the exact line+targets budget retains the geometry");
     }
 
     #[test]
@@ -3146,6 +3764,132 @@ mod tests {
         let undone = session.drawing_projection_counts();
         assert_eq!(undone.0, 0, "undo reuses the old projection geometry");
         assert!(undone.1 > 0);
+    }
+
+    #[test]
+    fn projection_cache_deduplicates_repeated_miss_directions() {
+        let source = r#"{"format":"datum/1","features":[{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10}]}"#;
+        let graph = crate::parse(source).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let value = evaluation.results[0].as_ref().unwrap().clone();
+        let directions = [
+            ProjectionDirection::Front,
+            ProjectionDirection::Top,
+            ProjectionDirection::Front,
+            ProjectionDirection::Left,
+            ProjectionDirection::Top,
+            ProjectionDirection::Front,
+        ];
+        let mut cache = ProjectionCache::default();
+        let first = cache.prepare(&[ProjectionBody::single(&value)], &directions).unwrap();
+        assert_eq!((cache.computed, cache.reused), (3, 3), "each unique direction is computed once");
+        for (a, b) in [(0, 2), (0, 5), (2, 5), (1, 4)] {
+            assert!(Arc::ptr_eq(&first[a], &first[b]), "duplicate slots share the computed geometry");
+        }
+        assert!(!Arc::ptr_eq(&first[0], &first[1]));
+        assert_eq!(first[0].lines, first[2].lines);
+        let second = cache.prepare(&[ProjectionBody::single(&value)], &directions).unwrap();
+        assert_eq!((cache.computed, cache.reused), (3, 9));
+        assert!(Arc::ptr_eq(&first[0], &second[0]));
+    }
+
+    #[test]
+    fn projection_cache_reuses_unchanged_directions_when_a_new_direction_is_requested() {
+        let source = r#"{"format":"datum/1","features":[{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10}]}"#;
+        let graph = crate::parse(source).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let value = evaluation.results[0].as_ref().unwrap().clone();
+        let mut cache = ProjectionCache::default();
+        let front_and_top = cache.prepare(&[ProjectionBody::single(&value)], &[ProjectionDirection::Front, ProjectionDirection::Top]).unwrap();
+        assert_eq!((cache.computed, cache.reused), (2, 0));
+        let front_and_back = cache.prepare(&[ProjectionBody::single(&value)], &[ProjectionDirection::Front, ProjectionDirection::Back]).unwrap();
+        assert_eq!((cache.computed, cache.reused), (3, 1), "only the changed orientation is projected");
+        assert!(Arc::ptr_eq(&front_and_top[0], &front_and_back[0]), "the unchanged direction keeps its geometry");
+        assert_eq!(front_and_top[1].direction, ProjectionDirection::Top);
+        assert_eq!(front_and_back[1].direction, ProjectionDirection::Back);
+    }
+
+    #[test]
+    fn layout_edits_and_views_above_the_top_reuse_projection_geometry() {
+        use serde_json::json;
+        let mut session = crate::Session::default();
+        session.execute("add", &json!({"name": "body", "op": "prism", "polygon": [[0, 0], [40, 0], [40, 20], [0, 20]], "z0": 0, "z1": 10})).unwrap();
+        session.execute("add", &json!({"name": "drawing", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4"})).unwrap();
+        let (pages, _) = session.drawing_pages().unwrap();
+        let initial = session.drawing_projection_counts();
+        assert_eq!(initial.0 + initial.1, 3);
+        let views = pages[0].views.clone();
+        assert_eq!(views.len(), 3);
+
+        let mut moved = views.clone();
+        for view in &mut moved {
+            view.origin[1] += 1.0;
+        }
+        session.execute("set_drawing_views", &json!({"sheet": "drawing", "views": serde_json::to_value(&moved).unwrap()})).unwrap();
+        let _ = session.drawing_pages().unwrap();
+        let shifted = session.drawing_projection_counts();
+        assert_eq!((shifted.0, shifted.1), (0, 3), "moving views must not re-project");
+
+        let mut above = moved;
+        for view in &mut above {
+            view.origin[1] = 310.0;
+        }
+        session.execute("set_drawing_views", &json!({"sheet": "drawing", "views": serde_json::to_value(&above).unwrap()})).unwrap();
+        let (above_pages, _) = session.drawing_pages().unwrap();
+        assert!(above_pages[0].views.iter().any(|view| view.origin[1] > above_pages[0].sheet.size_mm[1]));
+        let overflow = session.drawing_projection_counts();
+        assert_eq!((overflow.0, overflow.1), (0, 3), "moving views above the top must not re-project");
+    }
+
+    #[test]
+    fn drawing_projection_lines_and_pdf_are_bitwise_stable_across_thread_pools() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+        let text = std::fs::read_to_string(root.join("tests/models/flange.json")).unwrap();
+        let mut model: Value = serde_json::from_str(&text).unwrap();
+        model["features"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": "drawing_sheet",
+            "op": "drawing_sheet",
+            "inputs": ["flange"],
+            "standard": "ESKD",
+            "format": "A4"
+        }));
+        let graph = crate::parse(&model.to_string()).unwrap();
+        let evaluator = Evaluator::default();
+        let evaluation = evaluator.evaluate(&graph);
+        let source = graph.find("flange").unwrap();
+        let value = evaluation.results[source as usize].as_ref().unwrap().clone();
+        let fonts = repo_fonts();
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let mut cache = ProjectionCache::default();
+                let geometries = cache.prepare(&[ProjectionBody::single(&value)], &ProjectionDirection::STANDARD[..3]).unwrap();
+                assert_eq!((cache.computed, cache.reused), (3, 0));
+                let lines: Vec<_> = geometries.iter().map(|geometry| line_bits(&geometry.lines)).collect();
+                let sources: Vec<_> = geometries.iter().map(|geometry| geometry.line_sources.clone()).collect();
+                let pages = layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap();
+                let [page] = pages.as_slice() else { panic!("expected one drawing sheet") };
+                assert_eq!(page.views.len(), 3);
+                let views: Vec<_> = page
+                    .views
+                    .iter()
+                    .map(|view| {
+                        let projection = page.projection(view.direction).unwrap();
+                        projection.view_lines(view).map(|[a, b]| [a[0].to_bits(), a[1].to_bits(), b[0].to_bits(), b[1].to_bits()]).collect::<Vec<_>>()
+                    })
+                    .collect();
+                let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+                assert!(!lines.iter().all(Vec::is_empty) && !pdf.is_empty());
+                (lines, sources, views, pdf)
+            })
+        };
+        let expected = run(1);
+        for threads in [4, 16] {
+            let actual = run(threads);
+            assert_eq!(actual.0, expected.0, "{threads} threads: projection geometry lines");
+            assert_eq!(actual.1, expected.1, "{threads} threads: line sources");
+            assert_eq!(actual.2, expected.2, "{threads} threads: view lines");
+            assert_eq!(actual.3, expected.3, "{threads} threads: PDF bytes");
+        }
     }
 
     #[test]
@@ -3503,6 +4247,597 @@ mod tests {
         (graph, eval)
     }
 
+    fn contour_bits(contours: &[Vec<Vec2>]) -> Vec<Vec<[u64; 2]>> {
+        contours.iter().map(|ring| ring.iter().map(|p| [p.x.to_bits(), p.y.to_bits()]).collect()).collect()
+    }
+
+    const SECTION_ANCHOR_A: &str = "70b81a50245b8e085c9ffae56fb29abe";
+    const SECTION_ANCHOR_B: &str = "80f017a6bbc409d33d1c54d5c32bc80e";
+
+    fn section_anchor(id: &str) -> Value {
+        serde_json::json!({"id": id, "kind": "center"})
+    }
+
+    fn flange_with_views(views: Value) -> (Graph, Evaluation) {
+        let mut graph = crate::parse(include_str!("../../../tests/models/drawing-flange.json")).unwrap();
+        let sheet = graph.find("drawing").unwrap();
+        graph.set_metadata(sheet, BTreeMap::from([(VIEWS_KEY.to_owned(), views)]));
+        let eval = Evaluator::default().evaluate(&graph);
+        (graph, eval)
+    }
+
+    fn section_line_bits(lines: impl IntoIterator<Item = [[f64; 2]; 2]>) -> Vec<[u64; 4]> {
+        lines.into_iter().map(|[a, b]| [a[0].to_bits(), a[1].to_bits(), b[0].to_bits(), b[1].to_bits()]).collect()
+    }
+
+    #[test]
+    fn section_supports_offsets_sides_and_errors() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let layout = |views: Value| {
+            let (graph, eval) = flange_with_views(views);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let front = json!({"direction":"front","id":1,"origin":[40.,140.],"scale":2.});
+        let make_section = |id: u32, support: Value, offset: f64, direction: &str, origin: [f64; 2]| {
+            json!({"direction":direction,"id":id,"parent":{"instance":1},"origin":origin,"scale":2.,
+                "section":{"supports":support,"offset":offset}})
+        };
+        let anchors = json!({"kind":"anchors","anchors":[section_anchor(SECTION_ANCHOR_A), section_anchor(SECTION_ANCHOR_B)]});
+        let anchored = layout(json!([front, make_section(2, anchors.clone(), 0., "top", [110., 140.])]));
+        assert!(anchored.lost_supports.is_empty(), "{:?}", anchored.lost_supports);
+        let section = anchored.views.iter().find(|view| view.is_section()).unwrap().clone();
+        let geometry = anchored.section_preview(&section).unwrap();
+        let expected_lines = section_line_bits(geometry.view_lines(&section));
+        assert_eq!(expected_lines.len(), 20);
+        let front_geometry = &anchored.dimension_views[&DimensionView::Instance(1)];
+        let a = Anchor { id: SECTION_ANCHOR_A.into(), kind: dimensions::AnchorKind::Center };
+        let b = Anchor { id: SECTION_ANCHOR_B.into(), kind: dimensions::AnchorKind::Center };
+        let pa = front_geometry.anchor_point(&a).unwrap();
+        let pb = front_geometry.anchor_point(&b).unwrap();
+        assert_eq!((pa[1], pb[1]), (0., 0.));
+
+        // The axis trace gives the same cutting plane at the flange centre line.
+        let axis = layout(json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            make_section(2, json!({"kind":"axis"}), 0., "top", [110., 140.])
+        ]));
+        let axis_section = axis.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(section_line_bits(axis.section_preview(&axis_section).unwrap().view_lines(&axis_section)), expected_lines);
+
+        // A shifted plane changes the contour and mirrors truthfully on the other viewing side.
+        let shifted = layout(json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            make_section(2, anchors.clone(), 3., "top", [110., 140.])
+        ]));
+        let shifted_section = shifted.views.iter().find(|view| view.is_section()).unwrap().clone();
+        let shifted_lines = section_line_bits(shifted.section_preview(&shifted_section).unwrap().view_lines(&shifted_section));
+        assert_ne!(shifted_lines, expected_lines);
+        let (graph, eval) = flange_with_views(json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            make_section(2, anchors.clone(), 3., "top", [110., 140.])
+        ]));
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let rings = body.cylindrical_section_xy(3.).unwrap();
+        let min_x = rings.iter().flatten().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let min_y = rings.iter().flatten().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        let paper = |p: Vec2| [110. + (p.x - min_x) / 2., 140. + (p.y - min_y) / 2.];
+        let expected_shifted: Vec<_> = rings
+            .iter()
+            .flat_map(|ring| (0..ring.len()).map(move |index| [ring[index], ring[(index + 1) % ring.len()]]))
+            .filter(|[a, b]| a != b)
+            .map(|[a, b]| section_line_bits(std::iter::once([paper(a), paper(b)])).remove(0))
+            .collect();
+        assert_eq!(shifted_lines, expected_shifted);
+        let bottom = layout(json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            make_section(2, anchors.clone(), 0., "bottom", [110., 140.])
+        ]));
+        let bottom_section = bottom.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(bottom_section.direction, ProjectionDirection::Bottom);
+        let bottom_lines = section_line_bits(bottom.section_preview(&bottom_section).unwrap().view_lines(&bottom_section));
+        assert_ne!(bottom_lines, expected_lines);
+        assert_eq!(bottom_section.section, section.section);
+
+        // Tangency, empty planes, missing anchors, mismatched anchors, unsupported parents/directions.
+        let tangent = layout(json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            make_section(2, anchors.clone(), 5., "top", [110., 140.])
+        ]));
+        let tangent_section = tangent.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(tangent.lost_supports.get(&tangent_section.key()), Some(&SupportError::TangentSection));
+        assert!(tangent.section_preview(&tangent_section).is_none());
+        let empty = layout(json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            make_section(2, json!({"kind":"axis"}), 36., "top", [110., 140.])
+        ]));
+        let empty_section = empty.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(empty.lost_supports.get(&empty_section.key()), Some(&SupportError::EmptySection));
+        let missing = layout(json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            make_section(2, json!({"kind":"anchors","anchors":[section_anchor("00000000000000000000000000000000"), section_anchor(SECTION_ANCHOR_B)]}), 0., "top", [110., 140.])
+        ]));
+        let missing_section = missing.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(missing.lost_supports.get(&missing_section.key()), Some(&SupportError::MissingAnchor));
+        let same = layout(json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            make_section(2, json!({"kind":"anchors","anchors":[section_anchor(SECTION_ANCHOR_A), section_anchor(SECTION_ANCHOR_A)]}), 0., "top", [110., 140.])
+        ]));
+        let same_section = same.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(same.lost_supports.get(&same_section.key()), Some(&SupportError::AnchorsMismatch));
+        let direction = layout(json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            make_section(2, anchors.clone(), 0., "front", [110., 140.])
+        ]));
+        let direction_section = direction.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(direction.lost_supports.get(&direction_section.key()), Some(&SupportError::UnsupportedSectionDirection));
+
+        // Unsupported parent view and missing parent are diagnosed per view.
+        let unsupported_parent = layout(json!([
+            {"direction":"top","id":1,"origin":[40.,140.],"scale":2.},
+            make_section(2, anchors.clone(), 0., "top", [110., 140.])
+        ]));
+        let unsupported_section = unsupported_parent.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(unsupported_parent.lost_supports.get(&unsupported_section.key()), Some(&SupportError::UnsupportedParent));
+        let lost_parent = layout(json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            {"direction":"top","id":2,"parent":{"instance":9},"origin":[110.,140.],"scale":2.,
+             "section":{"supports":anchors.clone(),"offset":0.}}
+        ]));
+        let lost_section = lost_parent.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(lost_parent.lost_supports.get(&lost_section.key()), Some(&SupportError::MissingParent));
+        let lost_support = layout(json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.,"support":"00000000000000000000000000000000"},
+            make_section(2, anchors.clone(), 0., "top", [110., 140.])
+        ]));
+        let lost_support_section = lost_support.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(lost_support.lost_supports.get(&lost_support_section.key()), Some(&SupportError::ParentSupportLost));
+
+        let views = serde_json::json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            make_section(2, anchors.clone(), 5., "top", [110., 140.])
+        ]);
+        let (graph, eval) = flange_with_views(views);
+        let pdf_path = std::env::temp_dir().join(format!("datum-section-refuse-{}.pdf", std::process::id()));
+        let _ = std::fs::remove_file(&pdf_path);
+        let error = write_pdf(&graph, &eval, None, &pdf_path).unwrap_err();
+        assert!(error.contains("lost its support") && error.contains("TangentSection"), "{error}");
+        assert!(!pdf_path.exists());
+        let preview = anchored.prepare_section(
+            anchored.views.iter().find(|view| view.key() == DimensionView::Instance(1)).unwrap(),
+            &SectionView { supports: SectionSupports::Axis, offset: f64::NAN },
+            ProjectionDirection::Top,
+        );
+        assert!(matches!(preview, Err(SupportError::InvalidOffset)));
+    }
+
+    #[test]
+    fn section_views_do_not_mix_with_projections_and_delete_with_their_parent() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let anchors = json!({"kind":"anchors","anchors":[section_anchor(SECTION_ANCHOR_A), section_anchor(SECTION_ANCHOR_B)]});
+        let views = json!([
+            {"direction":"front","id":1,"origin":[40.,150.],"scale":2.},
+            {"direction":"top","id":2,"parent":{"instance":1},"origin":[40.,200.],"scale":2.},
+            {"direction":"top","id":3,"parent":{"instance":1},"origin":[110.,150.],"scale":2.,
+             "section":{"supports":anchors,"offset":0.}},
+            {"direction":"top","id":4,"parent":{"instance":1},"origin":[110.,110.],"scale":2.,
+             "section":{"supports":{"kind":"axis"},"offset":3.}}
+        ]);
+        let (graph, eval) = flange_with_views(views.clone());
+        let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+        assert!(page.lost_supports.is_empty(), "{:?}", page.lost_supports);
+        let top = page.views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap().clone();
+        let first = page.views.iter().find(|view| view.key() == DimensionView::Instance(3)).unwrap().clone();
+        let second = page.views.iter().find(|view| view.key() == DimensionView::Instance(4)).unwrap().clone();
+        assert!(page.view_projection(&top).is_some());
+        assert!(page.view_projection(&first).is_none() && page.view_projection(&second).is_none());
+        assert!(page.section_preview(&top).is_none());
+        let first_lines = page.section_preview(&first).unwrap().view_lines(&first).collect::<Vec<_>>();
+        let second_lines = page.section_preview(&second).unwrap().view_lines(&second).collect::<Vec<_>>();
+        assert_ne!(section_line_bits(first_lines), section_line_bits(second_lines));
+        let top_lines = page.view_projection(&top).unwrap().view_lines(&top).collect::<Vec<_>>();
+        let first_lines_again = page.section_preview(&first).unwrap().view_lines(&first).collect::<Vec<_>>();
+        assert_ne!(section_line_bits(top_lines), section_line_bits(first_lines_again));
+        assert!(page.projection(ProjectionDirection::Top).is_some());
+        assert!(page.view_projection(&top).is_some());
+        assert!(page.view_projection(&first).is_none() && page.view_projection(&second).is_none());
+
+        // Deletion of the Front parent includes both dependent section contours.
+        let mut session = crate::Session::default();
+        let dir = std::env::temp_dir().join(format!("mcadr-section-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.json");
+        let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/drawing-flange.json")).unwrap();
+        model["features"].as_array_mut().unwrap().last_mut().unwrap()["metadata"] = json!({ VIEWS_KEY: views });
+        std::fs::write(&path, serde_json::to_string_pretty(&model).unwrap()).unwrap();
+        session.execute("open", &json!({"path": path.to_string_lossy()})).unwrap();
+        let page = session.drawing_pages().unwrap().0.remove(0);
+        let before_invalid = session.graph().nodes()[session.graph().find("drawing").unwrap() as usize].metadata[VIEWS_KEY].clone();
+        let mut invalid_views = page.views.clone();
+        let invalid = invalid_views.iter_mut().find(|view| view.key() == DimensionView::Instance(3)).unwrap();
+        invalid.section.as_mut().unwrap().offset = 5.0;
+        assert!(session.execute("set_drawing_views", &json!({"sheet":"drawing","views":invalid_views})).is_err());
+        assert_eq!(session.graph().nodes()[session.graph().find("drawing").unwrap() as usize].metadata[VIEWS_KEY], before_invalid);
+        let deletion = page.view_deletion(DimensionView::Instance(1)).unwrap();
+        let deleted: Vec<_> = deletion.views.iter().map(|view| view.key()).collect();
+        assert!(deleted.contains(&DimensionView::Instance(1)));
+        assert!(deleted.contains(&DimensionView::Instance(3)) && deleted.contains(&DimensionView::Instance(4)));
+        assert!(deleted.contains(&DimensionView::Instance(2)));
+        let confirm = serde_json::to_value(&deletion).unwrap();
+        session.execute("delete_drawing_view", &json!({"sheet":"drawing","view":{"instance":1},"confirm":confirm})).unwrap();
+        let sheet = session.graph().nodes()[session.graph().find("drawing").unwrap() as usize].clone();
+        assert!(sheet.metadata[VIEWS_KEY].as_array().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn section_render_cache_reuses_traces_and_is_deterministic() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let anchors = json!({"kind":"anchors","anchors":[section_anchor(SECTION_ANCHOR_A), section_anchor(SECTION_ANCHOR_B)]});
+        let mut views = json!([
+            {"direction":"front","id":1,"origin":[40.,150.],"scale":2.},
+            {"direction":"top","id":2,"parent":{"instance":1},"origin":[110.,150.],"scale":2.,
+             "section":{"supports":anchors,"offset":0.}}
+        ]);
+        let (mut graph, eval) = flange_with_views(views.clone());
+        let mut cache = ProjectionCache::default();
+        layout_graph_sheets_with_cache(&graph, &eval, None, &BTreeMap::new(), &fonts, &mut cache).unwrap();
+        assert_eq!(cache.counts(), (3, 0), "section contours do not add a projection");
+        assert_eq!(cache.section_counts(), (1, 0));
+
+        // Moving, scaling and flipping the viewing side reuses the cut-plane contours.
+        views[1]["origin"] = json!([100., 140.]);
+        views[1]["scale"] = json!(4.);
+        views[1]["direction"] = json!("bottom");
+        graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(VIEWS_KEY.to_owned(), views.clone())]));
+        let page = layout_graph_sheets_with_cache(&graph, &eval, None, &BTreeMap::new(), &fonts, &mut cache).unwrap().remove(0);
+        assert_eq!(cache.section_counts(), (1, 1));
+        assert_eq!(cache.counts(), (3, 3));
+        assert!(page.projection(ProjectionDirection::Bottom).is_none());
+
+        views[1]["section"]["offset"] = json!(3.);
+        graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(VIEWS_KEY.to_owned(), views.clone())]));
+        layout_graph_sheets_with_cache(&graph, &eval, None, &BTreeMap::new(), &fonts, &mut cache).unwrap();
+        assert_eq!(cache.section_counts(), (2, 1));
+        views[1]["section"]["offset"] = json!(0.);
+        graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(VIEWS_KEY.to_owned(), views)]));
+        layout_graph_sheets_with_cache(&graph, &eval, None, &BTreeMap::new(), &fonts, &mut cache).unwrap();
+        assert_eq!(cache.section_counts(), (2, 2));
+
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let views = json!([
+                    {"direction":"front","id":1,"origin":[40.,150.],"scale":2.},
+                    {"direction":"top","id":2,"parent":{"instance":1},"origin":[110.,150.],"scale":2.,
+                     "section":{"supports":anchors,"offset":0.}}
+                ]);
+                let (graph, eval) = flange_with_views(views);
+                let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+                let lines: Vec<[u64; 4]> = page
+                    .strokes
+                    .iter()
+                    .filter_map(|stroke| match stroke.geometry {
+                        Geometry::Line { from, to } => Some([from[0].to_bits(), from[1].to_bits(), to[0].to_bits(), to[1].to_bits()]),
+                        _ => None,
+                    })
+                    .collect();
+                let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+                let section = page.views.iter().find(|view| view.is_section()).unwrap().clone();
+                let section_lines = section_line_bits(page.section_preview(&section).unwrap().view_lines(&section));
+                (lines, section_lines, pdf)
+            })
+        };
+        let expected = run(1);
+        for threads in [4, 16] {
+            assert_eq!(run(threads), expected, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn section_contours_follow_flange_trace_and_sides() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("tests/drawings/flange-section.drawing.json");
+        let doc = DrawingDocument::open(&path).unwrap();
+        let rendered = DrawingPreview::default().render(&doc).unwrap();
+        let page = &rendered.pages[0];
+        assert!(page.lost_supports.is_empty(), "{:?}", page.lost_supports);
+        let section = page.views.iter().find(|view| view.is_section()).expect("section contour view").clone();
+        assert_eq!(section.key(), DimensionView::Instance(2));
+        assert_eq!(section.direction, ProjectionDirection::Top);
+        assert_eq!(section.parent, Some(DimensionView::Instance(1)));
+        assert!(page.view_projection(&section).is_none());
+        assert!(!page.targets.contains_key(&section.key()));
+        let preview = page.section_preview(&section).expect("section geometry");
+        assert_eq!(preview.view_size(&section), [35., 17.5]);
+        assert_eq!(page.sheet.texts.iter().filter(|text| text.text == "1:2").count(), 2, "parent and section scale labels");
+        let lines: Vec<_> = preview.view_lines(&section).collect();
+        assert_eq!(lines.len(), 20, "four closed rings");
+        assert!(
+            page.strokes.iter().any(|stroke| matches!(stroke.geometry, Geometry::Line { from, to } if from == [120., 120.] && to == [123., 120.]))
+        );
+        assert!(
+            page.strokes.iter().any(|stroke| matches!(stroke.geometry, Geometry::Line { from, to } if from == [120., 127.5] && to == [120., 120.]))
+        );
+
+        // Saving stores only supports and offset, never the computed rings.
+        let saved = serde_json::to_value(&page.views).unwrap();
+        let section_json = saved.as_array().unwrap().iter().find(|view| view.get("section").is_some()).unwrap();
+        let fields: BTreeSet<_> = section_json["section"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(fields, BTreeSet::from(["supports"]), "zero offset is omitted");
+        assert!(!saved.to_string().contains("contour"));
+    }
+
+    #[test]
+    fn section_session_edits_undo_save_reopen_and_errors() {
+        let dir = std::env::temp_dir().join(format!("mcadr-section-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("tests/drawings/flange-drill.json");
+        let drawing_src = model_src.with_file_name("flange-section.drawing.json");
+        let model = dir.join("flange-drill.json");
+        let drawing = dir.join("flange-section.drawing.json");
+        std::fs::copy(&model_src, &model).unwrap();
+        std::fs::copy(&drawing_src, &drawing).unwrap();
+        let model_bytes = std::fs::read(&model).unwrap();
+
+        let mut session = DrawingSession::open(&drawing).unwrap();
+        let mut preview = DrawingPreview::default();
+        let key = DimensionView::Instance(2);
+        let rendered = preview.render(session.doc()).unwrap();
+        let page = &rendered.pages[0];
+        let view = page.views.iter().find(|view| view.key() == key).unwrap().clone();
+        let section = view.section.clone().unwrap();
+        let top_lines = section_line_bits(page.section_preview(&view).unwrap().view_lines(&view));
+        drop(rendered);
+
+        session.update_section(0, key, ProjectionDirection::Bottom, section.clone(), &mut preview, &|_| None).unwrap();
+        assert!(session.can_undo());
+        let rendered = preview.render(session.doc()).unwrap();
+        let bottom_view = rendered.pages[0].views.iter().find(|view| view.key() == key).unwrap().clone();
+        assert_eq!(bottom_view.direction, ProjectionDirection::Bottom);
+        assert_eq!(bottom_view.section, Some(section.clone()));
+        let bottom_lines = section_line_bits(rendered.pages[0].section_preview(&bottom_view).unwrap().view_lines(&bottom_view));
+        assert_ne!(bottom_lines, top_lines);
+        drop(rendered);
+        session.undo().unwrap();
+        assert_eq!(
+            preview.render(session.doc()).unwrap().pages[0].views.iter().find(|view| view.key() == key).unwrap().direction,
+            ProjectionDirection::Top
+        );
+        session.redo().unwrap();
+        assert_eq!(
+            preview.render(session.doc()).unwrap().pages[0].views.iter().find(|view| view.key() == key).unwrap().direction,
+            ProjectionDirection::Bottom
+        );
+        session.undo().unwrap();
+
+        let mut shifted = section.clone();
+        shifted.offset = 3.0;
+        session.update_section(0, key, ProjectionDirection::Top, shifted.clone(), &mut preview, &|_| None).unwrap();
+        let rendered = preview.render(session.doc()).unwrap();
+        let shifted_view = rendered.pages[0].views.iter().find(|view| view.key() == key).unwrap().clone();
+        let shifted_lines = section_line_bits(rendered.pages[0].section_preview(&shifted_view).unwrap().view_lines(&shifted_view));
+        assert_ne!(shifted_lines, top_lines);
+        assert_eq!(shifted_view.section.as_ref().unwrap().offset, 3.0);
+        drop(rendered);
+
+        // Tangency, bad directions and bad offsets reject without changing the document or history.
+        let before = session.doc().sheets().to_vec();
+        let undo_depth = session.can_undo();
+        let redo_depth = session.can_redo();
+        let mut tangent = section.clone();
+        tangent.offset = 5.0;
+        assert!(session.update_section(0, key, ProjectionDirection::Top, tangent, &mut preview, &|_| None).is_err());
+        assert!(session.update_section(0, key, ProjectionDirection::Front, shifted.clone(), &mut preview, &|_| None).is_err());
+        let checked = preview.render(session.doc()).unwrap();
+        assert!(checked.pages[0].section_preview(&shifted_view).is_some());
+        assert_eq!(session.doc().sheets(), before.as_slice());
+        assert_eq!((session.can_undo(), session.can_redo()), (undo_depth, redo_depth));
+        let turned = ProjectionDirection::from_cube([1, -1, 1]);
+        assert!(session.orient_view(0, DimensionView::Instance(1), turned, &mut preview, &|_| None).is_err());
+        assert_eq!(session.doc().sheets(), before.as_slice());
+        assert_eq!((session.can_undo(), session.can_redo()), (undo_depth, redo_depth));
+
+        // A second section of the same direction with another trace and an axis section stay independent.
+        let axis = DrawingView {
+            id: Some(3),
+            direction: ProjectionDirection::Top,
+            scale: 2.0,
+            parent: Some(DimensionView::Instance(1)),
+            section: Some(SectionView { supports: SectionSupports::Axis, offset: 0.0 }),
+            legacy_key: None,
+            side: None,
+            origin: [180.0, 120.0],
+            support: None,
+            plane: None,
+            detached: false,
+        };
+        session.add_section_view(0, axis.clone(), &mut preview, &|_| None).unwrap();
+        let mut invalid_add = axis.clone();
+        invalid_add.id = Some(4);
+        invalid_add.origin = [230.0, 120.0];
+        invalid_add.section = Some(SectionView { supports: SectionSupports::Axis, offset: 5.0 });
+        let before_invalid = session.doc().sheets().to_vec();
+        assert!(session.add_section_view(0, invalid_add, &mut preview, &|_| None).is_err());
+        assert_eq!(session.doc().sheets(), before_invalid.as_slice());
+        let rendered = preview.render(session.doc()).unwrap();
+        let page = &rendered.pages[0];
+        let second = page.views.iter().find(|view| view.key() == DimensionView::Instance(3)).unwrap().clone();
+        let axis_lines = section_line_bits(page.section_preview(&second).unwrap().view_lines(&second));
+        assert_eq!(axis_lines.len(), 20);
+        assert_ne!(axis_lines, shifted_lines, "the offset 3 anchors section differs from the axis cut");
+        let before_pdf =
+            mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &rendered.fonts).unwrap();
+        drop(rendered);
+
+        session.save().unwrap();
+        assert_eq!(std::fs::read(&model).unwrap(), model_bytes, "the source model must not change");
+        let saved_json: Value = serde_json::from_slice(&std::fs::read(&drawing).unwrap()).unwrap();
+        let saved_views = saved_json["sheets"][0]["metadata"][VIEWS_KEY].as_array().unwrap();
+        assert_eq!(saved_views.len(), 3);
+        assert!(!std::fs::read_to_string(&drawing).unwrap().contains("contour"));
+        for saved in saved_views.iter().filter(|view| view.get("section").is_some()) {
+            let fields: BTreeSet<_> = saved["section"].as_object().unwrap().keys().map(String::as_str).collect();
+            assert!(fields.is_subset(&BTreeSet::from(["supports", "offset"])), "{fields:?}");
+        }
+        let reopened = DrawingDocument::open(&drawing).unwrap();
+        let rendered = DrawingPreview::default().render(&reopened).unwrap();
+        let page = &rendered.pages[0];
+        assert_eq!(page.views.len(), 3);
+        let reopened_view = page.views.iter().find(|view| view.key() == key).unwrap().clone();
+        assert_eq!(reopened_view.section.as_ref().unwrap().offset, 3.0);
+        assert_eq!(section_line_bits(page.section_preview(&reopened_view).unwrap().view_lines(&reopened_view)), shifted_lines);
+        let reopened_pdf =
+            mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &rendered.fonts).unwrap();
+        assert_eq!(reopened_pdf, before_pdf);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_drawings_without_sections_open_and_save_unchanged() {
+        let dir = std::env::temp_dir().join(format!("mcadr-old-drawing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::create_dir_all(dir.join("drawings")).unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = root.parent().unwrap().parent().unwrap();
+        std::fs::copy(root.join("tests/models/flange.json"), dir.join("models/flange.json")).unwrap();
+        let drawing = dir.join("drawings/flange.drawing.json");
+        std::fs::copy(root.join("tests/drawings/flange.drawing.json"), &drawing).unwrap();
+        let original = std::fs::read(&drawing).unwrap();
+        let doc = DrawingDocument::open(&drawing).unwrap();
+        let rendered = DrawingPreview::default().render(&doc).unwrap();
+        assert!(!rendered.pages.is_empty());
+        let text = std::fs::read_to_string(&drawing).unwrap();
+        assert!(!text.contains("\"section\""));
+        let original: Value = serde_json::from_slice(&original).unwrap();
+        let mut session = DrawingSession::open(&drawing).unwrap();
+        session.save().unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&drawing).unwrap()).unwrap();
+        assert_eq!(saved, original);
+        assert!(!std::fs::read_to_string(&drawing).unwrap().contains("\"section\""));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn section_on_multi_source_sheet_uses_its_parent_body() {
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!("mcadr-multi-section-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let flange_text = include_str!("../../../tests/drawings/flange-drill.json");
+        let block_text = r#"{"format":"datum/1","features":[{"name":"block","op":"prism","polygon":[[0,0],[20,0],[20,10],[0,10]],"z0":0,"z1":8}]}"#;
+        let output = |text: &str, name: &str| -> String {
+            let graph = crate::parse(text).unwrap();
+            let index = graph.find(name).unwrap() as usize;
+            serde_json::from_value(serde_json::to_value(ViewReference(graph.nodes()[index].id)).unwrap()).unwrap()
+        };
+        let flange_output = output(flange_text, "drill");
+        let block_output = output(block_text, "block");
+        std::fs::write(dir.join("flange.json"), flange_text).unwrap();
+        std::fs::write(dir.join("block.json"), block_text).unwrap();
+        let anchors = json!({"kind":"anchors","anchors":[section_anchor(SECTION_ANCHOR_A), section_anchor(SECTION_ANCHOR_B)]});
+        let drawing_path = dir.join("mixed.drawing.json");
+        let drawing_json = json!({
+            "format":"datum-drawing/1",
+            "sheets":[{
+                "name":"drawing","op":"drawing_sheet","standard":"ESKD","format":"A4","orientation":"landscape",
+                "metadata":{VIEWS_KEY:[
+                    {"direction":"front","id":1,"origin":[60.,120.],"scale":2.,
+                     "source":{"document":"flange.json","output":flange_output}},
+                    {"direction":"top","id":2,"parent":{"instance":1},"origin":[120.,120.],"scale":2.,
+                     "section":{"supports":anchors,"offset":0.}},
+                    {"direction":"front","id":3,"origin":[220.,120.],"scale":2.,
+                     "source":{"document":"block.json","output":block_output}}
+                ]}
+            }]
+        });
+        std::fs::write(&drawing_path, serde_json::to_string_pretty(&drawing_json).unwrap()).unwrap();
+
+        let doc = DrawingDocument::open(&drawing_path).unwrap();
+        let rendered = DrawingPreview::default().render(&doc).unwrap();
+        let mut page = rendered.pages.into_iter().next().unwrap();
+        assert!(page.lost_supports.is_empty(), "{:?}", page.lost_supports);
+        assert_eq!(page.views.len(), 3);
+        assert!(page.body_name.is_none() && page.source_body.is_none(), "multi-source sheet has no single default body");
+        let parent = page.views.iter().find(|view| view.key() == DimensionView::Instance(1)).unwrap().clone();
+        let section = page.views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap().clone();
+        let other = page.views.iter().find(|view| view.key() == DimensionView::Instance(3)).unwrap().clone();
+        let flange_body = crate::parse(flange_text).unwrap();
+        let flange_eval = Evaluator::default().evaluate(&flange_body);
+        let drill = flange_eval.results[flange_body.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let block_body = crate::parse(block_text).unwrap();
+        let block_eval = Evaluator::default().evaluate(&block_body);
+        let block = block_eval.results[block_body.find("block").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        assert_eq!(page.targets[&parent.key()].value.body().unwrap().hash(), drill.hash());
+        assert_eq!(page.targets[&other.key()].value.body().unwrap().hash(), block.hash());
+        assert_eq!(page.section_preview(&section).unwrap().plane_z(), 0.0);
+
+        let rings = drill.cylindrical_section_xy(0.).unwrap();
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for point in rings.iter().flatten() {
+            min[0] = min[0].min(point.x);
+            min[1] = min[1].min(point.y);
+            max[0] = max[0].max(point.x);
+            max[1] = max[1].max(point.y);
+        }
+        let paper = |p: Vec2| [120. + (p.x - min[0]) / 2., 120. + (p.y - min[1]) / 2.];
+        let expected: Vec<_> = rings
+            .iter()
+            .flat_map(|ring| (0..ring.len()).map(move |index| [ring[index], ring[(index + 1) % ring.len()]]))
+            .filter(|[a, b]| a != b)
+            .map(|[a, b]| section_line_bits(std::iter::once([paper(a), paper(b)])).remove(0))
+            .collect();
+        let lines = section_line_bits(page.section_preview(&section).unwrap().view_lines(&section));
+        assert_eq!(lines, expected, "section must use the parent's flange body, not the second model");
+        assert_eq!(lines.len(), 20);
+        let via_ui = page.prepare_section(&parent, section.section.as_ref().unwrap(), ProjectionDirection::Top).unwrap();
+        assert_eq!(section_line_bits(via_ui.view_lines(&section)), expected);
+        assert_eq!(via_ui.trace(), page.section_preview(&section).unwrap().trace());
+
+        // Moving and scaling the sheet view keeps the same source body and exports its contours to PDF.
+        let mut session = DrawingSession::open(&drawing_path).unwrap();
+        let mut preview = DrawingPreview::default();
+        preview.render(session.doc()).unwrap();
+        session
+            .edit(|doc| {
+                let views = doc.sheets_mut()[0]["metadata"][VIEWS_KEY].as_array_mut().ok_or("missing views")?;
+                let entry = views.iter_mut().find(|view| view.get("id") == Some(&json!(2))).ok_or("missing section")?;
+                entry["origin"] = json!([150., 135.]);
+                entry["scale"] = json!(4.);
+                Ok(())
+            })
+            .unwrap();
+        let moved = preview.render(session.doc()).unwrap();
+        let moved_page = &moved.pages[0];
+        assert!(moved_page.lost_supports.is_empty(), "{:?}", moved_page.lost_supports);
+        let moved_section = moved_page.views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap().clone();
+        assert_eq!(moved_page.targets[&parent.key()].value.body().unwrap().hash(), drill.hash());
+        let sized = moved_page.section_preview(&moved_section).unwrap();
+        assert_eq!(sized.view_size(&moved_section), [17.5, 8.75]);
+        assert_eq!(sized.plane_z(), 0.0);
+        session.save().unwrap();
+        let pdf = dir.join("mixed.pdf");
+        write_pdf_files([drawing_path.as_path()], None, None, &pdf, PdfOverrides::default()).unwrap();
+        assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"));
+
+        // Without the parent target on a multi-source page the body is ambiguous and not substituted.
+        let parent = page.views.iter().find(|view| view.key() == DimensionView::Instance(1)).unwrap().clone();
+        let section = page.views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap().clone();
+        page.targets.remove(&parent.key());
+        let error = page.prepare_section(&parent, section.section.as_ref().unwrap(), ProjectionDirection::Top);
+        assert!(matches!(error, Err(SupportError::MissingSectionBody)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn flange_section_xy() {
         let (graph, eval) = drawing_flange();
@@ -3527,6 +4862,197 @@ mod tests {
         }
         assert!(body.cylindrical_section_xy(36.).unwrap().is_empty());
         assert_eq!(body.hash(), hash);
+    }
+
+    #[test]
+    fn section_cache_tracks_each_cut_trace_and_reuses_unchanged() {
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let hash = body.hash();
+        let mut cache = ProjectionCache::default();
+        let at_zero = cache.section_contours(body, 0.).unwrap();
+        let at_minus_three = cache.section_contours(body, -3.).unwrap();
+        assert_eq!(cache.section_counts(), (2, 0));
+        assert_eq!(cache.sections.entries.len(), 2);
+        assert!(!Arc::ptr_eq(&at_zero, &at_minus_three));
+        assert_ne!(contour_bits(&at_zero), contour_bits(&at_minus_three));
+        let repeated = cache.section_contours(body, 0.).unwrap();
+        assert!(Arc::ptr_eq(&at_zero, &repeated));
+        assert_eq!(cache.section_counts(), (2, 1));
+
+        // Moving one trace to another offset computes only the new contour; the other stays cached.
+        let moved = cache.section_contours(body, 3.).unwrap();
+        assert_eq!(cache.section_counts(), (3, 1));
+        assert_eq!(cache.sections.entries.len(), 3);
+        assert!(!Arc::ptr_eq(&at_zero, &moved));
+        assert_ne!(contour_bits(&at_zero), contour_bits(&moved));
+        let still_cached = cache.section_contours(body, -3.).unwrap();
+        assert!(Arc::ptr_eq(&at_minus_three, &still_cached));
+        assert_eq!(cache.section_counts(), (3, 2));
+        assert_eq!(body.hash(), hash);
+    }
+
+    #[test]
+    fn section_cache_ignores_view_direction_and_layout_edits() {
+        use serde_json::json;
+
+        let (graph, eval) = drawing_flange();
+        let source = graph.find("drill").unwrap();
+        let value = eval.results[source as usize].as_ref().unwrap().clone();
+        let body = value.body().unwrap();
+        let mut cache = ProjectionCache::default();
+        let first = cache.section_contours(body, 0.).unwrap();
+        // The key has no view direction, side, placement, scale or view/sheet identity.
+        let _ = cache.prepare(&[ProjectionBody::single(&value)], &[ProjectionDirection::Front, ProjectionDirection::Back]).unwrap();
+        assert_eq!(cache.computed, 2);
+        let after_directions = cache.section_contours(body, 0.).unwrap();
+        assert!(Arc::ptr_eq(&first, &after_directions));
+        assert_eq!(cache.section_counts(), (1, 1));
+
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("tests/models/drawing-flange.json");
+        let mut session = crate::Session::default();
+        session.execute("open", &json!({"path": path.display().to_string()})).unwrap();
+        let initial = session.drawing_section_contours("drill", 0.).unwrap();
+        assert_eq!(session.drawing_section_counts(), (1, 0));
+        let (pages, _) = session.drawing_pages().unwrap();
+        let mut views = pages[0].views.clone();
+        for view in &mut views {
+            view.origin[0] += 1.0;
+        }
+        session.execute("set_drawing_views", &json!({"sheet": "drawing", "views": serde_json::to_value(&views).unwrap()})).unwrap();
+        let _ = session.drawing_pages().unwrap();
+        let after_layout = session.drawing_section_contours("drill", 0.).unwrap();
+        assert!(Arc::ptr_eq(&initial, &after_layout));
+        assert_eq!(session.drawing_section_counts(), (1, 1));
+    }
+
+    #[test]
+    fn section_cache_invalidates_when_the_body_changes() {
+        let (graph, eval) = drawing_flange();
+        let drill = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let flange = eval.results[graph.find("flange").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let mut cache = ProjectionCache::default();
+        let drilled = cache.section_contours(drill, 0.).unwrap();
+        let without_holes = cache.section_contours(flange, 0.).unwrap();
+        assert_eq!(cache.section_counts(), (2, 0));
+        assert_ne!(drill.hash(), flange.hash());
+        assert_ne!(contour_bits(&drilled), contour_bits(&without_holes));
+        let drilled_again = cache.section_contours(drill, 0.).unwrap();
+        assert!(Arc::ptr_eq(&drilled, &drilled_again));
+        assert_eq!(cache.section_counts(), (2, 1));
+    }
+
+    #[test]
+    fn section_cache_does_not_store_tangent_errors() {
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let mut cache = ProjectionCache::default();
+        let ok = cache.section_contours(body, 0.).unwrap();
+        let counts = cache.section_counts();
+        let entries = cache.sections.entries.len();
+        let first = cache.section_contours(body, 5.0).unwrap_err();
+        assert!(first.contains("degenerate") && first.contains("ambiguous"), "{first}");
+        assert_eq!(cache.section_counts(), counts);
+        assert_eq!(cache.sections.entries.len(), entries);
+        assert!(!cache.sections.entries.contains_key(&(body.hash(), 5.0_f64.to_bits())));
+        let second = cache.section_contours(body, 5.0).unwrap_err();
+        assert_eq!(second, first);
+        assert_eq!(cache.section_counts(), counts);
+        assert_eq!(cache.sections.entries.len(), entries);
+        let ok_again = cache.section_contours(body, 0.).unwrap();
+        assert!(Arc::ptr_eq(&ok, &ok_again));
+        assert_eq!(cache.section_counts(), (counts.0, counts.1 + 1));
+    }
+
+    #[test]
+    fn section_contours_are_bitwise_stable_across_thread_pools() {
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let hash = body.hash();
+        let offsets = [0., 3.];
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let direct: Vec<_> = offsets.iter().map(|&z| contour_bits(&body.cylindrical_section_xy(z).unwrap())).collect();
+                let mut cache = ProjectionCache::default();
+                let cached: Vec<_> = offsets.iter().map(|&z| contour_bits(&cache.section_contours(body, z).unwrap())).collect();
+                let again: Vec<_> = offsets
+                    .iter()
+                    .map(|&z| {
+                        let before = cache.section_contours(body, z).unwrap();
+                        let after = cache.section_contours(body, z).unwrap();
+                        assert!(Arc::ptr_eq(&before, &after));
+                        contour_bits(&before)
+                    })
+                    .collect();
+                assert_eq!(cache.section_counts(), (2, 4));
+                (direct, cached, again)
+            })
+        };
+        let expected = run(1);
+        assert_eq!(expected.0, expected.1);
+        assert_eq!(expected.0, expected.2);
+        for threads in [4, 16] {
+            assert_eq!(run(threads), expected, "{threads} threads");
+        }
+        assert_eq!(body.hash(), hash);
+    }
+
+    #[test]
+    fn section_cache_limits_entries_and_bytes() {
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let reference = body.cylindrical_section_xy(0.).unwrap();
+        let bytes = section_contours_bytes(&reference);
+        let hash = body.hash();
+
+        let mut two = ProjectionCache::with_section_limits(2, usize::MAX);
+        let _ = two.section_contours(body, 0.).unwrap();
+        let _ = two.section_contours(body, 3.).unwrap();
+        let _ = two.section_contours(body, 0.).unwrap();
+        let _ = two.section_contours(body, 1.).unwrap();
+        assert_eq!(two.sections.entries.len(), 2);
+        assert!(two.sections.entries.contains_key(&(hash, 0.0_f64.to_bits())));
+        assert!(two.sections.entries.contains_key(&(hash, 1.0_f64.to_bits())));
+        assert!(!two.sections.entries.contains_key(&(hash, 3.0_f64.to_bits())), "the least recently used entry is evicted");
+        assert_eq!(two.section_counts(), (3, 1));
+
+        let mut one = ProjectionCache::with_section_limits(1, usize::MAX);
+        let _ = one.section_contours(body, 0.).unwrap();
+        let _ = one.section_contours(body, 3.).unwrap();
+        assert_eq!(one.sections.entries.len(), 1);
+        assert!(!one.sections.entries.contains_key(&(hash, 0.0_f64.to_bits())));
+        assert_eq!(one.section_counts(), (2, 0));
+        let _ = one.section_contours(body, 0.).unwrap();
+        assert_eq!(one.section_counts(), (3, 0));
+
+        let mut tiny = ProjectionCache::with_section_limits(100, bytes - 1);
+        let _ = tiny.section_contours(body, 0.).unwrap();
+        assert!(tiny.sections.entries.is_empty(), "a contour larger than the byte budget is not retained");
+        let _ = tiny.section_contours(body, 0.).unwrap();
+        assert_eq!(tiny.section_counts(), (2, 0));
+
+        let mut exact = ProjectionCache::with_section_limits(100, bytes);
+        let first = exact.section_contours(body, 0.).unwrap();
+        assert_eq!(exact.sections.entries.len(), 1);
+        let again = exact.section_contours(body, 0.).unwrap();
+        assert_eq!(exact.section_counts(), (1, 1));
+        assert!(Arc::ptr_eq(&first, &again));
+    }
+
+    #[test]
+    fn section_cache_normalizes_negative_zero_offset() {
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let mut cache = ProjectionCache::default();
+        let negative_zero = cache.section_contours(body, -0.0).unwrap();
+        let positive_zero = cache.section_contours(body, 0.0).unwrap();
+        assert!(Arc::ptr_eq(&negative_zero, &positive_zero));
+        assert_eq!(cache.section_counts(), (1, 1));
+        assert_eq!(cache.sections.entries.len(), 1);
+        assert!(cache.sections.entries.contains_key(&(body.hash(), 0.0_f64.to_bits())));
+        let expected = body.cylindrical_section_xy(0.0).unwrap();
+        assert_eq!(contour_bits(&negative_zero), contour_bits(&expected));
+        assert_eq!(negative_zero.len(), 4);
     }
 
     #[test]
@@ -6279,6 +7805,7 @@ mod tests {
             support: None,
             plane: None,
             parent: None,
+            section: None,
             detached: false,
             id: Some(id),
             direction,
@@ -6286,7 +7813,7 @@ mod tests {
             scale: 1.0,
         };
         let overlap = |a: [f64; 4], b: [f64; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
-        let label_rect = |preview: &ProjectionPreview, view: DrawingView, width_mm: f64, height_mm: f64| {
+        let label_rect = |preview: &ProjectionPreview, view: &DrawingView, width_mm: f64, height_mm: f64| {
             let [w, h] = preview.view_size(view);
             let [x, y] = view.origin;
             let left = x + (w - width_mm) / 2.0;
@@ -6295,20 +7822,20 @@ mod tests {
         };
 
         let page = page_with(json!([{"direction":"front","id":1,"origin":[20,150],"scale":1}]));
-        let existing = page.views.iter().copied().find(|view| view.key() == DimensionView::Instance(1)).unwrap();
+        let existing = page.views.iter().find(|view| view.key() == DimensionView::Instance(1)).cloned().unwrap();
         let preview = page.projection(ProjectionDirection::Front).unwrap();
         let label = page.sheet.texts.iter().find(|text| text.text == "1:1").expect("scale label");
         let (label_width, label_height) = (label.width_mm, label.style.height_mm);
-        let contour_width = preview.view_size(existing)[0];
+        let contour_width = preview.view_size(&existing)[0];
         assert_eq!(contour_width, 4.0);
         assert!(label_width > contour_width, "the scale label must be wider than the narrow view: {label_width}");
-        let contour = |preview: &ProjectionPreview, view: DrawingView| {
+        let contour = |preview: &ProjectionPreview, view: &DrawingView| {
             let [w, h] = preview.view_size(view);
             let [x, y] = view.origin;
             [x, y, x + w, y + h]
         };
-        let existing_bounds = preview.label_bounds(existing).expect("existing label bounds");
-        let existing_expected = label_rect(preview, existing, label_width, label_height);
+        let existing_bounds = preview.label_bounds(&existing).expect("existing label bounds");
+        let existing_expected = label_rect(preview, &existing, label_width, label_height);
         assert!(
             existing_bounds.iter().zip(existing_expected).all(|(a, b)| (a - b).abs() < 1e-9),
             "label bounds {existing_bounds:?} differ from layout {existing_expected:?}"
@@ -6318,52 +7845,179 @@ mod tests {
 
         // (a) touching narrow contours, but their scale labels overlap.
         let adjacent = view(2, ProjectionDirection::Front, [24., 150.]);
-        let adjacent_contour = contour(preview, adjacent);
-        let existing_contour = contour(preview, existing);
-        let adjacent_label = preview.label_bounds(adjacent).expect("adjacent label bounds");
+        let adjacent_contour = contour(preview, &adjacent);
+        let existing_contour = contour(preview, &existing);
+        let adjacent_label = preview.label_bounds(&adjacent).expect("adjacent label bounds");
         let existing_label = existing_bounds;
-        assert!(adjacent_label.iter().zip(label_rect(preview, adjacent, label_width, label_height)).all(|(a, b)| (a - b).abs() < 1e-9));
+        assert!(adjacent_label.iter().zip(label_rect(preview, &adjacent, label_width, label_height)).all(|(a, b)| (a - b).abs() < 1e-9));
         assert!(!overlap(existing_contour, adjacent_contour), "contours must not overlap");
         assert!(overlap(existing_label, adjacent_label), "labels must overlap: {existing_label:?} {adjacent_label:?}");
-        assert!(!preview.fits_placement(&page, adjacent), "two narrow views with overlapping labels must not fit");
+        assert!(!preview.fits_placement(&page, &adjacent), "two narrow views with overlapping labels must not fit");
 
         // An old sheet that already loaded with a label over the edge stays loadable:
         // `fits` accepts the contour, while the new sheet check rejects only new placements/moves.
         let legacy = page_with(json!([{"direction":"front","id":1,"origin":[206,150],"scale":1}]));
-        let legacy_view = legacy.views.iter().copied().find(|view| view.key() == DimensionView::Instance(1)).unwrap();
+        let legacy_view = legacy.views.iter().find(|view| view.key() == DimensionView::Instance(1)).cloned().unwrap();
         let legacy_preview = legacy.projection(ProjectionDirection::Front).unwrap();
-        assert!(legacy_preview.fits(&legacy, legacy_view));
-        assert!(legacy_preview.label_bounds(legacy_view).unwrap()[2] > legacy.sheet.size_mm[0]);
-        assert!(!legacy_preview.fits_sheet(&legacy, legacy_view));
+        assert!(legacy_preview.fits(&legacy, &legacy_view));
+        assert!(legacy_preview.label_bounds(&legacy_view).unwrap()[2] > legacy.sheet.size_mm[0]);
+        assert!(!legacy_preview.fits_sheet(&legacy, &legacy_view));
 
         // (b) the narrow view's label crosses a tall neighbouring contour while the contours do not overlap.
         let tall_page = page_with(json!([{"direction":"top","id":1,"origin":[24,100],"scale":1}]));
-        let tall = tall_page.views.iter().copied().find(|view| view.key() == DimensionView::Instance(1)).unwrap();
+        let tall = tall_page.views.iter().find(|view| view.key() == DimensionView::Instance(1)).cloned().unwrap();
         let tall_preview = tall_page.projection(ProjectionDirection::Top).unwrap();
-        assert_eq!(tall_preview.view_size(tall), [4., 60.]);
+        assert_eq!(tall_preview.view_size(&tall), [4., 60.]);
         let narrow_front = tall_page.prepare_projection(ProjectionDirection::Front).unwrap();
         let narrow = view(2, ProjectionDirection::Front, [20., 100.]);
-        let narrow_contour = contour(&narrow_front, narrow);
-        let tall_contour = contour(tall_preview, tall);
-        let narrow_label = narrow_front.label_bounds(narrow).expect("narrow label bounds");
-        assert!(narrow_label.iter().zip(label_rect(&narrow_front, narrow, label_width, label_height)).all(|(a, b)| (a - b).abs() < 1e-9));
+        let narrow_contour = contour(&narrow_front, &narrow);
+        let tall_contour = contour(tall_preview, &tall);
+        let narrow_label = narrow_front.label_bounds(&narrow).expect("narrow label bounds");
+        assert!(narrow_label.iter().zip(label_rect(&narrow_front, &narrow, label_width, label_height)).all(|(a, b)| (a - b).abs() < 1e-9));
         assert!(!overlap(narrow_contour, tall_contour), "narrow and tall contours must not overlap");
         assert!(overlap(narrow_label, tall_contour), "narrow label must cross the tall contour: {narrow_label:?} {tall_contour:?}");
-        assert!(!narrow_front.fits_placement(&tall_page, narrow), "a label crossing a neighbour contour must not fit");
+        assert!(!narrow_front.fits_placement(&tall_page, &narrow), "a label crossing a neighbour contour must not fit");
 
         // (c) neighbouring position with free space for contours and labels.
         let separate = view(3, ProjectionDirection::Front, [26., 150.]);
-        let separate_label = label_rect(preview, separate, label_width, label_height);
-        assert!(!overlap(existing_contour, contour(preview, separate)));
+        let separate_label = label_rect(preview, &separate, label_width, label_height);
+        assert!(!overlap(existing_contour, contour(preview, &separate)));
         assert!(!overlap(existing_label, separate_label));
-        assert!(preview.fits_placement(&page, separate), "a free neighbouring position must fit");
+        assert!(preview.fits_placement(&page, &separate), "a free neighbouring position must fit");
 
         // The label itself must stay inside the sheet even when the contour does.
         let edge = view(4, ProjectionDirection::Front, [206., 150.]);
-        let edge_contour = contour(preview, edge);
-        let edge_label = label_rect(preview, edge, label_width, label_height);
+        let edge_contour = contour(preview, &edge);
+        let edge_label = label_rect(preview, &edge, label_width, label_height);
         assert!(edge_contour[2] <= page.sheet.size_mm[0]);
         assert!(edge_label[2] > page.sheet.size_mm[0], "label must stick out: {edge_label:?}");
-        assert!(!preview.fits_placement(&page, edge), "a label outside the sheet must not fit");
+        assert!(!preview.fits_placement(&page, &edge), "a label outside the sheet must not fit");
+    }
+
+    #[test]
+    fn views_may_extend_above_sheet_top_only() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let layout = |views: Value| layout_narrow_a4_views(&fonts, views);
+        let page_with = |views: Value| layout(views).unwrap().remove(0);
+        let view = |id, origin| DrawingView {
+            legacy_key: None,
+            side: None,
+            support: None,
+            plane: None,
+            parent: None,
+            section: None,
+            detached: false,
+            id: Some(id),
+            direction: ProjectionDirection::Front,
+            origin,
+            scale: 1.0,
+        };
+        let page = page_with(json!([{"direction":"front","id":1,"origin":[100,150],"scale":1}]));
+        let preview = page.projection(ProjectionDirection::Front).unwrap();
+        let existing = page.views[0].clone();
+        let [_, height] = preview.view_size(&existing);
+        assert_eq!(height, 30.0);
+
+        // Contour and label cross only the top edge: both checks accept.
+        let above = view(2, [100., 280.]);
+        assert!(preview.fits(&page, &above), "contour above the top edge must fit");
+        assert!(preview.fits_sheet(&page, &above), "label above the top edge must fit");
+        // Contour stays below the top edge while its label crosses it.
+        let label_above = view(3, [100., 297. - height - 2.]);
+        let label = preview.label_bounds(&label_above).unwrap();
+        assert!(label_above.origin[1] + height <= page.sheet.size_mm[1]);
+        assert!(label[3] > page.sheet.size_mm[1], "label must stick out above: {label:?}");
+        assert!(preview.fits(&page, &label_above));
+        assert!(preview.fits_sheet(&page, &label_above));
+
+        // Left, right and bottom edges remain bounded for the contour.
+        for (name, origin) in [("left", [-1., 150.]), ("right", [207., 150.]), ("bottom", [100., -1.])] {
+            let view = view(4, origin);
+            assert!(!preview.fits(&page, &view), "{name} contour overflow must be rejected");
+            assert!(!preview.fits_sheet(&page, &view), "{name} contour overflow must be rejected");
+        }
+        // The narrow contour stays inside while its wider scale label crosses the left or right edge:
+        // fitting the contour is accepted, the sheet check rejects the label overflow.
+        for (name, origin) in [("left", [0., 150.]), ("right", [206., 150.])] {
+            let view = view(5, origin);
+            let label = preview.label_bounds(&view).unwrap();
+            assert!(preview.fits(&page, &view), "{name} label overflow is a sheet check");
+            assert!(!preview.fits_sheet(&page, &view), "{name} label overflow must be rejected");
+            assert!(if name == "left" { label[0] < 0.0 } else { label[2] > page.sheet.size_mm[0] }, "{name} label must cross the edge: {label:?}");
+        }
+
+        // Two views with overlapping contours entirely above the top edge are still rejected.
+        let overlapping = page_with(json!([
+            {"direction":"front","id":1,"origin":[100,310],"scale":1},
+            {"direction":"front","id":2,"origin":[102,310],"scale":1}
+        ]));
+        let overlapping_preview = overlapping.projection(ProjectionDirection::Front).unwrap();
+        let first = overlapping.views.first().cloned().unwrap();
+        let second = overlapping.views.iter().find(|view| view.key() != first.key()).cloned().unwrap();
+        let contour = |preview: &ProjectionPreview, view: &DrawingView| {
+            let [w, h] = preview.view_size(view);
+            let [x, y] = view.origin;
+            [x, y, x + w, y + h]
+        };
+        let first_contour = contour(overlapping_preview, &first);
+        let second_contour = contour(overlapping_preview, &second);
+        assert!(first_contour[1] > overlapping.sheet.size_mm[1], "existing contour must lie entirely above the sheet: {first_contour:?}");
+        assert!(second_contour[1] > overlapping.sheet.size_mm[1], "candidate contour must lie entirely above the sheet: {second_contour:?}");
+        assert!(rects_overlap(first_contour, second_contour), "contours must overlap: {first_contour:?} {second_contour:?}");
+        assert!(overlapping_preview.fits_sheet(&overlapping, &first));
+        assert!(overlapping_preview.fits_sheet(&overlapping, &second));
+        assert!(!overlapping_preview.fits_placement(&overlapping, &second), "overlapping contours above the sheet must not fit");
+
+        // Adjacent narrow contours whose labels overlap only above the top edge are rejected.
+        let labels_above = page_with(json!([
+            {"direction":"front","id":1,"origin":[20,280],"scale":1},
+            {"direction":"front","id":2,"origin":[24,280],"scale":1}
+        ]));
+        let labels_preview = labels_above.projection(ProjectionDirection::Front).unwrap();
+        let first = labels_above.views.first().cloned().unwrap();
+        let second = labels_above.views.iter().find(|view| view.key() != first.key()).cloned().unwrap();
+        assert!(labels_preview.fits_sheet(&labels_above, &first));
+        assert!(labels_preview.fits_sheet(&labels_above, &second));
+        assert!(labels_preview.label_bounds(&first).unwrap()[3] > labels_above.sheet.size_mm[1], "labels must overlap above the top edge");
+        assert!(!labels_preview.fits_placement(&labels_above, &second), "overlapping labels above the sheet must not fit");
+
+        // Old sheets with views above the top load; left, right and bottom overflow stays an error.
+        assert_eq!(layout(json!([{"direction":"front","id":1,"origin":[100,280],"scale":1}])).unwrap()[0].views.len(), 1);
+        assert_eq!(layout(json!([{"direction":"front","id":1,"origin":[100,265],"scale":1}])).unwrap()[0].views.len(), 1);
+        for (name, origin) in [("left", [-1., 150.]), ("right", [207., 150.]), ("bottom", [100., -1.])] {
+            let error = layout(json!([{"direction":"front","id":1,"origin":origin,"scale":1}])).err().expect("outside sheet must fail");
+            assert!(error.contains("lies outside the sheet"), "{name} overflow error: {error}");
+        }
+    }
+
+    #[test]
+    fn overflowing_view_layout_and_pdf_keep_a4_page() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let pages = layout_narrow_a4_views(&fonts, json!([{"direction":"front","id":1,"origin":[100,280],"scale":1}])).unwrap();
+        let [page] = pages.as_slice() else { panic!("expected one drawing sheet") };
+        assert_eq!(page.sheet.size_mm, [210.0, 297.0], "page format stays A4");
+        let label = page.sheet.texts.iter().find(|text| text.text == "1:1").expect("scale label");
+        assert!(label.anchor[1] > page.sheet.size_mm[1], "label must sit above the sheet: {:?}", label.anchor);
+        assert!(
+            page.strokes.iter().any(|stroke| match stroke.geometry {
+                Geometry::Line { from, to } => from[1] > page.sheet.size_mm[1] || to[1] > page.sheet.size_mm[1],
+                Geometry::Arc { center, .. } => center[1] > page.sheet.size_mm[1],
+                Geometry::Triangle { points } => points.iter().any(|point| point[1] > page.sheet.size_mm[1]),
+            }),
+            "contour above the sheet must be laid out"
+        );
+        let export = || mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        let pdf = export();
+        assert!(pdf.starts_with(b"%PDF-"), "valid PDF header");
+        assert_eq!(pdf, export(), "PDF export must be deterministic");
+        let pdf_text = String::from_utf8_lossy(&pdf);
+        assert!(pdf_text.contains("/MediaBox"), "PDF page must have a MediaBox");
+        let width_pt = 210.0_f32 * 72.0 / 25.4;
+        let height_pt = 297.0_f32 * 72.0 / 25.4;
+        assert!(pdf_text.contains(&format!("{width_pt}")) && pdf_text.contains(&format!("{height_pt}")), "MediaBox must keep the A4 sheet size");
     }
 }

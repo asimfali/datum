@@ -21,11 +21,11 @@ pub(super) fn view_branch(all: &[DrawingView], view: DimensionView) -> Option<Ve
             children.entry(parent).or_default().push(v);
         }
     }
-    let mut views = vec![*root];
+    let mut views = vec![root.clone()];
     let mut index = 0;
     while index < views.len() {
         if let Some(descendants) = children.remove(&views[index].key()) {
-            views.extend(descendants.into_iter().copied());
+            views.extend(descendants.into_iter().cloned());
         }
         index += 1;
     }

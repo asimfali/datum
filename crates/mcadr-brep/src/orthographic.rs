@@ -1338,6 +1338,10 @@ mod tests {
         TopoId::derive("test.occurrence").tag(tag).finish()
     }
 
+    fn line_bits(lines: &[[Vec2; 2]]) -> Vec<[u64; 4]> {
+        lines.iter().map(|[a, b]| [a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()]).collect()
+    }
+
     fn washer() -> Body {
         use crate::{ProfileArc, ProfileLoop, Region, extrude};
         let circle = |tag, radius| {
@@ -1482,6 +1486,42 @@ mod tests {
         assert_eq!(first.lines, reversed.lines);
         assert_eq!(first.line_sources, reversed.line_sources);
         assert_eq!(first.straight_edges.keys().collect::<Vec<_>>(), reversed.straight_edges.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn projections_of_bodies_are_bitwise_stable_across_thread_pools() {
+        let boxed = box_body("multi_box", Vec3::ZERO, Vec3::new(10., 10., 2.));
+        let ring = washer();
+        let a = ViewBody::placed(&boxed, Rigid::IDENTITY, occurrence("multi_a"));
+        let b = ViewBody::placed(&ring, Rigid::translation(Vec3::new(20., 0., 0.)), occurrence("multi_b"));
+        let frames = [STANDARD_FRAMES[0], STANDARD_FRAMES[1], STANDARD_FRAMES[2], STANDARD_FRAMES[3]];
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                projections_of_bodies_in_frames(&[a, b], &frames)
+                    .unwrap()
+                    .into_iter()
+                    .map(|projection| (line_bits(&projection.lines), projection.line_sources))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let expected = run(1);
+        assert!(expected.iter().all(|(lines, _)| !lines.is_empty()));
+        for threads in [4, 16] {
+            let actual = run(threads);
+            assert_eq!(actual, expected, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn empty_frames_still_validate_occurrences() {
+        let a = box_body("empty_a", Vec3::ZERO, Vec3::new(10., 10., 2.));
+        let b = box_body("empty_b", Vec3::new(20., 0., 0.), Vec3::new(10., 10., 2.));
+        assert!(matches!(projections_of_bodies_in_frames(&[ViewBody::single(&a), ViewBody::single(&b)], &[]), Err(BrepError::Invalid(_))));
+        assert!(matches!(
+            projections_of_bodies_in_frames(&[ViewBody::placed(&a, Rigid::IDENTITY, occurrence("only")), ViewBody::single(&b)], &[]),
+            Err(BrepError::Invalid(_))
+        ));
+        assert!(projections_of_bodies_in_frames(&[ViewBody::single(&a)], &[]).unwrap().is_empty());
     }
 
     #[test]

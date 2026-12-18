@@ -14,6 +14,7 @@ mod plate;
 mod projection;
 mod reference_models;
 mod rule_k;
+mod section;
 mod session;
 mod sheet_chain;
 mod sheet_cut;

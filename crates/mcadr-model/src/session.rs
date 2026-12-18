@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use mcadr_brep::{Body, Curve, Ix, Surface, TopoId};
 use mcadr_graph::{Evaluation, Evaluator, Graph, NodeIx, Op, Value as Feature, ValueRef};
-use mcadr_math::Vec3;
 use mcadr_math::expr::{ExprError, Num, parameter_values};
+use mcadr_math::{Vec2, Vec3};
 use mcadr_ops::{Flat, PartDef, PatternInstance, Placed, Placement};
 use serde_json::{Map, Value, json};
 
@@ -2203,24 +2203,28 @@ impl Session {
         views: Vec<crate::drawing::DrawingView>,
     ) -> Result<BTreeSet<DimensionView>, String> {
         use crate::drawing::{VIEWS_KEY, dimensions::METADATA_KEY};
-        let mut supports_to_check: BTreeSet<_> = views.iter().filter(|v| v.support.is_some() || v.plane.is_some()).map(|v| v.key()).collect();
+        let mut supports_to_check: BTreeSet<_> =
+            views.iter().filter(|v| v.support.is_some() || v.plane.is_some() || v.section.is_some()).map(|v| v.key()).collect();
         let mut shifts = BTreeMap::new();
         for old in &page.views {
             let new = views
                 .binary_search_by_key(&old.key(), |v| v.key())
                 .ok()
                 .map(|i| &views[i])
-                .filter(|v| v.direction == old.direction)
+                .filter(|v| v.direction == old.direction || v.is_section())
                 .ok_or_else(|| format!("cannot remove or replace view {:?}", old.key()))?;
-            if new.support == old.support && new.plane == old.plane {
+            let same_supports = new.support == old.support && new.plane == old.plane;
+            let same_section = new.section == old.section && new.parent == old.parent && new.direction == old.direction;
+            if same_supports && same_section && (new.section.is_some() || old.section.is_none()) {
                 supports_to_check.remove(&new.key());
             }
             let (before, after) = if new.scale != old.scale
-                && new.support == old.support
-                && new.plane == old.plane
-                && let Some(projection) = page.view_projection(*old)
+                && same_supports
+                && same_section
+                && old.section.is_none()
+                && let Some(projection) = page.view_projection(old)
             {
-                (projection.view_center(*old), projection.view_center(*new))
+                (projection.view_center(old), projection.view_center(new))
             } else {
                 (old.origin, new.origin)
             };
@@ -2319,6 +2323,21 @@ impl Session {
     /// Projection counts of the latest drawing preview: `(computed, reused)`.
     pub fn drawing_projection_counts(&self) -> (usize, usize) {
         self.drawing_cache.borrow().counts()
+    }
+
+    /// Cut-plane contours of body feature `name` at z = `offset`, in model XY.
+    ///
+    /// Only the closed intersection rings in the cutting plane are returned, not a section
+    /// view, hidden-line removal or hatching. The cache key is the body content hash and the
+    /// offset bits; view direction, side, layout, scale and IDs are irrelevant.
+    pub fn drawing_section_contours(&self, name: &str, offset: f64) -> Result<Arc<Vec<Vec<Vec2>>>, String> {
+        let body = self.body(name)?;
+        self.drawing_cache.borrow_mut().section_contours(body, offset)
+    }
+
+    /// Cut-plane contour cache counts: `(computed, reused)`.
+    pub fn drawing_section_counts(&self) -> (usize, usize) {
+        self.drawing_cache.borrow().section_counts()
     }
 
     /// Drawing sheets and their fonts for a preview of the current document level.

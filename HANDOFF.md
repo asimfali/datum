@@ -4,7 +4,9 @@
 
 ## Задача
 
-**[В1.5 §5](status/drawing-documents.md), D483–D484.** В `feat/extract-drawing` готовы кэш и [проекции от любого вида](architecture/commands.md#проекции-от-выбранного-вида-d484) в mcadr-model/src/drawing.rs и mcadr-view/src/drawing/creation.rs. По просьбе автора D484 ведёт Codex без DeepSeek. На копии `drawing.mdw` с `test25.json` проверены обе боковые проекции, изометрия, произвольный ракурс и цепочки. PDF совпали на 1/4/16 потоках. `scripts/check.sh` прошёл без OCP. 13681d3 — комплект файлов Windows. Далее ручная приёмка и PR; в план §5 записан вынос вида за рамку только вверх, параллелизм отдельно.
+**[В2](status/ESKD/views.md), D488.** В `feat/drawing-top-overflow` после 31dae67 — зависимые контуры сечения фланца. Модель в mcadr-model/src/drawing.rs и drawing/document.rs, UI в mcadr-view/src/drawing/creation.rs. [Пример](tests/drawings/flange-section.drawing.json). DeepSeek провёл ревью и scripts/check.sh. PDF проверен визуально, линии и байты PDF совпали на 1/4/16 потоках. В Windows проверить ось, два центра, смещение, сторону и сохранение. Далее видимость за плоскостью и штриховка.
+
+**[В1.5 §5](status/drawing-documents.md), D485–D487.** Вынос вверх, параллельные проекции и кэш контуров. Замеры Criterion в плане. В Windows проверить перенос за верхней кромкой и D483–D484 на копии drawing.mdw с test25.json.
 
 **В1.5 §4, D482.** 51f10b6 — [перенос на копии](architecture/commands.md#перенос-встроенных-листов-d482) через CLI и MCP. PDF книги совпал после переноса папки. Листы с правками в levels не поддержаны. Запись встроенных листов сохраняем до приёмки автором.
 

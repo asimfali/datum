@@ -1,0 +1,57 @@
+{
+  "format": "datum-drawing/1",
+  "source": "flange-drill.json",
+  "sheets": [
+    {
+      "name": "drawing",
+      "op": "drawing_sheet",
+      "inputs": [
+        "drill"
+      ],
+      "standard": "ESKD",
+      "format": "A4",
+      "orientation": "landscape",
+      "metadata": {
+        "drawing.views": [
+          {
+            "direction": "front",
+            "id": 1,
+            "origin": [
+              60.0,
+              120.0
+            ],
+            "scale": 2.0
+          },
+          {
+            "direction": "top",
+            "id": 2,
+            "parent": {
+              "instance": 1
+            },
+            "origin": [
+              120.0,
+              120.0
+            ],
+            "scale": 2.0,
+            "section": {
+              "supports": {
+                "kind": "anchors",
+                "anchors": [
+                  {
+                    "id": "70b81a50245b8e085c9ffae56fb29abe",
+                    "kind": "center"
+                  },
+                  {
+                    "id": "80f017a6bbc409d33d1c54d5c32bc80e",
+                    "kind": "center"
+                  }
+                ]
+              },
+              "offset": 0.0
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
