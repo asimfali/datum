@@ -1481,6 +1481,36 @@ pub enum ProjectionDirection {
     Inclined { x_axis: [f64; 3], normal: [f64; 3] },
 }
 
+/// Relative side in first-angle projection, independent of subsequent moves on paper.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionSide {
+    Above,
+    Below,
+    Left,
+    Right,
+}
+
+impl ProjectionSide {
+    pub const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Above, Self::Below];
+
+    pub fn axis(self) -> usize {
+        match self {
+            Self::Above | Self::Below => 0,
+            Self::Left | Self::Right => 1,
+        }
+    }
+
+    fn rotate(self, [x, y, n]: [Vec3; 3]) -> [Vec3; 3] {
+        match self {
+            Self::Above => [x, n, -y],
+            Self::Below => [x, -n, y],
+            Self::Left => [-n, y, x],
+            Self::Right => [n, y, -x],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DrawingView {
@@ -1490,6 +1520,12 @@ pub struct DrawingView {
     pub plane: Option<ViewReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<DimensionView>,
+    /// Authoritative for linked views. Older files specify only the resulting direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<ProjectionSide>,
+    /// Preserve pre-instance references when a legacy direction doubles as a view ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_key: Option<DimensionView>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detached: bool,
     /// Omit for the original instance identified by its direction.
@@ -1503,8 +1539,15 @@ pub struct DrawingView {
 }
 
 impl DrawingView {
+    fn reorient(&mut self, direction: ProjectionDirection) {
+        if self.id.is_none() && self.direction != direction {
+            self.legacy_key = Some(self.key());
+        }
+        self.direction = direction;
+    }
+
     pub fn key(self) -> DimensionView {
-        self.id.map(DimensionView::Instance).unwrap_or(match self.direction {
+        self.id.map(DimensionView::Instance).or(self.legacy_key).unwrap_or(match self.direction {
             ProjectionDirection::Front => DimensionView::Front,
             ProjectionDirection::Top => DimensionView::Top,
             ProjectionDirection::Left => DimensionView::Left,
@@ -1541,13 +1584,25 @@ impl ProjectionDirection {
         Self::STANDARD.iter().position(|&d| d == self).map(|i| STANDARD_FRAMES[i]).ok_or("invalid projection direction".into())
     }
 
+    pub fn projected(self, side: ProjectionSide) -> Result<Self, String> {
+        Ok(Self::from_frame(side.rotate(self.frame()?)))
+    }
+
+    pub fn side_of(self, child: Self) -> Option<ProjectionSide> {
+        let frame = self.frame().ok()?;
+        ProjectionSide::ALL.into_iter().find(|side| Self::from_frame(side.rotate(frame)) == child)
+    }
+
+    pub fn from_frame([x, y, normal]: [Vec3; 3]) -> Self {
+        STANDARD_FRAMES
+            .iter()
+            .position(|f| *f == [x, y, normal])
+            .map(|i| Self::STANDARD[i])
+            .unwrap_or_else(|| Self::Inclined { x_axis: x.into(), normal: normal.into() })
+    }
+
     pub fn shared_axis(self, other: Self) -> Option<usize> {
-        use ProjectionDirection::*;
-        match (self, other) {
-            (Front, Top | Bottom) | (Top | Bottom, Front) => Some(0),
-            (Front | Back, Left | Right) | (Left | Right, Front | Back) => Some(1),
-            _ => None,
-        }
+        self.side_of(other).map(ProjectionSide::axis)
     }
 }
 
@@ -1560,6 +1615,11 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
     let mut children = vec![Vec::new(); views.len()];
     let mut ready = Vec::new();
     for (i, v) in views.iter().enumerate() {
+        if let Some(key) = v.legacy_key
+            && (v.id.is_some() || !matches!(key, DimensionView::Front | DimensionView::Top | DimensionView::Left))
+        {
+            return Err("invalid legacy view key".into());
+        }
         if v.key() == DimensionView::Flat {
             return Err("additional projection directions require an instance ID".into());
         }
@@ -1571,11 +1631,13 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
                 return Err("only root views can reference a face or plane".into());
             }
             let &j = indices.get(&parent).ok_or_else(|| format!("missing parent {parent:?}"))?;
-            let axis = v.direction.shared_axis(views[j].direction).ok_or("incompatible projection directions")?;
+            let side = v.side.or_else(|| views[j].direction.side_of(v.direction)).ok_or("incompatible projection directions")?;
             if !v.detached && v.scale != views[j].scale {
                 return Err("aligned views require equal scales".into());
             }
-            children[j].push((i, axis));
+            children[j].push((i, side));
+        } else if v.side.is_some() {
+            return Err("projection side requires a parent".into());
         } else if v.detached {
             return Err("detached view requires a parent".into());
         } else {
@@ -1585,7 +1647,11 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
     let mut count = 0;
     while let Some(i) = ready.pop() {
         count += 1;
-        for &(j, axis) in &children[i] {
+        for &(j, side) in &children[i] {
+            let direction = views[i].direction.projected(side)?;
+            views[j].side = Some(side);
+            views[j].reorient(direction);
+            let axis = side.axis();
             if !views[j].detached {
                 views[j].origin[axis] = views[i].origin[axis];
             }
@@ -2078,7 +2144,7 @@ impl ProjectionPreview {
         let [x, y] = view.origin;
         let new_contour = [x, y, x + w, y + h];
         let new_label = self.label_bounds(view);
-        page.views.iter().all(|other| {
+        page.views.iter().filter(|other| other.key() != view.key()).all(|other| {
             let projection = page.view_projection(*other);
             let size = page.targets.get(&other.key()).map(|target| target.size).or_else(|| projection.map(|projection| projection.view_size(*other)));
             let Some([width, height]) = size else { return true };
@@ -2145,6 +2211,8 @@ fn automatic_views(size: mcadr_math::Vec3, area: SheetRect, style: &TextStyle) -
             support: None,
             plane: None,
             parent: (i != 0).then_some(DimensionView::Front),
+            legacy_key: None,
+            side: [None, Some(ProjectionSide::Below), Some(ProjectionSide::Right)][i],
             detached: false,
             id: None,
             direction: ProjectionDirection::STANDARD[i],
@@ -2169,13 +2237,16 @@ fn layout_body(
     let (placements, automatic_y) = if let Some(value) = data {
         let mut views: Vec<DrawingView> = serde::Deserialize::deserialize(value).map_err(|e| format!("{VIEWS_KEY}: {e}"))?;
         views.sort_by_key(|v| v.key());
-        let parents: BTreeSet<_> = views.iter().filter_map(|v| v.parent).collect();
+        // Recover legacy sides before a linked work plane can turn the root.
+        if views.iter().any(|v| v.plane.is_some()) && views.iter().any(|v| v.parent.is_some() && v.side.is_none()) {
+            resolve_view_links(&mut views)?;
+        }
         for view in &mut views {
             if let Some(id) = view.plane {
                 match page.work_planes.values().find(|(key, _)| *key == id) {
                     Some((_, dir)) if view.direction == *dir => {}
-                    Some((_, dir)) if view.id.is_some() && !parents.contains(&view.key()) => {
-                        view.direction = *dir;
+                    Some((_, dir)) if view.id.is_some() => {
+                        view.reorient(*dir);
                     }
                     Some(_) => {
                         page.lost_supports.insert(view.key(), SupportError::DirectionChanged);
@@ -2847,6 +2918,24 @@ mod tests {
         }
         let pdf = || mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
         assert_eq!(pdf(), pdf());
+    }
+
+    #[test]
+    fn projection_quarter_turns_preserve_the_local_axis_and_close() {
+        use ProjectionSide::*;
+        let oblique = ProjectionDirection::Inclined { x_axis: [2., 3., 4.], normal: [1., -4., 3.] };
+        for direction in ProjectionDirection::STANDARD.into_iter().chain([ProjectionDirection::from_cube([1, -1, 1]), oblique]) {
+            let frame = direction.frame().unwrap();
+            for (side, opposite) in [(Above, Below), (Below, Above), (Left, Right), (Right, Left)] {
+                let child = side.rotate(frame);
+                assert_eq!(child[side.axis()], frame[side.axis()]);
+                assert_eq!(opposite.rotate(child), frame);
+                assert_eq!(side.rotate(side.rotate(side.rotate(child))), frame);
+                let projected = direction.projected(side).unwrap();
+                assert_eq!(direction.side_of(projected), Some(side));
+                assert_eq!(projected, ProjectionDirection::from_frame(child));
+            }
+        }
     }
 
     #[test]
@@ -6185,6 +6274,8 @@ mod tests {
             layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
         };
         let view = |id, direction, origin| DrawingView {
+            legacy_key: None,
+            side: None,
             support: None,
             plane: None,
             parent: None,

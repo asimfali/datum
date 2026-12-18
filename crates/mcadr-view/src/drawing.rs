@@ -233,6 +233,9 @@ impl LoadedDrawing {
 }
 
 fn metadata_view_key(view: &Value) -> Option<DimensionView> {
+    if let Some(key) = view.get("legacy_key") {
+        return DimensionView::deserialize(key).ok();
+    }
     if let Some(id) = view.get("id").and_then(Value::as_u64) {
         return u32::try_from(id).ok().map(DimensionView::Instance);
     }
@@ -413,13 +416,13 @@ fn linked_family(page: &DrawingPage, view: DimensionView) -> BTreeSet<DimensionV
 /// The coordinate axes (0 = X, 1 = Y) shared with the parent or with non-detached
 /// directly aligned children.
 fn linked_axes(page: &DrawingPage, view: &mcadr_model::drawing::DrawingView) -> BTreeSet<usize> {
-    if let Some(parent) = view.parent.and_then(|key| page.views.iter().find(|candidate| candidate.key() == key)) {
-        return parent.direction.shared_axis(view.direction).into_iter().collect();
+    if let Some(side) = view.side {
+        return BTreeSet::from([side.axis()]);
     }
     page.views
         .iter()
         .filter(|child| child.parent == Some(view.key()) && !child.detached)
-        .filter_map(|child| view.direction.shared_axis(child.direction))
+        .filter_map(|child| child.side.map(|side| side.axis()))
         .collect()
 }
 
@@ -444,18 +447,11 @@ fn detached_for_move(page: &DrawingPage, selected: DimensionView, delta: [f64; 2
     }
     let Some(view) = page.views.iter().find(|view| view.key() == selected) else { return BTreeSet::new() };
     let mut detached = BTreeSet::new();
-    if view.parent.is_some() {
-        let keeps_alignment = view
-            .parent
-            .and_then(|parent| page.views.iter().find(|candidate| candidate.key() == parent))
-            .and_then(|parent| parent.direction.shared_axis(view.direction))
-            .is_some_and(|axis| delta[axis] == 0.0);
-        if !keeps_alignment {
-            detached.insert(selected);
-        }
+    if view.side.is_some_and(|side| delta[side.axis()] != 0.) {
+        detached.insert(selected);
     }
     for child in page.views.iter().filter(|child| child.parent == Some(selected) && !child.detached) {
-        if view.direction.shared_axis(child.direction).is_none_or(|axis| delta[axis] != 0.0) {
+        if child.side.is_some_and(|side| delta[side.axis()] != 0.) {
             detached.insert(child.key());
         }
     }
@@ -840,7 +836,6 @@ impl Standalone {
         self.session_edit(|session| session.replace_local_sketch(id, sketch))
     }
 
-    #[cfg(test)]
     pub(crate) fn command_active(&self) -> bool {
         self.view.dimension.is_some() || self.view.creation.is_some()
     }
@@ -1335,6 +1330,7 @@ impl Standalone {
         self.view.dimension_panel(ui, lang);
         let reload = ui
             .horizontal(|ui| {
+                self.orientation_menu(ui, lang, &mut sources);
                 let clicked = ui.button(lang.t("drawing-reload", "Refresh drawing")).clicked();
                 ui.label(self.path.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(self.path.display().to_string());
                 clicked

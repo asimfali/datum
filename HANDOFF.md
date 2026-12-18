@@ -4,7 +4,7 @@
 
 ## Задача
 
-**[В1.5 §5](status/drawing-documents.md), D484.** Сначала проекции от любого родителя, включая изометрию и наклонную проекцию, затем параллелизм. В `feat/extract-drawing` на 1719c48 готов кэш D483. По просьбе автора работаем без DeepSeek. На паузе незакоммиченная проба только для осевых ракурсов в mcadr-model/src/drawing.rs и mcadr-view/src/drawing/creation.rs, 11 тестов `projection_` прошли. На копии `drawing.mdw` с `test25.json` ещё не проверено. Отдельно в работе файлы поставки для Windows в scripts/ и release.yml. Сборка пока прежняя.
+**[В1.5 §5](status/drawing-documents.md), D483–D484.** В `feat/extract-drawing` готовы кэш и [проекции от любого вида](architecture/commands.md#проекции-от-выбранного-вида-d484) в mcadr-model/src/drawing.rs и mcadr-view/src/drawing/creation.rs. По просьбе автора D484 ведёт Codex без DeepSeek. На копии `drawing.mdw` с `test25.json` проверены обе боковые проекции, изометрия, произвольный ракурс и цепочки. PDF совпали на 1/4/16 потоках. `scripts/check.sh` прошёл без OCP. 13681d3 — комплект файлов Windows. Далее ручная приёмка и PR, параллелизм отдельно.
 
 **В1.5 §4, D482.** 51f10b6 — [перенос на копии](architecture/commands.md#перенос-встроенных-листов-d482) через CLI и MCP. PDF книги совпал после переноса папки. Листы с правками в levels не поддержаны. Запись встроенных листов сохраняем до приёмки автором.
 

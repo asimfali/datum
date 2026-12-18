@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::document::{DrawingDocument, DrawingSession, absolute_path, extract_embedded_drawing};
-use super::{PdfOverrides, write_pdf_files};
+use super::{PdfOverrides, ProjectionDirection, ProjectionSide, dimensions::DimensionView, write_pdf_files};
 
 /// Parameters of the `drawing` command (D398, D452–D474).
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -64,6 +64,16 @@ pub fn run_extract_drawing(command: &ExtractDrawingCommand) -> Result<Value, Str
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DrawingEdit {
+    ProjectView {
+        index: usize,
+        parent: DimensionView,
+        side: ProjectionSide,
+    },
+    OrientView {
+        index: usize,
+        view: DimensionView,
+        direction: ProjectionDirection,
+    },
     RenameSheet {
         index: usize,
         name: String,
@@ -113,8 +123,23 @@ pub fn run_drawing(command: &DrawingCommand) -> Result<Value, String> {
     if let Some(pdf) = &command.pdf {
         check_pdf_target(pdf, session.doc())?;
     }
+    let mut preview = super::DrawingPreview::default();
     for edit in &command.edits {
         match edit {
+            DrawingEdit::ProjectView { index, parent, side } => {
+                let doc = session.doc();
+                let name = doc.sheets().get(*index).ok_or("unknown drawing sheet")?["name"].as_str().ok_or("missing sheet name")?;
+                let result = preview.render(doc)?;
+                if let Some(reason) = result.unavailable.get(&(name.to_string(), *parent)) {
+                    return Err(reason.clone());
+                }
+                let page = result.pages.iter().find(|page| page.name == name).ok_or("missing drawing page")?;
+                let child = doc.projected_view(*index, page, *parent, *side)?;
+                session.add_view(*index, child, None)?;
+            }
+            DrawingEdit::OrientView { index, view, direction } => {
+                session.orient_view(*index, *view, *direction, &mut preview, &|_| None)?;
+            }
             DrawingEdit::RenameSheet { index, name } => session.rename_sheet(*index, name)?,
             DrawingEdit::AddSheet { standard, format } => {
                 session.add_sheet(standard, format)?;
@@ -165,6 +190,110 @@ mod tests {
 
     fn drawing_text() -> String {
         include_str!("../../../../tests/drawings/flange.drawing.json").to_owned()
+    }
+
+    #[test]
+    fn projection_chain_turns_with_camera_and_round_trips() {
+        use super::super::{
+            ProjectionDirection::{Front, Inclined},
+            ProjectionSide::{Below, Left},
+        };
+        let dir = project_dir("project-chain");
+        let path = dir.join("drawings/chain.mdw");
+        fs::write(
+            dir.join("models/body.json"),
+            json!({"format":"datum/1","features":[
+                {"name":"body","op":"prism","polygon":[[0,0],[31,0],[31,7],[10,15],[0,15]],"z0":0,"z1":6}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &path,
+            json!({"format":"datum-drawing/1","source":"../models/body.json","sheets":[
+                {"name":"sheet","op":"drawing_sheet","inputs":["body"],"standard":"ESKD","format":"A4",
+                 "metadata":{"drawing.views":[
+                    {"direction":"top","id":1,"origin":[80,160],"scale":2},
+                    {"direction":"front","id":2,"origin":[35,240],"scale":2}
+                 ]}}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let iso = ProjectionDirection::from_cube([1, -1, 1]);
+        let free = Inclined { x_axis: [1., 2., 3.], normal: [-1., 3., 4.] };
+        let rolled = Inclined { x_axis: [1., 0., -1.], normal: [1., -1., 1.] };
+        let root = DimensionView::Instance(1);
+        let command: DrawingCommand = serde_json::from_value(json!({"path":path,"save":true,"edits":[
+            {"op":"orient_view","index":0,"view":root,"direction":iso},
+            {"op":"project_view","index":0,"parent":root,"side":"left"},
+            {"op":"project_view","index":0,"parent":{"instance":3},"side":"below"}
+        ]}))
+        .unwrap();
+        let result = run_drawing(&command).unwrap();
+        let entries = &result["sheets"][0]["metadata"]["drawing.views"];
+        assert_eq!(entries[2]["side"], "left");
+        assert_eq!(entries[3]["side"], "below");
+        let mut session = DrawingSession::open(&path).unwrap();
+        let mut preview = super::super::DrawingPreview::default();
+        let original = preview.render(session.doc()).unwrap();
+        let views = &original.pages[0].views;
+        assert_eq!(views[2].direction, iso.projected(Left).unwrap());
+        assert_eq!(views[3].direction, views[2].direction.projected(Below).unwrap());
+        assert_eq!(views[2].origin[1], views[0].origin[1]);
+        assert_eq!(views[3].origin[0], views[2].origin[0]);
+        for direction in [rolled, free] {
+            session.orient_view(0, root, direction, &mut preview, &|_| None).unwrap();
+            let changed = preview.render(session.doc()).unwrap();
+            let turned = &changed.pages[0].views;
+            assert_eq!(turned[1], views[1]);
+            assert_eq!(turned[0].direction, direction);
+            assert_ne!(changed.pages[0].targets[&root].size, original.pages[0].targets[&root].size);
+            assert_eq!(turned[3].direction, direction.projected(Left).unwrap().projected(Below).unwrap());
+            assert_eq!(changed.computed_projections, 0);
+            session.undo().unwrap();
+            assert_eq!(&preview.render(session.doc()).unwrap().pages[0].views, views);
+            session.redo().unwrap();
+            assert_eq!(&preview.render(session.doc()).unwrap().pages[0].views, turned);
+            session.undo().unwrap();
+        }
+        let before = fs::read(&path).unwrap();
+        assert!(session.orient_view(0, DimensionView::Instance(3), Front, &mut preview, &|_| None).is_err());
+        assert!(!session.is_modified());
+        session.save().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let pdf = dir.join("chain.pdf");
+        let export = DrawingCommand { edits: vec![], save: false, pdf: Some(pdf.clone()), ..command };
+        run_drawing(&export).unwrap();
+        let bytes = fs::read(&pdf).unwrap();
+        run_drawing(&export).unwrap();
+        assert_eq!(fs::read(pdf).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn projection_chain_recovers_legacy_sides_before_turning_a_detached_family() {
+        let dir = project_dir("turn-legacy");
+        let path = dir.join("drawings/legacy.mdw");
+        let mut file: Value = serde_json::from_str(&drawing_text()).unwrap();
+        file["sheets"][0]["metadata"] = json!({"drawing.views":[
+            {"direction":"top","parent":"front","origin":[100,180],"detached":true,"scale":10},
+            {"direction":"front","origin":[30,90],"scale":10}
+        ]});
+        fs::write(&path, file.to_string()).unwrap();
+        let iso = ProjectionDirection::from_cube([1, -1, 1]);
+        let mut session = DrawingSession::open(&path).unwrap();
+        let mut preview = super::super::DrawingPreview::default();
+        session.orient_view(0, DimensionView::Front, iso, &mut preview, &|_| None).unwrap();
+        session.save().unwrap();
+        let doc = DrawingDocument::open(&path).unwrap();
+        let result = preview.render(&doc).unwrap();
+        let child = result.pages[0].views.iter().find(|v| v.key() == DimensionView::Top).unwrap();
+        assert_eq!(child.side, Some(ProjectionSide::Below));
+        assert_eq!(child.parent, Some(DimensionView::Front));
+        assert_eq!(child.direction, iso.projected(ProjectionSide::Below).unwrap());
+        assert_eq!(child.origin, [100., 180.]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

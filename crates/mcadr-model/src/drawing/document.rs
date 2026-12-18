@@ -361,6 +361,96 @@ impl DrawingDocument {
         Ok(())
     }
 
+    pub fn next_view_id(&self, index: usize) -> Result<u32, String> {
+        let sheet = self.sheets().get(index).ok_or("unknown drawing sheet")?;
+        let entries = sheet.get("metadata").and_then(|m| m.get(VIEWS_KEY)).and_then(Value::as_array);
+        entries
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.get("id")?.as_u64())
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "view IDs exhausted".into())
+    }
+
+    /// Build a child from the actual rendered parent, including its source variant and roll.
+    pub fn projected_view(
+        &self,
+        index: usize,
+        page: &super::DrawingPage,
+        key: DimensionView,
+        side: super::ProjectionSide,
+    ) -> Result<DrawingView, String> {
+        use super::ProjectionSide::*;
+        let parent = page.views.iter().find(|v| v.key() == key).ok_or("missing parent view")?;
+        let target = page.targets.get(&key).ok_or("missing parent output")?;
+        let direction = parent.direction.projected(side)?;
+        let projection = page.project_body(target.value.body().ok_or("missing body")?, direction)?;
+        let mut view = DrawingView {
+            id: Some(self.next_view_id(index)?),
+            direction,
+            scale: parent.scale,
+            parent: Some(key),
+            side: Some(side),
+            legacy_key: None,
+            origin: parent.origin,
+            support: None,
+            plane: None,
+            detached: false,
+        };
+        let gap = self.sheet_standard(index)?.view_gap_mm;
+        let child = projection.view_size(view);
+        match side {
+            Above => view.origin[1] += target.size[1] + gap,
+            Below => view.origin[1] -= gap + child[1],
+            Right => view.origin[0] += target.size[0] + gap,
+            Left => view.origin[0] -= gap + child[0],
+        }
+        if !projection.fits_placement(page, view) {
+            return Err("projected view does not fit on the sheet or overlaps another view".into());
+        }
+        Ok(view)
+    }
+
+    fn orient_view(&mut self, index: usize, key: DimensionView, direction: ProjectionDirection) -> Result<BTreeSet<DimensionView>, String> {
+        direction.frame()?;
+        let sheet = self.sheets_mut().get_mut(index).ok_or("unknown drawing sheet")?;
+        let entries = sheet.get_mut("metadata").and_then(|m| m.get_mut(VIEWS_KEY)).and_then(Value::as_array_mut).ok_or("missing views")?;
+        let mut views = Vec::with_capacity(entries.len());
+        for entry in entries.iter_mut() {
+            let source = entry.as_object_mut().ok_or("invalid drawing view")?.remove("source");
+            let view = serde::Deserialize::deserialize(&*entry).map_err(|e: serde_json::Error| e.to_string())?;
+            if let Some(source) = source {
+                entry["source"] = source;
+            }
+            views.push(view);
+        }
+        // Recover old sides while the original root direction is still available.
+        resolve_view_links(&mut views)?;
+        let branch = super::deletion::view_branch(&views, key).ok_or("unknown view")?;
+        if branch[0].parent.is_some() {
+            return Err("change the orientation of the base view".into());
+        }
+        let keys: BTreeSet<_> = branch.iter().map(|v| v.key()).collect();
+        let root = views.iter_mut().find(|v| v.key() == key).ok_or("unknown view")?;
+        root.reorient(direction);
+        root.support = None;
+        root.plane = None;
+        resolve_view_links(&mut views)?;
+        for (entry, view) in entries.iter_mut().zip(views) {
+            if keys.contains(&view.key()) {
+                let source = entry.as_object_mut().and_then(|e| e.remove("source"));
+                *entry = serde_json::to_value(view).map_err(|e| e.to_string())?;
+                if let Some(source) = source {
+                    entry["source"] = source;
+                }
+            }
+        }
+        Ok(keys)
+    }
+
     /// Explicit view source, following projection links without loading the model.
     /// Legacy drawings use the document-wide source instead.
     pub fn view_source(&self, sheet: usize, view: DimensionView) -> Result<Option<ViewSource>, String> {
@@ -797,6 +887,31 @@ impl DrawingSession {
 
     pub fn add_view(&mut self, index: usize, view: DrawingView, source: Option<&ViewSource>) -> Result<(), String> {
         self.edit(|doc| doc.append_view(index, view, source))
+    }
+
+    pub fn orient_view(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        direction: ProjectionDirection,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<(), String> {
+        self.edit(|doc| {
+            let branch = doc.orient_view(index, view, direction)?;
+            let result = preview.render_with(doc, lookup)?;
+            let name = doc.sheets()[index]["name"].as_str().ok_or("missing sheet name")?;
+            if let Some(reason) = result.unavailable.get(&(name.to_string(), view)) {
+                return Err(reason.clone());
+            }
+            let page = result.pages.iter().find(|p| p.name == name).ok_or("missing drawing page")?;
+            for v in page.views.iter().filter(|v| branch.contains(&v.key())) {
+                if !page.view_projection(*v).is_some_and(|p| p.fits_placement(page, *v)) {
+                    return Err("reoriented view does not fit on the sheet or overlaps another view".into());
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn add_sheet(&mut self, standard: &str, format: &str) -> Result<usize, String> {
@@ -2253,6 +2368,8 @@ mod tests {
         let mut session = DrawingSession::new_empty(&path).unwrap();
         let body_source = ViewSource { document: PathBuf::from("part.json"), level: None, output: id("plate"), occurrences: Vec::new() };
         let body_view = crate::drawing::DrawingView {
+            legacy_key: None,
+            side: None,
             support: None,
             plane: None,
             parent: None,

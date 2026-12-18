@@ -58,6 +58,7 @@ pub(super) struct Tool {
     deletion: Option<ViewDeletion>,
     error: Option<SupportError>,
     action: Option<Action>,
+    pending_projection: Option<std::sync::Arc<ProjectionPreview>>,
     detached: bool,
 }
 
@@ -132,7 +133,8 @@ impl DrawingView {
             tool.error = Some(SupportError::UnsupportedDirection);
         })?;
         let scale = scale.unwrap_or_else(|| projection.initial_scale(page));
-        let view = View { id: Some(id), direction, parent: None, detached: false, support, plane, scale, origin: [0.; 2] };
+        let view =
+            View { id: Some(id), direction, parent: None, side: None, legacy_key: None, detached: false, support, plane, scale, origin: [0.; 2] };
         tool.root = Some(Root { sheet: sheet.clone(), view, marker, projection });
         tool.picking = None;
         tool.error = None;
@@ -229,18 +231,21 @@ impl DrawingView {
                 tool.action = Some(Action::Move);
                 tool.detached = view.detached;
             }
-            use ProjectionDirection::*;
-            for (direction, label) in [
-                (Front, i18n.t("drawing-view-front", "+ Front")),
-                (Top, i18n.t("drawing-view-top", "+ Top")),
-                (Left, i18n.t("drawing-view-left", "+ Left")),
-            ] {
-                if view.direction.shared_axis(direction).is_some()
-                    && ui.selectable_label(matches!(tool.action, Some(Action::Add(d)) if d == direction), label).clicked()
-                {
-                    tool.action = Some(Action::Add(direction));
-                    tool.detached = false;
+            for (direction, label) in super::creation::projection_options(view.direction, i18n) {
+                if ui.selectable_label(matches!(tool.action, Some(Action::Add(d)) if d == direction), format!("+ {label}")).clicked() {
+                    match page.prepare_projection(direction) {
+                        Ok(projection) => {
+                            tool.pending_projection = Some(projection);
+                            tool.error = None;
+                            tool.action = Some(Action::Add(direction));
+                            tool.detached = false;
+                        }
+                        Err(_) => tool.error = Some(SupportError::UnsupportedDirection),
+                    }
                 }
+            }
+            if let Some(error) = tool.error {
+                ui.colored_label(ui.visuals().error_fg_color, support_error(i18n, error));
             }
             if let Some(action) = tool.action {
                 if view.parent.is_some() || matches!(action, Action::Add(_)) {
@@ -291,12 +296,21 @@ impl Tool {
             Action::Move => views.iter_mut().find(|v| v.key() == selected.key())?,
             Action::Add(direction) => {
                 let id = next_id(&views)?;
-                views.push(View { id: Some(id), support: None, plane: None, parent: Some(selected.key()), direction, ..selected });
+                views.push(View {
+                    id: Some(id),
+                    support: None,
+                    plane: None,
+                    parent: Some(selected.key()),
+                    side: selected.direction.side_of(direction),
+                    legacy_key: None,
+                    direction,
+                    ..selected
+                });
                 views.last_mut()?
             }
         };
         target.detached = self.detached;
-        page.projection(target.direction)?.center_on(target, at);
+        page.projection(target.direction).or(self.pending_projection.as_ref())?.center_on(target, at);
         if matches!(action, Action::Add(_))
             && let Some(centers) = page.centers
             && let Some(placed) = page.centered_views(&views, centers)
@@ -349,7 +363,8 @@ impl Tool {
             painter.rect_stroke(bounds(selected)?.expand(3.), 0., Stroke::new(1., SELECTED), egui::StrokeKind::Outside);
             self.candidate(page, selected, self.action?, click.or(hover)?)?
         };
-        let projection = |v: View| page.projection(v.direction).or_else(|| self.root.as_ref().map(|root| &root.projection));
+        let projection =
+            |v: View| page.projection(v.direction).or_else(|| self.root.as_ref().map(|root| &root.projection)).or(self.pending_projection.as_ref());
         let valid = views.iter().all(|&v| projection(v).is_some_and(|p| p.fits(page, v)));
         let stroke = preview_stroke(valid);
         for (i, &v) in views.iter().enumerate() {
