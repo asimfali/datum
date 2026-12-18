@@ -96,7 +96,7 @@ if ! ( cd "$WIN" && /mnt/c/Windows/System32/cmd.exe /C "$profile" ) >"$log" 2>&1
   exit 1
 fi
 
-bash "$WSL/scripts/install-starter-library.sh" "$WIN" "$exe_dir"
+bash "$WSL/scripts/install-release-files.sh" "$WIN" "$exe_dir"
 
 if [ "$test" = 1 ]; then
   test_cmd="$exe_win determinism-check tests\\models"

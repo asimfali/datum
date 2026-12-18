@@ -58,14 +58,7 @@ jobs:
         run: |
           dir=mcadr-${{ github.ref_name }}
           mkdir -p "$dir"
-          cp -r examples "$dir"/
-          cp -r tests/models "$dir"/models
-          # Starter materials and rules (sketch elements are built in): a tester extrudes with a
-          # rule at once; an enterprise replaces them with its own.
-          bash scripts/install-starter-library.sh . "$dir"
-          cp -r lessons "$dir"/
-          cp -r fonts "$dir"/
-          cp README.md README.ru.md TESTERS.md LICENSE-MIT LICENSE-APACHE "$dir"/
+          bash scripts/install-release-files.sh . "$dir"
           if [ "${{ runner.os }}" = Windows ]; then
             exe=target/release/mcadr.exe
             [ "${{ matrix.win7 }}" != true ] || exe=target/x86_64-win7-windows-msvc/release/mcadr.exe
