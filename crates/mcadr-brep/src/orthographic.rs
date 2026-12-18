@@ -199,9 +199,19 @@ pub fn projections_of_bodies_in_frames(bodies: &[ViewBody<'_>], frames: &[[Vec3;
         .par_iter()
         .map(|&[right, up, eye]| {
             let project = |p: Vec3| Vec3::new(p.dot(right), p.dot(up), p.dot(eye));
-            visible_lines(&prepared, project)
+            visible_lines(&prepared, project, None)
         })
         .collect())
+}
+
+/// Projection of the part of `body` behind `depth` along the frame's eye axis, with the
+/// section cap triangles as front-facing occluders at exactly `depth`. Cap points are already
+/// in projected [x, y, depth] view coordinates and wind counterclockwise in the view.
+pub(crate) fn clipped_projection(body: &Body, frame: [Vec3; 3], depth: f64, cap: &[[Vec3; 3]]) -> Result<OrthographicProjection, BrepError> {
+    let prepared = prepare_bodies(&[ViewBody::single(body)])?;
+    let [right, up, eye] = frame;
+    let project = |p: Vec3| Vec3::new(p.dot(right), p.dot(up), p.dot(eye));
+    Ok(visible_lines(&prepared, project, Some(SectionClip { depth, cap })))
 }
 
 fn sort_bodies<'a>(bodies: &[ViewBody<'a>]) -> Result<Vec<ViewBody<'a>>, BrepError> {
@@ -486,7 +496,66 @@ impl TorusSector {
     }
 }
 
-fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Copy) -> OrthographicProjection {
+#[derive(Clone, Copy)]
+struct SectionClip<'a> {
+    depth: f64,
+    cap: &'a [[Vec3; 3]],
+}
+
+fn clip_triangle_to_depth(points: [Vec3; 3], depth: f64, face: Ix, curved: bool, out: &mut Vec<Triangle>) {
+    let mut polygon = [Vec3::ZERO; 4];
+    let mut count = 0usize;
+    let mut push = |point: Vec3| {
+        if count == 0 || polygon[count - 1] != point {
+            polygon[count] = point;
+            count += 1;
+        }
+    };
+    for index in 0..3 {
+        let a = points[index];
+        let b = points[(index + 1) % 3];
+        let inside_a = a.z <= depth;
+        let inside_b = b.z <= depth;
+        if inside_a {
+            push(a);
+        }
+        if inside_a != inside_b {
+            let t = (depth - a.z) / (b.z - a.z);
+            push(Vec3::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, depth));
+        }
+    }
+    if count > 1 && polygon[count - 1] == polygon[0] {
+        count -= 1;
+    }
+    for index in 1..count.saturating_sub(1) {
+        let triangle = [polygon[0], polygon[index], polygon[index + 1]];
+        if orient2d(xy(triangle[0]), xy(triangle[1]), xy(triangle[2])) == Sign::Positive {
+            out.push(Triangle { points: triangle, face, curved });
+        }
+    }
+}
+
+fn clip_segment_to_depth(points: [Vec3; 2], depth: f64) -> Option<[Vec3; 2]> {
+    let [a, b] = points;
+    let inside_a = a.z <= depth;
+    let inside_b = b.z <= depth;
+    if !inside_a && !inside_b {
+        return None;
+    }
+    let clipped = if inside_a && inside_b {
+        if a.z == depth && b.z == depth {
+            return None;
+        }
+        [a, b]
+    } else {
+        let t = (depth - a.z) / (b.z - a.z);
+        let crossing = Vec3::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, depth);
+        if inside_a { [a, crossing] } else { [crossing, b] }
+    };
+    (clipped[0] != clipped[1]).then_some(clipped)
+}
+
+fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Copy, clip: Option<SectionClip<'_>>) -> OrthographicProjection {
     let mut front = Vec::new();
     let mut facing = Vec::with_capacity(prepared.triangles.len());
     for tri in &prepared.triangles {
@@ -495,8 +564,15 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         let faces_eye = orient2d_det(a, b, c) > 0.0;
         facing.push(faces_eye);
         if faces_eye {
-            front.push(Triangle { points, ..*tri });
+            match clip {
+                None => front.push(Triangle { points, ..*tri }),
+                Some(clip) => clip_triangle_to_depth(points, clip.depth, tri.face, tri.curved, &mut front),
+            }
         }
+    }
+    if let Some(clip) = clip {
+        let face = prepared.faces.len() as Ix;
+        front.extend(clip.cap.iter().map(|&points| Triangle { points, face, curved: false }));
     }
     let mut candidates: Vec<_> = prepared.candidates.iter().map(|edge| Candidate { points: edge.points.map(project), ..*edge }).collect();
     let mut sector_faces = vec![false; prepared.sectors.len()];
@@ -517,6 +593,9 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
         }));
     }
     let mut sphere_group: Vec<Option<u32>> = vec![None; prepared.faces.len()];
+    if clip.is_some() {
+        sphere_group.push(None);
+    }
     let mut next_sphere_group = 0_u32;
     let mut sphere_groups_3d: BTreeMap<(usize, [u64; 3], u64), Vec<Ix>> = BTreeMap::new();
     for face_ix in 0..prepared.faces.len() as Ix {
@@ -596,6 +675,10 @@ fn visible_lines(prepared: &PreparedBodies, project: impl Fn(Vec3) -> Vec3 + Cop
             scope: prepared.scope_of_face(first_face),
         })
     }));
+    if let Some(clip) = clip {
+        candidates =
+            candidates.into_iter().filter_map(|edge| Some(Candidate { points: clip_segment_to_depth(edge.points, clip.depth)?, ..edge })).collect();
+    }
     candidates.retain(|edge| xy(edge.points[0]) != xy(edge.points[1]));
 
     let mut hidden = vec![Vec::new(); candidates.len()];
