@@ -8,7 +8,7 @@
 
 **D477–D478.** Ребрендинг MCADR, расширения `.mpt/.mdw/.mam` и MSI вошли в main (#382–384). Сухой прогон MSI прошёл.
 
-[DeepSeek](DEEPSEEK.md) — обмен через `ab-mcadr` дома проверен из Codex и Antigravity (`agy`). Повторить на работе.
+[DeepSeek](DEEPSEEK.md) — передай шаг плана и дождись отчёта. Тесты запускает DeepSeek. Затем финальное ревью и приёмка автором или доработка.
 
 **[В1.5 §2.2](status/drawing-documents.md#22-общие-команды-и-выпуск).** Автор принял §2.1 (D467–D474). D475 — команда `drawing` для CLI и MCP, общие с окном правки листов и выпуск PDF. См. [пример](architecture/commands.md#самостоятельный-чертёж-d475), datum-model/src/drawing/command.rs и datum-view/src/app.rs.
 
