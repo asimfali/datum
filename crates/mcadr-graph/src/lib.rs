@@ -539,9 +539,51 @@ pub struct Evaluator {
 impl Evaluator {
     /// Evaluates every node in the current rayon pool.
     pub fn evaluate(&self, graph: &Graph) -> Evaluation {
+        let run = self.run(graph, |_| true);
+        let Run { results, computed, reused, .. } = run;
+        // Every node runs exactly once: its pending count reaches zero when its last input is done.
+        let results = results.into_iter().map(|r| r.into_inner().unwrap_or_else(|| Err(EvalError::Input("<unreached>".into())))).collect();
+        Evaluation { results, computed: computed.into_inner(), reused: reused.into_inner() }
+    }
+
+    /// Evaluates only `roots` and the nodes they depend on, in the current rayon pool.
+    /// Independent sketches therefore do not compute unrelated bodies.
+    pub fn evaluate_roots(&self, graph: &Graph, roots: &[NodeIx]) -> Vec<Result<ValueRef, EvalError>> {
+        let n = graph.nodes.len();
+        let mut active = vec![false; n];
+        for &root in roots {
+            if let Some(slot) = active.get_mut(root as usize) {
+                *slot = true;
+            }
+        }
+        // Inputs always precede the node, so one reverse pass collects every ancestor.
+        for i in (0..n).rev() {
+            if active[i] {
+                for &j in &graph.nodes[i].inputs {
+                    active[j as usize] = true;
+                }
+            }
+        }
+        let run = self.run(graph, |i| active[i]);
+        roots
+            .iter()
+            .map(|&root| {
+                run.results
+                    .get(root as usize)
+                    .and_then(OnceLock::get)
+                    .cloned()
+                    .unwrap_or_else(|| Err(EvalError::Input(format!("unknown node #{root}"))))
+            })
+            .collect()
+    }
+
+    fn run<'a>(&'a self, graph: &'a Graph, active: impl Fn(usize) -> bool + Sync) -> Run<'a> {
         let n = graph.nodes.len();
         let mut dependents = vec![Vec::new(); n];
         for (i, node) in graph.nodes.iter().enumerate() {
+            if !active(i) {
+                continue;
+            }
             for &j in &node.inputs {
                 dependents[j as usize].push(i as NodeIx);
             }
@@ -559,16 +601,13 @@ impl Evaluator {
         };
         rayon::scope(|s| {
             for (i, node) in graph.nodes.iter().enumerate() {
-                if node.inputs.is_empty() {
+                if node.inputs.is_empty() && active(i) {
                     let run = &run;
                     s.spawn(move |s| run.step(s, i));
                 }
             }
         });
-        let Run { results, computed, reused, .. } = run;
-        // Every node runs exactly once: its pending count reaches zero when its last input is done.
-        let results = results.into_iter().map(|r| r.into_inner().unwrap_or_else(|| Err(EvalError::Input("<unreached>".into())))).collect();
-        Evaluation { results, computed: computed.into_inner(), reused: reused.into_inner() }
+        run
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], ValueRef>> {

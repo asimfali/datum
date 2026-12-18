@@ -11,11 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use super::{
-    DimensionView, DrawingView, FRAGMENTS_KEY, ProjectionDirection, STANDARD_KEY, VIEWS_KEY, ViewReference, load_standard, resolve_standard,
-    resolve_view_links,
+    DimensionView, DrawingView, FRAGMENTS_KEY, ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY, VIEWS_KEY, ViewReference, load_standard,
+    resolve_standard, resolve_view_links,
 };
 use crate::session::UNDO_DEPTH;
 use crate::{add_feature, build_graph, patch_sketch};
+use mcadr_math::expr::parameter_values;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +53,55 @@ pub struct ViewSource {
     pub occurrences: Vec<ViewReference>,
 }
 
+/// One linked model sketch placed on a sheet (D481): the relative model document, optional
+/// execution, the sketch feature ID, the sheet origin and the sketch model millimetres per paper
+/// millimetre, matching a local fragment's placement and scale.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SketchView {
+    pub document: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    pub sketch: ViewReference,
+    pub origin: [f64; 2],
+    pub scale: f64,
+}
+
+impl SketchView {
+    /// Build a linked sketch view with `document` stored relative to the drawing file, as for a
+    /// `ViewSource`.
+    pub fn new(drawing: &Path, model: &Path, level: Option<String>, sketch: ViewReference, origin: [f64; 2], scale: f64) -> Result<Self, String> {
+        let document = relative_path(drawing, model)?;
+        check_path(drawing, &document)?;
+        let view = Self { document, level, sketch, origin, scale };
+        view.validate()?;
+        Ok(view)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.document.as_os_str().is_empty() || self.document.components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir)) {
+            return Err("expected a relative linked sketch source".into());
+        }
+        if self.level.as_deref().is_some_and(|level| level.trim().is_empty()) {
+            return Err("linked sketch level cannot be empty".into());
+        }
+        if !self.scale.is_finite() || self.scale <= 0.0 {
+            return Err("linked sketch scale must be positive and finite".into());
+        }
+        if !self.origin.iter().all(|value| value.is_finite()) {
+            return Err("linked sketch origin must be finite".into());
+        }
+        Ok(())
+    }
+}
+
+/// A sketch choice of a model configuration offered for a linked sketch view (D481).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SketchChoice {
+    pub name: String,
+    pub reference: ViewReference,
+}
+
 /// One work plane in an evaluated source configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewChoicePlane {
@@ -77,24 +127,32 @@ pub(super) fn prepare_local_sketch(sketch: &mcadr_sketch::Sketch) -> Result<(mca
     Ok((resolved, placed))
 }
 
-fn sheet_fragments(sheet: &Sheet) -> Result<Vec<LocalFragment>, String> {
-    match sheet.get("metadata").and_then(|metadata| metadata.get(FRAGMENTS_KEY)) {
+fn sheet_items<T: serde::de::DeserializeOwned>(sheet: &Sheet, key: &str) -> Result<Vec<T>, String> {
+    match sheet.get("metadata").and_then(|metadata| metadata.get(key)) {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(value) => serde_json::from_value(value.clone()).map_err(|e| format!("{FRAGMENTS_KEY}: {e}")),
+        Some(value) => Vec::deserialize(value).map_err(|e| format!("{key}: {e}")),
     }
 }
 
-fn set_sheet_fragments(sheet: &mut Sheet, fragments: &[LocalFragment]) -> Result<(), String> {
-    if fragments.is_empty() && !sheet.get("metadata").is_some_and(|metadata| metadata.get(FRAGMENTS_KEY).is_some()) {
+fn set_sheet_items<T: Serialize>(sheet: &mut Sheet, key: &str, items: &[T]) -> Result<(), String> {
+    if items.is_empty() && !sheet.get("metadata").is_some_and(|metadata| metadata.get(key).is_some()) {
         return Ok(());
     }
     let metadata = sheet.entry("metadata").or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid sheet metadata")?;
-    if fragments.is_empty() {
-        metadata.remove(FRAGMENTS_KEY);
+    if items.is_empty() {
+        metadata.remove(key);
     } else {
-        metadata.insert(FRAGMENTS_KEY.into(), serde_json::to_value(fragments).map_err(|e| e.to_string())?);
+        metadata.insert(key.into(), serde_json::to_value(items).map_err(|e| e.to_string())?);
     }
     Ok(())
+}
+
+fn sheet_fragments(sheet: &Sheet) -> Result<Vec<LocalFragment>, String> {
+    sheet_items(sheet, FRAGMENTS_KEY)
+}
+
+fn sheet_sketch_views(sheet: &Sheet) -> Result<Vec<SketchView>, String> {
+    sheet_items(sheet, SKETCH_VIEWS_KEY)
 }
 
 #[derive(Default)]
@@ -312,7 +370,8 @@ impl DrawingDocument {
         self.file.source.as_deref()
     }
 
-    /// Every model file the drawing reads: the document-wide legacy source or each root view's source.
+    /// Every model file the drawing reads: the document-wide legacy source, each root view's
+    /// source or a linked sketch view's model.
     pub fn source_paths(&self) -> Result<Vec<PathBuf>, String> {
         let mut paths = Vec::new();
         if let Some(source) = self.source() {
@@ -322,6 +381,9 @@ impl DrawingDocument {
             let mut fields = sheet.clone();
             for source in take_sources(&mut fields, &self.path)?.roots.into_values() {
                 paths.push(self.path.with_file_name(source.document));
+            }
+            for view in sheet_sketch_views(sheet)? {
+                paths.push(self.path.with_file_name(view.document));
             }
         }
         Ok(paths)
@@ -349,6 +411,12 @@ impl DrawingDocument {
     pub fn local_fragments(&self, index: usize) -> Result<Vec<LocalFragment>, String> {
         let sheet = self.file.sheets.get(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
         sheet_fragments(sheet)
+    }
+
+    /// Linked model sketch instances placed on sheet `index`.
+    pub fn sketch_views(&self, index: usize) -> Result<Vec<SketchView>, String> {
+        let sheet = self.file.sheets.get(index).ok_or_else(|| format!("unknown drawing sheet {index}"))?;
+        sheet_sketch_views(sheet)
     }
 
     /// The file this document was opened or will be saved to.
@@ -411,6 +479,11 @@ impl DrawingDocument {
                 if !fragment.origin.iter().all(|value| value.is_finite()) {
                     return Err(format!("sheets[{index}]: local fragment {position} needs finite origin coordinates"));
                 }
+            }
+            for (position, view) in sheet_sketch_views(sheet).map_err(|e| format!("sheets[{index}]: {e}"))?.into_iter().enumerate() {
+                check_path(&self.path, &view.document)
+                    .and_then(|()| view.validate())
+                    .map_err(|e| format!("sheets[{index}]: sketch view {position}: {e}"))?;
             }
             let mut fields = sheet.clone();
             let bound = !take_sources(&mut fields, &self.path).map_err(|e| format!("sheets[{index}]: {e}"))?.roots.is_empty();
@@ -788,7 +861,7 @@ impl DrawingSession {
             let mut fragments = sheet_fragments(target)?;
             fragments.push(LocalFragment { sketch: sketch.into(), origin, scale });
             let index = fragments.len() - 1;
-            set_sheet_fragments(target, &fragments)?;
+            set_sheet_items(target, FRAGMENTS_KEY, &fragments)?;
             Ok(index)
         })
     }
@@ -811,12 +884,60 @@ impl DrawingSession {
                 }
                 fragment.scale = scale;
             }
-            set_sheet_fragments(target, &fragments)
+            set_sheet_items(target, FRAGMENTS_KEY, &fragments)
+        })
+    }
+
+    /// Place a linked model sketch instance on sheet `sheet` as one history step (D481).
+    pub fn place_sketch_view(&mut self, sheet: usize, view: SketchView) -> Result<usize, String> {
+        view.validate()?;
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet).ok_or_else(|| format!("unknown drawing sheet {sheet}"))?;
+            let mut views = sheet_sketch_views(target)?;
+            views.push(view);
+            let index = views.len() - 1;
+            set_sheet_items(target, SKETCH_VIEWS_KEY, &views)?;
+            Ok(index)
+        })
+    }
+
+    /// Move or rescale one linked sketch view as one history step (D481).
+    pub fn update_sketch_view(&mut self, sheet: usize, index: usize, origin: Option<[f64; 2]>, scale: Option<f64>) -> Result<(), String> {
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet).ok_or_else(|| format!("unknown drawing sheet {sheet}"))?;
+            let mut views = sheet_sketch_views(target)?;
+            let view = views.get_mut(index).ok_or_else(|| format!("unknown sketch view {index}"))?;
+            if let Some(origin) = origin {
+                view.origin = origin;
+            }
+            if let Some(scale) = scale {
+                view.scale = scale;
+            }
+            view.validate()?;
+            set_sheet_items(target, SKETCH_VIEWS_KEY, &views)
+        })
+    }
+
+    /// Remove one linked sketch view as one history step (D481).
+    pub fn remove_sketch_view(&mut self, sheet: usize, index: usize) -> Result<(), String> {
+        self.edit(|doc| {
+            let target = doc.file.sheets.get_mut(sheet).ok_or_else(|| format!("unknown drawing sheet {sheet}"))?;
+            let mut views = sheet_sketch_views(target)?;
+            if index >= views.len() {
+                return Err(format!("unknown sketch view {index}"));
+            }
+            views.remove(index);
+            set_sheet_items(target, SKETCH_VIEWS_KEY, &views)
         })
     }
 }
 
 pub(super) type ModelKey = (PathBuf, Option<String>);
+
+pub(super) struct LinkedSketch {
+    pub(super) view: SketchView,
+    pub(super) data: usize,
+}
 
 #[derive(Default)]
 pub(super) struct Models {
@@ -824,6 +945,10 @@ pub(super) struct Models {
     loaded: BTreeMap<ModelKey, (Graph, Evaluation)>,
     sheets: BTreeMap<String, Vec<Group>>,
     pub(super) sketches: BTreeMap<String, mcadr_sketch::Sketch>,
+    pub(super) linked: BTreeMap<String, Vec<LinkedSketch>>,
+    pub(super) prepared: Vec<(mcadr_sketch::Sketch, mcadr_ops::Placed)>,
+    sketch_graphs: BTreeMap<ModelKey, Result<Graph, String>>,
+    linked_sketches: BTreeMap<(ModelKey, mcadr_brep::TopoId), Result<usize, String>>,
 }
 
 struct Group {
@@ -838,6 +963,53 @@ impl Models {
             let (graph, evaluation) = &self.loaded[&group.model];
             (graph, evaluation, group.output, &group.views, &group.model)
         })
+    }
+
+    /// Resolve one linked sketch by evaluating only its dependency ancestry in the model graph.
+    fn resolve_sketch(&mut self, drawing: &Path, view: &SketchView, evaluator: &Evaluator, lookup: &Lookup<'_>) -> Result<usize, String> {
+        let model: ModelKey = (drawing.with_file_name(&view.document), view.level.clone());
+        let cache_key = (model.clone(), view.sketch.0);
+        if let Some(cached) = self.linked_sketches.get(&cache_key) {
+            return cached.clone();
+        }
+        let result = (|| {
+            let graph = match self.loaded.get(&model) {
+                Some((graph, _)) => graph,
+                None => self
+                    .sketch_graphs
+                    .entry(model.clone())
+                    .or_insert_with(|| model_graph(&model.0, model.1.as_deref(), lookup))
+                    .as_ref()
+                    .map_err(Clone::clone)?,
+            };
+            let ix = graph
+                .nodes()
+                .iter()
+                .position(|node| node.id == view.sketch.0)
+                .ok_or_else(|| format!("{}: missing sketch {:?}", model.0.display(), view.sketch.0))?;
+            let node = &graph.nodes()[ix];
+            if !matches!(node.op, Op::Sketch { .. }) {
+                return Err(format!("{}: `{}` is not a sketch", model.0.display(), node.name));
+            }
+            let values = parameter_values(graph.parameters());
+            let numeric = |name: &str| values.get(name).cloned().unwrap_or_else(|| Err(mcadr_math::expr::ExprError::Unknown(name.into())));
+            let resolved = match node.op.resolve(&numeric)? {
+                std::borrow::Cow::Borrowed(Op::Sketch { sketch, .. }) => sketch.clone(),
+                std::borrow::Cow::Owned(Op::Sketch { sketch, .. }) => sketch,
+                _ => return Err(format!("`{}` is not a sketch", node.name)),
+            };
+            let value = evaluator
+                .evaluate_roots(graph, &[ix as mcadr_graph::NodeIx])
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("{}: sketch `{}` was not evaluated", model.0.display(), node.name))?;
+            let value = value.map_err(|error| format!("{}: sketch `{}`: {error}", model.0.display(), node.name))?;
+            let placed = value.sketch().ok_or_else(|| format!("{}: `{}` did not evaluate to a sketch", model.0.display(), node.name))?.clone();
+            self.prepared.push((resolved, placed));
+            Ok(self.prepared.len() - 1)
+        })();
+        self.linked_sketches.insert(cache_key, result.clone());
+        result
     }
 }
 
@@ -887,6 +1059,27 @@ impl ViewSource {
         Ok(ViewChoices { outputs, planes })
     }
 
+    /// Sketch features of one configuration offered for a linked sketch view (D481). Building the
+    /// graph does not evaluate bodies.
+    pub fn sketch_choices(drawing: &Path, model: &Path, doc: &crate::levels::Doc, level: Option<&str>) -> Result<Vec<SketchChoice>, String> {
+        let document = relative_path(drawing, model)?;
+        check_path(drawing, &document)?;
+        let graph = crate::build_doc(model, level, doc)?;
+        let values = parameter_values(graph.parameters());
+        let lookup = |name: &str| values.get(name).cloned().unwrap_or_else(|| Err(mcadr_math::expr::ExprError::Unknown(name.into())));
+        let mut sketches = Vec::new();
+        for node in graph.nodes() {
+            if !matches!(node.op, Op::Sketch { .. }) {
+                continue;
+            }
+            if node.enabled.resolve(&lookup).is_ok_and(|value| value == 0.0) {
+                continue;
+            }
+            sketches.push(SketchChoice { name: node.name.clone(), reference: ViewReference(node.id) });
+        }
+        Ok(sketches)
+    }
+
     fn check_pdf(&self, level: Option<&str>) -> Result<(), String> {
         if !self.occurrences.is_empty() {
             return Err("occurrence paths are unsupported for PDF".into());
@@ -918,8 +1111,16 @@ pub struct PreviewResult {
     pub fonts: super::FontStore,
     pub pages: Vec<super::DrawingPage>,
     pub unavailable: BTreeMap<(String, DimensionView), String>,
+    /// Unavailable linked sketch views by sheet name and sheet-view index (D481).
+    pub unavailable_sketches: BTreeMap<(String, usize), String>,
     pub computed_projections: usize,
     pub reused_projections: usize,
+}
+
+#[derive(Default)]
+struct Issues {
+    views: BTreeMap<(String, DimensionView), String>,
+    sketches: BTreeMap<(String, usize), String>,
 }
 
 impl DrawingPreview {
@@ -934,21 +1135,31 @@ impl DrawingPreview {
         check_path(&doc.path, new)?;
         let mut candidate = doc.clone();
         let mut affected = BTreeSet::new();
+        let mut affected_sketches = BTreeSet::new();
         for sheet in candidate.sheets_mut() {
             let mut fields = sheet.clone();
             let sources = take_sources(&mut fields, &doc.path)?;
-            let Some(data) = sheet.get_mut("metadata").and_then(|m| m.get_mut(VIEWS_KEY)).and_then(Value::as_array_mut) else { continue };
-            let name = fields.get("name").and_then(Value::as_str).ok_or("expected sheet name")?;
-            for (item, &key) in data.iter_mut().zip(&sources.keys) {
-                if sources.roots[&sources.root(key)].document == old {
-                    affected.insert((name.to_owned(), key));
-                    if sources.roots.contains_key(&key) {
-                        item["source"]["document"] = serde_json::to_value(new).map_err(|e| e.to_string())?;
+            let name = fields.get("name").and_then(Value::as_str).ok_or("expected sheet name")?.to_owned();
+            if let Some(data) = sheet.get_mut("metadata").and_then(|m| m.get_mut(VIEWS_KEY)).and_then(Value::as_array_mut) {
+                for (item, &key) in data.iter_mut().zip(&sources.keys) {
+                    if sources.roots[&sources.root(key)].document == old {
+                        affected.insert((name.clone(), key));
+                        if sources.roots.contains_key(&key) {
+                            item["source"]["document"] = serde_json::to_value(new).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+            }
+            if let Some(items) = sheet.get_mut("metadata").and_then(|m| m.get_mut(SKETCH_VIEWS_KEY)).and_then(Value::as_array_mut) {
+                for (index, item) in items.iter_mut().enumerate() {
+                    if item.get("document").and_then(Value::as_str).is_some_and(|document| Path::new(document) == old) {
+                        affected_sketches.insert((name.clone(), index));
+                        item["document"] = serde_json::to_value(new).map_err(|e| e.to_string())?;
                     }
                 }
             }
         }
-        if affected.is_empty() {
+        if affected.is_empty() && affected_sketches.is_empty() {
             return Err(format!("no views reference {}", old.display()));
         }
         let result = self.render_with(&candidate, lookup)?;
@@ -959,6 +1170,11 @@ impl DrawingPreview {
             let page = result.pages.iter().find(|p| p.name == *sheet).ok_or_else(|| format!("cannot verify disabled sheet {sheet}"))?;
             if page.lost_supports.contains_key(key) || page.lost_dimensions().any(|d| d.view() == *key) {
                 return Err(format!("{sheet} {key:?}: lost support or dimension"));
+            }
+        }
+        for (sheet, index) in &affected_sketches {
+            if let Some(reason) = result.unavailable_sketches.get(&(sheet.clone(), *index)) {
+                return Err(reason.clone());
             }
         }
         *doc = candidate;
@@ -974,13 +1190,20 @@ impl DrawingPreview {
         doc.validate()?;
         let project = crate::workspace::project_root(&doc.path);
         let fonts = super::FontStore::load_dirs(&crate::workspace::font_dirs(project.as_deref())?).map_err(|e| e.to_string())?;
-        let mut unavailable = BTreeMap::new();
-        let (graph, models) = doc.clone().prepare_row(None, &self.evaluator, Some(&mut unavailable), lookup)?;
+        let mut issues = Issues::default();
+        let (graph, models) = doc.clone().prepare_row(None, &self.evaluator, Some(&mut issues), lookup)?;
         let evaluation = self.evaluator.evaluate(&graph);
         self.cache.computed = 0;
         self.cache.reused = 0;
         let pages = super::layout_sources(&graph, &evaluation, project.as_deref(), &BTreeMap::new(), &fonts, &models, &mut self.cache)?;
-        Ok(PreviewResult { fonts, pages, unavailable, computed_projections: self.cache.computed, reused_projections: self.cache.reused })
+        Ok(PreviewResult {
+            fonts,
+            pages,
+            unavailable: issues.views,
+            unavailable_sketches: issues.sketches,
+            computed_projections: self.cache.computed,
+            reused_projections: self.cache.reused,
+        })
     }
 }
 
@@ -989,7 +1212,7 @@ impl Models {
         let (graph, evaluation) = match self.loaded.entry(model.clone()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let graph = model_graph(&model.0, model.1.as_deref(), lookup)?;
+                let graph = self.sketch_graphs.remove(model).unwrap_or_else(|| model_graph(&model.0, model.1.as_deref(), lookup))?;
                 let evaluation = evaluator.evaluate(&graph);
                 entry.insert((graph, evaluation))
             }
@@ -1018,24 +1241,37 @@ impl DrawingDocument {
         mut self,
         level: Option<&str>,
         evaluator: &Evaluator,
-        mut issues: Option<&mut BTreeMap<(String, DimensionView), String>>,
+        mut issues: Option<&mut Issues>,
         lookup: &Lookup<'_>,
     ) -> Result<(Graph, Models), String> {
         let mut models = Models { sketches: self.file.sketches.clone(), ..Models::default() };
+        let drawing_path = self.path.clone();
         if let Some(path) = self.source() {
             models.legacy = Some((self.path.with_file_name(path), level.map(str::to_owned)));
-            return Ok((self.resolve(level, lookup)?, models));
+            let graph = self.resolve(level, lookup)?;
+            for (index, sheet) in self.file.sheets.iter().enumerate() {
+                let name = sheet["name"].as_str().ok_or("missing sheet name")?.to_owned();
+                let linked = resolve_sheet_sketches(&drawing_path, index, &name, sheet, evaluator, &mut models, &mut issues, lookup)?;
+                if !linked.is_empty() {
+                    models.linked.insert(name, linked);
+                }
+            }
+            return Ok((graph, models));
         }
         for (index, sheet) in self.file.sheets.iter_mut().enumerate() {
-            let sources = take_sources(sheet, &self.path)?;
+            let name = sheet["name"].as_str().ok_or("missing sheet name")?.to_owned();
+            let linked = resolve_sheet_sketches(&drawing_path, index, &name, sheet, evaluator, &mut models, &mut issues, lookup)?;
+            if !linked.is_empty() {
+                models.linked.insert(name.clone(), linked);
+            }
+            let sources = take_sources(sheet, &drawing_path)?;
             if sources.roots.is_empty() {
                 continue;
             }
-            let name = sheet["name"].as_str().ok_or("missing sheet name")?.to_owned();
             let mut groups = BTreeMap::<(ModelKey, u32), Vec<Value>>::new();
             let mut outputs = BTreeMap::new();
             for (root, source) in &sources.roots {
-                let key = (self.path.with_file_name(&source.document), source.level.clone());
+                let key = (drawing_path.with_file_name(&source.document), source.level.clone());
                 let resolved = source.check_pdf(level).and_then(|()| models.resolve_output(&key, source.output.0, evaluator, lookup));
                 outputs.insert(*root, resolved.map(|ix| (key, ix)));
             }
@@ -1044,8 +1280,8 @@ impl DrawingDocument {
                 match &outputs[&sources.root(view)] {
                     Ok(key) => groups.entry(key.clone()).or_default().push(value),
                     Err(reason) => {
-                        let Some(ref mut errors) = issues else { return Err(format!("sheets[{index}] {view:?}: {reason}")) };
-                        errors.insert((name.clone(), view), reason.clone());
+                        let Some(errors) = issues.as_deref_mut() else { return Err(format!("sheets[{index}] {view:?}: {reason}")) };
+                        errors.views.insert((name.clone(), view), reason.clone());
                     }
                 }
             }
@@ -1055,6 +1291,36 @@ impl DrawingDocument {
         }
         Ok((attach_sheets(Graph::default(), self.file.sheets, BTreeMap::new())?, models))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_sheet_sketches(
+    drawing: &Path,
+    index: usize,
+    name: &str,
+    sheet: &Sheet,
+    evaluator: &Evaluator,
+    models: &mut Models,
+    issues: &mut Option<&mut Issues>,
+    lookup: &Lookup<'_>,
+) -> Result<Vec<LinkedSketch>, String> {
+    let views = sheet_sketch_views(sheet).map_err(|e| format!("sheets[{index}]: {e}"))?;
+    let mut out = Vec::with_capacity(views.len());
+    for (position, view) in views.into_iter().enumerate() {
+        view.validate().map_err(|e| format!("sheets[{index}]: sketch view {position}: {e}"))?;
+        match models.resolve_sketch(drawing, &view, evaluator, lookup) {
+            Ok(data) => out.push(LinkedSketch { view, data }),
+            Err(reason) => {
+                let reason = format!("sketch view {position}: {reason}");
+                if let Some(issues) = issues.as_deref_mut() {
+                    issues.sketches.insert((name.to_owned(), position), reason);
+                } else {
+                    return Err(format!("sheets[{index}] {reason}"));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn load_row(path: &Path, level: Option<&str>, evaluator: &Evaluator) -> Result<(Graph, Models), String> {
@@ -1670,6 +1936,291 @@ mod tests {
     }
 
     #[test]
+    fn linked_sketch_tracks_removal_and_undo_in_open_model() {
+        let dir = temp_dir("linked-sketch-undo");
+        let path = dir.join("sheet.mdw");
+        let model = dir.join("part.mpt");
+        fs::write(
+            &model,
+            json!({"format":"datum/1","features":[
+                {"name":"outline","op":"sketch","sketch":{"points":{"a":[0,0],"b":[28,0]},"lines":{"edge":{"from":"a","to":"b"}}}}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let mut part = crate::Session::default();
+        part.execute("open", &json!({"path":model})).unwrap();
+        let choices = ViewSource::sketch_choices(&path, &model, part.document(), None).unwrap();
+        let mut drawing = DrawingSession::new_empty(&path).unwrap();
+        let view = SketchView::new(&path, &model, None, choices[0].reference, [40., 160.], 1.).unwrap();
+        drawing.place_sketch_view(0, view).unwrap();
+        let mut preview = DrawingPreview::default();
+        let mut render = |part: &crate::Session| preview.render_with(drawing.doc(), &|file| (file == model).then(|| part.document())).unwrap();
+        let before = render(&part);
+        assert_eq!(before.computed_projections, 0);
+        assert_eq!(before.pages[0].strokes.len(), 1);
+        part.execute("remove", &json!({"name":"outline"})).unwrap();
+        let missing = render(&part);
+        assert!(missing.unavailable_sketches[&("sheet".into(), 0)].contains("missing sketch"));
+        assert!(missing.pages[0].strokes.is_empty());
+        part.execute("undo", &json!({})).unwrap();
+        let restored = render(&part);
+        assert!(restored.unavailable_sketches.is_empty());
+        assert_eq!(restored.pages[0].strokes.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn linked_sketch_views_mix_with_body_and_local_fragment_survive_missing_model_and_export_pdf() {
+        use super::super::{PdfOverrides, write_pdf_files};
+        use mcadr_drawing::pdf::Geometry;
+        let dir = temp_dir("linked-sketch-views");
+        let path = dir.join("sheet.drawing.json");
+        let model = dir.join("part.json");
+        let mut model_json = json!({
+            "format": "datum/1",
+            "parameters": {"d": 10},
+            "features": [
+                {
+                    "name": "outline",
+                    "op": "sketch",
+                    "sketch": {
+                        "points": {"o": [0, 0]},
+                        "circles": {"c": {"center": "o", "diameter": "d"}}
+                    }
+                },
+                {
+                    "name": "profile",
+                    "op": "sketch",
+                    "sketch": {
+                        "points": {"a": [0, 0], "b": [30, 0], "c": [30, 20], "d": [0, 20]},
+                        "lines": {
+                            "ab": {"from": "a", "to": "b"},
+                            "bc": {"from": "b", "to": "c"},
+                            "cd": {"from": "c", "to": "d"},
+                            "da": {"from": "d", "to": "a"}
+                        }
+                    }
+                },
+                {"name": "plate", "op": "extrude", "inputs": ["profile"], "z0": 0, "z1": 5},
+                {
+                    "name": "open",
+                    "op": "sketch",
+                    "sketch": {
+                        "points": {"a": [0, 0], "b": [5, 0]},
+                        "lines": {"l": {"from": "a", "to": "b"}}
+                    }
+                },
+                {"name":"broken","op":"extrude","inputs":["open"],"z0":0,"z1":1}
+            ]
+        });
+        let model_text = model_json.to_string();
+        fs::write(&model, &model_text).unwrap();
+
+        let parsed = crate::parse_doc(&model_text).unwrap();
+        let graph = parsed.graph(None).unwrap();
+        let id = |name: &str| ViewReference(graph.nodes().iter().find(|node| node.name == name).unwrap().id);
+        let choices = ViewSource::sketch_choices(&path, &model, &parsed, None).unwrap();
+        assert_eq!(choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["outline", "profile", "open"]);
+        assert!(choices.iter().any(|c| c.name == "outline" && c.reference == id("outline")));
+
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        let body_source = ViewSource { document: PathBuf::from("part.json"), level: None, output: id("plate"), occurrences: Vec::new() };
+        let body_view = crate::drawing::DrawingView {
+            support: None,
+            plane: None,
+            parent: None,
+            detached: false,
+            id: Some(1),
+            direction: ProjectionDirection::Front,
+            origin: [10., 200.],
+            scale: 1.0,
+        };
+        session.add_view(0, body_view, Some(&body_source)).unwrap();
+        let local = session.create_local_sketch().unwrap();
+        session
+            .edit_local_sketch(&local, json!({"points": {"a": [0, 0], "b": [12, 0]}, "lines": {"l": {"from": "a", "to": "b"}}}).as_object().unwrap())
+            .unwrap();
+        session.place_local_fragment(0, &local, [100., 100.], 1.0).unwrap();
+
+        let linked = SketchView::new(&path, &model, None, id("outline"), [50., 120.], 1.0).unwrap();
+        assert_eq!(linked.document, Path::new("part.json"));
+        session.place_sketch_view(0, linked.clone()).unwrap();
+        let mut half = linked.clone();
+        half.origin = [150., 120.];
+        half.scale = 2.0;
+        session.place_sketch_view(0, half).unwrap();
+        assert_eq!(session.doc().sketch_views(0).unwrap().len(), 2);
+
+        let mut preview = DrawingPreview::default();
+        let radii = |result: &PreviewResult| -> Vec<f64> {
+            let mut radii: Vec<f64> = result.pages[0]
+                .strokes
+                .iter()
+                .filter_map(|stroke| match stroke.geometry {
+                    Geometry::Arc { radius_mm, .. } => Some(radius_mm),
+                    _ => None,
+                })
+                .collect();
+            radii.sort_by(f64::total_cmp);
+            radii
+        };
+        let lines = |result: &PreviewResult| -> Vec<f64> {
+            let mut lengths: Vec<f64> = result.pages[0]
+                .strokes
+                .iter()
+                .filter_map(|stroke| match stroke.geometry {
+                    Geometry::Line { from, to } => Some(libm::hypot(to[0] - from[0], to[1] - from[1])),
+                    _ => None,
+                })
+                .collect();
+            lengths.sort_by(f64::total_cmp);
+            lengths
+        };
+        let result = preview.render(session.doc()).unwrap();
+        assert!(result.unavailable.is_empty(), "{:?}", result.unavailable);
+        assert!(result.unavailable_sketches.is_empty(), "{:?}", result.unavailable_sketches);
+        let page = &result.pages[0];
+        assert!(page.targets.contains_key(&DimensionView::Instance(1)));
+        assert!(page.dimension_views.contains_key(&DimensionView::Instance(1)));
+        assert!(page.lost_supports.is_empty());
+        assert_eq!(radii(&result), [2.5, 5.0]);
+        assert_eq!(lines(&result), [5., 5., 12., 30., 30.]);
+
+        // Removing the linked sketch from the model is diagnosed while the local fragment stays.
+        let mut without_outline = model_json.clone();
+        without_outline["features"].as_array_mut().unwrap().retain(|feature| feature["name"] != "outline");
+        fs::write(&model, without_outline.to_string()).unwrap();
+        let lost = preview.render(session.doc()).unwrap();
+        assert_eq!(lost.unavailable_sketches.len(), 2);
+        assert!(lost.unavailable_sketches[&("sheet".into(), 0)].contains("missing sketch"));
+        assert_eq!(lines(&lost), [5., 5., 12., 30., 30.]);
+        fs::write(&model, model_json.to_string()).unwrap();
+
+        // Editing the sketch parameter updates both linked instances; unrelated body edits do not change it.
+        model_json["parameters"]["d"] = json!(20);
+        fs::write(&model, model_json.to_string()).unwrap();
+        let grown = preview.render(session.doc()).unwrap();
+        assert_eq!(radii(&grown), [5.0, 10.0]);
+        model_json["features"][2]["z1"] = json!(8);
+        fs::write(&model, model_json.to_string()).unwrap();
+        let body_edit = preview.render(session.doc()).unwrap();
+        assert_eq!(radii(&body_edit), [5.0, 10.0]);
+        assert_eq!(lines(&body_edit), [8., 8., 12., 30., 30.]);
+
+        // History: placement, update and removal are single steps.
+        let before = session.doc().sketch_views(0).unwrap();
+        let mut extra = linked.clone();
+        extra.origin = [70., 70.];
+        session.place_sketch_view(0, extra).unwrap();
+        assert_eq!(session.doc().sketch_views(0).unwrap().len(), 3);
+        session.undo().unwrap();
+        assert_eq!(session.doc().sketch_views(0).unwrap(), before);
+        session.redo().unwrap();
+        assert_eq!(session.doc().sketch_views(0).unwrap().len(), 3);
+        session.undo().unwrap();
+        session.update_sketch_view(0, 0, Some([55., 105.]), Some(1.5)).unwrap();
+        assert_eq!((session.doc().sketch_views(0).unwrap()[0].origin, session.doc().sketch_views(0).unwrap()[0].scale), ([55., 105.], 1.5));
+        session.undo().unwrap();
+        assert_eq!(session.doc().sketch_views(0).unwrap(), before);
+        assert!(session.place_sketch_view(0, SketchView { document: PathBuf::from("/absolute.json"), ..linked.clone() }).is_err());
+        assert!(session.update_sketch_view(0, 0, None, Some(0.0)).is_err());
+
+        // A missing model is reported without losing or blocking local fragments.
+        fs::remove_file(&model).unwrap();
+        let missing = preview.render(session.doc()).unwrap();
+        assert_eq!(missing.unavailable.len(), 1);
+        assert_eq!(missing.unavailable_sketches.len(), 2);
+        assert!(missing.unavailable_sketches[&("sheet".into(), 0)].contains("part.json"));
+        assert_eq!(lines(&missing), [12.0]);
+        assert!(radii(&missing).is_empty(), "no linked sketch or body geometry while the model is missing");
+        session.edit_local_sketch(&local, json!({"points": {"b": [18, 0]}}).as_object().unwrap()).unwrap();
+        let edited = preview.render(session.doc()).unwrap();
+        assert_eq!(lines(&edited), [18.0]);
+        assert_eq!(edited.unavailable_sketches.len(), 2);
+        session.undo().unwrap();
+        assert_eq!(lines(&preview.render(session.doc()).unwrap()), [12.0]);
+        session.save().unwrap();
+
+        // Relink the missing source on all views, including the linked sketch instances.
+        let moved = dir.join("moved.json");
+        fs::write(&moved, model_json.to_string()).unwrap();
+        let mut relinked = session.doc().clone();
+        let result = preview.relink(&mut relinked, Path::new("part.json"), Path::new("moved.json")).unwrap();
+        assert!(result.unavailable.is_empty());
+        assert!(result.unavailable_sketches.is_empty());
+        assert_eq!(relinked.sketch_views(0).unwrap()[0].document, Path::new("moved.json"));
+        assert_eq!(relinked.view_source(0, DimensionView::Instance(1)).unwrap().unwrap().document, Path::new("moved.json"));
+        assert_eq!(radii(&result), [5.0, 10.0]);
+        assert_eq!(lines(&result), [8., 8., 12., 30., 30.]);
+        relinked.save().unwrap();
+
+        let pdf = dir.join("mixed.pdf");
+        assert_eq!(write_pdf_files([path.as_path()], None, None, &pdf, PdfOverrides::default()).unwrap(), 1);
+        let bytes = fs::read(&pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        let saved: Value = serde_json::from_str(&read(&path).unwrap()).unwrap();
+        assert_eq!(saved["sheets"][0]["metadata"][SKETCH_VIEWS_KEY].as_array().unwrap().len(), 2);
+        assert_eq!(saved["sheets"][0]["metadata"][FRAGMENTS_KEY].as_array().unwrap().len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn linked_sketch_evaluates_its_support_dependencies_without_bodies() {
+        use mcadr_drawing::pdf::Geometry;
+        let dir = temp_dir("linked-sketch-support");
+        let path = dir.join("sheet.drawing.json");
+        let model = dir.join("part.json");
+        let text = json!({
+            "format": "datum/1",
+            "parameters": {"offset": 5},
+            "features": [
+                {"name": "mid", "op": "plane", "base": "xy", "offset": "offset"},
+                {
+                    "name": "outline",
+                    "op": "sketch",
+                    "inputs": ["mid"],
+                    "sketch": {
+                        "points": {"o": [0, 0]},
+                        "circles": {"c": {"center": "o", "diameter": 10}}
+                    }
+                }
+            ]
+        })
+        .to_string();
+        fs::write(&model, &text).unwrap();
+        let parsed = crate::parse_doc(&text).unwrap();
+        let graph = parsed.graph(None).unwrap();
+        let id = ViewReference(graph.nodes().iter().find(|node| node.name == "outline").unwrap().id);
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        let view = SketchView::new(&path, &model, None, id, [40., 100.], 1.0).unwrap();
+        session.place_sketch_view(0, view).unwrap();
+
+        let result = DrawingPreview::default().render(session.doc()).unwrap();
+        assert!(result.unavailable.is_empty());
+        assert!(result.unavailable_sketches.is_empty(), "{:?}", result.unavailable_sketches);
+        let radius = result.pages[0]
+            .strokes
+            .iter()
+            .find_map(|stroke| match stroke.geometry {
+                Geometry::Arc { radius_mm, .. } => Some(radius_mm),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(radius, 5.0);
+
+        // Losing the supporting work plane gives a diagnostic instead of a build.
+        let mut broken: Value = serde_json::from_str(&text).unwrap();
+        broken["features"].as_array_mut().unwrap().remove(0);
+        fs::write(&model, broken.to_string()).unwrap();
+        let missing = DrawingPreview::default().render(session.doc()).unwrap();
+        assert_eq!(missing.unavailable_sketches.len(), 1);
+        fs::write(&model, &text).unwrap();
+        assert!(DrawingPreview::default().render(session.doc()).unwrap().unavailable_sketches.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn local_fragment_instances_track_source_edits_undo_save_and_pdf() {
         use super::super::{PdfOverrides, write_pdf_files};
         let dir = temp_dir("local-fragments");
@@ -1825,7 +2376,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!((radius - 5.0).abs() < 1e-9, "{radius}");
+        assert_eq!(radius, 5.0);
 
         let before = session.doc().clone();
         let error = session.edit_local_sketch(&id, json!({"circles": {"c": {"diameter": "missing * 2"}}}).as_object().unwrap()).unwrap_err();
