@@ -4,7 +4,7 @@
 
 ## Задача
 
-**[В2](status/ESKD/views.md), D488.** В `feat/drawing-top-overflow` после 31dae67 — зависимые контуры сечения фланца. Модель в mcadr-model/src/drawing.rs и drawing/document.rs, UI в mcadr-view/src/drawing/creation.rs. [Пример](tests/drawings/flange-section.drawing.json). DeepSeek провёл ревью и scripts/check.sh. PDF проверен визуально, линии и байты PDF совпали на 1/4/16 потоках. В Windows проверить ось, два центра, смещение, сторону и сохранение. Далее видимость за плоскостью и штриховка.
+**[В2](status/ESKD/views.md), D488–D489.** В ветке `feat/flange-section-visibility` после #392 добавлены видимые кромки за горизонтальной плоскостью разреза [фланца](tests/drawings/flange-section.drawing.json). Отсечение и видимость в mcadr-brep/src/{orthographic,section}.rs, линии и кэш в mcadr-model/src/drawing.rs. DeepSeek провёл ревью и scripts/check.sh, PDF совпал на 1/4/16 потоках. В Windows проверить ось, две опоры, смещение +3 мм, обе стороны и сохранение. Далее проверить просветы, полости и вырождения по В2, затем штриховка.
 
 **[В1.5 §5](status/drawing-documents.md), D485–D487.** Вынос вверх, параллельные проекции и кэш контуров. Замеры Criterion в плане. В Windows проверить перенос за верхней кромкой и D483–D484 на копии drawing.mdw с test25.json.
 

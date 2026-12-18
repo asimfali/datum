@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use mcadr_brep::orthographic_views;
-use mcadr_brep::{Body, BrepError, STANDARD_FRAMES, TopoId, ViewBody, projections_of_bodies_in_frames};
+use mcadr_brep::{Body, BrepError, STANDARD_FRAMES, TopoId, ViewBody, projections_of_bodies_in_frames, section_projection};
 use mcadr_drawing::dimension::{
     AngularLine, ArcLengthLine, ArrowClearance, ChamferCallout, DiameterLine, DimensionLayout, LinearDimension, LinearDirection, LinearMark,
     RadiusLine, RectSectionLine, SharedRadiusLine, SlopeFormat, SlopeLine, SpherePrefix, break_around_arrows, break_centerline, stroke_inside_rect,
@@ -21,7 +21,7 @@ use mcadr_drawing::sheet::{
 };
 use mcadr_graph::{Evaluation, Graph};
 use mcadr_math::expr::{ExprError, parameter_values};
-use mcadr_math::{Vec2, Vec3};
+use mcadr_math::{Sign, Vec2, Vec3, orient2d, orient2d_det};
 use mcadr_ops::{BendDirection, DrawingOrientation, Flat, FlatPiece, Op, Value as Feature};
 use serde_json::Value;
 
@@ -1839,12 +1839,215 @@ struct SectionPlane {
     trace: [[f64; 2]; 2],
 }
 
-/// Oriented cut-plane contours for one view direction. Paper placement is applied in
-/// [`ViewTransform`], so moving, scaling or flipping the side never recomputes geometry.
-pub struct SectionPreview {
+/// Oriented cut-plane contours and visible edges of the part behind the plane, in the view
+/// frame's model coordinates. Paper placement is applied in [`ViewTransform`], so moving,
+/// scaling or flipping the side never recomputes geometry.
+struct SectionGeometry {
     minimum: [f64; 2],
     size: [f64; 2],
     lines: Arc<Vec<[Vec2; 2]>>,
+}
+
+fn section_frame(direction: ProjectionDirection) -> Result<[Vec3; 3], SupportError> {
+    match direction {
+        ProjectionDirection::Top | ProjectionDirection::Bottom => direction.frame().map_err(|_| SupportError::UnsupportedSectionDirection),
+        _ => Err(SupportError::UnsupportedSectionDirection),
+    }
+}
+
+type Span = (f64, f64, Vec2, Vec2);
+
+fn merge_spans(mut spans: Vec<Span>) -> Vec<Span> {
+    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(last) = merged.last_mut()
+            && span.0 <= last.1
+        {
+            if span.1 > last.1 {
+                last.1 = span.1;
+                last.3 = span.3;
+            }
+        } else {
+            merged.push(span);
+        }
+    }
+    merged
+}
+
+fn along_x(a: Vec2, b: Vec2) -> bool {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    if dx == 0.0 {
+        false
+    } else if dy == 0.0 {
+        true
+    } else {
+        dx.abs() >= dy.abs()
+    }
+}
+
+fn span_on(segment: [Vec2; 2], axis_x: bool) -> Option<Span> {
+    let [p, q] = segment;
+    let (cp, cq) = if axis_x { (p.x, q.x) } else { (p.y, q.y) };
+    let (lo, hi, start, end) = if cp <= cq { (cp, cq, p, q) } else { (cq, cp, q, p) };
+    (lo < hi).then_some((lo, hi, start, end))
+}
+
+// Remove the parts of `segment` already drawn by `covered`. Collinearity is exact or within
+// rounding (same mesh silhouette computed twice can differ by an ulp); intervals are kept with
+// their source endpoints and contours take priority by order.
+fn subtract_contours(segment: [Vec2; 2], covered: &[[Vec2; 2]], scale: f64) -> Vec<[Vec2; 2]> {
+    let [a, b] = segment;
+    if a == b {
+        return Vec::new();
+    }
+    let axis_x = along_x(a, b);
+    let coord = |p: Vec2| if axis_x { p.x } else { p.y };
+    let (ca, cb) = (coord(a), coord(b));
+    let direction = cb - ca;
+    let length = libm::hypot(b.x - a.x, b.y - a.y);
+    let aligned = |p: Vec2| {
+        let det = orient2d_det(a, b, p);
+        det == 0.0 || mcadr_ops::within_rounding(det, scale * length)
+    };
+    let mut intervals: Vec<Span> = Vec::new();
+    for &[c, d] in covered {
+        if !aligned(c) || !aligned(d) {
+            continue;
+        }
+        let tc = (coord(c) - ca) / direction;
+        let td = (coord(d) - ca) / direction;
+        let (mut lo, mut hi, mut start_point, mut end_point) = if tc <= td { (tc, td, c, d) } else { (td, tc, d, c) };
+        if lo <= 0.0 {
+            lo = 0.0;
+            start_point = a;
+        }
+        if hi >= 1.0 {
+            hi = 1.0;
+            end_point = b;
+        }
+        if lo < hi {
+            intervals.push((lo, hi, start_point, end_point));
+        }
+    }
+    if intervals.is_empty() {
+        return vec![segment];
+    }
+    let merged = merge_spans(intervals);
+    let mut out = Vec::new();
+    let mut cursor = 0.0;
+    let mut point = a;
+    for (lo, hi, start_point, end_point) in merged {
+        if cursor < lo && point != start_point {
+            out.push([point, start_point]);
+        }
+        if hi > cursor {
+            cursor = hi;
+            point = end_point;
+        }
+    }
+    if cursor < 1.0 && point != b {
+        out.push([point, b]);
+    }
+    out
+}
+
+// Merge collinear visible fragments (arc tessellation projected edge-on leaves many adjoining
+// pieces) into maximal segments on each support line. Exact orientation keeps distinct lines
+// apart; endpoints stay those of the source segments.
+fn merge_visible_segments(segments: &[[Vec2; 2]]) -> Vec<[Vec2; 2]> {
+    let mut groups: Vec<([Vec2; 2], Vec<[Vec2; 2]>)> = Vec::new();
+    for &segment in segments {
+        if segment[0] == segment[1] {
+            continue;
+        }
+        if let Some((_, group)) = groups.iter_mut().find(|(support, _)| {
+            orient2d(support[0], support[1], segment[0]) == Sign::Zero && orient2d(support[0], support[1], segment[1]) == Sign::Zero
+        }) {
+            group.push(segment);
+        } else {
+            groups.push((segment, vec![segment]));
+        }
+    }
+    let mut out = Vec::new();
+    for (support, group) in groups {
+        let axis_x = along_x(support[0], support[1]);
+        let spans: Vec<Span> = group.into_iter().filter_map(|segment| span_on(segment, axis_x)).collect();
+        for (_, _, start, end) in merge_spans(spans) {
+            if start != end {
+                out.push([start, end]);
+            }
+        }
+    }
+    out
+}
+
+fn compute_section_geometry(
+    body: &Body,
+    direction: ProjectionDirection,
+    plane_z: f64,
+    contours: &[Vec<Vec2>],
+) -> Result<SectionGeometry, SupportError> {
+    let frame = section_frame(direction)?;
+    if !plane_z.is_finite() {
+        return Err(SupportError::InvalidOffset);
+    }
+    if contours.is_empty() {
+        return Err(SupportError::EmptySection);
+    }
+    let [right, up, _] = frame;
+    let mut contour_lines = Vec::new();
+    for ring in contours {
+        if ring.len() < 2 {
+            continue;
+        }
+        let ring: Vec<Vec2> = ring
+            .iter()
+            .map(|&p| {
+                let world = Vec3::new(p.x, p.y, plane_z);
+                Vec2::new(world.dot(right), world.dot(up))
+            })
+            .collect();
+        for index in 0..ring.len() {
+            let from = ring[index];
+            let to = ring[(index + 1) % ring.len()];
+            if from != to {
+                contour_lines.push([from, to]);
+            }
+        }
+    }
+    if contour_lines.is_empty() {
+        return Err(SupportError::EmptySection);
+    }
+    let projection = section_projection(body, frame, plane_z, contours).map_err(section_error)?;
+    let scale =
+        contour_lines.iter().chain(projection.lines.iter()).flat_map(|line| line.iter()).map(|p| p.x.abs().max(p.y.abs())).fold(0.0, f64::max);
+    let mut lines = contour_lines;
+    for segment in merge_visible_segments(&projection.lines) {
+        let pieces = subtract_contours(segment, &lines, scale);
+        lines.extend(pieces);
+    }
+    let mut minimum = [f64::INFINITY; 2];
+    let mut maximum = [f64::NEG_INFINITY; 2];
+    for [a, b] in &lines {
+        for point in [a, b] {
+            for (axis, value) in [point.x, point.y].into_iter().enumerate() {
+                minimum[axis] = minimum[axis].min(value);
+                maximum[axis] = maximum[axis].max(value);
+            }
+        }
+    }
+    let size = [maximum[0] - minimum[0], maximum[1] - minimum[1]];
+    if lines.is_empty() || !size.iter().all(|v| v.is_finite()) || size.iter().any(|v| *v < 0.0) {
+        return Err(SupportError::EmptySection);
+    }
+    Ok(SectionGeometry { minimum, size, lines: Arc::new(lines) })
+}
+
+/// Section geometry for one view direction: shared from the layout cache, or computed by the
+/// same helper for a draft preview without caching.
+pub struct SectionPreview {
+    geometry: Arc<SectionGeometry>,
     plane_z: f64,
     trace: [[f64; 2]; 2],
     label_margin: f64,
@@ -1853,58 +2056,8 @@ pub struct SectionPreview {
 }
 
 impl SectionPreview {
-    fn new(
-        direction: ProjectionDirection,
-        contours: Arc<Vec<Vec<Vec2>>>,
-        plane: SectionPlane,
-        label_margin: f64,
-        label_style: TextStyle,
-        label_face: Option<FontFace>,
-    ) -> Result<Self, SupportError> {
-        let [x, y, _] = match direction {
-            ProjectionDirection::Top | ProjectionDirection::Bottom => direction.frame().map_err(|_| SupportError::UnsupportedSectionDirection)?,
-            _ => return Err(SupportError::UnsupportedSectionDirection),
-        };
-        let oriented: Vec<Vec<Vec2>> = contours
-            .iter()
-            .map(|ring| {
-                ring.iter()
-                    .map(|p| {
-                        let world = Vec3::new(p.x, p.y, 0.0);
-                        Vec2::new(x.dot(world), y.dot(world))
-                    })
-                    .collect()
-            })
-            .collect();
-        let mut minimum = [f64::INFINITY; 2];
-        let mut maximum = [f64::NEG_INFINITY; 2];
-        for point in oriented.iter().flatten() {
-            for (axis, value) in [point.x, point.y].into_iter().enumerate() {
-                minimum[axis] = minimum[axis].min(value);
-                maximum[axis] = maximum[axis].max(value);
-            }
-        }
-        let size = [maximum[0] - minimum[0], maximum[1] - minimum[1]];
-        if !size.iter().all(|v| v.is_finite()) || size.iter().any(|v| *v < 0.0) {
-            return Err(SupportError::EmptySection);
-        }
-        let mut lines = Vec::new();
-        for ring in &oriented {
-            if ring.len() < 2 {
-                continue;
-            }
-            for index in 0..ring.len() {
-                let from = ring[index];
-                let to = ring[(index + 1) % ring.len()];
-                if from != to {
-                    lines.push([from, to]);
-                }
-            }
-        }
-        if lines.is_empty() {
-            return Err(SupportError::EmptySection);
-        }
-        Ok(Self { minimum, size, lines: Arc::new(lines), plane_z: plane.z, trace: plane.trace, label_margin, label_style, label_face })
+    fn new(geometry: Arc<SectionGeometry>, plane: SectionPlane, label_margin: f64, label_style: TextStyle, label_face: Option<FontFace>) -> Self {
+        Self { geometry, plane_z: plane.z, trace: plane.trace, label_margin, label_style, label_face }
     }
 
     /// Height of the cutting plane in model millimetres.
@@ -1918,11 +2071,11 @@ impl SectionPreview {
     }
 
     fn transform(&self, view: &DrawingView) -> ViewTransform {
-        ViewTransform { origin: view.origin, minimum: self.minimum, scale: view.scale }
+        ViewTransform { origin: view.origin, minimum: self.geometry.minimum, scale: view.scale }
     }
 
     pub fn view_size(&self, view: &DrawingView) -> [f64; 2] {
-        self.size.map(|value| value / view.scale)
+        self.geometry.size.map(|value| value / view.scale)
     }
 
     pub fn view_center(&self, view: &DrawingView) -> [f64; 2] {
@@ -1944,7 +2097,7 @@ impl SectionPreview {
     }
 
     pub fn initial_scale(&self, page: &DrawingPage) -> f64 {
-        let [w, h] = self.size;
+        let [w, h] = self.geometry.size;
         let [width, height] = page.sheet.size_mm;
         page.views
             .first()
@@ -1971,7 +2124,7 @@ impl SectionPreview {
 
     pub fn view_lines(&self, view: &DrawingView) -> impl Iterator<Item = [[f64; 2]; 2]> {
         let transform = self.transform(view);
-        self.lines.iter().map(move |line| line.map(|p| transform.paper(p.into())))
+        self.geometry.lines.iter().map(move |line| line.map(|p| transform.paper(p.into())))
     }
 }
 
@@ -2152,19 +2305,30 @@ impl<K: Ord + Copy, T> LruCache<K, T> {
 /// Cut-plane contour cache key: body content hash and the resolved plane offset bits.
 type SectionKey = ([u8; 32], u64);
 
+/// Section geometry cache key: body hash, offset bits and viewing side (Top or Bottom).
+type SectionGeometryKey = ([u8; 32], u64, bool);
+
 fn section_contours_bytes(contours: &[Vec<Vec2>]) -> usize {
     std::mem::size_of::<Vec<Vec2>>()
         + contours.iter().map(|ring| std::mem::size_of::<Vec<Vec2>>() + ring.len() * std::mem::size_of::<Vec2>()).sum::<usize>()
+}
+
+fn section_geometry_bytes(geometry: &SectionGeometry) -> usize {
+    std::mem::size_of::<SectionGeometry>() + geometry.lines.len() * std::mem::size_of::<[Vec2; 2]>()
 }
 
 pub(crate) struct ProjectionCache {
     projections: LruCache<[u8; 32], ProjectionGeometry>,
     /// Contours where the body meets z = offset in model XY; not a section view or hatching.
     sections: LruCache<SectionKey, Vec<Vec<Vec2>>>,
+    /// Oriented section contours and visible edges behind the plane.
+    section_geometries: LruCache<SectionGeometryKey, SectionGeometry>,
     computed: usize,
     reused: usize,
     section_computed: usize,
     section_reused: usize,
+    section_geometry_computed: usize,
+    section_geometry_reused: usize,
 }
 
 impl Default for ProjectionCache {
@@ -2172,10 +2336,13 @@ impl Default for ProjectionCache {
         Self {
             projections: LruCache::new(PROJECTION_CACHE_ENTRIES, PROJECTION_CACHE_BYTES),
             sections: LruCache::new(PROJECTION_CACHE_ENTRIES, PROJECTION_CACHE_BYTES),
+            section_geometries: LruCache::new(PROJECTION_CACHE_ENTRIES, PROJECTION_CACHE_BYTES),
             computed: 0,
             reused: 0,
             section_computed: 0,
             section_reused: 0,
+            section_geometry_computed: 0,
+            section_geometry_reused: 0,
         }
     }
 }
@@ -2195,6 +2362,11 @@ impl ProjectionCache {
     }
 
     #[cfg(test)]
+    fn section_geometry_counts(&self) -> (usize, usize) {
+        (self.section_geometry_computed, self.section_geometry_reused)
+    }
+
+    #[cfg(test)]
     fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self { projections: LruCache::new(max_entries, max_bytes), ..Self::default() }
     }
@@ -2202,6 +2374,11 @@ impl ProjectionCache {
     #[cfg(test)]
     fn with_section_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self { sections: LruCache::new(max_entries, max_bytes), ..Self::default() }
+    }
+
+    #[cfg(test)]
+    fn with_section_geometry_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self { section_geometries: LruCache::new(max_entries, max_bytes), ..Self::default() }
     }
 
     fn lookup(&mut self, key: &[u8; 32]) -> Option<Arc<ProjectionGeometry>> {
@@ -2233,6 +2410,25 @@ impl ProjectionCache {
         self.sections.insert(key, Arc::clone(&contours), bytes);
         self.section_computed += 1;
         Ok(contours)
+    }
+
+    /// Oriented contours and visible edges behind the plane for one section view. The key adds
+    /// the viewing side to the body hash and normalized offset bits; kernel and triangulation
+    /// errors are returned and never cached.
+    fn section_geometry(&mut self, body: &Body, direction: ProjectionDirection, offset: f64) -> Result<Arc<SectionGeometry>, SupportError> {
+        section_frame(direction)?;
+        let offset = if offset == 0.0 { 0.0 } else { offset };
+        let key = (body.hash(), offset.to_bits(), direction == ProjectionDirection::Bottom);
+        if let Some(geometry) = self.section_geometries.lookup(&key) {
+            self.section_geometry_reused += 1;
+            return Ok(geometry);
+        }
+        let contours = self.section_contours_brep(body, offset).map_err(section_error)?;
+        let geometry = Arc::new(compute_section_geometry(body, direction, offset, &contours)?);
+        let bytes = section_geometry_bytes(&geometry);
+        self.section_geometries.insert(key, Arc::clone(&geometry), bytes);
+        self.section_geometry_computed += 1;
+        Ok(geometry)
     }
 
     fn prepare(&mut self, bodies: &[ProjectionBody<'_>], directions: &[ProjectionDirection]) -> Result<Vec<Arc<ProjectionGeometry>>, String> {
@@ -2578,8 +2774,8 @@ impl DrawingPage {
         if contours.is_empty() {
             return Err(SupportError::EmptySection);
         }
-        let preview =
-            SectionPreview::new(direction, Arc::new(contours), plane, self.label_margin, self.label_style.clone(), self.label_face.clone())?;
+        let geometry = Arc::new(compute_section_geometry(body, direction, plane.z, &contours)?);
+        let preview = SectionPreview::new(geometry, plane, self.label_margin, self.label_style.clone(), self.label_face.clone());
         Ok(Arc::new(preview))
     }
 
@@ -2895,25 +3091,14 @@ fn layout_body(
                 continue;
             }
         };
-        let contours = match cache.section_contours_brep(body, plane.z) {
-            Ok(contours) => contours,
-            Err(error) => {
-                page.lost_supports.insert(view, section_error(error));
+        let geometry = match cache.section_geometry(body, placement.direction, plane.z) {
+            Ok(geometry) => geometry,
+            Err(reason) => {
+                page.lost_supports.insert(view, reason);
                 continue;
             }
         };
-        if contours.is_empty() {
-            page.lost_supports.insert(view, SupportError::EmptySection);
-            continue;
-        }
-        let preview =
-            match SectionPreview::new(placement.direction, contours, plane, page.label_margin, page.label_style.clone(), page.label_face.clone()) {
-                Ok(preview) => Arc::new(preview),
-                Err(reason) => {
-                    page.lost_supports.insert(view, reason);
-                    continue;
-                }
-            };
+        let preview = Arc::new(SectionPreview::new(geometry, plane, page.label_margin, page.label_style.clone(), page.label_face.clone()));
         if data.is_some() && !preview.fits(page, &placement) {
             return Err(format!("view {view:?} lies outside the sheet"));
         }
@@ -4270,6 +4455,60 @@ mod tests {
         lines.into_iter().map(|[a, b]| [a[0].to_bits(), a[1].to_bits(), b[0].to_bits(), b[1].to_bits()]).collect()
     }
 
+    fn assert_section_contours_present(preview: &SectionPreview, view: &DrawingView, body: &Body, direction: ProjectionDirection, offset: f64) {
+        let [right, up, _] = direction.frame().unwrap();
+        let transform = preview.transform(view);
+        let lines: Vec<_> = preview.view_lines(view).collect();
+        for ring in body.cylindrical_section_xy(offset).unwrap() {
+            for index in 0..ring.len() {
+                let (a, b) = (ring[index], ring[(index + 1) % ring.len()]);
+                if a == b {
+                    continue;
+                }
+                let paper = |p: Vec2| {
+                    let world = Vec3::new(p.x, p.y, offset);
+                    transform.paper(Vec2::new(world.dot(right), world.dot(up)).into())
+                };
+                let expected = [paper(a), paper(b)];
+                assert!(lines.contains(&expected), "missing contour segment {expected:?} in {lines:?}");
+            }
+        }
+    }
+
+    fn assert_no_collinear_overlaps(lines: &[[[f64; 2]; 2]]) {
+        for (i, &[a, b]) in lines.iter().enumerate() {
+            if a == b {
+                continue;
+            }
+            let (va, vb) = (Vec2::from(a), Vec2::from(b));
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let along_x = if dx == 0.0 {
+                false
+            } else if dy == 0.0 {
+                true
+            } else {
+                dx.abs() >= dy.abs()
+            };
+            let coord = |p: [f64; 2]| if along_x { p[0] } else { p[1] };
+            for &[c, d] in &lines[i + 1..] {
+                if c == d {
+                    continue;
+                }
+                let (vc, vd) = (Vec2::from(c), Vec2::from(d));
+                if orient2d(va, vb, vc) != Sign::Zero || orient2d(va, vb, vd) != Sign::Zero {
+                    continue;
+                }
+                let (a0, a1) = (coord(a), coord(b));
+                let (c0, c1) = (coord(c), coord(d));
+                let (lo_a, hi_a) = if a0 <= a1 { (a0, a1) } else { (a1, a0) };
+                let (lo_c, hi_c) = if c0 <= c1 { (c0, c1) } else { (c1, c0) };
+                let (lo, hi) = (lo_a.max(lo_c), hi_a.min(hi_c));
+                assert!(lo >= hi, "collinear overlap between {:?} and {:?}: {:?}", [a, b], [c, d], [lo, hi]);
+            }
+        }
+    }
+
     #[test]
     fn section_supports_offsets_sides_and_errors() {
         use serde_json::json;
@@ -4279,6 +4518,8 @@ mod tests {
             let (graph, eval) = flange_with_views(views);
             layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
         };
+        let (flange_graph, flange_eval) = drawing_flange();
+        let flange_body = flange_eval.results[flange_graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
         let front = json!({"direction":"front","id":1,"origin":[40.,140.],"scale":2.});
         let make_section = |id: u32, support: Value, offset: f64, direction: &str, origin: [f64; 2]| {
             json!({"direction":direction,"id":id,"parent":{"instance":1},"origin":origin,"scale":2.,
@@ -4290,7 +4531,9 @@ mod tests {
         let section = anchored.views.iter().find(|view| view.is_section()).unwrap().clone();
         let geometry = anchored.section_preview(&section).unwrap();
         let expected_lines = section_line_bits(geometry.view_lines(&section));
-        assert_eq!(expected_lines.len(), 20);
+        assert!(expected_lines.len() > 20, "contours plus visible edges behind the plane");
+        assert_section_contours_present(geometry, &section, flange_body, ProjectionDirection::Top, 0.0);
+        assert_no_collinear_overlaps(&geometry.view_lines(&section).collect::<Vec<_>>());
         let front_geometry = &anchored.dimension_views[&DimensionView::Instance(1)];
         let a = Anchor { id: SECTION_ANCHOR_A.into(), kind: dimensions::AnchorKind::Center };
         let b = Anchor { id: SECTION_ANCHOR_B.into(), kind: dimensions::AnchorKind::Center };
@@ -4312,32 +4555,21 @@ mod tests {
             make_section(2, anchors.clone(), 3., "top", [110., 140.])
         ]));
         let shifted_section = shifted.views.iter().find(|view| view.is_section()).unwrap().clone();
-        let shifted_lines = section_line_bits(shifted.section_preview(&shifted_section).unwrap().view_lines(&shifted_section));
+        let shifted_preview = shifted.section_preview(&shifted_section).unwrap();
+        let shifted_lines = section_line_bits(shifted_preview.view_lines(&shifted_section));
         assert_ne!(shifted_lines, expected_lines);
-        let (graph, eval) = flange_with_views(json!([
-            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
-            make_section(2, anchors.clone(), 3., "top", [110., 140.])
-        ]));
-        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
-        let rings = body.cylindrical_section_xy(3.).unwrap();
-        let min_x = rings.iter().flatten().map(|p| p.x).fold(f64::INFINITY, f64::min);
-        let min_y = rings.iter().flatten().map(|p| p.y).fold(f64::INFINITY, f64::min);
-        let paper = |p: Vec2| [110. + (p.x - min_x) / 2., 140. + (p.y - min_y) / 2.];
-        let expected_shifted: Vec<_> = rings
-            .iter()
-            .flat_map(|ring| (0..ring.len()).map(move |index| [ring[index], ring[(index + 1) % ring.len()]]))
-            .filter(|[a, b]| a != b)
-            .map(|[a, b]| section_line_bits(std::iter::once([paper(a), paper(b)])).remove(0))
-            .collect();
-        assert_eq!(shifted_lines, expected_shifted);
+        assert_section_contours_present(shifted_preview, &shifted_section, flange_body, ProjectionDirection::Top, 3.0);
+        assert_eq!(shifted_preview.view_size(&shifted_section), [35., 17.5], "visible equator keeps width 70");
         let bottom = layout(json!([
             {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
             make_section(2, anchors.clone(), 0., "bottom", [110., 140.])
         ]));
         let bottom_section = bottom.views.iter().find(|view| view.is_section()).unwrap().clone();
         assert_eq!(bottom_section.direction, ProjectionDirection::Bottom);
-        let bottom_lines = section_line_bits(bottom.section_preview(&bottom_section).unwrap().view_lines(&bottom_section));
+        let bottom_preview = bottom.section_preview(&bottom_section).unwrap();
+        let bottom_lines = section_line_bits(bottom_preview.view_lines(&bottom_section));
         assert_ne!(bottom_lines, expected_lines);
+        assert_section_contours_present(bottom_preview, &bottom_section, flange_body, ProjectionDirection::Bottom, 0.0);
         assert_eq!(bottom_section.section, section.section);
 
         // Tangency, empty planes, missing anchors, mismatched anchors, unsupported parents/directions.
@@ -4490,14 +4722,17 @@ mod tests {
         layout_graph_sheets_with_cache(&graph, &eval, None, &BTreeMap::new(), &fonts, &mut cache).unwrap();
         assert_eq!(cache.counts(), (3, 0), "section contours do not add a projection");
         assert_eq!(cache.section_counts(), (1, 0));
+        assert_eq!(cache.section_geometry_counts(), (1, 0));
 
-        // Moving, scaling and flipping the viewing side reuses the cut-plane contours.
+        // Moving, scaling and flipping the viewing side reuses the cut-plane contours but computes
+        // the other side's visible geometry.
         views[1]["origin"] = json!([100., 140.]);
         views[1]["scale"] = json!(4.);
         views[1]["direction"] = json!("bottom");
         graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(VIEWS_KEY.to_owned(), views.clone())]));
         let page = layout_graph_sheets_with_cache(&graph, &eval, None, &BTreeMap::new(), &fonts, &mut cache).unwrap().remove(0);
         assert_eq!(cache.section_counts(), (1, 1));
+        assert_eq!(cache.section_geometry_counts(), (2, 0));
         assert_eq!(cache.counts(), (3, 3));
         assert!(page.projection(ProjectionDirection::Bottom).is_none());
 
@@ -4505,10 +4740,12 @@ mod tests {
         graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(VIEWS_KEY.to_owned(), views.clone())]));
         layout_graph_sheets_with_cache(&graph, &eval, None, &BTreeMap::new(), &fonts, &mut cache).unwrap();
         assert_eq!(cache.section_counts(), (2, 1));
+        assert_eq!(cache.section_geometry_counts(), (3, 0));
         views[1]["section"]["offset"] = json!(0.);
         graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(VIEWS_KEY.to_owned(), views)]));
         layout_graph_sheets_with_cache(&graph, &eval, None, &BTreeMap::new(), &fonts, &mut cache).unwrap();
-        assert_eq!(cache.section_counts(), (2, 2));
+        assert_eq!(cache.section_counts(), (2, 1), "the top geometry hit does not query contours again");
+        assert_eq!(cache.section_geometry_counts(), (3, 1));
 
         let run = |threads: usize| {
             rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
@@ -4529,7 +4766,10 @@ mod tests {
                     .collect();
                 let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
                 let section = page.views.iter().find(|view| view.is_section()).unwrap().clone();
-                let section_lines = section_line_bits(page.section_preview(&section).unwrap().view_lines(&section));
+                let raw: Vec<_> = page.section_preview(&section).unwrap().view_lines(&section).collect();
+                assert!(raw.len() > 20, "visible geometry behind the plane is part of the deterministic output");
+                assert_no_collinear_overlaps(&raw);
+                let section_lines = section_line_bits(raw);
                 (lines, section_lines, pdf)
             })
         };
@@ -4556,13 +4796,23 @@ mod tests {
         assert_eq!(preview.view_size(&section), [35., 17.5]);
         assert_eq!(page.sheet.texts.iter().filter(|text| text.text == "1:2").count(), 2, "parent and section scale labels");
         let lines: Vec<_> = preview.view_lines(&section).collect();
-        assert_eq!(lines.len(), 20, "four closed rings");
+        assert!(lines.len() > 20, "four closed rings plus visible edges behind the plane: {}", lines.len());
+        let (flange_graph, flange_eval) = drawing_flange();
+        let flange_body = flange_eval.results[flange_graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        assert_section_contours_present(preview, &section, flange_body, ProjectionDirection::Top, 0.0);
+        assert_no_collinear_overlaps(&lines);
         assert!(
             page.strokes.iter().any(|stroke| matches!(stroke.geometry, Geometry::Line { from, to } if from == [120., 120.] && to == [123., 120.]))
         );
         assert!(
             page.strokes.iter().any(|stroke| matches!(stroke.geometry, Geometry::Line { from, to } if from == [120., 127.5] && to == [120., 120.]))
         );
+        assert!(
+            page.strokes.iter().any(|stroke| matches!(stroke.geometry, Geometry::Line { from, to } if from == [135., 137.5] && to == [140., 137.5])),
+            "visible bore rim behind the section plane"
+        );
+        let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &rendered.fonts).unwrap();
+        assert!(pdf.starts_with(b"%PDF-") && pdf.len() > 1000, "example section PDF is not empty");
 
         // Saving stores only supports and offset, never the computed rings.
         let saved = serde_json::to_value(&page.views).unwrap();
@@ -4585,6 +4835,8 @@ mod tests {
         std::fs::copy(&drawing_src, &drawing).unwrap();
         let model_bytes = std::fs::read(&model).unwrap();
 
+        let (flange_graph, flange_eval) = drawing_flange();
+        let flange_body = flange_eval.results[flange_graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
         let mut session = DrawingSession::open(&drawing).unwrap();
         let mut preview = DrawingPreview::default();
         let key = DimensionView::Instance(2);
@@ -4592,7 +4844,9 @@ mod tests {
         let page = &rendered.pages[0];
         let view = page.views.iter().find(|view| view.key() == key).unwrap().clone();
         let section = view.section.clone().unwrap();
-        let top_lines = section_line_bits(page.section_preview(&view).unwrap().view_lines(&view));
+        let top_preview = page.section_preview(&view).unwrap();
+        assert_section_contours_present(top_preview, &view, flange_body, ProjectionDirection::Top, 0.0);
+        let top_lines = section_line_bits(top_preview.view_lines(&view));
         drop(rendered);
 
         session.update_section(0, key, ProjectionDirection::Bottom, section.clone(), &mut preview, &|_| None).unwrap();
@@ -4668,8 +4922,11 @@ mod tests {
         let rendered = preview.render(session.doc()).unwrap();
         let page = &rendered.pages[0];
         let second = page.views.iter().find(|view| view.key() == DimensionView::Instance(3)).unwrap().clone();
-        let axis_lines = section_line_bits(page.section_preview(&second).unwrap().view_lines(&second));
-        assert_eq!(axis_lines.len(), 20);
+        let second_preview = page.section_preview(&second).unwrap();
+        assert_section_contours_present(second_preview, &second, flange_body, ProjectionDirection::Top, 0.0);
+        let axis_lines = section_line_bits(second_preview.view_lines(&second));
+        assert!(axis_lines.len() > 20, "contours plus visible edges behind the plane");
+        assert_no_collinear_overlaps(&second_preview.view_lines(&second).collect::<Vec<_>>());
         assert_ne!(axis_lines, shifted_lines, "the offset 3 anchors section differs from the axis cut");
         let before_pdf =
             mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &rendered.fonts).unwrap();
@@ -4797,10 +5054,13 @@ mod tests {
             .map(|[a, b]| section_line_bits(std::iter::once([paper(a), paper(b)])).remove(0))
             .collect();
         let lines = section_line_bits(page.section_preview(&section).unwrap().view_lines(&section));
-        assert_eq!(lines, expected, "section must use the parent's flange body, not the second model");
-        assert_eq!(lines.len(), 20);
+        for contour in &expected {
+            assert!(lines.contains(contour), "missing parent flange contour {contour:?} in {lines:?}");
+        }
+        assert!(lines.len() > expected.len(), "section must use the parent's flange body, not the second model");
+        assert_section_contours_present(page.section_preview(&section).unwrap(), &section, drill, ProjectionDirection::Top, 0.0);
         let via_ui = page.prepare_section(&parent, section.section.as_ref().unwrap(), ProjectionDirection::Top).unwrap();
-        assert_eq!(section_line_bits(via_ui.view_lines(&section)), expected);
+        assert_eq!(section_line_bits(via_ui.view_lines(&section)), lines);
         assert_eq!(via_ui.trace(), page.section_preview(&section).unwrap().trace());
 
         // Moving and scaling the sheet view keeps the same source body and exports its contours to PDF.
@@ -8019,5 +8279,333 @@ mod tests {
         let width_pt = 210.0_f32 * 72.0 / 25.4;
         let height_pt = 297.0_f32 * 72.0 / 25.4;
         assert!(pdf_text.contains(&format!("{width_pt}")) && pdf_text.contains(&format!("{height_pt}")), "MediaBox must keep the A4 sheet size");
+    }
+
+    #[test]
+    fn section_flange_visible_geometry_and_extent() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let render = |direction: &str, offset: f64| {
+            let views = json!([
+                {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+                {"direction":direction,"id":2,"parent":{"instance":1},"origin":[110.,140.],"scale":2.,
+                 "section":{"supports":{"kind":"axis"},"offset":offset}}
+            ]);
+            let (graph, eval) = flange_with_views(views);
+            let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+            let view = page.views.iter().find(|view| view.is_section()).unwrap().clone();
+            (page, view)
+        };
+        let (flange_graph, flange_eval) = drawing_flange();
+        let body = flange_eval.results[flange_graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let limit = libm::sqrt((35.0 - 3.0) * (35.0 + 3.0));
+        let mut seen = BTreeMap::new();
+        for (direction, offset) in [("top", 0.0), ("bottom", 0.0), ("top", 3.0), ("bottom", 3.0)] {
+            let projection = if direction == "top" { ProjectionDirection::Top } else { ProjectionDirection::Bottom };
+            let (page, view) = render(direction, offset);
+            assert!(page.lost_supports.is_empty(), "{:?}", page.lost_supports);
+            let preview = page.section_preview(&view).unwrap();
+            let lines: Vec<_> = preview.view_lines(&view).collect();
+            assert!(lines.len() > 20, "{direction} {offset}: contours plus visible edges behind the plane");
+            assert_section_contours_present(preview, &view, body, projection, offset);
+            assert_no_collinear_overlaps(&lines);
+            let size = preview.view_size(&view);
+            assert_eq!(size[1], 17.5, "{direction} {offset}");
+            match (projection, offset) {
+                (ProjectionDirection::Top, 0.0) | (ProjectionDirection::Bottom, 0.0) => {
+                    assert_eq!(size[0], 35.0, "{direction} {offset}");
+                    assert_eq!(preview.geometry.size[0], 70.0);
+                }
+                (ProjectionDirection::Top, 3.0) => {
+                    assert_eq!(size[0], 35.0, "the equator at z = 0 keeps width 70");
+                    assert_eq!(preview.geometry.size[0], 70.0);
+                    let vertical = |x: f64| {
+                        preview
+                            .geometry
+                            .lines
+                            .iter()
+                            .any(|[a, b]| a.x == x && b.x == x && ((a.y == 0.0 && b.y == 15.0) || (a.y == 15.0 && b.y == 0.0)))
+                    };
+                    assert!(vertical(-35.0) && vertical(35.0), "visible outer silhouette at z = 0");
+                }
+                (ProjectionDirection::Bottom, 3.0) => {
+                    assert!(mcadr_ops::within_rounding(preview.geometry.size[0] - 2.0 * limit, 2.0 * limit));
+                    assert!(mcadr_ops::within_rounding(size[0] - limit, limit));
+                    for &[a, b] in preview.geometry.lines.iter() {
+                        assert!(a.x >= -limit && a.x <= limit && b.x >= -limit && b.x <= limit, "{a:?} -> {b:?}");
+                        assert!(a.x != 35.0 && b.x != 35.0 && a.x != -35.0 && b.x != -35.0, "removed front part leaves no x = ±35");
+                    }
+                }
+                _ => unreachable!(),
+            }
+            seen.insert((direction, offset.to_bits()), section_line_bits(lines));
+        }
+        let bits = |direction: &str, offset: f64| seen[&(direction, offset.to_bits())].clone();
+        assert_ne!(bits("top", 0.0), bits("bottom", 0.0), "Top and Bottom see different sides");
+        assert_ne!(bits("top", 3.0), bits("bottom", 3.0));
+        assert_ne!(bits("top", 0.0), bits("top", 3.0), "the offset changes the cut");
+        assert_ne!(bits("bottom", 0.0), bits("bottom", 3.0));
+    }
+
+    #[test]
+    fn section_visible_edges_respect_cap_and_openings() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let render = |direction: &str, offset: f64| {
+            let views = json!([
+                {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+                {"direction":direction,"id":2,"parent":{"instance":1},"origin":[110.,140.],"scale":2.,
+                 "section":{"supports":{"kind":"axis"},"offset":offset}}
+            ]);
+            let (graph, eval) = flange_with_views(views);
+            let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+            let view = page.views.iter().find(|view| view.is_section()).unwrap().clone();
+            (page, view)
+        };
+        let (flange_graph, flange_eval) = drawing_flange();
+        let body = flange_eval.results[flange_graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        for (direction, offset) in [("top", 0.0), ("top", 3.0), ("bottom", 0.0), ("bottom", 3.0)] {
+            let projection = if direction == "top" { ProjectionDirection::Top } else { ProjectionDirection::Bottom };
+            let (page, view) = render(direction, offset);
+            assert!(page.lost_supports.is_empty(), "{direction} {offset}: {:?}", page.lost_supports);
+            let preview = page.section_preview(&view).unwrap();
+            assert_section_contours_present(preview, &view, body, projection, offset);
+            let bore = libm::sqrt((5.0 - offset) * (5.0 + offset));
+            let hub = libm::sqrt((12.5 - offset) * (12.5 + offset));
+            let level = if projection == ProjectionDirection::Top { 15.0 } else { -15.0 };
+            for &[a, b] in preview.geometry.lines.iter() {
+                if a.y == level && b.y == level {
+                    let (lo, hi) = if a.x <= b.x { (a.x, b.x) } else { (b.x, a.x) };
+                    for (left, right) in [(-hub, -bore), (bore, hub)] {
+                        assert!(
+                            hi <= left || lo >= right,
+                            "{direction} {offset}: edge behind the cap crosses material [{left}, {right}]: {a:?} -> {b:?}"
+                        );
+                    }
+                }
+            }
+            let lines: Vec<_> = preview.view_lines(&view).collect();
+            assert_no_collinear_overlaps(&lines);
+            if projection == ProjectionDirection::Top && offset == 0.0 {
+                let transform = preview.transform(&view);
+                let paper = |a: Vec2, b: Vec2| [a, b].map(|p| transform.paper(p.into()));
+                let has = |a: Vec2, b: Vec2| {
+                    let segment = paper(a, b);
+                    lines.iter().any(|line| *line == segment || *line == [segment[1], segment[0]])
+                };
+                assert!(has(Vec2::new(-5.0, 0.0), Vec2::new(5.0, 0.0)), "visible bore rim through the central opening");
+                assert!(has(Vec2::new(-5.0, 35.0), Vec2::new(5.0, 35.0)), "visible bore rim at the hub end");
+                assert!(has(Vec2::new(-29.0, 0.0), Vec2::new(-19.0, 0.0)), "visible edge through a bolt hole");
+            }
+        }
+    }
+
+    #[test]
+    fn section_view_lines_are_exact_model_transform() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let views = json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            {"direction":"top","id":2,"parent":{"instance":1},"origin":[110.,140.],"scale":2.,
+             "section":{"supports":{"kind":"axis"},"offset":0.0}}
+        ]);
+        let (graph, eval) = flange_with_views(views);
+        let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+        let view = page.views.iter().find(|view| view.is_section()).unwrap().clone();
+        let preview = page.section_preview(&view).unwrap();
+        let model = line_bits(&preview.geometry.lines);
+        for (scale, origin) in [(2.0, [120.0, 140.0]), (2.5, [137.25, 91.5]), (3.0, [33.0, 211.0])] {
+            let mut transformed = view.clone();
+            transformed.scale = scale;
+            transformed.origin = origin;
+            let transform = preview.transform(&transformed);
+            let expected: Vec<_> = preview.geometry.lines.iter().map(|line| line.map(|p| transform.paper(p.into()))).collect();
+            let actual: Vec<_> = preview.view_lines(&transformed).collect();
+            assert_eq!(section_line_bits(actual.iter().copied()), section_line_bits(expected.iter().copied()), "{scale}");
+            assert_eq!(actual.len(), preview.geometry.lines.len());
+            assert_no_collinear_overlaps(&actual);
+        }
+        assert_eq!(line_bits(&preview.geometry.lines), model, "scale and origin never change the model geometry");
+    }
+
+    #[test]
+    fn section_rejects_unsupported_and_tangent_cases_without_editing() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let block = r#"{"format":"datum/1","features":[
+            {"name":"block","op":"prism","polygon":[[0,0],[20,0],[20,10],[0,10]],"z0":0,"z1":8},
+            {"name":"drawing","op":"drawing_sheet","inputs":["block"],"standard":"ESKD","format":"A4"}
+        ]}"#;
+        let views = json!([
+            {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+            {"direction":"top","id":2,"parent":{"instance":1},"origin":[110.,140.],"scale":2.,
+             "section":{"supports":{"kind":"axis"},"offset":0.0}}
+        ]);
+        let mut graph = crate::parse(block).unwrap();
+        let sheet = graph.find("drawing").unwrap();
+        graph.set_metadata(sheet, BTreeMap::from([(VIEWS_KEY.to_owned(), views)]));
+        let eval = Evaluator::default().evaluate(&graph);
+        let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+        let section = page.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(page.lost_supports.get(&section.key()), Some(&SupportError::UnsupportedSectionBody));
+        assert!(page.section_preview(&section).is_none());
+
+        let layout = |offset: f64| {
+            let views = json!([
+                {"direction":"front","id":1,"origin":[40.,140.],"scale":2.},
+                {"direction":"top","id":2,"parent":{"instance":1},"origin":[110.,140.],"scale":2.,
+                 "section":{"supports":{"kind":"axis"},"offset":offset}}
+            ]);
+            let (graph, eval) = flange_with_views(views);
+            let page = layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0);
+            let section = page.views.iter().find(|view| view.is_section()).unwrap().clone();
+            (page, section)
+        };
+        for offset in [5.0, -12.5, 35.0] {
+            let (page, section) = layout(offset);
+            assert_eq!(page.lost_supports.get(&section.key()), Some(&SupportError::TangentSection), "{offset}");
+            assert!(page.section_preview(&section).is_none());
+        }
+        let (page, section) = layout(36.0);
+        assert_eq!(page.lost_supports.get(&section.key()), Some(&SupportError::EmptySection));
+        assert!(page.section_preview(&section).is_none());
+    }
+
+    #[test]
+    fn section_keeps_source_body_and_files_unchanged() {
+        let dir = std::env::temp_dir().join(format!("mcadr-section-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = crate_dir.parent().unwrap().parent().unwrap();
+        let model_src = root.join("tests/drawings/flange-drill.json");
+        let drawing_src = root.join("tests/drawings/flange-section.drawing.json");
+        let model = dir.join("flange-drill.json");
+        let drawing = dir.join("flange-section.drawing.json");
+        std::fs::copy(&model_src, &model).unwrap();
+        std::fs::copy(&drawing_src, &drawing).unwrap();
+        let model_bytes = std::fs::read(&model).unwrap();
+        let drawing_bytes = std::fs::read(&drawing).unwrap();
+
+        let graph = crate::parse(&String::from_utf8(model_bytes.clone()).unwrap()).unwrap();
+        let eval = Evaluator::default().evaluate(&graph);
+        let source = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let hash = source.hash();
+        let mass = source.mass_properties();
+        let bounds = source.bounds();
+        let doc = DrawingDocument::open(&drawing).unwrap();
+        let rendered = DrawingPreview::default().render(&doc).unwrap();
+        let page = &rendered.pages[0];
+        assert!(page.lost_supports.is_empty(), "{:?}", page.lost_supports);
+        let observed = page
+            .source_body
+            .as_ref()
+            .and_then(|value| value.body())
+            .or_else(|| page.targets.values().find_map(|target| target.value.body()))
+            .expect("sheet source body");
+        assert_eq!(observed.hash(), hash);
+        assert_eq!(observed.mass_properties(), mass);
+        assert_eq!(observed.bounds(), bounds);
+        let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &rendered.fonts).unwrap();
+        assert!(pdf.starts_with(b"%PDF-") && pdf.len() > 1000);
+        let pdf_path = dir.join("section.pdf");
+        write_pdf_files([drawing.as_path()], None, None, &pdf_path, PdfOverrides::default()).unwrap();
+        let written = std::fs::read(&pdf_path).unwrap();
+        assert!(written.starts_with(b"%PDF-") && written.len() > 1000);
+        assert_eq!(std::fs::read(&model).unwrap(), model_bytes, "source model stays byte-identical");
+        assert_eq!(std::fs::read(&drawing).unwrap(), drawing_bytes, "drawing stays byte-identical after layout and PDF");
+
+        let render_pdf = |threads: usize| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let doc = DrawingDocument::open(&drawing).unwrap();
+                let rendered = DrawingPreview::default().render(&doc).unwrap();
+                let page = &rendered.pages[0];
+                mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &rendered.fonts).unwrap()
+            })
+        };
+        let expected_pdf = render_pdf(1);
+        assert_eq!(expected_pdf, pdf, "example PDF matches the preview export");
+        for threads in [4, 16] {
+            assert_eq!(render_pdf(threads), expected_pdf, "{threads} threads");
+        }
+
+        let mut session = DrawingSession::open(&drawing).unwrap();
+        session.save().unwrap();
+        assert_eq!(std::fs::read(&model).unwrap(), model_bytes, "saving the drawing never writes the model");
+        let saved_text = std::fs::read_to_string(&drawing).unwrap();
+        assert!(!saved_text.contains("contour") && !saved_text.contains("\"lines\""), "saved JSON holds no section geometry");
+        let saved: Value = serde_json::from_str(&saved_text).unwrap();
+        for saved_view in saved["sheets"][0]["metadata"][VIEWS_KEY].as_array().unwrap().iter().filter(|view| view.get("section").is_some()) {
+            let fields: BTreeSet<_> = saved_view["section"].as_object().unwrap().keys().map(String::as_str).collect();
+            assert!(fields.is_subset(&BTreeSet::from(["supports", "offset"])), "{fields:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn section_geometry_cache_tracks_side_offset_limits_and_errors() {
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let flange = eval.results[graph.find("flange").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        let hash = body.hash();
+        let mut cache = ProjectionCache::default();
+        let top_zero = cache.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
+        assert_eq!(cache.section_geometry_counts(), (1, 0));
+        assert_eq!(cache.section_geometries.entries.len(), 1);
+        let same = cache.section_geometry(body, ProjectionDirection::Top, -0.0).unwrap();
+        assert!(Arc::ptr_eq(&top_zero, &same), "negative zero normalizes to the same key");
+        assert_eq!(cache.section_geometry_counts(), (1, 1));
+        assert_eq!(cache.section_geometries.entries.len(), 1);
+        assert!(cache.section_geometries.entries.contains_key(&(hash, 0.0_f64.to_bits(), false)));
+
+        let bottom_zero = cache.section_geometry(body, ProjectionDirection::Bottom, 0.0).unwrap();
+        assert!(!Arc::ptr_eq(&top_zero, &bottom_zero), "the viewing side is part of the key");
+        assert_eq!(cache.section_geometry_counts(), (2, 1));
+        assert!(cache.section_geometries.entries.contains_key(&(hash, 0.0_f64.to_bits(), true)));
+        let top_three = cache.section_geometry(body, ProjectionDirection::Top, 3.0).unwrap();
+        assert!(!Arc::ptr_eq(&top_zero, &top_three));
+        assert_eq!(cache.section_geometry_counts(), (3, 1));
+        assert_eq!(cache.section_geometries.entries.len(), 3);
+
+        let counts = cache.section_geometry_counts();
+        let entries = cache.section_geometries.entries.len();
+        assert!(matches!(cache.section_geometry(body, ProjectionDirection::Top, 5.0), Err(SupportError::TangentSection)));
+        assert!(matches!(cache.section_geometry(body, ProjectionDirection::Top, 36.0), Err(SupportError::EmptySection)));
+        assert!(matches!(cache.section_geometry(body, ProjectionDirection::Front, 0.0), Err(SupportError::UnsupportedSectionDirection)));
+        assert_eq!(cache.section_geometry_counts(), counts);
+        assert_eq!(cache.section_geometries.entries.len(), entries);
+        let changed = cache.section_geometry(flange, ProjectionDirection::Top, 0.0).unwrap();
+        assert!(!Arc::ptr_eq(&top_zero, &changed));
+        assert_eq!(cache.section_geometry_counts().0, counts.0 + 1);
+        assert!(Arc::ptr_eq(&cache.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap(), &top_zero));
+        assert_eq!(cache.section_geometry_counts().1, counts.1 + 1);
+
+        let mut two = ProjectionCache::with_section_geometry_limits(2, usize::MAX);
+        let _ = two.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
+        let _ = two.section_geometry(body, ProjectionDirection::Bottom, 0.0).unwrap();
+        let _ = two.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
+        let _ = two.section_geometry(body, ProjectionDirection::Top, 3.0).unwrap();
+        assert_eq!(two.section_geometries.entries.len(), 2);
+        assert!(two.section_geometries.entries.contains_key(&(hash, 0.0_f64.to_bits(), false)));
+        assert!(two.section_geometries.entries.contains_key(&(hash, 3.0_f64.to_bits(), false)));
+        assert!(!two.section_geometries.entries.contains_key(&(hash, 0.0_f64.to_bits(), true)));
+        assert_eq!(two.section_geometry_counts(), (3, 1));
+
+        let bytes = section_geometry_bytes(&top_zero);
+        let mut tiny = ProjectionCache::with_section_geometry_limits(100, bytes - 1);
+        let _ = tiny.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
+        assert!(tiny.section_geometries.entries.is_empty());
+        let _ = tiny.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
+        assert_eq!(tiny.section_geometry_counts(), (2, 0));
+        let mut exact = ProjectionCache::with_section_geometry_limits(100, bytes);
+        let first = exact.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
+        assert_eq!(exact.section_geometries.entries.len(), 1);
+        let again = exact.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(exact.section_geometry_counts(), (1, 1));
     }
 }

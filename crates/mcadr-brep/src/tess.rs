@@ -949,6 +949,25 @@ impl<'a> Polygon<'a> {
     }
 }
 
+/// Triangulates one connected region bounded by loops whose interior lies on their left:
+/// the outer loop counterclockwise and its holes clockwise. Returns triangles with their
+/// coordinates, all counterclockwise.
+pub(crate) fn triangulate_loops(loops: &[Vec<Vec2>]) -> Result<Vec<[Vec2; 3]>, ()> {
+    let mut points = Vec::new();
+    let mut next = Vec::new();
+    for lp in loops {
+        if lp.len() < 3 {
+            return Err(());
+        }
+        let first = points.len() as Vx;
+        points.extend_from_slice(lp);
+        let last = points.len() as Vx - 1;
+        next.extend((first..last).map(|k| k + 1).chain([first]));
+    }
+    let tris = Polygon::new(&points, next).and_then(|poly| poly.triangulate(false))?;
+    Ok(tris.into_iter().map(|tri| tri.map(|k| points[k as usize])).collect())
+}
+
 /// Closed segments `ab` and `cd` share at least one point (exact).
 pub fn segments_touch(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
     let (d1, d2) = (orient2d(a, b, c), orient2d(a, b, d));

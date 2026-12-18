@@ -30,6 +30,7 @@ pub use orthographic::{
 pub use prism::{Region, cuboid, extrude, prism};
 pub use profile::{Box2, ProfileArc, ProfileLoop, overlap, overlapping};
 pub use revolve::{Axis, revolve};
+pub use section::section_projection;
 pub use step::{DEVIATION, Step, inexact_faces, step};
 pub use terrain::{Grid, terrain};
 pub use tess::{FaceMesh, Mesh, Triangles, edge_points, face_mesh, segments_touch, tessellate, triangulate_face};

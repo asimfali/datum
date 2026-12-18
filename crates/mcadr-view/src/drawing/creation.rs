@@ -581,7 +581,7 @@ impl Command {
         let Some(state) = self.section.as_mut() else { return };
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            lang.t("drawing-section-limited", "Only section contours are shown. Geometry behind the plane and hatching are not displayed yet."),
+            lang.t("drawing-section-limited", "Section contours and visible edges behind the plane are shown. Hatching is not displayed yet."),
         );
         let Some(parent) = parent else {
             ui.label(lang.t("drawing-section-parent", "Select a parent view on the sheet"));
@@ -993,8 +993,7 @@ impl Standalone {
         let active = self.view.creation.as_ref().is_some_and(|cmd| cmd.section.is_some());
         let enabled = self.preview_ready() && self.doc().is_some() && self.pages().iter().any(|p| !p.views.is_empty() || p.body_name.is_some());
         let name = lang.t("drawing-section-tool", "Section contours");
-        let hint =
-            lang.t("drawing-section-limited", "Only section contours are shown. Geometry behind the plane and hatching are not displayed yet.");
+        let hint = lang.t("drawing-section-limited", "Section contours and visible edges behind the plane are shown. Hatching is not displayed yet.");
         if crate::icons::tile(ui, name, hint, active, enabled, |p, c, color| {
             let stroke = Stroke::new(1.4, color);
             p.line_segment([c + egui::vec2(-8., 4.), c + egui::vec2(8., 4.)], stroke);
@@ -1173,7 +1172,7 @@ impl Standalone {
         egui::CollapsingHeader::new(lang.t("drawing-section-title", "Section contours")).default_open(true).show(ui, |ui| {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                lang.t("drawing-section-limited", "Only section contours are shown. Geometry behind the plane and hatching are not displayed yet."),
+                lang.t("drawing-section-limited", "Section contours and visible edges behind the plane are shown. Hatching is not displayed yet."),
             );
             if let Some(reason) = lost {
                 ui.colored_label(ui.visuals().error_fg_color, placement::support_error(lang, reason));
@@ -1630,7 +1629,7 @@ mod tests {
         h.query_all_by_label("Section contours").next().unwrap().click();
         h.run();
         assert!(h.state().view.creation.as_ref().is_some_and(|cmd| cmd.section.is_some()));
-        assert!(h.query_by_label("Only section contours are shown. Geometry behind the plane and hatching are not displayed yet.").is_some());
+        assert!(h.query_by_label("Section contours and visible edges behind the plane are shown. Hatching is not displayed yet.").is_some());
         assert!(h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap().draft.is_some());
         h.get_by_label("From −Z").click();
         h.run();
