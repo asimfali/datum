@@ -31,10 +31,10 @@ mod command;
 pub mod deletion;
 pub mod dimensions;
 mod document;
-pub use command::{DrawingCommand, DrawingEdit, run_drawing};
+pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_extract_drawing};
 pub use document::{
-    DrawingDocument, DrawingPreview, DrawingSession, LocalFragment, PreviewResult, SketchChoice, SketchView, ViewChoicePlane, ViewChoices,
-    ViewSource, load_pdf_graph,
+    DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, LocalFragment, PreviewResult, SketchChoice, SketchView, ViewChoicePlane,
+    ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
 };
 mod linked;
 mod standard;

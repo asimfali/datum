@@ -249,6 +249,19 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "extract_drawing",
+        description: "Move embedded drawing sheets out of a legacy model into files beside it: write a new model copy without \
+                      `drawing_sheet` features (`.mpt`) and a standalone drawing (`.mdw`) referencing that copy by relative path. \
+                      The source file is left unchanged; existing outputs are never overwritten; an error leaves no partial pair. \
+                      Optional `model` and `drawing` paths override the adjacent defaults. Returns `model`, `drawing` and `sheets`.",
+        params: || json!(schemars::schema_for!(crate::drawing::ExtractDrawingCommand)),
+        run: |_s, p| {
+            let params: crate::drawing::ExtractDrawingCommand =
+                serde_json::from_value(Value::Object(p.clone())).map_err(|e| format!("extract_drawing: {e}"))?;
+            crate::drawing::run_extract_drawing(&params)
+        },
+    },
+    Command {
         name: "export_step",
         description: "Write the final bodies as a STEP part (AP242, mm) to `path`, with validation properties (volume, area, \
                       centroid). Geometry STEP has no exact type for (cuts through a rolled sheet along circles or oblique lines) \
@@ -2338,7 +2351,7 @@ impl Session {
             _ => return Err("params must be an object".into()),
         };
         // `level` of these is what they work on (a library's level, too), not where they run.
-        if !matches!(c.name, "activate" | "choose" | "library" | "put_library" | "remove_library" | "drawing")
+        if !matches!(c.name, "activate" | "choose" | "library" | "put_library" | "remove_library" | "drawing" | "extract_drawing")
             && let Some(level) = p.remove("level")
         {
             let back = self.active.clone();
@@ -2351,7 +2364,7 @@ impl Session {
     }
 
     fn run(&mut self, c: &Command, p: &Map<String, Value>) -> Result<Value, String> {
-        if matches!(c.name, "undo" | "redo" | "drawing") {
+        if matches!(c.name, "undo" | "redo" | "drawing" | "extract_drawing") {
             return (c.run)(self, p);
         }
         // A command changes the model whole or not at all: one that fails halfway leaves it as

@@ -32,6 +32,8 @@ const USAGE: &str = "usage:
                                                         omitted options follow each sheet's standard
   mcadr drawing <params.json>                           edit and/or export a standalone drawing using the
                                                         shared `drawing` command parameters; prints JSON
+  mcadr extract-drawing <params.json>                   move embedded drawing sheets of a legacy model to a
+                                                        model copy and standalone drawing; prints JSON
   mcadr determinism-check <model.json|dir>...           same result on 1, 4 and 16 threads (C4)
   mcadr view <model.json>                               window: the model in 3D, parameters to edit
   mcadr <model.json>                                    the same (a model dropped on mcadr.exe)
@@ -101,6 +103,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some((cmd, rest)) if cmd == "build" => cmd_build(rest, level),
         Some((cmd, rest)) if cmd == "pdf" => cmd_pdf(rest, level),
         Some((cmd, rest)) if cmd == "drawing" => cmd_drawing(rest),
+        Some((cmd, rest)) if cmd == "extract-drawing" || cmd == "extract_drawing" => cmd_extract_drawing(rest),
         Some((cmd, rest)) if cmd == "dxf" => cmd_dxf(rest, level),
         Some((cmd, rest)) if cmd == "determinism-check" => cmd_determinism(rest),
         Some((cmd, rest)) if cmd == "snapshot" => cmd_snapshot(rest, level),
@@ -215,6 +218,19 @@ fn drawing_command(file: &str) -> Result<serde_json::Value, String> {
 fn cmd_drawing(args: &[String]) -> Result<(), String> {
     let [file] = args else { return Err(USAGE.into()) };
     let result = drawing_command(file)?;
+    println!("{}", serde_json::to_string(&result).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+fn extract_drawing_command(file: &str) -> Result<serde_json::Value, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let command: mcadr_model::drawing::ExtractDrawingCommand = serde_json::from_str(&text).map_err(|e| format!("{file}: {e}"))?;
+    mcadr_model::drawing::run_extract_drawing(&command)
+}
+
+fn cmd_extract_drawing(args: &[String]) -> Result<(), String> {
+    let [file] = args else { return Err(USAGE.into()) };
+    let result = extract_drawing_command(file)?;
     println!("{}", serde_json::to_string(&result).map_err(|e| e.to_string())?);
     Ok(())
 }
@@ -486,6 +502,33 @@ mod tests {
         assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
         assert!(cmd_drawing(&[params.display().to_string()]).is_ok());
         assert!(cmd_drawing(&[]).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extract_drawing_command_uses_the_shared_handler() {
+        let dir = std::env::temp_dir().join(format!("mcadr-cli-extract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Деталь.json");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/drawing-flange.json");
+        std::fs::copy(&fixture, &source).unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let params = dir.join("params.json");
+        std::fs::write(&params, serde_json::json!({"path": source}).to_string()).unwrap();
+        let result = extract_drawing_command(params.to_str().unwrap()).unwrap();
+        assert_eq!(result["sheets"], serde_json::json!(1));
+        assert_eq!(result["model"], serde_json::json!(dir.join("Деталь.mpt").display().to_string()));
+        assert_eq!(result["drawing"], serde_json::json!(dir.join("Деталь.mdw").display().to_string()));
+        assert!(dir.join("Деталь.mpt").is_file() && dir.join("Деталь.mdw").is_file());
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert!(extract_drawing_command(params.to_str().unwrap()).is_err(), "existing outputs must not be overwritten");
+        let second = dir.join("Копия.json");
+        std::fs::copy(&source, &second).unwrap();
+        let params2 = dir.join("params2.json");
+        std::fs::write(&params2, serde_json::json!({"path": second}).to_string()).unwrap();
+        assert!(cmd_extract_drawing(&[params2.display().to_string()]).is_ok());
+        assert!(cmd_extract_drawing(&[]).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

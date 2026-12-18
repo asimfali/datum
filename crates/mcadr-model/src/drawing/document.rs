@@ -102,6 +102,14 @@ pub struct SketchChoice {
     pub reference: ViewReference,
 }
 
+/// Outputs of an explicit transfer of embedded drawing sheets to files on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedDrawing {
+    pub model: PathBuf,
+    pub drawing: PathBuf,
+    pub sheets: usize,
+}
+
 /// One work plane in an evaluated source configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewChoicePlane {
@@ -546,6 +554,113 @@ impl DrawingDocument {
         };
         attach_sheets(graph, sheets, outputs)
     }
+}
+
+/// Explicitly move embedded model drawing sheets to a new pair beside the source: `model` is a
+/// copy without `drawing_sheet` features and `drawing` is a standalone drawing whose `source` is
+/// the relative path to that copy. The source stays unchanged; existing outputs are never
+/// overwritten; a failure leaves neither output behind.
+pub fn extract_embedded_drawing(source: &Path, model: &Path, drawing: &Path) -> Result<ExtractedDrawing, String> {
+    let source_abs = absolute_path(source)?;
+    let model_abs = absolute_path(model)?;
+    let drawing_abs = absolute_path(drawing)?;
+    if model_abs == source_abs {
+        return Err(format!("{}: model output would overwrite the source; choose another path", model.display()));
+    }
+    if drawing_abs == source_abs {
+        return Err(format!("{}: drawing output would overwrite the source; choose another path", drawing.display()));
+    }
+    if model_abs == drawing_abs {
+        return Err(format!("{}: model and drawing outputs are the same file", model.display()));
+    }
+    if model.exists() {
+        return Err(format!("{}: already exists, refusing to overwrite", model.display()));
+    }
+    if drawing.exists() {
+        return Err(format!("{}: already exists, refusing to overwrite", drawing.display()));
+    }
+    let text = read(source)?;
+    let mut tree: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", source.display()))?;
+    let format = tree.get("format").and_then(Value::as_str).ok_or_else(|| format!("{}: expected a model file", source.display()))?;
+    if format == "datum-drawing/1" {
+        return Err(format!("{}: expected a model with embedded sheets, found a standalone drawing", source.display()));
+    }
+    if format != "datum/1" {
+        return Err(format!("{}: unsupported model format `{format}`", source.display()));
+    }
+    crate::parse_doc(&text).map_err(|e| format!("{}: {e}", source.display()))?;
+    let object = tree.as_object_mut().ok_or_else(|| format!("{}: expected a model object", source.display()))?;
+    let features =
+        object.get_mut("features").and_then(Value::as_array_mut).ok_or_else(|| format!("{}: expected a model features array", source.display()))?;
+    let mut sheets = Vec::new();
+    let mut sheet_names = BTreeSet::new();
+    let mut kept = Vec::with_capacity(features.len());
+    for feature in std::mem::take(features) {
+        if feature.get("op").and_then(Value::as_str) == Some("drawing_sheet") {
+            let sheet = feature.as_object().ok_or_else(|| format!("{}: drawing sheet must be an object", source.display()))?.clone();
+            let name =
+                sheet.get("name").and_then(Value::as_str).ok_or_else(|| format!("{}: embedded drawing sheet has no name", source.display()))?;
+            sheet_names.insert(name.to_owned());
+            sheets.push(sheet);
+        } else {
+            kept.push(feature);
+        }
+    }
+    *features = kept;
+    if sheets.is_empty() {
+        return Err(format!("{}: no embedded drawing sheets", source.display()));
+    }
+    if let Some(levels) = object.get("levels").and_then(Value::as_object) {
+        for (level_name, level) in levels {
+            let changes_sheet = level.get("features").and_then(Value::as_array).is_some_and(|features| {
+                features.iter().any(|feature| {
+                    feature.get("op").and_then(Value::as_str) == Some("drawing_sheet")
+                        || feature.get("name").and_then(Value::as_str).is_some_and(|name| sheet_names.contains(name))
+                })
+            });
+            if changes_sheet {
+                return Err(format!(
+                    "{}: level `{level_name}` changes an embedded drawing sheet; extracting sheets from levels is unsupported",
+                    source.display()
+                ));
+            }
+        }
+    }
+    let mut model_text = serde_json::to_string_pretty(&tree).map_err(|e| e.to_string())?;
+    model_text.push('\n');
+    let copy = crate::parse_doc(&model_text).map_err(|e| format!("{}: {e}", model.display()))?;
+    let source_path = relative_path(drawing, model)?;
+    check_path(drawing, &source_path)?;
+    let file = DrawingFile { format: "datum-drawing/1".into(), source: Some(source_path), sketches: BTreeMap::new(), sheets };
+    let doc = DrawingDocument::new(drawing, file)?;
+    let lookup = |path: &Path| absolute_path(path).ok().filter(|path| path == &model_abs).map(|_| &copy);
+    doc.resolve(None, &lookup).map_err(|e| format!("{}: {e}", drawing.display()))?;
+    let mut drawing_bytes = serde_json::to_vec_pretty(&doc.file).map_err(|e| e.to_string())?;
+    drawing_bytes.push(b'\n');
+    write_new_file(model, model_text.as_bytes())?;
+    if let Err(error) = write_new_file(drawing, &drawing_bytes) {
+        let _ = fs::remove_file(model);
+        return Err(error);
+    }
+    Ok(ExtractedDrawing { model: model.to_path_buf(), drawing: drawing.to_path_buf(), sheets: doc.file.sheets.len() })
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("{}: already exists, refusing to overwrite", path.display())
+        } else {
+            format!("{}: {error}", path.display())
+        }
+    })?;
+    let written = file.write_all(bytes);
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(path);
+        return Err(format!("{}: {error}", path.display()));
+    }
+    Ok(())
 }
 
 /// Editable standalone drawing with undo, redo and a saved snapshot.

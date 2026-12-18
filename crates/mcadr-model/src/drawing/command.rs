@@ -1,13 +1,13 @@
 //! Common `drawing` command shared by the window, CLI and MCP: opens an existing standalone
 //! drawing, applies sheet edits in order and optionally saves and exports PDF.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::document::{DrawingDocument, DrawingSession, absolute_path};
+use super::document::{DrawingDocument, DrawingSession, absolute_path, extract_embedded_drawing};
 use super::{PdfOverrides, write_pdf_files};
 
 /// Parameters of the `drawing` command (D398, D452–D474).
@@ -31,6 +31,33 @@ pub struct DrawingCommand {
     /// Override the thin lines switch for this PDF only.
     #[serde(default)]
     pub thin_lines: Option<bool>,
+}
+
+/// Parameters of the `extract_drawing` command: move embedded drawing sheets of a legacy model
+/// into a pair of files next to it (D452, В1.5 §4).
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractDrawingCommand {
+    /// Existing model file (`.mpt`/`.json`) with embedded drawing sheets.
+    pub path: PathBuf,
+    /// Model copy without sheets; default: `path` with `.mpt` beside it.
+    #[serde(default)]
+    pub model: Option<PathBuf>,
+    /// Standalone drawing file; default: `path` with `.mdw` beside it.
+    #[serde(default)]
+    pub drawing: Option<PathBuf>,
+}
+
+/// Runs the shared `extract_drawing` command and returns the written paths and sheet count.
+pub fn run_extract_drawing(command: &ExtractDrawingCommand) -> Result<Value, String> {
+    let model = command.model.clone().unwrap_or_else(|| command.path.with_extension(crate::workspace::PART_EXT));
+    let drawing = command.drawing.clone().unwrap_or_else(|| command.path.with_extension(crate::workspace::DRAWING_EXT));
+    let extracted = extract_embedded_drawing(&command.path, &model, &drawing)?;
+    Ok(json!({
+        "model": extracted.model.display().to_string(),
+        "drawing": extracted.drawing.display().to_string(),
+        "sheets": extracted.sheets,
+    }))
 }
 
 /// One sheet edit of the `drawing` command, applied in the given order.
@@ -380,5 +407,260 @@ mod tests {
             .is_err()
         );
         assert!(serde_json::from_value::<DrawingCommand>(json!({"path": "d.json", "edits": [{"op": "unknown"}]})).is_err());
+    }
+
+    fn rich_legacy_model(project: &Path, model: &Path) {
+        use crate::drawing::dimensions::DimensionView;
+        use mcadr_drawing::dimension::LinearDirection;
+        let mut session = crate::Session::default();
+        session.execute("new", &json!({"project": project})).unwrap();
+        session.execute("set_parameter", &json!({"name": "w", "value": 60})).unwrap();
+        session.execute("set_parameter", &json!({"name": "h", "value": 40})).unwrap();
+        session.execute("add", &json!({"name": "plate", "op": "prism", "polygon": [[0, 0], [60, 0], [60, 40], [0, 40]], "z0": 0, "z1": 10})).unwrap();
+        session
+            .execute(
+                "add",
+                &json!({
+                    "name": "drawing", "op": "drawing_sheet", "inputs": ["plate"],
+                    "standard": "ESKD", "format": "A4", "title_block": "form2a",
+                    "properties": {"designation": "АБВГ.001.001", "title": "Крышка", "material": "Сталь"}
+                }),
+            )
+            .unwrap();
+        let page = session.drawing_pages().unwrap().0.into_iter().find(|page| page.name == "drawing").unwrap();
+        let mut views = page.views.clone();
+        assert!(!views.is_empty());
+        views[0].origin[0] += 2.0;
+        views[0].origin[1] += 2.0;
+        session.execute("set_drawing_views", &json!({"sheet": "drawing", "views": serde_json::to_value(&views).unwrap()})).unwrap();
+        let page = session.drawing_pages().unwrap().0.into_iter().find(|page| page.name == "drawing").unwrap();
+        let targets: Vec<_> = page.dimension_views[&DimensionView::Front].targets(LinearDirection::Horizontal).collect();
+        let (min_id, min_kind, min_points) = targets.iter().min_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0])).unwrap();
+        let (max_id, max_kind, max_points) = targets.iter().max_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0])).unwrap();
+        assert!(min_points != max_points && (min_id != max_id || min_kind != max_kind));
+        let placement = [f64::midpoint(min_points[0][0], max_points[0][0]), min_points[0][1].min(max_points[0][1]) - 12.];
+        session
+            .execute(
+                "add_drawing_dimension",
+                &json!({"sheet": "drawing", "dimension": {
+                    "view": "front", "direction": "horizontal", "placement": placement,
+                    "anchors": [
+                        {"id": format!("{min_id:?}"), "kind": min_kind},
+                        {"id": format!("{max_id:?}"), "kind": max_kind}
+                    ]
+                }}),
+            )
+            .unwrap();
+        session
+            .execute("set_technical_requirements", &json!({"sheet": "drawing", "lines": ["1. *Размеры для справок.", "2. Острые кромки притупить."]}))
+            .unwrap();
+        session.execute("update_sheet_standard", &json!({"sheet": "drawing"})).unwrap();
+        session
+            .execute(
+                "add",
+                &json!({
+                    "name": "table", "op": "drawing_sheet", "inputs": ["drawing"],
+                    "standard": "ESKD", "format": "A4", "title_block": "form2a"
+                }),
+            )
+            .unwrap();
+        let template: Value = serde_json::from_str(include_str!("../../../../library/table/parameters.json")).unwrap();
+        session.execute("set_sheet_table", &json!({"sheet": "table", "table": {"source": "parameters", "template": template["table"]}})).unwrap();
+        session.execute("save", &json!({"path": model})).unwrap();
+    }
+
+    #[test]
+    fn extract_embedded_sheets_preserves_rich_sheet_data_and_pdf() {
+        let dir = std::env::temp_dir().join(format!("mcadr-extract-rich-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let project = dir.join("Старый проект");
+        fs::create_dir_all(project.join("Детали")).unwrap();
+        fs::write(project.join("datum-project.json"), "{}").unwrap();
+        let model = project.join("Детали/Крышка.json");
+        rich_legacy_model(&project, &model);
+        let source_bytes = fs::read(&model).unwrap();
+        let original: Value = serde_json::from_slice(&source_bytes).unwrap();
+        let old_sheets: Vec<Value> = original["features"].as_array().unwrap().iter().filter(|f| f["op"] == json!("drawing_sheet")).cloned().collect();
+        assert_eq!(old_sheets.len(), 2);
+        use crate::drawing::dimensions::{METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
+        use crate::drawing::{STANDARD_KEY, TABLE_KEY, VIEWS_KEY};
+        assert_eq!(old_sheets[0]["title_block"], json!("form2a"));
+        assert_eq!(old_sheets[0]["properties"]["designation"], json!("АБВГ.001.001"));
+        assert!(old_sheets[0]["metadata"][VIEWS_KEY].as_array().is_some_and(|views| views.len() == 3));
+        assert!(old_sheets[0]["metadata"][METADATA_KEY].as_array().is_some_and(|dimensions| dimensions.len() == 1));
+        assert!(old_sheets[0]["metadata"][STANDARD_KEY].is_object());
+        assert!(old_sheets[0]["metadata"][TECHNICAL_REQUIREMENTS_KEY].as_array().is_some_and(|lines| lines.len() == 2));
+        assert!(old_sheets[1]["metadata"][TABLE_KEY].is_object());
+        assert_eq!(old_sheets[1]["inputs"], json!(["drawing"]));
+
+        let old_pdf = dir.join("old.pdf");
+        super::super::write_pdf_files([model.as_path()], None, Some(&project), &old_pdf, PdfOverrides::default()).unwrap();
+        let old_pdf_bytes = fs::read(&old_pdf).unwrap();
+
+        let result = run_extract_drawing(&ExtractDrawingCommand { path: model.clone(), model: None, drawing: None }).unwrap();
+        let model_out = model.with_extension("mpt");
+        let drawing_out = model.with_extension("mdw");
+        assert_eq!(result["model"], json!(model_out.display().to_string()));
+        assert_eq!(result["drawing"], json!(drawing_out.display().to_string()));
+        assert_eq!(result["sheets"], json!(2));
+        assert_eq!(fs::read(&model).unwrap(), source_bytes, "the source model changed");
+        assert!(model_out.is_file() && drawing_out.is_file());
+
+        let copy: Value = serde_json::from_slice(&fs::read(&model_out).unwrap()).unwrap();
+        assert!(
+            copy["features"].as_array().unwrap().iter().all(|feature| feature["op"] != json!("drawing_sheet")),
+            "the model copy still contains drawing sheets"
+        );
+        let copy_doc = crate::parse_doc(&fs::read_to_string(&model_out).unwrap()).unwrap();
+        assert!(copy_doc.root.nodes().iter().all(|node| !matches!(node.op, mcadr_ops::Op::DrawingSheet { .. })));
+        let drawing: Value = serde_json::from_slice(&fs::read(&drawing_out).unwrap()).unwrap();
+        assert_eq!(drawing["format"], json!("datum-drawing/1"));
+        assert_eq!(drawing["sheets"], Value::Array(old_sheets.clone()));
+        let document = DrawingDocument::open(&drawing_out).unwrap();
+        assert_eq!(document.source(), Some(Path::new("Крышка.mpt")));
+
+        let new_pdf = dir.join("new.pdf");
+        super::super::write_pdf_files([drawing_out.as_path()], None, Some(&project), &new_pdf, PdfOverrides::default()).unwrap();
+        assert_eq!(fs::read(&new_pdf).unwrap(), old_pdf_bytes, "PDF changed after extraction");
+        let drawing_bytes = fs::read(&drawing_out).unwrap();
+        DrawingSession::open(&drawing_out).unwrap().save().unwrap();
+        assert_eq!(fs::read(&drawing_out).unwrap(), drawing_bytes, "reopening changed the drawing file");
+        let reopened_pdf = dir.join("reopened.pdf");
+        super::super::write_pdf_files([drawing_out.as_path()], None, Some(&project), &reopened_pdf, PdfOverrides::default()).unwrap();
+        assert_eq!(fs::read(&reopened_pdf).unwrap(), old_pdf_bytes, "PDF changed after reopening");
+
+        let moved = dir.join("Новый проект");
+        fs::rename(&project, &moved).unwrap();
+        let moved_pdf = dir.join("moved.pdf");
+        super::super::write_pdf_files([moved.join("Детали/Крышка.mdw").as_path()], None, Some(&moved), &moved_pdf, PdfOverrides::default()).unwrap();
+        assert_eq!(fs::read(&moved_pdf).unwrap(), old_pdf_bytes, "moving the project folder changed the drawing");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn extract_embedded_sheets_books_and_rejects_errors_without_partial_pairs() {
+        let dir = std::env::temp_dir().join(format!("mcadr-extract-book-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let project = dir.join("Проект");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("mcadr-project.json"), "{}").unwrap();
+        let first = project.join("Первая.json");
+        rich_legacy_model(&project, &first);
+        let second = project.join("Вторая.json");
+        fs::write(
+            &second,
+            json!({"format":"datum/1","features":[
+                {"name":"body","op":"prism","polygon":[[0,0],[20,0],[20,10],[0,10]],"z0":0,"z1":5},
+                {"name":"drawing","op":"drawing_sheet","inputs":["body"],"standard":"ESKD","format":"A4"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let old_book = dir.join("old-book.pdf");
+        super::super::write_pdf_files([first.as_path(), second.as_path()], None, Some(&project), &old_book, PdfOverrides::default()).unwrap();
+        let old_bytes = fs::read(&old_book).unwrap();
+
+        let first_result = run_extract_drawing(&ExtractDrawingCommand { path: first.clone(), model: None, drawing: None }).unwrap();
+        let second_result = run_extract_drawing(&ExtractDrawingCommand { path: second.clone(), model: None, drawing: None }).unwrap();
+        let new_book = dir.join("new-book.pdf");
+        super::super::write_pdf_files(
+            [Path::new(first_result["drawing"].as_str().unwrap()), Path::new(second_result["drawing"].as_str().unwrap())],
+            None,
+            Some(&project),
+            &new_book,
+            PdfOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&new_book).unwrap(), old_bytes, "book PDF changed after extraction");
+        let moved = dir.join("Перенесённый проект");
+        fs::rename(&project, &moved).unwrap();
+        let moved_book = dir.join("moved-book.pdf");
+        super::super::write_pdf_files(
+            [moved.join("Первая.mdw").as_path(), moved.join("Вторая.mdw").as_path()],
+            None,
+            Some(&moved),
+            &moved_book,
+            PdfOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&moved_book).unwrap(), old_bytes, "book PDF changed after moving the project folder");
+
+        // Repeating the transfer refuses existing outputs and leaves them alone.
+        let first_mpt = moved.join("Первая.mpt");
+        let first_mdw = moved.join("Первая.mdw");
+        let mpt_bytes = fs::read(&first_mpt).unwrap();
+        let mdw_bytes = fs::read(&first_mdw).unwrap();
+        let error = run_extract_drawing(&ExtractDrawingCommand { path: moved.join("Первая.json"), model: None, drawing: None }).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(fs::read(&first_mpt).unwrap(), mpt_bytes);
+        assert_eq!(fs::read(&first_mdw).unwrap(), mdw_bytes);
+
+        // Only one existing target: no partial pair and no overwrite.
+        let partial = moved.join("Частичная.json");
+        fs::copy(moved.join("Вторая.json"), &partial).unwrap();
+        let existing = moved.join("Частичная.mdw");
+        fs::write(&existing, b"keep me").unwrap();
+        let error = run_extract_drawing(&ExtractDrawingCommand { path: partial.clone(), model: None, drawing: None }).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(fs::read(&existing).unwrap(), b"keep me");
+        assert!(!moved.join("Частичная.mpt").exists());
+
+        // No sheets, invalid metadata and the source already being the default `.mpt` output are errors.
+        let empty = moved.join("Пустая.json");
+        fs::write(
+            &empty,
+            json!({"format":"datum/1","features":[{"name":"body","op":"prism","polygon":[[0,0],[10,0],[10,5],[0,5]],"z0":0,"z1":2}]}).to_string(),
+        )
+        .unwrap();
+        let empty_bytes = fs::read(&empty).unwrap();
+        let error = run_extract_drawing(&ExtractDrawingCommand { path: empty.clone(), model: None, drawing: None }).unwrap_err();
+        assert!(error.contains("no embedded drawing sheets"), "{error}");
+        assert_eq!(fs::read(&empty).unwrap(), empty_bytes);
+        assert!(!moved.join("Пустая.mpt").exists() && !moved.join("Пустая.mdw").exists());
+
+        let broken = moved.join("Битая.json");
+        fs::write(
+            &broken,
+            json!({"format":"datum/1","features":[
+                {"name":"body","op":"prism","polygon":[[0,0],[10,0],[10,5],[0,5]],"z0":0,"z1":2},
+                {"name":"drawing","op":"drawing_sheet","inputs":["body"],"standard":"ESKD","format":"A4",
+                 "metadata":{"drawing.fragments":[{"sketch":"missing","origin":[0,0],"scale":1}]}}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let broken_bytes = fs::read(&broken).unwrap();
+        let error = run_extract_drawing(&ExtractDrawingCommand { path: broken.clone(), model: None, drawing: None }).unwrap_err();
+        assert!(error.contains("missing") || error.contains("sketch"), "{error}");
+        assert_eq!(fs::read(&broken).unwrap(), broken_bytes);
+        assert!(!moved.join("Битая.mpt").exists() && !moved.join("Битая.mdw").exists());
+
+        let legacy_named = moved.join("Старый.mpt");
+        fs::write(
+            &legacy_named,
+            json!({"format":"datum/1","features":[
+                {"name":"body","op":"prism","polygon":[[0,0],[10,0],[10,5],[0,5]],"z0":0,"z1":2},
+                {"name":"drawing","op":"drawing_sheet","inputs":["body"],"standard":"ESKD","format":"A4"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let legacy_bytes = fs::read(&legacy_named).unwrap();
+        let error = run_extract_drawing(&ExtractDrawingCommand { path: legacy_named.clone(), model: None, drawing: None }).unwrap_err();
+        assert!(error.contains("overwrite the source"), "{error}");
+        assert_eq!(fs::read(&legacy_named).unwrap(), legacy_bytes);
+        let explicit_model = moved.join("Старый-копия.mpt");
+        let explicit_drawing = moved.join("Старый-чертёж.mdw");
+        let result = run_extract_drawing(&ExtractDrawingCommand {
+            path: legacy_named.clone(),
+            model: Some(explicit_model.clone()),
+            drawing: Some(explicit_drawing.clone()),
+        })
+        .unwrap();
+        assert_eq!(result["model"], json!(explicit_model.display().to_string()));
+        assert_eq!(result["drawing"], json!(explicit_drawing.display().to_string()));
+        assert_eq!(fs::read(&legacy_named).unwrap(), legacy_bytes);
+        assert_eq!(DrawingDocument::open(&explicit_drawing).unwrap().source(), Some(Path::new("Старый-копия.mpt")));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

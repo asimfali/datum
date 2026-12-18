@@ -554,3 +554,37 @@ fn drawing_command_edits_standalone_and_leaves_model_history() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn extract_drawing_command_moves_embedded_sheets_and_is_listed() {
+    let dir = std::env::temp_dir().join(format!("mcadr-mcp-extract-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("Деталь.json");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/models/drawing-flange.json");
+    std::fs::copy(&fixture, &source).unwrap();
+    let original = std::fs::read(&source).unwrap();
+    let mut s = Server::default();
+    let commands = tool(&mut s, "list_commands", json!({})).1;
+    let command = commands["commands"].as_array().unwrap().iter().find(|c| c["name"] == "extract_drawing").unwrap();
+    assert_eq!(command["params"]["type"], "object", "{command}");
+    assert!(command["params"].to_string().contains("model"), "{command}");
+    assert!(command["params"].to_string().contains("drawing"), "{command}");
+
+    let (err, result) = tool(&mut s, "execute", json!({"command": "extract_drawing", "params": {"path": source}}));
+    assert!(!err, "{result}");
+    assert_eq!(result["sheets"], json!(1));
+    assert!(dir.join("Деталь.mpt").is_file());
+    assert!(dir.join("Деталь.mdw").is_file());
+    assert_eq!(std::fs::read(&source).unwrap(), original, "extraction changed the source");
+
+    // A repeated transfer refuses existing outputs and leaves them alone.
+    let mpt = std::fs::read(dir.join("Деталь.mpt")).unwrap();
+    let mdw = std::fs::read(dir.join("Деталь.mdw")).unwrap();
+    let (err, refused) = tool(&mut s, "execute", json!({"command": "extract_drawing", "params": {"path": source}}));
+    assert!(err, "{refused}");
+    assert!(refused.as_str().is_some_and(|message| message.contains("already exists")), "{refused}");
+    assert_eq!(std::fs::read(dir.join("Деталь.mpt")).unwrap(), mpt);
+    assert_eq!(std::fs::read(dir.join("Деталь.mdw")).unwrap(), mdw);
+    let _ = std::fs::remove_dir_all(dir);
+}
