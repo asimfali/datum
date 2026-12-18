@@ -1073,6 +1073,48 @@ mod tests {
         path
     }
 
+    fn local_model_drawing(name: &str, views: serde_json::Value) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("datum-views-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("part.json"),
+            serde_json::json!({
+                "format": "datum/1",
+                "features": [{"name": "part", "op": "prism", "polygon": [[0, 0], [40, 0], [40, 20], [0, 20]], "z0": 0, "z1": 10}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let drawing = serde_json::json!({
+            "format": "datum-drawing/1",
+            "source": "part.json",
+            "sheets": [{
+                "name": "sheet", "op": "drawing_sheet", "inputs": ["part"], "standard": "ESKD", "format": "A4",
+                "metadata": {VIEWS_KEY: views}
+            }]
+        });
+        let path = dir.join(format!("{name}.drawing.json"));
+        std::fs::write(&path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+        path
+    }
+
+    fn drawing_harness(path: PathBuf) -> egui_kittest::Harness<'static, Standalone> {
+        let mut drawing = Standalone::open(path, egui::Context::default(), OpenModels::default());
+        drawing.wait_preview();
+        assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            move |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        h
+    }
+
     fn source_output() -> serde_json::Value {
         serde_json::json!({"document":"a.json","level":"02","output":"33ee5a75aed04872254146205ba50f0c"})
     }
@@ -1787,13 +1829,154 @@ mod tests {
         let front = page.views.iter().copied().find(|view| view.key() == DimensionView::Front).unwrap();
         let size = page.targets[&DimensionView::Front].size;
         let start_mm = [front.origin[0] + size[0] / 2.0, front.origin[1] + size[1] / 2.0];
-        let end_mm = [start_mm[0], start_mm[1] + 120.0];
-        drag_between(&mut h, sheet_screen(paper, sheet_size, start_mm), sheet_screen(paper, sheet_size, end_mm));
-        h.run();
-        assert!(!h.state().can_undo(), "an out-of-sheet move must not create history");
+        // Left, right and bottom overflow stays rejected without history.
+        let bottom = [0.0, -(front.origin[1] + 2.0)];
+        let left = [-(front.origin[0] + 2.0), 0.0];
+        let right = [sheet_size[0] + 2.0 - size[0] - front.origin[0], 0.0];
+        for (name, delta) in [("bottom", bottom), ("left", left), ("right", right)] {
+            let from = sheet_screen(paper, sheet_size, start_mm);
+            let to = sheet_screen(paper, sheet_size, [start_mm[0] + delta[0], start_mm[1] + delta[1]]);
+            drag_between(&mut h, from, to);
+            h.run();
+            assert!(!h.state().can_undo(), "{name} out-of-sheet move must not create history");
+            assert!(!h.state().is_modified(), "{name} out-of-sheet move modified the drawing");
+            assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY], before, "{name} out-of-sheet move changed metadata");
+            assert_eq!(h.state().pages()[0].views.iter().copied().find(|v| v.key() == DimensionView::Front).unwrap().origin, [30.0, 180.0]);
+        }
+
+        // Moving above the top edge is accepted as one history step and can be undone.
+        let delta = [0.0, sheet_size[1] - size[1] + 5.0 - front.origin[1]];
+        let from = sheet_screen(paper, sheet_size, start_mm);
+        let to = sheet_screen(paper, sheet_size, [start_mm[0] + delta[0], start_mm[1] + delta[1]]);
+        drag_between(&mut h, from, to);
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        assert!(h.state().can_undo(), "a move above the top edge must create history");
+        assert!(h.state().is_modified());
+        let moved = h.state().pages()[0].views.iter().copied().find(|v| v.key() == DimensionView::Front).unwrap();
+        assert!(moved.origin[1] + size[1] > sheet_size[1], "front must cross the top edge: {:?}", moved.origin);
+        let metadata = h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].as_array().unwrap().clone();
+        let metadata_front = metadata.iter().find(|view| view["direction"] == "front").unwrap();
+        let origin = metadata_front["origin"].as_array().unwrap();
+        assert!((origin[1].as_f64().unwrap() - (sheet_size[1] - size[1] + 5.0)).abs() < 0.5, "moved metadata: {metadata_front}");
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert!(!h.state().can_undo());
         assert!(!h.state().is_modified());
         assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY], before);
         assert_eq!(h.state().pages()[0].views.iter().copied().find(|v| v.key() == DimensionView::Front).unwrap().origin, [30.0, 180.0]);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_create_free_view_above_sheet_top_with_cursor_above_paper() {
+        let dir = std::env::temp_dir().join(format!("datum-views-create-above-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("part.json");
+        std::fs::write(
+            &model,
+            serde_json::json!({
+                "format": "datum/1",
+                "features": [{"name": "part", "op": "prism", "polygon": [[0, 0], [40, 0], [40, 20], [0, 20]], "z0": 0, "z1": 10}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let path = dir.join("create-above.drawing.json");
+        DrawingSession::new_from_model(&path, &model).unwrap().save().unwrap();
+        let mut h = drawing_harness(path.clone());
+        h.get_by_label("Create view").click();
+        h.run();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !h.state().creation_loaded() {
+            assert!(std::time::Instant::now() < deadline, "source did not load");
+            h.step();
+            std::thread::yield_now();
+        }
+        h.run();
+        let paper = paper_rect(&h, 0);
+        let sheet_size = h.state().pages()[0].sheet.size_mm;
+        let pos = sheet_screen(paper, sheet_size, [100., sheet_size[1] + 3.]);
+        hover_at(&mut h, pos);
+        assert!(!preview_segments(&h).is_empty(), "a cursor above the top edge must show a valid preview");
+        assert!(preview_segments_of(&h, false).is_empty(), "a view above the top edge must preview green");
+        click_at(&mut h, pos);
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        let page = &h.state().pages()[0];
+        let [view] = page.views.as_slice() else { panic!("expected one created view") };
+        assert!((view.origin[0] - 80.0).abs() < 0.5, "created origin: {:?}", view.origin);
+        assert!((view.origin[1] - 295.0).abs() < 0.5, "created origin: {:?}", view.origin);
+        let [_, height] = page.targets[&view.key()].size;
+        assert!(view.origin[1] + height > sheet_size[1], "created view must cross the top edge: {:?}", view.origin);
+        assert_eq!(h.state().selection(), Some((0, view.key())));
+        assert!(h.state().can_undo());
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert!(h.state().pages()[0].views.is_empty(), "undo must remove the created view");
+        assert!(!h.state().can_undo());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_arrow_up_projects_above_sheet_top() {
+        let path = local_model_drawing("arrow-up-above", serde_json::json!([{"direction":"front","origin":[30,280],"scale":1}]));
+        let mut h = drawing_harness(path.clone());
+        let paper = paper_rect(&h, 0);
+        let sheet_size = h.state().pages()[0].sheet.size_mm;
+        let parent = h.state().pages()[0].views.iter().copied().find(|v| v.key() == DimensionView::Front).unwrap();
+        let parent_size = h.state().pages()[0].targets[&DimensionView::Front].size;
+        let center = [parent.origin[0] + parent_size[0] / 2.0, parent.origin[1] + parent_size[1] / 2.0];
+        click_at(&mut h, sheet_screen(paper, sheet_size, center));
+        assert_eq!(h.state().selection(), Some((0, DimensionView::Front)));
+        h.key_press(egui::Key::ArrowUp);
+        h.run();
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        let page = &h.state().pages()[0];
+        assert_eq!(page.views.len(), 2, "ArrowUp must add a projected view");
+        let child = page.views.iter().copied().find(|v| v.key() == DimensionView::Instance(1)).expect("ArrowUp child");
+        let child_size = page.targets[&child.key()].size;
+        assert_eq!(child.parent, Some(DimensionView::Front));
+        assert_eq!(child.origin[0], parent.origin[0]);
+        assert!(child.origin[1] > parent.origin[1] + parent_size[1], "child must sit above the parent: {:?}", child.origin);
+        assert!(child.origin[1] + child_size[1] > sheet_size[1], "child must cross the top edge: {:?}", child.origin);
+        assert!(h.state().can_undo());
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].views.len(), 1);
+        assert!(!h.state().can_undo());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_views_orientation_menu_accepts_contour_above_sheet_top() {
+        let path = local_model_drawing("orient-above", serde_json::json!([{"direction":"front","origin":[30,285],"scale":1}]));
+        let mut h = drawing_harness(path.clone());
+        let paper = paper_rect(&h, 0);
+        let sheet_size = h.state().pages()[0].sheet.size_mm;
+        let parent = h.state().pages()[0].views.iter().copied().find(|v| v.key() == DimensionView::Front).unwrap();
+        let parent_size = h.state().pages()[0].targets[&DimensionView::Front].size;
+        let center = [parent.origin[0] + parent_size[0] / 2.0, parent.origin[1] + parent_size[1] / 2.0];
+        click_at(&mut h, sheet_screen(paper, sheet_size, center));
+        assert_eq!(h.state().selection(), Some((0, DimensionView::Front)));
+        h.get_by_label("Base view orientation").click();
+        h.run();
+        h.get_by_label("TOP").click();
+        h.run();
+        wait_ready(&mut h);
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        let page = &h.state().pages()[0];
+        let view = page.views[0];
+        assert_eq!(view.direction, ProjectionDirection::Top);
+        let [_, height] = page.targets[&view.key()].size;
+        assert!(view.origin[1] + height > sheet_size[1], "reoriented view must cross the top edge: {:?}", view.origin);
+        assert!(h.state().can_undo());
+        h.state_mut().undo().unwrap();
+        wait_ready(&mut h);
+        assert_eq!(h.state().pages()[0].views[0].direction, ProjectionDirection::Front);
+        assert!(!h.state().can_undo());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -1900,9 +2083,10 @@ mod tests {
         let original_metadata = h.state().doc().unwrap().sheets()[sheet]["metadata"].clone();
         let center = [view1.origin[0] + 30., view1.origin[1] + 7.5];
         let paper = paper_rect(&h, sheet);
-        drag_between(&mut h, sheet_screen(paper, sheet_size, center), sheet_screen(paper, sheet_size, [center[0], center[1] + 120.]));
+        let overflow_x = sheet_size[0] + 2. - 60. - view1.origin[0];
+        drag_between(&mut h, sheet_screen(paper, sheet_size, center), sheet_screen(paper, sheet_size, [center[0] + overflow_x, center[1]]));
         h.run();
-        assert!(!h.state().can_undo(), "out-of-sheet drag must not create history");
+        assert!(!h.state().can_undo(), "right-edge overflow drag must not create history");
         assert!(!h.state().is_modified());
         assert_eq!(h.state().doc().unwrap().sheets()[sheet]["metadata"], original_metadata);
 

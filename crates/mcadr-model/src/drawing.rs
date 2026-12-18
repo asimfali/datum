@@ -2119,20 +2119,22 @@ impl ProjectionPreview {
             .unwrap_or(1.)
     }
 
+    /// The contour fits between the left, right and bottom sheet edges; its top may cross the sheet.
     pub fn fits(&self, page: &DrawingPage, view: DrawingView) -> bool {
-        let [w, h] = self.view_size(view);
+        let [w, _] = self.view_size(view);
         let [x, y] = view.origin;
-        x >= 0. && y >= 0. && x + w <= page.sheet.size_mm[0] && y + h + self.label_margin <= page.sheet.size_mm[1]
+        x >= 0. && y >= 0. && x + w <= page.sheet.size_mm[0]
     }
 
-    /// The contour and its actual scale label fit within the sheet, without checking neighbours.
+    /// The contour and its actual scale label fit between the left, right and bottom sheet edges;
+    /// their top may cross the sheet.
     pub fn fits_sheet(&self, page: &DrawingPage, view: DrawingView) -> bool {
         if !self.fits(page, view) {
             return false;
         }
         let Some(label) = self.label_bounds(view) else { return true };
-        let [width, height] = page.sheet.size_mm;
-        label[0] >= 0.0 && label[1] >= 0.0 && label[2] <= width && label[3] <= height
+        let [width, _] = page.sheet.size_mm;
+        label[0] >= 0.0 && label[1] >= 0.0 && label[2] <= width
     }
 
     /// Fits the sheet and does not overlap any already placed view or its label.
@@ -2875,6 +2877,20 @@ mod tests {
     fn repo_fonts() -> FontStore {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
         FontStore::load_dirs(&[root.join("fonts")]).unwrap()
+    }
+
+    fn layout_narrow_a4_views(fonts: &FontStore, views: Value) -> Result<Vec<DrawingPage>, String> {
+        let source = r#"{
+            "format":"datum/1",
+            "features":[
+                {"name":"part","op":"prism","polygon":[[0,0],[4,0],[4,60],[0,60]],"z0":0,"z1":30},
+                {"name":"drawing","op":"drawing_sheet","inputs":["part"],"standard":"ESKD","format":"A4","orientation":"portrait"}
+            ]
+        }"#;
+        let mut graph = crate::parse(source).unwrap();
+        graph.set_metadata(graph.find("drawing").unwrap(), BTreeMap::from([(VIEWS_KEY.to_owned(), views)]));
+        let evaluation = Evaluator::default().evaluate(&graph);
+        layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), fonts)
     }
 
     #[test]
@@ -6365,5 +6381,131 @@ mod tests {
         assert!(edge_contour[2] <= page.sheet.size_mm[0]);
         assert!(edge_label[2] > page.sheet.size_mm[0], "label must stick out: {edge_label:?}");
         assert!(!preview.fits_placement(&page, edge), "a label outside the sheet must not fit");
+    }
+
+    #[test]
+    fn views_may_extend_above_sheet_top_only() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let layout = |views: Value| layout_narrow_a4_views(&fonts, views);
+        let page_with = |views: Value| layout(views).unwrap().remove(0);
+        let view = |id, origin| DrawingView {
+            legacy_key: None,
+            side: None,
+            support: None,
+            plane: None,
+            parent: None,
+            detached: false,
+            id: Some(id),
+            direction: ProjectionDirection::Front,
+            origin,
+            scale: 1.0,
+        };
+        let page = page_with(json!([{"direction":"front","id":1,"origin":[100,150],"scale":1}]));
+        let preview = page.projection(ProjectionDirection::Front).unwrap();
+        let existing = page.views[0];
+        let [_, height] = preview.view_size(existing);
+        assert_eq!(height, 30.0);
+
+        // Contour and label cross only the top edge: both checks accept.
+        let above = view(2, [100., 280.]);
+        assert!(preview.fits(&page, above), "contour above the top edge must fit");
+        assert!(preview.fits_sheet(&page, above), "label above the top edge must fit");
+        // Contour stays below the top edge while its label crosses it.
+        let label_above = view(3, [100., 297. - height - 2.]);
+        let label = preview.label_bounds(label_above).unwrap();
+        assert!(label_above.origin[1] + height <= page.sheet.size_mm[1]);
+        assert!(label[3] > page.sheet.size_mm[1], "label must stick out above: {label:?}");
+        assert!(preview.fits(&page, label_above));
+        assert!(preview.fits_sheet(&page, label_above));
+
+        // Left, right and bottom edges remain bounded for the contour.
+        for (name, origin) in [("left", [-1., 150.]), ("right", [207., 150.]), ("bottom", [100., -1.])] {
+            let view = view(4, origin);
+            assert!(!preview.fits(&page, view), "{name} contour overflow must be rejected");
+            assert!(!preview.fits_sheet(&page, view), "{name} contour overflow must be rejected");
+        }
+        // The narrow contour stays inside while its wider scale label crosses the left or right edge:
+        // fitting the contour is accepted, the sheet check rejects the label overflow.
+        for (name, origin) in [("left", [0., 150.]), ("right", [206., 150.])] {
+            let view = view(5, origin);
+            let label = preview.label_bounds(view).unwrap();
+            assert!(preview.fits(&page, view), "{name} label overflow is a sheet check");
+            assert!(!preview.fits_sheet(&page, view), "{name} label overflow must be rejected");
+            assert!(if name == "left" { label[0] < 0.0 } else { label[2] > page.sheet.size_mm[0] }, "{name} label must cross the edge: {label:?}");
+        }
+
+        // Two views with overlapping contours entirely above the top edge are still rejected.
+        let overlapping = page_with(json!([
+            {"direction":"front","id":1,"origin":[100,310],"scale":1},
+            {"direction":"front","id":2,"origin":[102,310],"scale":1}
+        ]));
+        let overlapping_preview = overlapping.projection(ProjectionDirection::Front).unwrap();
+        let first = overlapping.views.first().copied().unwrap();
+        let second = overlapping.views.iter().copied().find(|view| view.key() != first.key()).unwrap();
+        let contour = |preview: &ProjectionPreview, view: DrawingView| {
+            let [w, h] = preview.view_size(view);
+            let [x, y] = view.origin;
+            [x, y, x + w, y + h]
+        };
+        let first_contour = contour(overlapping_preview, first);
+        let second_contour = contour(overlapping_preview, second);
+        assert!(first_contour[1] > overlapping.sheet.size_mm[1], "existing contour must lie entirely above the sheet: {first_contour:?}");
+        assert!(second_contour[1] > overlapping.sheet.size_mm[1], "candidate contour must lie entirely above the sheet: {second_contour:?}");
+        assert!(rects_overlap(first_contour, second_contour), "contours must overlap: {first_contour:?} {second_contour:?}");
+        assert!(overlapping_preview.fits_sheet(&overlapping, first));
+        assert!(overlapping_preview.fits_sheet(&overlapping, second));
+        assert!(!overlapping_preview.fits_placement(&overlapping, second), "overlapping contours above the sheet must not fit");
+
+        // Adjacent narrow contours whose labels overlap only above the top edge are rejected.
+        let labels_above = page_with(json!([
+            {"direction":"front","id":1,"origin":[20,280],"scale":1},
+            {"direction":"front","id":2,"origin":[24,280],"scale":1}
+        ]));
+        let labels_preview = labels_above.projection(ProjectionDirection::Front).unwrap();
+        let first = labels_above.views.first().copied().unwrap();
+        let second = labels_above.views.iter().copied().find(|view| view.key() != first.key()).unwrap();
+        assert!(labels_preview.fits_sheet(&labels_above, first));
+        assert!(labels_preview.fits_sheet(&labels_above, second));
+        assert!(labels_preview.label_bounds(first).unwrap()[3] > labels_above.sheet.size_mm[1], "labels must overlap above the top edge");
+        assert!(!labels_preview.fits_placement(&labels_above, second), "overlapping labels above the sheet must not fit");
+
+        // Old sheets with views above the top load; left, right and bottom overflow stays an error.
+        assert_eq!(layout(json!([{"direction":"front","id":1,"origin":[100,280],"scale":1}])).unwrap()[0].views.len(), 1);
+        assert_eq!(layout(json!([{"direction":"front","id":1,"origin":[100,265],"scale":1}])).unwrap()[0].views.len(), 1);
+        for (name, origin) in [("left", [-1., 150.]), ("right", [207., 150.]), ("bottom", [100., -1.])] {
+            let error = layout(json!([{"direction":"front","id":1,"origin":origin,"scale":1}])).err().expect("outside sheet must fail");
+            assert!(error.contains("lies outside the sheet"), "{name} overflow error: {error}");
+        }
+    }
+
+    #[test]
+    fn overflowing_view_layout_and_pdf_keep_a4_page() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let pages = layout_narrow_a4_views(&fonts, json!([{"direction":"front","id":1,"origin":[100,280],"scale":1}])).unwrap();
+        let [page] = pages.as_slice() else { panic!("expected one drawing sheet") };
+        assert_eq!(page.sheet.size_mm, [210.0, 297.0], "page format stays A4");
+        let label = page.sheet.texts.iter().find(|text| text.text == "1:1").expect("scale label");
+        assert!(label.anchor[1] > page.sheet.size_mm[1], "label must sit above the sheet: {:?}", label.anchor);
+        assert!(
+            page.strokes.iter().any(|stroke| match stroke.geometry {
+                Geometry::Line { from, to } => from[1] > page.sheet.size_mm[1] || to[1] > page.sheet.size_mm[1],
+                Geometry::Arc { center, .. } => center[1] > page.sheet.size_mm[1],
+                Geometry::Triangle { points } => points.iter().any(|point| point[1] > page.sheet.size_mm[1]),
+            }),
+            "contour above the sheet must be laid out"
+        );
+        let export = || mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        let pdf = export();
+        assert!(pdf.starts_with(b"%PDF-"), "valid PDF header");
+        assert_eq!(pdf, export(), "PDF export must be deterministic");
+        let pdf_text = String::from_utf8_lossy(&pdf);
+        assert!(pdf_text.contains("/MediaBox"), "PDF page must have a MediaBox");
+        let width_pt = 210.0_f32 * 72.0 / 25.4;
+        let height_pt = 297.0_f32 * 72.0 / 25.4;
+        assert!(pdf_text.contains(&format!("{width_pt}")) && pdf_text.contains(&format!("{height_pt}")), "MediaBox must keep the A4 sheet size");
     }
 }

@@ -2773,6 +2773,90 @@ mod tests {
     }
 
     #[test]
+    fn projected_and_reoriented_views_may_extend_above_top_only() {
+        use super::super::ProjectionDirection::{Front, Top};
+        use super::super::ProjectionSide::{Above, Below, Left, Right};
+
+        let dir = temp_dir("overflow-top");
+        fs::write(
+            dir.join("part.json"),
+            json!({
+                "format": "datum/1",
+                "features": [{"name": "body", "op": "prism", "polygon": [[0, 0], [40, 0], [40, 20], [0, 20]], "z0": 0, "z1": 10}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let write = |name: &str, direction: &str, origin: [f64; 2]| {
+            let path = dir.join(format!("{name}.drawing.json"));
+            let drawing = json!({
+                "format": "datum-drawing/1",
+                "source": "part.json",
+                "sheets": [{
+                    "name": "sheet", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4",
+                    "metadata": {(VIEWS_KEY): [{"direction": direction, "origin": origin, "scale": 1}]}
+                }]
+            });
+            fs::write(&path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+            path
+        };
+
+        // A projected view above a parent near the top crosses the sheet top and is accepted.
+        let path = write("project-above", "front", [30., 260.]);
+        let mut session = DrawingSession::open(&path).unwrap();
+        let mut preview = DrawingPreview::default();
+        let rendered = preview.render(session.doc()).unwrap();
+        let page = &rendered.pages[0];
+        let child = session.doc().projected_view(0, page, DimensionView::Front, Above).unwrap();
+        let projection = page.prepare_projection(child.direction).unwrap();
+        let [_, height] = projection.view_size(child);
+        assert!(child.origin[1] + height > page.sheet.size_mm[1], "projected view must cross the top: {:?}", child.origin);
+        session.add_view(0, child, None).unwrap();
+        let added = preview.render(session.doc()).unwrap();
+        assert_eq!(added.pages[0].views.len(), 2, "projected view above the top must render");
+        assert!(session.is_modified());
+        session.undo().unwrap();
+        assert_eq!(session.doc().sheets()[0]["metadata"][VIEWS_KEY].as_array().unwrap().len(), 1);
+        session.redo().unwrap();
+        session.save().unwrap();
+        assert_eq!(DrawingSession::open(&path).unwrap().doc().sheets()[0]["metadata"][VIEWS_KEY].as_array().unwrap().len(), 2);
+
+        // Left, right and bottom projections keep failing without changing the document.
+        for (name, side, origin) in [("project-below", Below, [30., 20.]), ("project-left", Left, [5., 150.]), ("project-right", Right, [160., 150.])]
+        {
+            let path = write(name, "front", origin);
+            let doc = DrawingDocument::open(&path).unwrap();
+            let rendered = preview.render(&doc).unwrap();
+            let page = &rendered.pages[0];
+            assert!(doc.projected_view(0, page, DimensionView::Front, side).is_err(), "{name} projection must be rejected");
+        }
+
+        // Reorienting a base view whose contour grows above the top is accepted with undo/redo.
+        let path = write("orient-top", "front", [30., 285.]);
+        let mut session = DrawingSession::open(&path).unwrap();
+        session.orient_view(0, DimensionView::Front, Top, &mut preview, &|_| None).unwrap();
+        let turned = preview.render(session.doc()).unwrap();
+        let view = turned.pages[0].views[0];
+        assert_eq!(view.direction, Top);
+        assert!(view.origin[1] + turned.pages[0].targets[&view.key()].size[1] > turned.pages[0].sheet.size_mm[1]);
+        session.undo().unwrap();
+        assert_eq!(preview.render(session.doc()).unwrap().pages[0].views[0].direction, Front);
+        session.redo().unwrap();
+        assert_eq!(preview.render(session.doc()).unwrap().pages[0].views[0].direction, Top);
+
+        // Growing past the right edge is still rejected and leaves no history.
+        let path = write("orient-right", "left", [180., 150.]);
+        let mut session = DrawingSession::open(&path).unwrap();
+        let before = session.doc().sheets().to_vec();
+        let error = session.orient_view(0, DimensionView::Left, Front, &mut preview, &|_| None).unwrap_err();
+        assert!(error.contains("outside the sheet") || error.contains("does not fit"), "right overflow error: {error}");
+        assert!(!session.is_modified());
+        assert!(!session.can_undo());
+        assert_eq!(session.doc().sheets(), before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn drawing_save_rejects_invalid_without_partial_file() {
         let dir = temp_dir("drawing-save-invalid");
         let path = dir.join("drawing.drawing.json");

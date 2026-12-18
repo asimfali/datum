@@ -464,6 +464,11 @@ fn view_rect(page: &DrawingPage, view: &mcadr_model::drawing::DrawingView, point
     Some(Rect::from_two_pos(point([x, y]), point([x + w, y + h])))
 }
 
+/// Paper area for display, selection and view placement: views may extend above the top edge.
+fn page_area(canvas: Rect, paper: Rect) -> Rect {
+    Rect::from_min_max(egui::pos2(paper.left(), canvas.top().min(paper.top())), paper.max)
+}
+
 fn moved_views(
     page: &DrawingPage,
     keys: &BTreeSet<DimensionView>,
@@ -1493,7 +1498,7 @@ impl Preview {
             for (index, page) in self.pages.iter().enumerate() {
                 let point = |[x, y]: [f64; 2]| view.canvas.screen(rect, [x + page.sheet.origin_x_mm, y]);
                 let paper = Rect::from_two_pos(point([0.0, 0.0]), point(page.sheet.size_mm));
-                if !paper.contains(origin) {
+                if !page_area(rect, paper).contains(origin) {
                     continue;
                 }
                 let under = |v: &mcadr_model::drawing::DrawingView| view_rect(page, v, point).is_some_and(|rect| rect.expand(3.).contains(origin));
@@ -1557,13 +1562,14 @@ impl Preview {
         for (index, page) in self.pages.iter().enumerate() {
             let point = |[x, y]: [f64; 2]| view.canvas.screen(rect, [x + page.sheet.origin_x_mm, y]);
             let paper = Rect::from_two_pos(point([0.0, 0.0]), point(page.sheet.size_mm));
-            if !painter.clip_rect().intersects(paper) {
+            let area = page_area(rect, paper);
+            if !painter.clip_rect().intersects(area) {
                 continue;
             }
             let pixel = ui.pixels_per_point().recip();
             painter.rect(paper, 0.0, Color32::WHITE, Stroke::new(pixel, Color32::from_gray(128)), egui::StrokeKind::Inside);
-            let painter = painter.with_clip_rect(paper);
-            let pointer = pointer.filter(|&at| paper.contains(at));
+            let painter = painter.with_clip_rect(area);
+            let pointer = pointer.filter(|&at| area.contains(at));
             let scale = view.canvas.scale as f32;
             let select_pointer = pointer.filter(|_| view.dimension.is_none() && view.placement.is_none() && !placing && !placing_fragment);
             if placing_fragment
@@ -1645,7 +1651,7 @@ impl Preview {
                 }
             }
             if let Some(cmd) = &mut view.creation
-                && let Some(at) = pointer.or(hover).filter(|&p| paper.contains(p))
+                && let Some(at) = pointer.or(hover).filter(|&p| area.contains(p))
             {
                 let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.]);
                 let parent = initial_selection
@@ -1659,7 +1665,7 @@ impl Preview {
             }
             if let Some(tool) = &mut view.placement {
                 let local = |at| view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
-                if let Some(views) = tool.show(page, &painter, point, hover.filter(|&p| paper.contains(p)).map(local), pointer.map(local)) {
+                if let Some(views) = tool.show(page, &painter, point, hover.filter(|&p| area.contains(p)).map(local), pointer.map(local)) {
                     pick = Some(DrawingAction::Views(page, views));
                     view.placement = None;
                 }
