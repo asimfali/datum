@@ -2884,4 +2884,99 @@ mod tests {
         drop(v);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn standalone_model_sketch_window_selects_places_updates_undoes_and_exports_pdf() {
+        let dir = std::env::temp_dir().join(format!("datum-view-linked-sketch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("part.json");
+        let model_text = r#"{"format":"datum/1","parameters":{"d":10},"features":[{"name":"outline","op":"sketch","sketch":{"points":{"o":[0,0]},"circles":{"c":{"center":"o","diameter":"d"}}}}]}"#;
+        std::fs::write(&model, model_text).unwrap();
+        let path = dir.join("linked.drawing.json");
+        DrawingSession::new_empty(&path).unwrap().save().unwrap();
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        let lang = I18n::of("en");
+        let picked = model.clone();
+        let mut h = egui_kittest::Harness::builder().with_size([1100., 800.]).build_ui_state(
+            |ui, d: &mut Standalone| {
+                ui.horizontal(|ui| d.toolbar(ui, &lang));
+                d.show(ui, &BTreeMap::new(), &lang, |_| Some(picked.clone()), OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        assert!(!h.state().sketch_view_tool_active());
+        h.get_by_label("Model sketch").click();
+        h.run();
+        assert!(h.state().sketch_view_tool_active());
+        h.get_by_label("Choose model file…").click();
+        h.run();
+        assert!(h.query_by_label("Click the sheet to place the sketch · Esc to cancel").is_some());
+        let paper = paper_rect(&h, 0);
+        let size = h.state().pages()[0].sheet.size_mm;
+        click_at(&mut h, sheet_screen(paper, size, [100., 120.]));
+        h.run();
+        let views = h.state().doc().unwrap().sketch_views(0).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].document, Path::new("part.json"));
+        assert_eq!(views[0].scale, 1.0);
+        assert!((views[0].origin[0] - 100.0).abs() < 2.0 && (views[0].origin[1] - 120.0).abs() < 2.0, "{:?}", views[0].origin);
+        h.state_mut().wait_preview();
+        let radii = |drawing: &Standalone| {
+            let mut values: Vec<f64> = drawing
+                .pages()
+                .first()
+                .unwrap()
+                .strokes
+                .iter()
+                .filter_map(|stroke| match stroke.geometry {
+                    mcadr_drawing::pdf::Geometry::Arc { radius_mm, .. } => Some(radius_mm),
+                    _ => None,
+                })
+                .collect();
+            values.sort_by(f64::total_cmp);
+            values
+        };
+        assert_eq!(radii(h.state()), [5.0]);
+
+        h.state_mut().set_view_scale(Some(2.0));
+        h.run();
+        click_at(&mut h, sheet_screen(paper, size, [150., 120.]));
+        h.run();
+        let views = h.state().doc().unwrap().sketch_views(0).unwrap();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[1].scale, 2.0);
+        h.state_mut().wait_preview();
+        assert_eq!(radii(h.state()), [2.5, 5.0]);
+
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!h.state().sketch_view_tool_active(), "Esc cancels sketch view placement");
+        h.state_mut().undo().unwrap();
+        assert_eq!(h.state().doc().unwrap().sketch_views(0).unwrap().len(), 1);
+        h.state_mut().undo().unwrap();
+        assert!(h.state().doc().unwrap().sketch_views(0).unwrap().is_empty());
+        h.state_mut().redo().unwrap();
+        h.state_mut().redo().unwrap();
+        assert_eq!(h.state().doc().unwrap().sketch_views(0).unwrap().len(), 2);
+
+        h.state_mut().save().unwrap();
+        assert!(!h.state().is_modified(), "refresh must not open a native discard prompt");
+        let changed = model_text.replace("\"d\":10", "\"d\":20");
+        std::fs::write(&model, changed).unwrap();
+        h.get_by_label("Refresh drawing").click();
+        wait_ready(&mut h);
+        assert_eq!(radii(h.state()), [5.0, 10.0]);
+        let mut drawing = h.into_state();
+        drawing.save().unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["sheets"][0]["metadata"][mcadr_model::drawing::SKETCH_VIEWS_KEY].as_array().unwrap().len(), 2);
+        let pdf = dir.join("linked.pdf");
+        mcadr_model::drawing::write_pdf_files([path.as_path()], None, None, &pdf, Default::default()).unwrap();
+        assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -41,6 +41,49 @@ fn flange_to_face(from: &str) -> Op {
 }
 
 #[test]
+fn requested_roots_keep_order_and_cache_only_their_dependencies() {
+    let (graph, _) = chain(4);
+    let evaluator = Evaluator::default();
+    let selected = evaluator.evaluate_roots(&graph, &[2, 0, 2]);
+    let all = evaluator.evaluate(&graph);
+    assert_eq!((all.computed, all.reused), (2, 3));
+    assert_eq!(selected.len(), 3);
+    for (value, index) in selected.iter().zip([2, 0, 2]) {
+        assert_eq!(value.as_ref().unwrap().hash(), all.results[index].as_ref().unwrap().hash());
+    }
+}
+
+#[test]
+fn requested_roots_repeat_skip_unrelated_bodies_and_reuse_the_cache() {
+    let mut graph = Graph::default();
+    let sketch = graph
+        .add(
+            "sketch",
+            Op::Sketch { sketch: Default::default(), plane: None, face: None, k_factor: None, flat: None, project: Default::default() },
+            &[],
+        )
+        .unwrap();
+    let body = graph.add("body", prism(ngon(4, 5.0)), &[]).unwrap();
+    let moved = graph.add("moved", turn(15.0, Vec3::ZERO), &[body]).unwrap();
+    let evaluator = Evaluator::default();
+    let first = evaluator.evaluate_roots(&graph, &[sketch, sketch]);
+    assert_eq!(first.len(), 2);
+    let value = first[0].as_ref().unwrap();
+    assert!(value.sketch().is_some());
+    assert!(std::sync::Arc::ptr_eq(value, first[1].as_ref().unwrap()), "a repeated root returns the same cached value");
+    // Evaluating the whole graph afterwards computes only the unrelated body branch.
+    let all = evaluator.evaluate(&graph);
+    assert_eq!((all.computed, all.reused), (2, 1));
+    assert!(all.results[moved as usize].is_ok());
+    let again = evaluator.evaluate_roots(&graph, &[moved, sketch, moved]);
+    assert!(std::sync::Arc::ptr_eq(again[0].as_ref().unwrap(), again[2].as_ref().unwrap()));
+    assert!(std::sync::Arc::ptr_eq(again[1].as_ref().unwrap(), value));
+    let unknown = evaluator.evaluate_roots(&graph, &[sketch, 99]);
+    assert!(unknown[0].is_ok());
+    assert!(matches!(&unknown[1], Err(EvalError::Input(message)) if message.contains("unknown node")));
+}
+
+#[test]
 fn chain_evaluates_and_keeps_volume() {
     let (g, last) = chain(10);
     let e = Evaluator::default().evaluate(&g);

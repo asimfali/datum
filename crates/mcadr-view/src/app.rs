@@ -14242,7 +14242,11 @@ impl Viewer {
                 self.select_model_object(element, false);
                 self.docs[self.active].drawing_pick = Some(id);
             }
-            Some(crate::drawing::DrawingAction::Create(_) | crate::drawing::DrawingAction::PlaceFragment(..)) => {
+            Some(
+                crate::drawing::DrawingAction::Create(_)
+                | crate::drawing::DrawingAction::PlaceFragment(..)
+                | crate::drawing::DrawingAction::PlaceSketchView(..),
+            ) => {
                 unreachable!("standalone view in embedded drawing")
             }
             Some(crate::drawing::DrawingAction::Views(page, views) | crate::drawing::DrawingAction::Move(page, views)) => {

@@ -33,7 +33,8 @@ pub mod dimensions;
 mod document;
 pub use command::{DrawingCommand, DrawingEdit, run_drawing};
 pub use document::{
-    DrawingDocument, DrawingPreview, DrawingSession, LocalFragment, PreviewResult, ViewChoicePlane, ViewChoices, ViewSource, load_pdf_graph,
+    DrawingDocument, DrawingPreview, DrawingSession, LocalFragment, PreviewResult, SketchChoice, SketchView, ViewChoicePlane, ViewChoices,
+    ViewSource, load_pdf_graph,
 };
 mod linked;
 mod standard;
@@ -1114,9 +1115,17 @@ fn layout_sources(
         }
         if let Some(value) = node.metadata.get(FRAGMENTS_KEY) {
             let layer = template.resolved_layer(DrawingElement::Contour);
-            for stroke in local_fragment_strokes(value, &models.sketches, &node.name, &layer)? {
-                page.strokes.push(stroke);
-                page.sources.push(None);
+            push_flat_strokes(&mut page, local_fragment_strokes(value, &models.sketches, &node.name, &layer)?);
+        }
+        if let Some(views) = models.linked.get(&node.name) {
+            let layer = template.resolved_layer(DrawingElement::Contour);
+            for instance in views {
+                let view = &instance.view;
+                let (resolved, placed) = &models.prepared[instance.data];
+                let strokes = SketchStrokes { resolved, placed, layer: &layer, origin: view.origin, scale: view.scale }
+                    .run()
+                    .map_err(|e| format!("sheet `{}`: linked sketch view `{:?}`: {e}", node.name, view.sketch.0))?;
+                push_flat_strokes(&mut page, strokes);
             }
         }
         let legend_start = page.strokes.len();
@@ -1129,6 +1138,13 @@ fn layout_sources(
         out.push(page);
     }
     Ok(out)
+}
+
+fn push_flat_strokes(page: &mut DrawingPage, strokes: impl IntoIterator<Item = Stroke<'static>>) {
+    for stroke in strokes {
+        page.strokes.push(stroke);
+        page.sources.push(None);
+    }
 }
 
 fn local_fragment_strokes(
@@ -1154,13 +1170,16 @@ fn local_fragment_strokes(
     let mut strokes = Vec::new();
     for (index, fragment) in fragments.iter().enumerate() {
         let (resolved, placed) = &prepared[fragment.sketch.as_str()];
-        local_sketch_strokes(fragment, resolved, placed, layer, &mut strokes)
-            .map_err(|e| format!("sheet `{sheet}`: local fragment {index}, sketch `{}`: {e}", fragment.sketch))?;
+        strokes.extend(
+            SketchStrokes { resolved, placed, layer, origin: fragment.origin, scale: fragment.scale }
+                .run()
+                .map_err(|e| format!("sheet `{sheet}`: local fragment {index}, sketch `{}`: {e}", fragment.sketch))?,
+        );
     }
     Ok(strokes)
 }
 
-struct LocalSketchStrokes<'a> {
+struct SketchStrokes<'a> {
     resolved: &'a mcadr_sketch::Sketch,
     placed: &'a mcadr_ops::Placed,
     layer: &'a ResolvedLayer,
@@ -1168,7 +1187,7 @@ struct LocalSketchStrokes<'a> {
     scale: f64,
 }
 
-impl LocalSketchStrokes<'_> {
+impl SketchStrokes<'_> {
     fn paper(&self, p: Vec2) -> [f64; 2] {
         [self.origin[0] + p.x / self.scale, self.origin[1] + p.y / self.scale]
     }
@@ -1301,18 +1320,6 @@ impl LocalSketchStrokes<'_> {
     }
 }
 
-fn local_sketch_strokes(
-    fragment: &document::LocalFragment,
-    resolved: &mcadr_sketch::Sketch,
-    placed: &mcadr_ops::Placed,
-    layer: &ResolvedLayer,
-    out: &mut Vec<Stroke<'static>>,
-) -> Result<(), String> {
-    let strokes = LocalSketchStrokes { resolved, placed, layer, origin: fragment.origin, scale: fragment.scale }.run()?;
-    out.extend(strokes);
-    Ok(())
-}
-
 /// Maps projected model millimetres (or blank coordinates) to paper millimetres.
 #[derive(Clone, Copy)]
 struct ViewTransform {
@@ -1409,6 +1416,8 @@ fn vertical_row_axis(view: &mcadr_brep::OrthographicProjection, mid: f64) -> boo
 pub const VIEWS_KEY: &str = "drawing.views";
 /// Sheet metadata: placed instances of the document's local sketches (D453).
 pub const FRAGMENTS_KEY: &str = "drawing.fragments";
+/// Sheet metadata: linked model sketch instances placed on a sheet (D481).
+pub const SKETCH_VIEWS_KEY: &str = "drawing.sketch_views";
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]

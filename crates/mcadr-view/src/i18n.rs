@@ -193,6 +193,7 @@ mod tests {
             include_str!("drawing/dimensions.rs"),
             include_str!("drawing/placement.rs"),
             include_str!("drawing/creation.rs"),
+            include_str!("drawing/sketch_view.rs"),
             include_str!("app/forms/edge_finish.rs"),
             include_str!("app/forms/metadata.rs"),
             include_str!("app/forms/rib.rs"),

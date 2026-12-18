@@ -20,6 +20,7 @@ use crate::canvas::Canvas;
 mod creation;
 mod dimensions;
 mod placement;
+mod sketch_view;
 use dimensions::DimensionTool;
 pub(crate) use placement::{Control, DirectionPick};
 
@@ -114,6 +115,8 @@ pub(crate) struct DrawingView {
     pub(crate) scale: Option<f64>,
     /// Local sketch ID being placed on the sheet by the next click.
     fragment_place: Option<String>,
+    /// Linked model sketch template being placed on the sheet by the next click.
+    sketch_place: Option<mcadr_model::drawing::SketchView>,
 }
 
 pub(crate) enum DrawingAction<'a> {
@@ -123,6 +126,7 @@ pub(crate) enum DrawingAction<'a> {
     Select(&'a DrawingPage, TopoId),
     AddDimension(&'a DrawingPage, DrawingAnnotation),
     PlaceFragment(&'a DrawingPage, [f64; 2]),
+    PlaceSketchView(&'a DrawingPage, [f64; 2]),
 }
 
 pub struct Preview {
@@ -148,6 +152,7 @@ pub(crate) struct Standalone {
     render_needed: bool,
     /// Selected local sketch ID (or the first when none chosen).
     fragment: Option<String>,
+    sketch_tool: sketch_view::SketchViewTool,
     pub(crate) isolation: Option<crate::app::Isolation>,
 }
 
@@ -200,13 +205,19 @@ impl Replacement {
 
 impl LoadedDrawing {
     fn from_result(doc: &DrawingDocument, result: mcadr_model::drawing::PreviewResult) -> Result<Self, String> {
+        let mcadr_model::drawing::PreviewResult { fonts, pages, unavailable, unavailable_sketches, .. } = result;
         let mut warnings = BTreeMap::<PathBuf, Vec<String>>::new();
-        for ((sheet, view), error) in result.unavailable {
+        for ((sheet, view), error) in unavailable {
             let index = doc.sheets().iter().position(|s| s["name"] == sheet).ok_or("unknown sheet")?;
             let source = doc.view_source(index, view)?.ok_or("missing source")?;
             warnings.entry(source.document).or_default().push(format!("{sheet} · {view:?} — {error}"));
         }
-        Ok(Self { preview: Preview { pages: result.pages, fonts: result.fonts }, warnings })
+        for ((sheet, view), error) in unavailable_sketches {
+            let index = doc.sheets().iter().position(|s| s["name"] == sheet).ok_or("unknown sheet")?;
+            let source = doc.sketch_views(index)?.get(view).ok_or("missing sketch view")?.document.clone();
+            warnings.entry(source).or_default().push(format!("{sheet} · sketch {} — {error}", view + 1));
+        }
+        Ok(Self { preview: Preview { pages, fonts }, warnings })
     }
 }
 
@@ -517,6 +528,7 @@ impl Standalone {
             orientation: None,
             render_needed: false,
             fragment: None,
+            sketch_tool: Default::default(),
             isolation: None,
         };
         match DrawingSession::open(&standalone.path) {
@@ -791,11 +803,23 @@ impl Standalone {
     }
 
     pub(crate) fn toggle_fragment_place(&mut self, id: Option<String>) {
+        if id.is_some() {
+            self.cancel_command();
+        }
         self.view.fragment_place = id;
     }
 
     pub(crate) fn place_local_fragment(&mut self, sheet: usize, sketch: &str, origin: [f64; 2], scale: f64) -> Result<usize, String> {
         self.session_edit(|session| session.place_local_fragment(sheet, sketch, origin, scale))
+    }
+
+    pub(crate) fn place_sketch_view(&mut self, sheet: usize, view: mcadr_model::drawing::SketchView) -> Result<usize, String> {
+        self.session_edit(|session| session.place_sketch_view(sheet, view))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sketch_view_tool_active(&self) -> bool {
+        self.sketch_tool.is_active()
     }
 
     pub(crate) fn commit_local_sketch(&mut self, id: &str, sketch: mcadr_sketch::Sketch) -> Result<(), String> {
@@ -811,6 +835,13 @@ impl Standalone {
         self.view.creation = None;
         self.view.dimension = None;
         self.view.move_drag = None;
+        self.cancel_flat_placement();
+    }
+
+    fn cancel_flat_placement(&mut self) {
+        self.view.fragment_place = None;
+        self.sketch_tool.cancel();
+        self.view.sketch_place = None;
     }
 
     fn preview_ready(&self) -> bool {
@@ -826,6 +857,9 @@ impl Standalone {
         ui.add_enabled_ui(ready, |ui| self.view.dimension_toolbar(ui, lang));
         if self.view.dimension.is_some() {
             self.view.creation = None;
+        }
+        if self.view.dimension.is_some() || self.view.creation.is_some() {
+            self.cancel_flat_placement();
         }
     }
 
@@ -1173,7 +1207,10 @@ impl Standalone {
     /// Re-reads the drawing and its linked models, asking about unsaved changes; keeps the view
     /// and clamps the selected sheet.
     pub(crate) fn refresh(&mut self, ctx: &egui::Context, lang: &crate::i18n::I18n, sources: OpenModels) {
-        let cancel = self.is_modified()
+        let modified = self.is_modified();
+        #[cfg(test)]
+        assert!(!modified, "a test must save the drawing before refresh to avoid a native dialog");
+        let cancel = modified
             && rfd::MessageDialog::new()
                 .set_title("MCADR")
                 .set_description(lang.t("drawing-reload-unsaved", "The drawing has unsaved changes. Reload and discard them?"))
@@ -1269,7 +1306,18 @@ impl Standalone {
         }
         self.arrow_projection(ui);
         let mut pick = Some(pick);
+        let template = self.sketch_tool.panel(ui, lang, &self.path, |dir| pick.take()?(dir), &mut sources);
+        self.view.sketch_place = template;
+        if self.sketch_tool.is_active() {
+            self.view.creation = None;
+            self.view.dimension = None;
+            self.view.move_drag = None;
+            self.view.fragment_place = None;
+        }
         self.creation_panel(ui, lang, |dir| pick.take()?(dir), &mut sources);
+        if self.view.creation.is_some() {
+            self.cancel_flat_placement();
+        }
         self.view.dimension_panel(ui, lang);
         let reload = ui
             .horizontal(|ui| {
@@ -1350,6 +1398,18 @@ impl Standalone {
                     if let Err(error) = self.place_local_fragment(sheet, &sketch, origin, scale) {
                         self.error = Some(error);
                     }
+                } else if let Some(DrawingAction::PlaceSketchView(page, origin)) = action {
+                    let name = page.name.clone();
+                    let Some(mut view) = self.view.sketch_place.clone() else { return };
+                    let Some(sheet) = self.doc().and_then(|doc| doc.sheets().iter().position(|sheet| sheet["name"] == name)) else {
+                        self.error = Some(format!("unknown drawing sheet `{name}`"));
+                        return;
+                    };
+                    view.origin = origin;
+                    view.scale = self.view_scale().unwrap_or(1.0);
+                    if let Err(error) = self.place_sketch_view(sheet, view) {
+                        self.error = Some(error);
+                    }
                 }
             }
             Some(Err(error)) => {
@@ -1385,8 +1445,9 @@ impl Preview {
             .iter()
             .fold([0.0_f64; 2], |size, page| [size[0].max(page.sheet.origin_x_mm + page.sheet.size_mm[0]), size[1].max(page.sheet.size_mm[1])]);
         let (rect, response) = ui.allocate_exact_size(ui.available_size().max(Vec2::splat(1.0)), egui::Sense::click_and_drag());
-        if view.fragment_place.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if (view.fragment_place.is_some() || view.sketch_place.is_some()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             view.fragment_place = None;
+            view.sketch_place = None;
             ui.ctx().request_repaint();
         }
         if !view.canvas.adjusted || view.dimension.is_none() && view.creation.is_none() && response.double_clicked() {
@@ -1403,14 +1464,15 @@ impl Preview {
         let selected_parent = initial_selection.and_then(|(sheet, key)| self.pages.get(sheet)?.views.iter().find(|view| view.key() == key).copied());
         let placing = view.creation.as_ref().is_some_and(|cmd| cmd.placing(selected_parent));
         let placing_fragment = view.fragment_place.is_some();
-        if response.clicked() && !placing && !placing_fragment {
+        let placing_sketch = view.sketch_place.is_some();
+        if response.clicked() && !placing && !placing_fragment && !placing_sketch {
             view.selected_view = None;
             view.selected_edge = None;
             ui.ctx().request_repaint();
         }
         let hover = response.hover_pos();
         let mut pick = None;
-        let drag_enabled = view.creation.is_none() && view.dimension.is_none() && view.placement.is_none() && !placing_fragment;
+        let drag_enabled = view.creation.is_none() && view.dimension.is_none() && view.placement.is_none() && !placing_fragment && !placing_sketch;
         let press_origin = ui.input(|input| input.pointer.press_origin());
         let latest_pointer = ui.input(|input| input.pointer.latest_pos());
         let (ctrl, shift) = ui.input(|input| (input.modifiers.ctrl, input.modifiers.shift));
@@ -1500,6 +1562,13 @@ impl Preview {
             {
                 let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
                 pick = Some(DrawingAction::PlaceFragment(page, local));
+            }
+            if placing_sketch
+                && response.clicked()
+                && let Some(at) = response.interact_pointer_pos().filter(|&at| paper.contains(at))
+            {
+                let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
+                pick = Some(DrawingAction::PlaceSketchView(page, local));
             }
             if !page.targets.is_empty() {
                 let bounds = |v: &mcadr_model::drawing::DrawingView| view_rect(page, v, point);
@@ -1843,6 +1912,57 @@ mod tests {
         candidate.save(&path, &mut session, "changed").unwrap();
         assert!(!session.is_modified() && session.can_undo());
         assert!(Standalone::load(&path, &sources).unwrap().warnings.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn standalone_warns_about_missing_linked_sketch_source_and_keeps_local_fragment_editable() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("datum-ui-linked-sketch-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("part.json");
+        let text = r#"{"format":"datum/1","features":[{"name":"outline","op":"sketch","sketch":{"points":{"o":[0,0]},"circles":{"c":{"center":"o","diameter":10}}}}]}"#;
+        fs::write(&model, text).unwrap();
+        let parsed = mcadr_model::parse_doc(text).unwrap();
+        let id = parsed.graph(None).unwrap().nodes().iter().find(|node| node.name == "outline").unwrap().id;
+        let path = dir.join("sheet.drawing.json");
+        let mut session = DrawingSession::new_empty(&path).unwrap();
+        let local = session.create_local_sketch().unwrap();
+        session
+            .edit_local_sketch(
+                &local,
+                serde_json::json!({"points": {"a": [0, 0], "b": [12, 0]}, "lines": {"l": {"from": "a", "to": "b"}}}).as_object().unwrap(),
+            )
+            .unwrap();
+        session.place_local_fragment(0, &local, [100., 100.], 1.0).unwrap();
+        let view = mcadr_model::drawing::SketchView::new(&path, &model, None, mcadr_model::drawing::ViewReference(id), [50., 120.], 1.0).unwrap();
+        session.place_sketch_view(0, view).unwrap();
+        session.save().unwrap();
+        fs::remove_file(&model).unwrap();
+        let line_lengths = |drawing: &LoadedDrawing| {
+            let mut lengths: Vec<f64> = drawing.preview.pages[0]
+                .strokes
+                .iter()
+                .filter_map(|stroke| match stroke.geometry {
+                    mcadr_drawing::pdf::Geometry::Line { from, to } => Some(libm::hypot(to[0] - from[0], to[1] - from[1])),
+                    _ => None,
+                })
+                .collect();
+            lengths.sort_by(f64::total_cmp);
+            lengths
+        };
+        let loaded = Standalone::load(&path, &OpenModels::default()).unwrap();
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(loaded.warnings[Path::new("part.json")][0].contains("sketch"));
+        assert_eq!(line_lengths(&loaded), [12.0]);
+
+        let mut reopened = DrawingSession::open(&path).unwrap();
+        reopened.edit_local_sketch(&local, serde_json::json!({"points": {"b": [18, 0]}}).as_object().unwrap()).unwrap();
+        reopened.save().unwrap();
+        let loaded = Standalone::load(&path, &OpenModels::default()).unwrap();
+        assert_eq!(line_lengths(&loaded), [18.0]);
+        assert_eq!(loaded.warnings[Path::new("part.json")].len(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

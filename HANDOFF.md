@@ -4,7 +4,7 @@
 
 ## Задача
 
-**[В1.5 §3](status/drawing-documents.md), D479–D480.** В `feat/view-occurrences` готовы проекция вхождений (`mcadr-brep/src/orthographic.rs`) и локальный фрагмент без модели. Эскизы и экземпляры в `mcadr-model/src/drawing/document.rs`, штрихи окна и PDF в `drawing.rs`, редактор в `mcadr-view/src/app.rs`. `scripts/check.sh` прошёл, PDF совпали на 1 и 4 потоках. Остаётся ручная приёмка в Windows по плану. Далее — связанный вид эскиза модели. Состав сборки подключим на этапе сборок.
+**[В1.5 §3](status/drawing-documents.md), D479–D481.** #388 в main. В `feat/linked-sketch-view` — связанный эскиз модели, выборочный расчёт графа, окно и PDF. [Пример](architecture/commands.md#связанный-вид-эскиза-d481). `scripts/check.sh` прошёл (без OCP), PDF совпали на 1/4/16 потоках. Далее ручная приёмка в Windows, затем §4. Состав сборки подключим на этапе сборок.
 
 **D477–D478.** Ребрендинг MCADR, расширения `.mpt/.mdw/.mam` и MSI вошли в main (#382–384). Сухой прогон MSI прошёл.
 
