@@ -133,8 +133,19 @@ impl DrawingView {
             tool.error = Some(SupportError::UnsupportedDirection);
         })?;
         let scale = scale.unwrap_or_else(|| projection.initial_scale(page));
-        let view =
-            View { id: Some(id), direction, parent: None, side: None, legacy_key: None, detached: false, support, plane, scale, origin: [0.; 2] };
+        let view = View {
+            id: Some(id),
+            direction,
+            parent: None,
+            section: None,
+            side: None,
+            legacy_key: None,
+            detached: false,
+            support,
+            plane,
+            scale,
+            origin: [0.; 2],
+        };
         tool.root = Some(Root { sheet: sheet.clone(), view, marker, projection });
         tool.picking = None;
         tool.error = None;
@@ -269,6 +280,29 @@ pub(super) fn support_error(i18n: &crate::i18n::I18n, reason: SupportError) -> &
         SupportError::NotPlanar => i18n.t("drawing-view-plane", "The support face must be planar."),
         SupportError::UnsupportedDirection => i18n.t("drawing-view-direction", "Cannot project in this direction."),
         SupportError::DirectionChanged => i18n.t("drawing-view-changed", "The face direction differs from the view. Choose a matching face."),
+        SupportError::MissingParent => {
+            i18n.t("drawing-section-missing-parent", "The parent view of the section contour is missing. Restore it or delete the section contour.")
+        }
+        SupportError::ParentSupportLost => i18n.t("drawing-section-parent-lost", "The parent view lost its support."),
+        SupportError::UnsupportedParent => {
+            i18n.t("drawing-section-unsupported-parent", "Section contours require a Front, Back, Left or Right parent view.")
+        }
+        SupportError::UnsupportedSectionDirection => i18n.t("drawing-section-direction", "Section contours are viewed from Top or Bottom only."),
+        SupportError::MissingAnchor => {
+            i18n.t("drawing-section-missing-anchor", "A section support disappeared from the parent view. Pick two new supports.")
+        }
+        SupportError::AnchorsMismatch => {
+            i18n.t("drawing-section-anchors-mismatch", "Choose two different supports on one horizontal line of the parent view.")
+        }
+        SupportError::InvalidOffset => i18n.t("drawing-section-offset-error", "The section offset must be a finite length."),
+        SupportError::UnsupportedSectionBody => {
+            i18n.t("drawing-section-body", "Section contours require a body with parallel cylindrical holes and round caps.")
+        }
+        SupportError::MissingSectionBody => {
+            i18n.t("drawing-section-missing-body", "The parent view's body cannot be determined on this sheet. Restore the parent's source.")
+        }
+        SupportError::TangentSection => i18n.t("drawing-section-tangent", "The cutting plane touches the body. Move the offset away from faces."),
+        SupportError::EmptySection => i18n.t("drawing-section-empty", "The cutting plane does not intersect the body."),
     }
 }
 
@@ -287,7 +321,7 @@ pub(super) fn next_instance(ids: impl Iterator<Item = u32>) -> Option<u32> {
 impl Tool {
     fn selected_on(&self, page: &DrawingPage) -> Option<View> {
         let (sheet, key) = self.selected.as_ref()?;
-        page.views.iter().find(|v| sheet == &page.name && v.key() == *key).copied()
+        page.views.iter().find(|v| sheet == &page.name && v.key() == *key).cloned()
     }
 
     fn candidate(&self, page: &DrawingPage, selected: View, action: Action, at: [f64; 2]) -> Option<Vec<View>> {
@@ -296,21 +330,35 @@ impl Tool {
             Action::Move => views.iter_mut().find(|v| v.key() == selected.key())?,
             Action::Add(direction) => {
                 let id = next_id(&views)?;
+                let key = selected.key();
+                let side = selected.direction.side_of(direction);
+                let origin = selected.origin;
+                let scale = selected.scale;
+                let detached = selected.detached;
                 views.push(View {
                     id: Some(id),
                     support: None,
                     plane: None,
-                    parent: Some(selected.key()),
-                    side: selected.direction.side_of(direction),
+                    parent: Some(key),
+                    section: None,
+                    side,
                     legacy_key: None,
                     direction,
-                    ..selected
+                    origin,
+                    scale,
+                    detached,
                 });
                 views.last_mut()?
             }
         };
         target.detached = self.detached;
-        page.projection(target.direction).or(self.pending_projection.as_ref())?.center_on(target, at);
+        if target.is_section() {
+            if !page.center_view(target, at) {
+                return None;
+            }
+        } else {
+            page.projection(target.direction).or(self.pending_projection.as_ref())?.center_on(target, at);
+        }
         if matches!(action, Action::Add(_))
             && let Some(centers) = page.centers
             && let Some(placed) = page.centered_views(&views, centers)
@@ -329,9 +377,9 @@ impl Tool {
         hover: Option<[f64; 2]>,
         click: Option<[f64; 2]>,
     ) -> Option<Vec<View>> {
-        let bounds = |v: View| {
+        let bounds = |v: &View| {
             let [x, y] = v.origin;
-            let [w, h] = page.projection(v.direction)?.view_size(v);
+            let [w, h] = page.view_size(v)?;
             Some(Rect::from_two_pos(point([x, y]), point([x + w, y + h])))
         };
         if self.deletion.is_some() || self.picking.is_some() {
@@ -340,7 +388,7 @@ impl Tool {
         if self.root.is_none()
             && self.action.is_none()
             && let Some(at) = click
-            && let Some(v) = page.views.iter().rev().find(|&&v| bounds(v).is_some_and(|r| r.contains(point(at))))
+            && let Some(v) = page.views.iter().rev().find(|v| bounds(v).is_some_and(|r| r.contains(point(at))))
         {
             self.selected = Some((page.name.clone(), v.key()));
         }
@@ -349,26 +397,32 @@ impl Tool {
                 return None;
             }
             let at = click.or(hover)?;
-            let mut view = root.view;
+            let mut view = root.view.clone();
             let center = page.centers.filter(|_| page.views.is_empty()).map_or(at, |c| c.single);
             root.projection.center_on(&mut view, center);
             if let Some(anchor) = root.marker {
-                painter.circle_filled(point(root.projection.project_point(view, anchor)), 3., SELECTED);
+                painter.circle_filled(point(root.projection.project_point(&view, anchor)), 3., SELECTED);
             }
             let mut views = page.views.clone();
             views.push(view);
             views
         } else {
             let selected = self.selected_on(page)?;
-            painter.rect_stroke(bounds(selected)?.expand(3.), 0., Stroke::new(1., SELECTED), egui::StrokeKind::Outside);
+            painter.rect_stroke(bounds(&selected)?.expand(3.), 0., Stroke::new(1., SELECTED), egui::StrokeKind::Outside);
             self.candidate(page, selected, self.action?, click.or(hover)?)?
         };
         let projection =
-            |v: View| page.projection(v.direction).or_else(|| self.root.as_ref().map(|root| &root.projection)).or(self.pending_projection.as_ref());
-        let valid = views.iter().all(|&v| projection(v).is_some_and(|p| p.fits(page, v)));
+            |v: &View| page.projection(v.direction).or_else(|| self.root.as_ref().map(|root| &root.projection)).or(self.pending_projection.as_ref());
+        let valid = views.iter().all(|v| if v.is_section() { page.view_fits(v) } else { projection(v).is_some_and(|p| p.fits(page, v)) });
         let stroke = preview_stroke(valid);
-        for (i, &v) in views.iter().enumerate() {
-            if page.views.get(i) == Some(&v) {
+        for (i, v) in views.iter().enumerate() {
+            if page.views.get(i) == Some(v) {
+                continue;
+            }
+            if v.is_section() {
+                page.for_each_view_segment(v, |line| {
+                    painter.line_segment(line.map(&point), stroke);
+                });
                 continue;
             }
             for line in projection(v)?.view_lines(v) {
@@ -392,7 +446,7 @@ mod tests {
         let mut cache = super::super::Cache::default();
         let original = cache.update(&session);
         let page = &original.as_ref().as_ref().unwrap().pages[0];
-        let front = page.views[0];
+        let front = page.views[0].clone();
         let mut tool = Tool::default();
         let mut placed = None;
         let ctx = egui::Context::default();
@@ -400,7 +454,7 @@ mod tests {
             let painter = ui.painter();
             let point = |[x, y]: [f64; 2]| egui::pos2(x as f32, y as f32);
             tool.show(page, painter, point, None, Some(front.origin.map(|v| v + 1.)));
-            assert_eq!(tool.selected_on(page), Some(front));
+            assert_eq!(tool.selected_on(page), Some(front.clone()));
             tool.action = Some(Action::Add(ProjectionDirection::Top));
             let at = [50., 45.];
             assert!(tool.show(page, painter, point, Some(at), None).is_none());
@@ -415,14 +469,14 @@ mod tests {
         let edited = cache.update(&session);
         let page = &edited.as_ref().as_ref().unwrap().pages[0];
         assert_eq!(page.views, views);
-        let moved = tool.candidate(page, front, Action::Move, [90., 180.]).unwrap();
+        let moved = tool.candidate(page, front.clone(), Action::Move, [90., 180.]).unwrap();
         assert_eq!(moved[3].origin[0], moved[0].origin[0]);
         assert_eq!(moved[2].origin[1], moved[0].origin[1]);
         tool.detached = true;
-        let free = tool.candidate(page, views[3], Action::Move, [50., 45.]).unwrap();
+        let free = tool.candidate(page, views[3].clone(), Action::Move, [50., 45.]).unwrap();
         assert_ne!(free[3].origin[0], front.origin[0]);
         tool.detached = false;
-        let mut restored = tool.candidate(page, free[3], Action::Move, [50., 45.]).unwrap();
+        let mut restored = tool.candidate(page, free[3].clone(), Action::Move, [50., 45.]).unwrap();
         assert_eq!(restored, views);
         restored[0].parent = Some(restored[3].key());
         assert!(resolve_view_links(&mut restored).is_err());
@@ -466,7 +520,7 @@ mod support_tests {
                 DrawingView { placement: Some(Tool { picking: Some(("drawing".into(), None)), ..Default::default() }), ..Default::default() };
             editor.pick_direction(pages, pick).unwrap();
             let root = editor.placement.unwrap().root.unwrap();
-            assert!(root.projection.view_lines(root.view).count() > 0);
+            assert!(root.projection.view_lines(&root.view).count() > 0);
             root.view
         };
         for (axis, expected) in
@@ -483,7 +537,10 @@ mod support_tests {
         for (index, pick) in
             [DirectionPick::Work("section".into()), DirectionPick::Cube([0, -1, 0]), DirectionPick::Cube([1, -1, 1])].into_iter().enumerate()
         {
-            views.push(View { id: Some(index as u32 + 1), origin: [20., 30. + index as f64 * 60.], ..create(pick) });
+            let mut view = create(pick);
+            view.id = Some(index as u32 + 1);
+            view.origin = [20., 30. + index as f64 * 60.];
+            views.push(view);
         }
         assert!(matches!(views[5].direction, Inclined { .. }));
         assert_eq!(views[3].direction, Front);
@@ -520,8 +577,8 @@ mod support_tests {
             view.origin = [32., 63.];
             for scale in [0.5, 2.] {
                 view.scale = scale;
-                let paper = projection.project_point(view, marker.unwrap());
-                assert_eq!(projection.view_coordinates(view, paper), expected);
+                let paper = projection.project_point(&view, marker.unwrap());
+                assert_eq!(projection.view_coordinates(&view, paper), expected);
             }
         }
         let (_, params) = pick(&session, Some(DimensionView::Front), eye, ray);

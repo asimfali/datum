@@ -26,6 +26,8 @@ pub(crate) use placement::{Control, DirectionPick};
 
 use mcadr_drawing::sheet::LayerAssignments;
 pub(crate) const SELECTED: Color32 = Color32::from_rgb(225, 106, 32);
+/// Screen-only overlay colour for the cutting-plane trace and viewing arrow.
+pub(crate) const SECTION_TRACE: Color32 = Color32::from_rgb(128, 0, 160);
 
 pub type PreviewResult = Arc<Result<Preview, String>>;
 
@@ -117,6 +119,8 @@ pub(crate) struct DrawingView {
     fragment_place: Option<String>,
     /// Linked model sketch template being placed on the sheet by the next click.
     sketch_place: Option<mcadr_model::drawing::SketchView>,
+    /// Text being edited for the selected section contour's offset.
+    section_offset: Option<(String, mcadr_model::drawing::dimensions::DimensionView, u64, String)>,
 }
 
 pub(crate) enum DrawingAction<'a> {
@@ -156,6 +160,8 @@ pub(crate) struct Standalone {
     /// Model projection cache shared by every preview of this document, including undo/redo.
     preview: Arc<Mutex<DrawingPreview>>,
     pub(crate) isolation: Option<crate::app::Isolation>,
+    /// Incremented whenever rendered pages are replaced, invalidating creation previews.
+    pages_generation: u64,
 }
 
 struct LoadedDrawing {
@@ -259,11 +265,35 @@ fn direction_label(lang: &crate::i18n::I18n, direction: ProjectionDirection) -> 
     }
 }
 
-fn view_entry(lang: &crate::i18n::I18n, key: DimensionView, parent: Option<DimensionView>, direction: ProjectionDirection) -> ViewEntry {
-    let mut label = direction_label(lang, direction).to_owned();
-    if let DimensionView::Instance(id) = key {
-        label.push_str(&format!(" #{id}"));
+fn section_side_label(lang: &crate::i18n::I18n, direction: ProjectionDirection) -> &str {
+    match direction {
+        ProjectionDirection::Top => lang.t("drawing-section-from-plus-z", "From +Z"),
+        ProjectionDirection::Bottom => lang.t("drawing-section-from-minus-z", "From −Z"),
+        _ => direction_label(lang, direction),
     }
+}
+
+fn view_entry(
+    lang: &crate::i18n::I18n,
+    key: DimensionView,
+    parent: Option<DimensionView>,
+    direction: ProjectionDirection,
+    section: bool,
+) -> ViewEntry {
+    let mut label = if section {
+        let mut label = lang.t("drawing-section-tree", "Section contours").to_owned();
+        if let DimensionView::Instance(id) = key {
+            label.push_str(&format!(" #{id}"));
+        }
+        label.push_str(&format!(" · {}", section_side_label(lang, direction)));
+        label
+    } else {
+        let mut label = direction_label(lang, direction).to_owned();
+        if let DimensionView::Instance(id) = key {
+            label.push_str(&format!(" #{id}"));
+        }
+        label
+    };
     if let Some(parent) = parent {
         label.push_str(&format!(" · {} {}", lang.t("drawing-view-parent", "parent"), dimensions::view_label(lang, parent)));
     }
@@ -328,7 +358,7 @@ fn metadata_layout(entries: &[Value], lang: &crate::i18n::I18n) -> Vec<ViewEntry
             let key = metadata_view_key(view)?;
             let direction = ProjectionDirection::deserialize(view.get("direction")?).ok()?;
             let parent = view.get("parent").and_then(|value| DimensionView::deserialize(value).ok());
-            let mut entry = view_entry(lang, key, parent, direction);
+            let mut entry = view_entry(lang, key, parent, direction, view.get("section").is_some());
             if parent.is_none()
                 && let Some(source) = view.get("source").and_then(Value::as_object)
             {
@@ -350,7 +380,7 @@ fn metadata_layout(entries: &[Value], lang: &crate::i18n::I18n) -> Vec<ViewEntry
 }
 
 fn preview_layout(page: &DrawingPage, lang: &crate::i18n::I18n) -> Vec<ViewEntry> {
-    page.views.iter().map(|view| view_entry(lang, view.key(), view.parent, view.direction)).collect()
+    page.views.iter().map(|view| view_entry(lang, view.key(), view.parent, view.direction, view.is_section())).collect()
 }
 
 fn dimension_lines(metadata: Option<&Value>, lang: &crate::i18n::I18n) -> Option<Vec<String>> {
@@ -460,13 +490,34 @@ fn detached_for_move(page: &DrawingPage, selected: DimensionView, delta: [f64; 2
 
 fn view_rect(page: &DrawingPage, view: &mcadr_model::drawing::DrawingView, point: impl Fn([f64; 2]) -> Pos2) -> Option<Rect> {
     let [x, y] = view.origin;
-    let [w, h] = page.targets.get(&view.key())?.size;
+    let [w, h] = page.view_size(view)?;
     Some(Rect::from_two_pos(point([x, y]), point([x + w, y + h])))
 }
 
 /// Paper area for display, selection and view placement: views may extend above the top edge.
 fn page_area(canvas: Rect, paper: Rect) -> Rect {
     Rect::from_min_max(egui::pos2(paper.left(), canvas.top().min(paper.top())), paper.max)
+}
+
+/// Temporary screen overlay: cutting-plane trace across the parent view and a viewing arrow
+/// pointing from the chosen ±Z side. Never added to sheet strokes, texts or PDF.
+pub(crate) fn paint_section_trace(painter: &egui::Painter, point: &impl Fn([f64; 2]) -> Pos2, trace: [[f64; 2]; 2], direction: ProjectionDirection) {
+    let [a, b] = trace;
+    let trace_stroke = Stroke::new(1.5, SECTION_TRACE);
+    painter.line_segment([point(a), point(b)], trace_stroke);
+    let side = match direction {
+        ProjectionDirection::Top => 1.0,
+        ProjectionDirection::Bottom => -1.0,
+        _ => return,
+    };
+    let mid_x = f64::midpoint(a[0], b[0]);
+    let trace_y = f64::midpoint(a[1], b[1]);
+    let tail = [mid_x, trace_y + side * 8.0];
+    let head = [mid_x, trace_y + side * 1.0];
+    let wing_y = trace_y + side * 4.0;
+    painter.line_segment([point(tail), point(head)], trace_stroke);
+    painter.line_segment([point(head), point([mid_x - 2.0, wing_y])], trace_stroke);
+    painter.line_segment([point(head), point([mid_x + 2.0, wing_y])], trace_stroke);
 }
 
 fn moved_views(
@@ -478,7 +529,7 @@ fn moved_views(
     page.views
         .iter()
         .map(|view| {
-            let mut moved = *view;
+            let mut moved = view.clone();
             if keys.contains(&moved.key()) {
                 moved.origin = [moved.origin[0] + delta[0], moved.origin[1] + delta[1]];
             }
@@ -492,30 +543,28 @@ fn moved_views(
 
 fn moved_views_fit(page: &DrawingPage, keys: &BTreeSet<DimensionView>, delta: [f64; 2]) -> bool {
     page.views.iter().filter(|view| keys.contains(&view.key())).all(|view| {
-        let mut moved = *view;
+        let mut moved = view.clone();
         moved.origin = [moved.origin[0] + delta[0], moved.origin[1] + delta[1]];
-        page.view_projection(moved).is_some_and(|projection| projection.fits_sheet(page, moved))
+        page.view_fits_sheet(&moved)
     })
 }
 
 /// `view` and every view linked to it through `parent`, transitively, all at `scale`. Each scaled
-/// view keeps the centre of its projected frame in sheet millimetres; without a projection only
-/// its scale changes.
+/// view keeps the centre of its frame in sheet millimetres; section contours are centred on
+/// their own geometry and keep their cutting plane and supports.
 pub(crate) fn scaled_views(page: &DrawingPage, view: DimensionView, scale: f64) -> Vec<mcadr_model::drawing::DrawingView> {
     let linked = linked_view_keys(page, view);
     page.views
         .iter()
         .map(|view| {
             if !linked.contains(&view.key()) {
-                return *view;
+                return view.clone();
             }
-            let mut scaled = *view;
-            if let Some(projection) = page.view_projection(*view) {
-                let center = projection.view_center(*view);
-                scaled.scale = scale;
-                projection.center_on(&mut scaled, center);
-            } else {
-                scaled.scale = scale;
+            let mut scaled = view.clone();
+            let center = page.view_center(view);
+            scaled.scale = scale;
+            if let Some(center) = center {
+                page.center_view(&mut scaled, center);
             }
             scaled
         })
@@ -543,6 +592,7 @@ impl Standalone {
             sketch_tool: Default::default(),
             preview: Arc::new(Mutex::new(DrawingPreview::default())),
             isolation: None,
+            pages_generation: 0,
         };
         match DrawingSession::open(&standalone.path) {
             Ok(session) => {
@@ -592,6 +642,8 @@ impl Standalone {
                 Ok(result) => result,
                 Err(error) => Err(error.to_string()),
             });
+            self.pages_generation = self.pages_generation.wrapping_add(1);
+            self.view.section_offset = None;
         }
     }
 
@@ -693,6 +745,7 @@ impl Standalone {
                 self.orientation = None;
                 self.render_needed = true;
                 self.error = None;
+                self.view.section_offset = None;
             }
             Err(error) => self.error = Some(error.clone()),
         }
@@ -794,7 +847,7 @@ impl Standalone {
         let (index, key) = self.selection()?;
         let page = self.current()?.preview.pages.get(index)?;
         let view = page.views.iter().find(|view| view.key() == key)?;
-        Some((page, *view))
+        Some((page, view.clone()))
     }
 
     pub(crate) fn view_scale(&self) -> Option<f64> {
@@ -918,7 +971,7 @@ impl Standalone {
             .iter()
             .filter_map(|new| {
                 let old = old_by.get(&new.key())?;
-                (new.origin != old.origin || new.detached != old.detached).then(|| (new.key(), *new))
+                (new.origin != old.origin || new.detached != old.detached).then(|| (new.key(), new.clone()))
             })
             .collect();
         if changed.is_empty() {
@@ -973,7 +1026,7 @@ impl Standalone {
         let Some((page, view)) = self.selected_view() else { return Err("no drawing view selected".into()) };
         let scaled = scaled_views(page, view.key(), scale);
         let changed: BTreeMap<DimensionView, mcadr_model::drawing::DrawingView> =
-            page.views.iter().zip(scaled).filter(|&(old, new)| old != &new).map(|(old, new)| (old.key(), new)).collect();
+            page.views.iter().zip(scaled).filter(|(old, new)| *old != new).map(|(old, new)| (old.key(), new)).collect();
         let sheet_name = page.name.clone();
         self.session_edit(|session| {
             session.edit(|doc| {
@@ -999,6 +1052,9 @@ impl Standalone {
 
     #[cfg(test)]
     pub(crate) fn select_view(&mut self, index: usize, key: DimensionView) {
+        if self.view.selected_view != Some((index, key)) {
+            self.view.section_offset = None;
+        }
         self.view.selected_view = Some((index, key));
         let name = self.pages().get(index).map(|page| page.name.clone());
         let sheet = name.and_then(|name| {
@@ -1019,6 +1075,7 @@ impl Standalone {
         self.cancel_command();
         self.view.selected_view = None;
         self.view.selected_edge = None;
+        self.view.section_offset = None;
         self.isolation = None;
     }
 
@@ -1179,6 +1236,7 @@ impl Standalone {
         if let Some((sheet, page_index, key)) = view_click {
             let command = self.view.creation.take();
             self.select_sheet(sheet);
+            self.view.section_offset = None;
             self.view.creation = command;
             self.view.selected_view = page_index.map(|page| (page, key));
             rename = None;
@@ -1261,6 +1319,8 @@ impl Standalone {
                 Ok(Ok(candidate)) => {
                     self.clear_selection();
                     self.replacement = Some(candidate);
+                    self.pages_generation = self.pages_generation.wrapping_add(1);
+                    self.view.section_offset = None;
                 }
                 Ok(Err(error)) => self.error = Some(error),
                 Err(error) => self.error = Some(error.to_string()),
@@ -1292,6 +1352,8 @@ impl Standalone {
                         self.pending = None;
                         self.render_needed = false;
                         self.error = None;
+                        self.pages_generation = self.pages_generation.wrapping_add(1);
+                        self.view.section_offset = None;
                     }
                     Err(error) => {
                         self.error = Some(error);
@@ -1333,6 +1395,7 @@ impl Standalone {
             self.cancel_flat_placement();
         }
         self.view.dimension_panel(ui, lang);
+        self.section_panel(ui, lang, &mut sources);
         let reload = ui
             .horizontal(|ui| {
                 self.orientation_menu(ui, lang, &mut sources);
@@ -1387,7 +1450,9 @@ impl Standalone {
                 let ready = self.preview_ready();
                 let action = ui.add_enabled_ui(ready, |ui| drawing.preview.show(ui, &mut self.view, colors, |_, _| false)).inner;
                 if let Some(DrawingAction::Create(view)) = action {
-                    if let Err(error) = self.commit_view(view) {
+                    let models = sources();
+                    let lookup = |path: &Path| models.lookup(path);
+                    if let Err(error) = self.commit_view(view, &lookup) {
                         self.error = Some(error);
                     }
                 } else if let Some(DrawingAction::AddDimension(page, dimension)) = action {
@@ -1476,13 +1541,14 @@ impl Preview {
             .then(|| response.interact_pointer_pos())
             .flatten();
         let initial_selection = view.selected_view;
-        let selected_parent = initial_selection.and_then(|(sheet, key)| self.pages.get(sheet)?.views.iter().find(|view| view.key() == key).copied());
+        let selected_parent = initial_selection.and_then(|(sheet, key)| self.pages.get(sheet)?.views.iter().find(|view| view.key() == key).cloned());
         let placing = view.creation.as_ref().is_some_and(|cmd| cmd.placing(selected_parent));
         let placing_fragment = view.fragment_place.is_some();
         let placing_sketch = view.sketch_place.is_some();
         if response.clicked() && !placing && !placing_fragment && !placing_sketch {
             view.selected_view = None;
             view.selected_edge = None;
+            view.section_offset = None;
             ui.ctx().request_repaint();
         }
         let hover = response.hover_pos();
@@ -1515,6 +1581,9 @@ impl Preview {
                 });
                 if let Some(key) = key {
                     let axes = page.views.iter().find(|candidate| candidate.key() == key).map_or_else(BTreeSet::new, |view| linked_axes(page, view));
+                    if view.selected_view != Some((index, key)) {
+                        view.section_offset = None;
+                    }
                     view.selected_view = Some((index, key));
                     view.selected_edge = None;
                     view.move_drag = Some(ViewMove {
@@ -1586,13 +1655,16 @@ impl Preview {
                 let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.0]);
                 pick = Some(DrawingAction::PlaceSketchView(page, local));
             }
-            if !page.targets.is_empty() {
+            if !page.views.is_empty() {
                 let bounds = |v: &mcadr_model::drawing::DrawingView| view_rect(page, v, point);
                 if let Some(at) = select_pointer {
                     let mut hits = page.views.iter().filter(|v| bounds(v).is_some_and(|rect| rect.expand(3.).contains(at)));
                     if let Some(v) = hits.next()
                         && hits.next().is_none()
                     {
+                        if view.selected_view != Some((index, v.key())) {
+                            view.section_offset = None;
+                        }
                         view.selected_view = Some((index, v.key()));
                     }
                 }
@@ -1638,16 +1710,25 @@ impl Preview {
                     pick = Some(DrawingAction::Select(page, id));
                 }
             }
+            if view.creation.is_none()
+                && let Some((_, key)) = view.selected_view.filter(|(sheet, _)| *sheet == index)
+                && let Some(section) = page.views.iter().find(|view| view.key() == key && view.is_section())
+                && let Some(section_preview) = page.section_preview(section)
+                && let Some(parent_key) = section.parent
+                && let Some(parent) = page.views.iter().find(|view| view.key() == parent_key)
+                && let Some(projection) = page.view_projection(parent)
+            {
+                let trace = section_preview.trace().map(|point| projection.project_frame_point(parent, point));
+                paint_section_trace(&painter, &point, trace, section.direction);
+            }
             if let Some(drag) = view.move_drag.as_ref().filter(|drag| drag.page == index && drag.delta != [0.0, 0.0]) {
                 let keys = drag.keys();
                 let stroke = placement::preview_stroke(moved_views_fit(page, &keys, drag.delta));
                 let detach = detached_for_move(page, drag.selected, drag.delta, drag.all);
                 for moved in moved_views(page, &keys, drag.delta, &detach).into_iter().filter(|moved| keys.contains(&moved.key())) {
-                    if let Some(projection) = page.view_projection(moved) {
-                        for line in projection.view_lines(moved) {
-                            painter.line_segment(line.map(&point), stroke);
-                        }
-                    }
+                    page.for_each_view_segment(&moved, |line| {
+                        painter.line_segment(line.map(&point), stroke);
+                    });
                 }
             }
             if let Some(cmd) = &mut view.creation
@@ -1656,8 +1737,9 @@ impl Preview {
                 let local = view.canvas.local(rect, at, [page.sheet.origin_x_mm, 0.]);
                 let parent = initial_selection
                     .filter(|(sheet, _)| *sheet == index)
-                    .and_then(|(_, key)| page.views.iter().find(|view| view.key() == key).copied());
-                if let Some(candidate) = cmd.preview(page, parent, view.scale, &painter, point, local)
+                    .and_then(|(_, key)| page.views.iter().find(|view| view.key() == key).cloned());
+                let hover_pos = hover.filter(|&p| area.contains(p));
+                if let Some(candidate) = cmd.preview(page, parent, view.scale, &painter, point, local, hover_pos, pointer)
                     && pointer.is_some()
                 {
                     pick = Some(DrawingAction::Create(candidate));
@@ -1713,7 +1795,7 @@ impl Preview {
         let mut cap_points = HashSet::new();
         // epaint uses its font atlas up to this physical radius.
         let small_cap_radius = 8.0 / libm::powf(2.0, 0.25) / pixels_per_point;
-        let placed = page.strokes.iter().copied().zip(&page.sources).enumerate().map(|(index, (stroke, &source))| {
+        let placed = page.strokes.iter().cloned().zip(&page.sources).enumerate().map(|(index, (stroke, &source))| {
             let source = if page.unfold.is_some() || contour.is_some_and(|range| range.contains(&index)) { source } else { None };
             (stroke, source, false)
         });
@@ -2204,7 +2286,7 @@ mod tests {
     }
 
     fn projected_centre(page: &DrawingPage, view: &mcadr_model::drawing::DrawingView) -> [f64; 2] {
-        let [w, h] = page.view_projection(*view).unwrap().view_size(*view);
+        let [w, h] = page.view_projection(view).unwrap().view_size(view);
         [view.origin[0] + w / 2.0, view.origin[1] + h / 2.0]
     }
 

@@ -591,9 +591,9 @@ mod tests {
         let origins = |views: &[crate::drawing::DrawingView]| views.iter().map(|v| v.origin).collect::<Vec<_>>();
         assert_eq!(origins(&first.views), [[59., 213.], [59., 109.], [151., 213.]]);
         let centers = first.centers.unwrap();
-        let [main, top, side] = first.views[..] else { panic!("expected three views") };
-        assert_eq!(origins(&first.centered_views(&[side, main], centers).unwrap()), [[151., 163.], [59., 163.]]);
-        assert_eq!(origins(&first.centered_views(&[top, main], centers).unwrap()), [[97., 109.], [97., 213.]]);
+        let [main, top, side] = &first.views[..] else { panic!("expected three views") };
+        assert_eq!(origins(&first.centered_views(&[side.clone(), main.clone()], centers).unwrap()), [[151., 163.], [59., 163.]]);
+        assert_eq!(origins(&first.centered_views(&[top.clone(), main.clone()], centers).unwrap()), [[97., 109.], [97., 213.]]);
         let mut moved = first.views.clone();
         moved[0].origin = [45., 180.];
         s.execute("set_drawing_views", &json!({"sheet":"drawing","views":moved})).unwrap();
@@ -629,7 +629,7 @@ mod tests {
             s.execute("open", &json!({"path":path})).unwrap();
             s.execute("add", &json!({"op":"drawing_sheet","name":"drawing","inputs":[part],"standard":"ESKD","format":"A4"})).unwrap();
             let page = s.drawing_pages().unwrap().0.remove(0);
-            let [view] = page.views[..] else { panic!("expected one profile") };
+            let [view] = &page.views[..] else { panic!("expected one profile") };
             let size = page.projection(view.direction).unwrap().view_size(view);
             assert_eq!([view.origin[0] + size[0] / 2., view.origin[1] + size[1] / 2.], page.centers.unwrap().single);
         }

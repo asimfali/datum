@@ -6105,12 +6105,12 @@ impl Viewer {
                 .map(|preview| preview.pages.as_slice())
                 .unwrap_or_default();
             let selected = selected_drawing_view(&doc.drawing_view, doc.drawing_pick, pages);
-            let page = selected.map(|(page, _)| page).or(pages.first());
+            let page = selected.as_ref().map(|(page, _)| *page).or_else(|| pages.first());
             let i18n = &self.i18n;
             ui.separator();
             ui.add_enabled_ui(!pages.is_empty(), |ui| {
                 ui.label(i18n.t("drawing-scale", "Scale"));
-                let current = selected.map(|(_, view)| view.scale).or(doc.drawing_view.scale);
+                let current = selected.as_ref().map(|(_, view)| view.scale).or(doc.drawing_view.scale);
                 let text = current.map_or_else(|| i18n.t("drawing-scale-auto", "Auto").to_owned(), |scale| scale_name(scale).to_owned());
                 egui::ComboBox::from_id_salt("drawing-scale").selected_text(text).show_ui(ui, |ui| {
                     if ui.selectable_label(current.is_none(), i18n.t("drawing-scale-auto", "Auto")).clicked() {
@@ -6121,7 +6121,7 @@ impl Viewer {
                         if ui.selectable_label(current == Some(scale), label).clicked() {
                             doc.drawing_view.scale = Some(scale);
                             if current != Some(scale)
-                                && let Some((page, view)) = selected
+                                && let Some((page, view)) = selected.as_ref()
                             {
                                 command = Some((
                                     "set_drawing_views",
@@ -6191,7 +6191,7 @@ impl Viewer {
         let i18n = &self.i18n;
         let landscape = matches!(drawing.selected_orientation(), Some(mcadr_drawing::sheet::Orientation::Landscape));
         let selected_view = drawing.selected_view().map(|(_, view)| view);
-        let scale_current = selected_view.map(|view| view.scale).or_else(|| drawing.view_scale());
+        let scale_current = selected_view.as_ref().map(|view| view.scale).or_else(|| drawing.view_scale());
         let sheet_index = drawing.doc().map(|_| drawing.selected_sheet());
         let format_current = drawing
             .doc()
@@ -13817,7 +13817,7 @@ fn selected_drawing_view<'a>(
         let pick = pick?;
         let reference = mcadr_model::drawing::ViewReference(pick);
         pages.iter().find_map(|page| {
-            page.views.iter().find(|view| view.support == Some(reference) || view.plane == Some(reference)).map(|view| (page, *view))
+            page.views.iter().find(|view| view.support == Some(reference) || view.plane == Some(reference)).map(|view| (page, view.clone()))
         })
     })
 }

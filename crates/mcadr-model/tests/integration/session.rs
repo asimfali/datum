@@ -1006,15 +1006,15 @@ fn built_in_drawing_scale_keeps_manual_dimension_placement_and_follows_shift() {
     let sheet = s.graph().find("drawing").unwrap() as usize;
     let original: [f64; 2] = serde_json::from_value(s.graph().nodes()[sheet].metadata[METADATA_KEY][0]["placement"].clone()).unwrap();
     let old_centres: Vec<(DimensionView, [f64; 2])> =
-        page.views.iter().map(|view| (view.key(), page.view_projection(*view).unwrap().view_center(*view))).collect();
+        page.views.iter().map(|view| (view.key(), page.view_projection(view).unwrap().view_center(view))).collect();
     let target = if page.views[0].scale == 4.0 { 2.0 } else { 4.0 };
     let scaled = |scale: f64, shift: [f64; 2]| -> Vec<DrawingView> {
         page.views
             .iter()
             .map(|view| {
-                let projection = page.view_projection(*view).unwrap();
-                let center = projection.view_center(*view);
-                let mut scaled = *view;
+                let projection = page.view_projection(view).unwrap();
+                let center = projection.view_center(view);
+                let mut scaled = view.clone();
                 scaled.scale = scale;
                 projection.center_on(&mut scaled, center);
                 scaled.origin = [scaled.origin[0] + shift[0], scaled.origin[1] + shift[1]];
@@ -1030,7 +1030,7 @@ fn built_in_drawing_scale_keeps_manual_dimension_placement_and_follows_shift() {
     for (key, center) in &old_centres {
         let view = updated.views.iter().find(|view| view.key() == *key).unwrap();
         assert_eq!(view.scale, target);
-        assert_eq!(updated.view_projection(*view).unwrap().view_center(*view), *center);
+        assert_eq!(updated.view_projection(view).unwrap().view_center(view), *center);
     }
 
     run(&mut s, "undo", Value::Null);
@@ -1040,7 +1040,7 @@ fn built_in_drawing_scale_keeps_manual_dimension_placement_and_follows_shift() {
     let updated = s.drawing_pages().unwrap().0.remove(0);
     for (key, center) in &old_centres {
         let view = updated.views.iter().find(|view| view.key() == *key).unwrap();
-        assert_eq!(updated.view_projection(*view).unwrap().view_center(*view), [center[0] + 5.0, center[1] - 2.0]);
+        assert_eq!(updated.view_projection(view).unwrap().view_center(view), [center[0] + 5.0, center[1] - 2.0]);
     }
 }
 

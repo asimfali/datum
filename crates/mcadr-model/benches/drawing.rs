@@ -74,7 +74,7 @@ fn open_session(model: &Value, name: &str) -> (Session, Vec<DrawingView>) {
 fn shifted(base: &[DrawingView], offset: f64) -> Vec<DrawingView> {
     base.iter()
         .map(|view| {
-            let mut view = *view;
+            let mut view = view.clone();
             view.origin[0] += offset;
             view
         })

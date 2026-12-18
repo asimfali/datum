@@ -10,7 +10,7 @@ use mcadr_model::drawing::dimensions::{
 
 use super::{DrawingView, SELECTED, arc_points, path_distance_sq};
 
-const PICK_RADIUS_SQ: f32 = 100.0;
+pub(super) const PICK_RADIUS_SQ: f32 = 100.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {

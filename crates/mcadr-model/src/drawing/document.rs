@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use super::{
-    DimensionView, DrawingView, FRAGMENTS_KEY, ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY, VIEWS_KEY, ViewReference, load_standard,
-    resolve_standard, resolve_view_links,
+    DimensionView, DrawingView, FRAGMENTS_KEY, ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY, SectionView, VIEWS_KEY, ViewReference,
+    load_standard, resolve_standard, resolve_view_links,
 };
 use crate::session::UNDO_DEPTH;
 use crate::{add_feature, build_graph, patch_sketch};
@@ -393,6 +393,7 @@ impl DrawingDocument {
             direction,
             scale: parent.scale,
             parent: Some(key),
+            section: None,
             side: Some(side),
             legacy_key: None,
             origin: parent.origin,
@@ -401,14 +402,14 @@ impl DrawingDocument {
             detached: false,
         };
         let gap = self.sheet_standard(index)?.view_gap_mm;
-        let child = projection.view_size(view);
+        let child = projection.view_size(&view);
         match side {
             Above => view.origin[1] += target.size[1] + gap,
             Below => view.origin[1] -= gap + child[1],
             Right => view.origin[0] += target.size[0] + gap,
             Left => view.origin[0] -= gap + child[0],
         }
-        if !projection.fits_placement(page, view) {
+        if !projection.fits_placement(page, &view) {
             return Err("projected view does not fit on the sheet or overlaps another view".into());
         }
         Ok(view)
@@ -449,6 +450,40 @@ impl DrawingDocument {
             }
         }
         Ok(keys)
+    }
+
+    /// Replace the cutting-plane supports and viewing side of an existing section contour view.
+    pub fn update_section_view(
+        &mut self,
+        index: usize,
+        key: DimensionView,
+        direction: ProjectionDirection,
+        section: SectionView,
+    ) -> Result<(), String> {
+        let sheet = self.sheets_mut().get_mut(index).ok_or("unknown drawing sheet")?;
+        let entries = sheet.get_mut("metadata").and_then(|m| m.get_mut(VIEWS_KEY)).and_then(Value::as_array_mut).ok_or("missing views")?;
+        let mut views = Vec::with_capacity(entries.len());
+        for entry in entries.iter() {
+            let mut value = entry.clone();
+            if let Some(object) = value.as_object_mut() {
+                object.remove("source");
+            }
+            views.push(serde::Deserialize::deserialize(&value).map_err(|e: serde_json::Error| e.to_string())?);
+        }
+        resolve_view_links(&mut views)?;
+        let position = views.iter().position(|view| view.key() == key).ok_or("unknown view")?;
+        if views[position].section.is_none() {
+            return Err("view is not a section contour".into());
+        }
+        views[position].direction = direction;
+        views[position].section = Some(section);
+        resolve_view_links(&mut views)?;
+        let source = entries[position].as_object_mut().and_then(|object| object.remove("source"));
+        entries[position] = serde_json::to_value(&views[position]).map_err(|e| e.to_string())?;
+        if let Some(source) = source {
+            entries[position]["source"] = source;
+        }
+        Ok(())
     }
 
     /// Explicit view source, following projection links without loading the model.
@@ -889,6 +924,39 @@ impl DrawingSession {
         self.edit(|doc| doc.append_view(index, view, source))
     }
 
+    /// Render a candidate section edit and verify its layout, support and fit before keeping it.
+    fn check_section_view(
+        doc: &DrawingDocument,
+        index: usize,
+        key: DimensionView,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<(), String> {
+        let result = preview.render_with(doc, lookup)?;
+        let name = doc.sheets().get(index).ok_or("unknown drawing sheet")?["name"].as_str().ok_or("missing sheet name")?.to_owned();
+        if let Some(reason) = result.unavailable.get(&(name.clone(), key)) {
+            return Err(reason.clone());
+        }
+        let page = result.pages.iter().find(|page| page.name == name).ok_or("missing drawing page")?;
+        let placed = page.views.iter().find(|v| v.key() == key).ok_or("missing placed view")?;
+        if let Some(reason) = page.lost_supports.get(&key) {
+            return Err(format!("section contours lost support: {reason:?}"));
+        }
+        if !page.view_fits_placement(placed) {
+            return Err("section contours do not fit on the sheet or overlap another view".into());
+        }
+        Ok(())
+    }
+
+    /// Add a section contour view only after its layout and fit checks succeed.
+    pub fn add_section_view(&mut self, index: usize, view: DrawingView, preview: &mut DrawingPreview, lookup: &Lookup<'_>) -> Result<(), String> {
+        self.edit(|doc| {
+            let key = view.key();
+            doc.append_view(index, view, None)?;
+            Self::check_section_view(doc, index, key, preview, lookup)
+        })
+    }
+
     pub fn orient_view(
         &mut self,
         index: usize,
@@ -906,11 +974,30 @@ impl DrawingSession {
             }
             let page = result.pages.iter().find(|p| p.name == name).ok_or("missing drawing page")?;
             for v in page.views.iter().filter(|v| branch.contains(&v.key())) {
-                if !page.view_projection(*v).is_some_and(|p| p.fits_placement(page, *v)) {
+                if let Some(reason) = page.lost_supports.get(&v.key()) {
+                    return Err(format!("reoriented view lost its support: {reason:?}"));
+                }
+                if !page.view_fits_placement(v) {
                     return Err("reoriented view does not fit on the sheet or overlaps another view".into());
                 }
             }
             Ok(())
+        })
+    }
+
+    /// Change a section contour's viewing side or offset only after it lays out and fits.
+    pub fn update_section(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        direction: ProjectionDirection,
+        section: SectionView,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<(), String> {
+        self.edit(|doc| {
+            doc.update_section_view(index, view, direction, section)?;
+            Self::check_section_view(doc, index, view, preview, lookup)
         })
     }
 
@@ -1243,7 +1330,7 @@ impl Models {
     }
 }
 
-type Lookup<'a> = dyn Fn(&Path) -> Option<&'a crate::levels::Doc> + 'a;
+pub type Lookup<'a> = dyn Fn(&Path) -> Option<&'a crate::levels::Doc> + 'a;
 
 fn model_graph(path: &Path, level: Option<&str>, lookup: &Lookup<'_>) -> Result<Graph, String> {
     if let Some(doc) = lookup(path) {
@@ -2373,6 +2460,7 @@ mod tests {
             support: None,
             plane: None,
             parent: None,
+            section: None,
             detached: false,
             id: Some(1),
             direction: ProjectionDirection::Front,
@@ -2809,7 +2897,7 @@ mod tests {
         let page = &rendered.pages[0];
         let child = session.doc().projected_view(0, page, DimensionView::Front, Above).unwrap();
         let projection = page.prepare_projection(child.direction).unwrap();
-        let [_, height] = projection.view_size(child);
+        let [_, height] = projection.view_size(&child);
         assert!(child.origin[1] + height > page.sheet.size_mm[1], "projected view must cross the top: {:?}", child.origin);
         session.add_view(0, child, None).unwrap();
         let added = preview.render(session.doc()).unwrap();
@@ -2836,7 +2924,7 @@ mod tests {
         let mut session = DrawingSession::open(&path).unwrap();
         session.orient_view(0, DimensionView::Front, Top, &mut preview, &|_| None).unwrap();
         let turned = preview.render(session.doc()).unwrap();
-        let view = turned.pages[0].views[0];
+        let view = turned.pages[0].views[0].clone();
         assert_eq!(view.direction, Top);
         assert!(view.origin[1] + turned.pages[0].targets[&view.key()].size[1] > turned.pages[0].sheet.size_mm[1]);
         session.undo().unwrap();

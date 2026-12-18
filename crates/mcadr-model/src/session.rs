@@ -2203,24 +2203,28 @@ impl Session {
         views: Vec<crate::drawing::DrawingView>,
     ) -> Result<BTreeSet<DimensionView>, String> {
         use crate::drawing::{VIEWS_KEY, dimensions::METADATA_KEY};
-        let mut supports_to_check: BTreeSet<_> = views.iter().filter(|v| v.support.is_some() || v.plane.is_some()).map(|v| v.key()).collect();
+        let mut supports_to_check: BTreeSet<_> =
+            views.iter().filter(|v| v.support.is_some() || v.plane.is_some() || v.section.is_some()).map(|v| v.key()).collect();
         let mut shifts = BTreeMap::new();
         for old in &page.views {
             let new = views
                 .binary_search_by_key(&old.key(), |v| v.key())
                 .ok()
                 .map(|i| &views[i])
-                .filter(|v| v.direction == old.direction)
+                .filter(|v| v.direction == old.direction || v.is_section())
                 .ok_or_else(|| format!("cannot remove or replace view {:?}", old.key()))?;
-            if new.support == old.support && new.plane == old.plane {
+            let same_supports = new.support == old.support && new.plane == old.plane;
+            let same_section = new.section == old.section && new.parent == old.parent && new.direction == old.direction;
+            if same_supports && same_section && (new.section.is_some() || old.section.is_none()) {
                 supports_to_check.remove(&new.key());
             }
             let (before, after) = if new.scale != old.scale
-                && new.support == old.support
-                && new.plane == old.plane
-                && let Some(projection) = page.view_projection(*old)
+                && same_supports
+                && same_section
+                && old.section.is_none()
+                && let Some(projection) = page.view_projection(old)
             {
-                (projection.view_center(*old), projection.view_center(*new))
+                (projection.view_center(old), projection.view_center(new))
             } else {
                 (old.origin, new.origin)
             };
