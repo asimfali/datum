@@ -4,7 +4,7 @@
 
 ## Задача
 
-**[В1.5 §5](status/drawing-documents.md), D483.** В `feat/extract-drawing` готов кэш проекций в mcadr-model/src/drawing.rs и mcadr-view/src/drawing.rs. DeepSeek провёл `scripts/check.sh` без OCP. Далее параллельный расчёт видов, сверка PDF и Criterion.
+**[В1.5 §5](status/drawing-documents.md), D484.** Сначала проекции от любого родителя, включая изометрию и наклонную проекцию, затем параллелизм. В `feat/extract-drawing` на 1719c48 готов кэш D483. По просьбе автора работаем без DeepSeek. На паузе незакоммиченная проба только для осевых ракурсов в mcadr-model/src/drawing.rs и mcadr-view/src/drawing/creation.rs, 11 тестов `projection_` прошли. На копии `drawing.mdw` с `test25.json` ещё не проверено. Отдельно в работе файлы поставки для Windows в scripts/ и release.yml. Сборка пока прежняя.
 
 **В1.5 §4, D482.** 51f10b6 — [перенос на копии](architecture/commands.md#перенос-встроенных-листов-d482) через CLI и MCP. PDF книги совпал после переноса папки. Листы с правками в levels не поддержаны. Запись встроенных листов сохраняем до приёмки автором.
 
