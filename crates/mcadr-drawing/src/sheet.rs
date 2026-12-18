@@ -503,6 +503,40 @@ impl Default for DimensionStyle {
     }
 }
 
+/// Hatching parameters for section views (GOST 2.306-68).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct HatchStyle {
+    /// Hatch line inclination on paper, degrees from +X; not zero.
+    pub angle_deg: f64,
+    /// Distance between adjacent hatch lines on paper, millimetres.
+    pub step_mm: f64,
+    /// Regions narrower than this are filled solid instead of hatched; zero disables filling.
+    pub narrow_fill_mm: f64,
+    /// Clearance kept around sheet texts and dimension numbers.
+    pub text_gap_mm: f64,
+}
+
+impl Default for HatchStyle {
+    fn default() -> Self {
+        Self { angle_deg: 45.0, step_mm: 2.5, narrow_fill_mm: 2.0, text_gap_mm: 1.0 }
+    }
+}
+
+impl HatchStyle {
+    pub fn valid(&self) -> bool {
+        self.angle_deg.is_finite()
+            && (-89.0..=89.0).contains(&self.angle_deg)
+            && self.angle_deg != 0.0
+            && self.step_mm.is_finite()
+            && (1.0..=10.0).contains(&self.step_mm)
+            && self.narrow_fill_mm.is_finite()
+            && (0.0..=5.0).contains(&self.narrow_fill_mm)
+            && self.text_gap_mm.is_finite()
+            && (0.0..=5.0).contains(&self.text_gap_mm)
+    }
+}
+
 /// Built-in line types (dash patterns in sheet millimetres; empty means continuous solid line).
 pub const BUILTIN_LINE_TYPES: &[(&str, &[f64])] =
     &[("solid", &[]), ("dashed", &[3.0, 1.5]), ("dash_dot", &[5.0, 1.0, 1.0, 1.0]), ("dash_double_dot", &[6.0, 1.0, 0.8, 1.0, 0.8, 1.0])];
@@ -711,6 +745,8 @@ pub struct StandardTemplate {
     #[serde(default)]
     pub dimensions: DimensionStyle,
     #[serde(default)]
+    pub hatch: HatchStyle,
+    #[serde(default)]
     pub table_pagination: TablePaginationRule,
     #[serde(default)]
     pub pdf: crate::pdf::PdfSettings,
@@ -753,6 +789,11 @@ impl StandardTemplate {
         }
         if !self.dimensions.valid_rules() {
             return Err(SheetError::InvalidTemplate("invalid dimension spacing, precision, rounding or angle".into()));
+        }
+        if !self.hatch.valid() {
+            return Err(SheetError::InvalidTemplate(
+                "invalid hatch parameters: angle must be in -89..=89 and non-zero, step in 1..=10 mm, narrow fill and text gap in 0..=5 mm".into(),
+            ));
         }
         if !self.pdf.valid() {
             return Err(SheetError::InvalidTemplate("PDF thin_factor must be strictly between zero and one".into()));
@@ -1971,6 +2012,72 @@ mod tests {
         assert_eq!(StandardTemplate::from_json(&encoded).unwrap(), standard);
         standard.tables.get_mut("Bends").unwrap().columns_mm.clear();
         assert!(standard.validate().unwrap_err().to_string().contains("Bends"));
+    }
+
+    #[test]
+    fn hatch_style_defaults_round_trips_and_validates_limits() {
+        let defaults = HatchStyle::default();
+        assert_eq!(defaults, HatchStyle { angle_deg: 45.0, step_mm: 2.5, narrow_fill_mm: 2.0, text_gap_mm: 1.0 });
+        assert_eq!(serde_json::from_str::<HatchStyle>("{}").unwrap(), defaults);
+        assert!(serde_json::from_str::<HatchStyle>(r#"{"angle_deg":30,"extra":1}"#).is_err());
+
+        let mut value = crate::standard_files::built_in_eskd().unwrap();
+        assert_eq!(value["hatch"], serde_json::json!({"angle_deg":45.0,"step_mm":2.5,"narrow_fill_mm":2.0,"text_gap_mm":1.0}));
+        value.as_object_mut().unwrap().remove("hatch");
+        let legacy = StandardTemplate::from_json(&value.to_string()).unwrap();
+        assert_eq!(legacy.hatch, defaults);
+        let encoded = serde_json::to_string(&legacy).unwrap();
+        assert_eq!(StandardTemplate::from_json(&encoded).unwrap(), legacy);
+        value["hatch"] = serde_json::json!({"angle_deg":45.0,"unknown":1});
+        assert!(StandardTemplate::from_json(&value.to_string()).is_err());
+
+        let mut invalid = legacy.clone();
+        invalid.hatch.step_mm = 0.5;
+        let message = invalid.validate().unwrap_err().to_string();
+        assert!(message.contains("hatch"), "{message}");
+
+        let mut style = HatchStyle { angle_deg: 30.0, step_mm: 4.0, narrow_fill_mm: 1.5, text_gap_mm: 0.5 };
+        assert_eq!(serde_json::from_str::<HatchStyle>(&serde_json::to_string(&style).unwrap()).unwrap(), style);
+
+        for angle in [-89.0, -1.0, 1.0, 89.0] {
+            style.angle_deg = angle;
+            assert!(style.valid(), "angle {angle}");
+        }
+        for angle in [0.0, -0.0, 90.0, -90.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            style.angle_deg = angle;
+            assert!(!style.valid(), "angle {angle}");
+        }
+        style.angle_deg = 45.0;
+        for step in [1.0, 10.0] {
+            style.step_mm = step;
+            assert!(style.valid(), "step {step}");
+        }
+        for step in [0.999, 10.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            style.step_mm = step;
+            assert!(!style.valid(), "step {step}");
+        }
+        style.step_mm = 2.5;
+        for narrow in [0.0, 5.0] {
+            style.narrow_fill_mm = narrow;
+            assert!(style.valid(), "narrow {narrow}");
+        }
+        for narrow in [-0.001, 5.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            style.narrow_fill_mm = narrow;
+            assert!(!style.valid(), "narrow {narrow}");
+        }
+        style.narrow_fill_mm = 2.0;
+        for gap in [0.0, 5.0] {
+            style.text_gap_mm = gap;
+            assert!(style.valid(), "gap {gap}");
+        }
+        for gap in [-0.001, 5.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            style.text_gap_mm = gap;
+            assert!(!style.valid(), "gap {gap}");
+        }
+        style.text_gap_mm = 1.0;
+        assert!(style.valid());
+        let eskd = eskd_template();
+        assert_eq!(eskd.hatch, defaults);
     }
 
     #[test]

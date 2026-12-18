@@ -135,6 +135,12 @@
   },
   "frame": "frame.json",
   "dimensions": "dimensions.json",
+  "hatch": {
+    "angle_deg": 45.0,
+    "step_mm": 2.5,
+    "narrow_fill_mm": 2.0,
+    "text_gap_mm": 1.0
+  },
   "pdf": {
     "monochrome": false,
     "thin_lines": false,

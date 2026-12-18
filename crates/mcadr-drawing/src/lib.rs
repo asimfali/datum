@@ -4,7 +4,10 @@
 
 pub mod dimension;
 pub mod font;
+pub mod hatch;
 pub mod pdf;
 pub mod rich_text;
 pub mod sheet;
 pub mod standard_files;
+
+pub use hatch::{HatchRegion, hatch_regions, nominal_text_masks, text_masks};
