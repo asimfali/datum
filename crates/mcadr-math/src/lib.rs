@@ -217,6 +217,20 @@ impl Rigid {
     pub fn apply_vector(&self, v: Vec3) -> Vec3 {
         Vec3::new(self.rot[0].dot(v), self.rot[1].dot(v), self.rot[2].dot(v))
     }
+
+    /// Exact bit pattern of the motion for content keys (deterministic across platforms).
+    pub fn to_bits(&self) -> [u64; 12] {
+        let mut bits = [0_u64; 12];
+        for (row, values) in self.rot.iter().enumerate() {
+            for (column, value) in values.to_array().into_iter().enumerate() {
+                bits[row * 3 + column] = value.to_bits();
+            }
+        }
+        for (i, value) in self.shift.to_array().into_iter().enumerate() {
+            bits[9 + i] = value.to_bits();
+        }
+        bits
+    }
 }
 
 /// Sign of an exact predicate.

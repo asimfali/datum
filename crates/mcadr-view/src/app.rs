@@ -22612,6 +22612,105 @@ mod tests {
     }
 
     #[test]
+    fn drawing_arrow_projection_from_top_preserves_alignment_and_keeps_text_input() {
+        use mcadr_model::drawing::ProjectionDirection;
+        use mcadr_model::drawing::dimensions::DimensionView;
+        let dir = std::env::temp_dir().join(format!("mcadr-view-arrow-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("part.json"),
+            json!({"format":"datum/1","features":[{"name":"body","op":"prism","polygon":[[0,0],[60,0],[60,40],[0,40]],"z0":0,"z1":10}]}).to_string(),
+        )
+        .unwrap();
+        let drawing = dir.join("drawing.mdw");
+        std::fs::write(
+            &drawing,
+            json!({
+                "format": "datum-drawing/1",
+                "source": "part.json",
+                "sheets": [{
+                    "name": "sheet", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4",
+                    "metadata": {"drawing.views": [{"id": 1, "direction": "top", "origin": [60., 160.], "scale": 2.0}]}
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (mut v, _inbox) = viewer("symmetric_plate.json");
+        let ctx = egui::Context::default();
+        v.open_path(&ctx, drawing);
+        v.standalone.as_mut().unwrap().wait_preview();
+        v.standalone.as_mut().unwrap().select_view(0, DimensionView::Instance(1));
+        let mut h = egui_kittest::Harness::builder().with_size([1400., 900.]).build_ui_state(|ui, v: &mut Viewer| v.window(ui, None), v);
+        h.run();
+        assert!(h.state().drawing_active());
+        assert_eq!(h.state().standalone.as_ref().unwrap().selection(), Some((0, DimensionView::Instance(1))));
+        let views = |h: &egui_kittest::Harness<'_, Viewer>| {
+            h.state().standalone.as_ref().unwrap().doc().unwrap().sheets()[0]["metadata"]["drawing.views"].as_array().unwrap().len()
+        };
+
+        h.get_by_label("Base view orientation").click();
+        h.run();
+        h.get_by_label("Isometric").click();
+        h.run();
+        h.state_mut().standalone.as_mut().unwrap().wait_preview();
+        h.run();
+        assert_eq!(h.state().standalone.as_ref().unwrap().pages()[0].views[0].direction, ProjectionDirection::from_cube([1, -1, 1]));
+        h.state_mut().standalone.as_mut().unwrap().undo().unwrap();
+        h.run();
+        h.state_mut().standalone.as_mut().unwrap().wait_preview();
+        h.run();
+        assert_eq!(h.state().standalone.as_ref().unwrap().pages()[0].views[0].direction, ProjectionDirection::Top);
+        h.state_mut().standalone.as_mut().unwrap().select_view(0, DimensionView::Instance(1));
+        h.run();
+
+        for (index, key) in [egui::Key::ArrowLeft, egui::Key::ArrowRight].into_iter().enumerate() {
+            if index == 1 {
+                h.get_by_label("Projected view").click();
+                h.run();
+                assert!(h.state().standalone.as_ref().unwrap().creation_active());
+            }
+            h.key_press(key);
+            h.run();
+            h.state_mut().standalone.as_mut().unwrap().wait_preview();
+            h.run();
+            let drawing = h.state().standalone.as_ref().unwrap();
+            assert!(drawing.error_text().is_none(), "{:?}", drawing.error_text());
+            assert_eq!(views(&h), index + 2);
+            assert!(!drawing.creation_active());
+            let page = &drawing.pages()[0];
+            let child = page.views.iter().find(|v| v.id == Some(index as u32 + 2)).unwrap();
+            assert_eq!(child.parent, Some(DimensionView::Instance(1)));
+            assert_eq!(child.scale, 2.0);
+            assert_eq!(child.origin[1], 160.);
+            assert_eq!(child.origin[0] < 60., index == 0);
+            let sign = if index == 0 { 1. } else { -1. };
+            assert_eq!(child.direction, ProjectionDirection::Inclined { x_axis: [0., 0., -sign], normal: [sign, 0., 0.] });
+        }
+
+        // Text input keeps the arrows: editing the sheet name must neither project nor report.
+        h.get_by_label("Projected view").click();
+        h.run();
+        assert!(h.state().standalone.as_ref().unwrap().creation_active());
+        h.get_by_label("Rename").click();
+        h.run();
+        h.get_by_role(egui::accesskit::Role::TextInput).focus();
+        h.run();
+        assert!(h.ctx.text_edit_focused());
+        for key in [egui::Key::ArrowLeft, egui::Key::ArrowRight] {
+            h.key_press(key);
+            h.run();
+            assert!(h.ctx.text_edit_focused(), "the rename field lost focus on {key:?}");
+            assert_eq!(views(&h), 3, "text input arrow created a view");
+            assert!(h.state().standalone.as_ref().unwrap().error_text().is_none(), "text input arrow reported an error");
+            assert!(h.state().standalone.as_ref().unwrap().creation_active(), "text input arrow finished the command");
+        }
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn drawing_tree_edits_do_not_send_model_commands() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/standalone.drawing.json");
         let (mut v, inbox) = viewer("symmetric_plate.json");

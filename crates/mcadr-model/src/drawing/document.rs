@@ -102,6 +102,14 @@ pub struct SketchChoice {
     pub reference: ViewReference,
 }
 
+/// Outputs of an explicit transfer of embedded drawing sheets to files on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedDrawing {
+    pub model: PathBuf,
+    pub drawing: PathBuf,
+    pub sheets: usize,
+}
+
 /// One work plane in an evaluated source configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewChoicePlane {
@@ -353,6 +361,96 @@ impl DrawingDocument {
         Ok(())
     }
 
+    pub fn next_view_id(&self, index: usize) -> Result<u32, String> {
+        let sheet = self.sheets().get(index).ok_or("unknown drawing sheet")?;
+        let entries = sheet.get("metadata").and_then(|m| m.get(VIEWS_KEY)).and_then(Value::as_array);
+        entries
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.get("id")?.as_u64())
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "view IDs exhausted".into())
+    }
+
+    /// Build a child from the actual rendered parent, including its source variant and roll.
+    pub fn projected_view(
+        &self,
+        index: usize,
+        page: &super::DrawingPage,
+        key: DimensionView,
+        side: super::ProjectionSide,
+    ) -> Result<DrawingView, String> {
+        use super::ProjectionSide::*;
+        let parent = page.views.iter().find(|v| v.key() == key).ok_or("missing parent view")?;
+        let target = page.targets.get(&key).ok_or("missing parent output")?;
+        let direction = parent.direction.projected(side)?;
+        let projection = page.project_body(target.value.body().ok_or("missing body")?, direction)?;
+        let mut view = DrawingView {
+            id: Some(self.next_view_id(index)?),
+            direction,
+            scale: parent.scale,
+            parent: Some(key),
+            side: Some(side),
+            legacy_key: None,
+            origin: parent.origin,
+            support: None,
+            plane: None,
+            detached: false,
+        };
+        let gap = self.sheet_standard(index)?.view_gap_mm;
+        let child = projection.view_size(view);
+        match side {
+            Above => view.origin[1] += target.size[1] + gap,
+            Below => view.origin[1] -= gap + child[1],
+            Right => view.origin[0] += target.size[0] + gap,
+            Left => view.origin[0] -= gap + child[0],
+        }
+        if !projection.fits_placement(page, view) {
+            return Err("projected view does not fit on the sheet or overlaps another view".into());
+        }
+        Ok(view)
+    }
+
+    fn orient_view(&mut self, index: usize, key: DimensionView, direction: ProjectionDirection) -> Result<BTreeSet<DimensionView>, String> {
+        direction.frame()?;
+        let sheet = self.sheets_mut().get_mut(index).ok_or("unknown drawing sheet")?;
+        let entries = sheet.get_mut("metadata").and_then(|m| m.get_mut(VIEWS_KEY)).and_then(Value::as_array_mut).ok_or("missing views")?;
+        let mut views = Vec::with_capacity(entries.len());
+        for entry in entries.iter_mut() {
+            let source = entry.as_object_mut().ok_or("invalid drawing view")?.remove("source");
+            let view = serde::Deserialize::deserialize(&*entry).map_err(|e: serde_json::Error| e.to_string())?;
+            if let Some(source) = source {
+                entry["source"] = source;
+            }
+            views.push(view);
+        }
+        // Recover old sides while the original root direction is still available.
+        resolve_view_links(&mut views)?;
+        let branch = super::deletion::view_branch(&views, key).ok_or("unknown view")?;
+        if branch[0].parent.is_some() {
+            return Err("change the orientation of the base view".into());
+        }
+        let keys: BTreeSet<_> = branch.iter().map(|v| v.key()).collect();
+        let root = views.iter_mut().find(|v| v.key() == key).ok_or("unknown view")?;
+        root.reorient(direction);
+        root.support = None;
+        root.plane = None;
+        resolve_view_links(&mut views)?;
+        for (entry, view) in entries.iter_mut().zip(views) {
+            if keys.contains(&view.key()) {
+                let source = entry.as_object_mut().and_then(|e| e.remove("source"));
+                *entry = serde_json::to_value(view).map_err(|e| e.to_string())?;
+                if let Some(source) = source {
+                    entry["source"] = source;
+                }
+            }
+        }
+        Ok(keys)
+    }
+
     /// Explicit view source, following projection links without loading the model.
     /// Legacy drawings use the document-wide source instead.
     pub fn view_source(&self, sheet: usize, view: DimensionView) -> Result<Option<ViewSource>, String> {
@@ -548,6 +646,113 @@ impl DrawingDocument {
     }
 }
 
+/// Explicitly move embedded model drawing sheets to a new pair beside the source: `model` is a
+/// copy without `drawing_sheet` features and `drawing` is a standalone drawing whose `source` is
+/// the relative path to that copy. The source stays unchanged; existing outputs are never
+/// overwritten; a failure leaves neither output behind.
+pub fn extract_embedded_drawing(source: &Path, model: &Path, drawing: &Path) -> Result<ExtractedDrawing, String> {
+    let source_abs = absolute_path(source)?;
+    let model_abs = absolute_path(model)?;
+    let drawing_abs = absolute_path(drawing)?;
+    if model_abs == source_abs {
+        return Err(format!("{}: model output would overwrite the source; choose another path", model.display()));
+    }
+    if drawing_abs == source_abs {
+        return Err(format!("{}: drawing output would overwrite the source; choose another path", drawing.display()));
+    }
+    if model_abs == drawing_abs {
+        return Err(format!("{}: model and drawing outputs are the same file", model.display()));
+    }
+    if model.exists() {
+        return Err(format!("{}: already exists, refusing to overwrite", model.display()));
+    }
+    if drawing.exists() {
+        return Err(format!("{}: already exists, refusing to overwrite", drawing.display()));
+    }
+    let text = read(source)?;
+    let mut tree: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", source.display()))?;
+    let format = tree.get("format").and_then(Value::as_str).ok_or_else(|| format!("{}: expected a model file", source.display()))?;
+    if format == "datum-drawing/1" {
+        return Err(format!("{}: expected a model with embedded sheets, found a standalone drawing", source.display()));
+    }
+    if format != "datum/1" {
+        return Err(format!("{}: unsupported model format `{format}`", source.display()));
+    }
+    crate::parse_doc(&text).map_err(|e| format!("{}: {e}", source.display()))?;
+    let object = tree.as_object_mut().ok_or_else(|| format!("{}: expected a model object", source.display()))?;
+    let features =
+        object.get_mut("features").and_then(Value::as_array_mut).ok_or_else(|| format!("{}: expected a model features array", source.display()))?;
+    let mut sheets = Vec::new();
+    let mut sheet_names = BTreeSet::new();
+    let mut kept = Vec::with_capacity(features.len());
+    for feature in std::mem::take(features) {
+        if feature.get("op").and_then(Value::as_str) == Some("drawing_sheet") {
+            let sheet = feature.as_object().ok_or_else(|| format!("{}: drawing sheet must be an object", source.display()))?.clone();
+            let name =
+                sheet.get("name").and_then(Value::as_str).ok_or_else(|| format!("{}: embedded drawing sheet has no name", source.display()))?;
+            sheet_names.insert(name.to_owned());
+            sheets.push(sheet);
+        } else {
+            kept.push(feature);
+        }
+    }
+    *features = kept;
+    if sheets.is_empty() {
+        return Err(format!("{}: no embedded drawing sheets", source.display()));
+    }
+    if let Some(levels) = object.get("levels").and_then(Value::as_object) {
+        for (level_name, level) in levels {
+            let changes_sheet = level.get("features").and_then(Value::as_array).is_some_and(|features| {
+                features.iter().any(|feature| {
+                    feature.get("op").and_then(Value::as_str) == Some("drawing_sheet")
+                        || feature.get("name").and_then(Value::as_str).is_some_and(|name| sheet_names.contains(name))
+                })
+            });
+            if changes_sheet {
+                return Err(format!(
+                    "{}: level `{level_name}` changes an embedded drawing sheet; extracting sheets from levels is unsupported",
+                    source.display()
+                ));
+            }
+        }
+    }
+    let mut model_text = serde_json::to_string_pretty(&tree).map_err(|e| e.to_string())?;
+    model_text.push('\n');
+    let copy = crate::parse_doc(&model_text).map_err(|e| format!("{}: {e}", model.display()))?;
+    let source_path = relative_path(drawing, model)?;
+    check_path(drawing, &source_path)?;
+    let file = DrawingFile { format: "datum-drawing/1".into(), source: Some(source_path), sketches: BTreeMap::new(), sheets };
+    let doc = DrawingDocument::new(drawing, file)?;
+    let lookup = |path: &Path| absolute_path(path).ok().filter(|path| path == &model_abs).map(|_| &copy);
+    doc.resolve(None, &lookup).map_err(|e| format!("{}: {e}", drawing.display()))?;
+    let mut drawing_bytes = serde_json::to_vec_pretty(&doc.file).map_err(|e| e.to_string())?;
+    drawing_bytes.push(b'\n');
+    write_new_file(model, model_text.as_bytes())?;
+    if let Err(error) = write_new_file(drawing, &drawing_bytes) {
+        let _ = fs::remove_file(model);
+        return Err(error);
+    }
+    Ok(ExtractedDrawing { model: model.to_path_buf(), drawing: drawing.to_path_buf(), sheets: doc.file.sheets.len() })
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("{}: already exists, refusing to overwrite", path.display())
+        } else {
+            format!("{}: {error}", path.display())
+        }
+    })?;
+    let written = file.write_all(bytes);
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(path);
+        return Err(format!("{}: {error}", path.display()));
+    }
+    Ok(())
+}
+
 /// Editable standalone drawing with undo, redo and a saved snapshot.
 #[derive(Debug)]
 pub struct DrawingSession {
@@ -682,6 +887,31 @@ impl DrawingSession {
 
     pub fn add_view(&mut self, index: usize, view: DrawingView, source: Option<&ViewSource>) -> Result<(), String> {
         self.edit(|doc| doc.append_view(index, view, source))
+    }
+
+    pub fn orient_view(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        direction: ProjectionDirection,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<(), String> {
+        self.edit(|doc| {
+            let branch = doc.orient_view(index, view, direction)?;
+            let result = preview.render_with(doc, lookup)?;
+            let name = doc.sheets()[index]["name"].as_str().ok_or("missing sheet name")?;
+            if let Some(reason) = result.unavailable.get(&(name.to_string(), view)) {
+                return Err(reason.clone());
+            }
+            let page = result.pages.iter().find(|p| p.name == name).ok_or("missing drawing page")?;
+            for v in page.views.iter().filter(|v| branch.contains(&v.key())) {
+                if !page.view_projection(*v).is_some_and(|p| p.fits_placement(page, *v)) {
+                    return Err("reoriented view does not fit on the sheet or overlaps another view".into());
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn add_sheet(&mut self, standard: &str, format: &str) -> Result<usize, String> {
@@ -1497,6 +1727,117 @@ mod tests {
     }
 
     #[test]
+    fn view_move_label_scale_and_undo_reuse_projection_geometry() {
+        let dir = temp_dir("incremental-view-layout");
+        let model = dir.join("part.json");
+        let model_text = json!({
+            "format": "datum/1",
+            "features": [{"name": "body", "op": "prism", "polygon": [[0, 0], [40, 0], [40, 20], [0, 20]], "z0": 0, "z1": 10}]
+        })
+        .to_string();
+        fs::write(&model, &model_text).unwrap();
+        let path = dir.join("drawing.drawing.json");
+        let drawing = json!({
+            "format": "datum-drawing/1",
+            "source": "part.json",
+            "sheets": [{
+                "name": "sheet", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4",
+                "metadata": {(VIEWS_KEY): [
+                    {"direction": "front", "origin": [50, 200], "scale": 1},
+                    {"direction": "top", "parent": "front", "origin": [50, 130], "scale": 1}
+                ]}
+            }]
+        });
+        fs::write(&path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+        let doc = DrawingDocument::open(&path).unwrap();
+        let mut preview = DrawingPreview::default();
+        let first = preview.render(&doc).unwrap();
+        assert_eq!((first.computed_projections, first.reused_projections), (3, 0));
+
+        let mut moved = doc.clone();
+        {
+            let views = moved.sheets_mut()[0]["metadata"][VIEWS_KEY].as_array_mut().unwrap();
+            views[0]["origin"] = json!([55, 205]);
+            views[1]["origin"] = json!([55, 135]);
+        }
+        let moved_result = preview.render(&moved).unwrap();
+        assert_eq!((moved_result.computed_projections, moved_result.reused_projections), (0, 3), "moving a view re-projects");
+
+        let mut labelled = moved.clone();
+        labelled.sheets_mut()[0].insert("properties".into(), json!({"title": "Новая надпись"}));
+        let labelled_result = preview.render(&labelled).unwrap();
+        assert_eq!((labelled_result.computed_projections, labelled_result.reused_projections), (0, 3), "editing a label re-projects");
+
+        let mut scaled = labelled.clone();
+        for view in scaled.sheets_mut()[0]["metadata"][VIEWS_KEY].as_array_mut().unwrap() {
+            view["scale"] = json!(2.0);
+        }
+        let scaled_result = preview.render(&scaled).unwrap();
+        assert_eq!((scaled_result.computed_projections, scaled_result.reused_projections), (0, 3), "changing a view scale re-projects");
+
+        // Changing the source to another body computes only the views that use it; returning to
+        // the old source (undo) reuses the geometry retained by the content-keyed cache.
+        let mut changed_json: Value = serde_json::from_str(&model_text).unwrap();
+        changed_json["features"][0]["z1"] = json!(15);
+        let changed_doc = crate::parse_doc(&changed_json.to_string()).unwrap();
+        let original_doc = crate::parse_doc(&model_text).unwrap();
+        let changed = preview.render_with(&scaled, &|path| (path == model).then_some(&changed_doc)).unwrap();
+        assert_eq!((changed.computed_projections, changed.reused_projections), (3, 0));
+        let restored = preview.render_with(&scaled, &|path| (path == model).then_some(&original_doc)).unwrap();
+        assert_eq!(
+            (restored.computed_projections, restored.reused_projections),
+            (0, 3),
+            "undoing the source change reuses the previous projection geometry"
+        );
+
+        let mut session = DrawingSession::open(&path).unwrap();
+        session
+            .edit(|doc| {
+                let views = doc.sheets_mut()[0]["metadata"][VIEWS_KEY].as_array_mut().unwrap();
+                views[0]["origin"] = json!([60, 210]);
+                Ok(())
+            })
+            .unwrap();
+        let edited = preview.render(session.doc()).unwrap();
+        assert_eq!((edited.computed_projections, edited.reused_projections), (0, 3));
+        session.undo().unwrap();
+        let undone = preview.render(session.doc()).unwrap();
+        assert_eq!((undone.computed_projections, undone.reused_projections), (0, 3), "drawing undo reuses geometry");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn projection_geometry_reused_between_sheets_and_documents() {
+        let dir = temp_dir("projection-reuse-sheets-documents");
+        fs::write(
+            dir.join("part.json"),
+            json!({"format":"datum/1","features":[{"name":"body","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":5}]}).to_string(),
+        )
+        .unwrap();
+        let drawing = json!({
+            "format": "datum-drawing/1",
+            "source": "part.json",
+            "sheets": [
+                {"name": "first", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4"},
+                {"name": "second", "op": "drawing_sheet", "inputs": ["first", "body"], "standard": "ESKD", "format": "A4"}
+            ]
+        });
+        let first = dir.join("first.drawing.json");
+        let second = dir.join("second.drawing.json");
+        for path in [&first, &second] {
+            fs::write(path, serde_json::to_string_pretty(&drawing).unwrap()).unwrap();
+        }
+        let mut preview = DrawingPreview::default();
+        let doc = DrawingDocument::open(&first).unwrap();
+        let reused = preview.render(&doc).unwrap();
+        assert_eq!((reused.computed_projections, reused.reused_projections), (3, 3), "the second sheet reuses the first sheet's geometry");
+        let other = DrawingDocument::open(&second).unwrap();
+        let shared = preview.render(&other).unwrap();
+        assert_eq!((shared.computed_projections, shared.reused_projections), (0, 6), "another document reuses the same geometry");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn independent_variants_share_one_sheet_and_reuse_models_across_sheets() {
         use super::super::{FontStore, Geometry, layout_sources};
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
@@ -2027,6 +2368,8 @@ mod tests {
         let mut session = DrawingSession::new_empty(&path).unwrap();
         let body_source = ViewSource { document: PathBuf::from("part.json"), level: None, output: id("plate"), occurrences: Vec::new() };
         let body_view = crate::drawing::DrawingView {
+            legacy_key: None,
+            side: None,
             support: None,
             plane: None,
             parent: None,

@@ -3,8 +3,9 @@ use super::*;
 use crate::app::OpenModel;
 use crate::camera::Camera;
 use crate::i18n::I18n;
-use mcadr_brep::STANDARD_FRAMES;
+#[cfg(test)]
 use mcadr_math::Vec3;
+use mcadr_model::drawing::ProjectionSide as Side;
 use mcadr_model::drawing::{DrawingView as View, ProjectionPreview, SupportError, ViewChoicePlane, ViewChoices, ViewReference, ViewSource};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -343,10 +344,7 @@ impl Command {
     }
 
     pub(super) fn placing(&self, parent: Option<View>) -> bool {
-        self.source.is_some()
-            || self.draft.is_some()
-            || (self.source.is_none()
-                && parent.is_some_and(|parent| ProjectionDirection::STANDARD.iter().any(|&d| parent.direction.shared_axis(d).is_some())))
+        self.source.is_some() || self.draft.is_some() || parent.is_some()
     }
 
     fn prepare(&mut self, page: &DrawingPage, parent: Option<View>, id: u32, scale: Option<f64>) -> Result<(), String> {
@@ -422,6 +420,8 @@ impl Command {
             direction,
             scale,
             parent: parent.map(View::key),
+            legacy_key: None,
+            side: parent.and_then(|p| p.direction.side_of(direction)),
             origin: [0.; 2],
             support: self.support,
             plane: self.plane,
@@ -473,26 +473,8 @@ impl Command {
     }
 }
 
-fn standard_frame(direction: ProjectionDirection) -> Option<[Vec3; 3]> {
-    ProjectionDirection::STANDARD.iter().position(|&d| d == direction).map(|index| STANDARD_FRAMES[index])
-}
-
-/// The saved projection direction of a camera: an exact standard frame stays standard (state as
-/// `Left`), any other frame keeps its right and view normal exactly as `Inclined`.
 fn camera_direction(camera: &Camera) -> ProjectionDirection {
-    let frame = [camera.right, camera.up, camera.back()];
-    if let Some(index) = ProjectionDirection::STANDARD.iter().position(|&direction| standard_frame(direction) == Some(frame)) {
-        return ProjectionDirection::STANDARD[index];
-    }
-    ProjectionDirection::Inclined { x_axis: camera.right.into(), normal: camera.back().into() }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side {
-    Above,
-    Below,
-    Left,
-    Right,
+    ProjectionDirection::from_frame([camera.right, camera.up, camera.back()])
 }
 
 /// The side of the parent bounds the pointer is on, independent of allowed projection links.
@@ -522,37 +504,28 @@ fn cursor_side(origin: [f64; 2], size: [f64; 2], at: [f64; 2]) -> Option<Side> {
 
 /// First-angle placement: the view seen from the child normal sits opposite that normal on paper.
 fn side_direction(parent: ProjectionDirection, side: Side) -> Option<ProjectionDirection> {
-    let [right, up, _] = standard_frame(parent)?;
-    for direction in ProjectionDirection::STANDARD {
-        let Some(axis) = parent.shared_axis(direction) else { continue };
-        let [_, _, normal] = standard_frame(direction)?;
-        let candidate = match axis {
-            0 if -normal.dot(up) > 0. => Side::Above,
-            0 => Side::Below,
-            1 if -normal.dot(right) > 0. => Side::Right,
-            1 => Side::Left,
-            _ => continue,
+    parent.projected(side).ok()
+}
+
+pub(super) fn projection_options(parent: ProjectionDirection, lang: &I18n) -> impl Iterator<Item = (ProjectionDirection, &str)> {
+    Side::ALL.into_iter().filter_map(move |side| {
+        let direction = side_direction(parent, side)?;
+        let label = if ProjectionDirection::STANDARD.contains(&direction) {
+            super::direction_label(lang, direction)
+        } else {
+            match side {
+                Side::Above => lang.t("drawing-project-above", "Above"),
+                Side::Below => lang.t("drawing-project-below", "Below"),
+                Side::Left => lang.t("drawing-project-left", "To the left"),
+                Side::Right => lang.t("drawing-project-right", "To the right"),
+            }
         };
-        if candidate == side {
-            return Some(direction);
-        }
-    }
-    None
+        Some((direction, label))
+    })
 }
 
 fn cursor_direction(parent: View, size: [f64; 2], at: [f64; 2]) -> Option<ProjectionDirection> {
     side_direction(parent.direction, cursor_side(parent.origin, size, at)?)
-}
-
-fn next_view_id(sheet: &serde_json::Map<String, Value>) -> Option<u32> {
-    let ids =
-        sheet.get("metadata").and_then(|m| m.get(VIEWS_KEY)).and_then(Value::as_array).into_iter().flatten().filter_map(
-            |v| match metadata_view_key(v) {
-                Some(DimensionView::Instance(id)) => Some(id),
-                _ => None,
-            },
-        );
-    placement::next_instance(ids)
 }
 
 fn title(lang: &I18n, derived: bool) -> &str {
@@ -560,6 +533,47 @@ fn title(lang: &I18n, derived: bool) -> &str {
 }
 
 impl Standalone {
+    pub(super) fn orientation_menu(&mut self, ui: &mut egui::Ui, lang: &I18n, models: &mut impl FnMut() -> OpenModels) {
+        if !self.preview_ready() || self.command_active() {
+            return;
+        }
+        let Some((page, root)) = self.selected_view().filter(|(_, view)| view.parent.is_none()) else { return };
+        let Some(doc) = self.doc() else { return };
+        let Some(index) = doc.sheets().iter().position(|sheet| sheet["name"] == page.name) else { return };
+        if doc.sheets()[index].get("metadata").and_then(|m| m.get(VIEWS_KEY)).is_none() {
+            return;
+        }
+        let mut chosen = None;
+        ui.menu_button(lang.t("drawing-orient", "Base view orientation"), |ui| {
+            let source = doc.view_source(index, root.key()).ok().flatten();
+            if let Some(path) = source.as_ref().map(|s| s.document.as_path()).or(doc.source())
+                && let Some(model) = models().find_open(&doc.path().with_file_name(path))
+                && ui.button(lang.t("drawing-orient-camera", "Use model camera")).clicked()
+            {
+                chosen = Some(camera_direction(&model.camera));
+            }
+            if ui.button(lang.t("drawing-orient-iso", "Isometric")).clicked() {
+                chosen = Some(ProjectionDirection::from_cube([1, -1, 1]));
+            }
+            for dir in ProjectionDirection::STANDARD {
+                if ui.selectable_label(root.direction == dir, super::direction_label(lang, dir)).clicked() {
+                    chosen = Some(dir);
+                }
+            }
+            if chosen.is_some() {
+                ui.close();
+            }
+        });
+        if let Some(direction) = chosen.filter(|d| *d != root.direction) {
+            let sources = models();
+            let cache = Arc::clone(&self.preview);
+            let _ = self.session_edit(|session| {
+                let mut preview = cache.lock().unwrap_or_else(|e| e.into_inner());
+                session.orient_view(index, root.key(), direction, &mut preview, &|path| sources.lookup(path))
+            });
+        }
+    }
+
     pub(crate) fn picking_direction(&self) -> bool {
         self.view.creation.as_ref().and_then(|cmd| cmd.source.as_ref()).is_some_and(|source| source.isolation.is_some())
     }
@@ -679,11 +693,6 @@ impl Standalone {
                     }
                 } else if let Some(parent) = parent {
                     ui.strong(dimensions::view_label(lang, parent.key()));
-                    if ProjectionDirection::STANDARD.iter().all(|&d| parent.direction.shared_axis(d).is_none()) {
-                        ui.label(lang.t("drawing-parent-incompatible", "Choose a standard parent view."));
-                        cmd.direction = None;
-                        return;
-                    }
                     if cmd.direction.is_some_and(|d| parent.direction.shared_axis(d).is_none()) {
                         cmd.direction = None;
                     }
@@ -691,19 +700,22 @@ impl Standalone {
                     ui.label(lang.t("drawing-view-select", "Select a view on the sheet"));
                     return;
                 }
-                for dir in ProjectionDirection::STANDARD {
-                    if derived && parent.is_none_or(|p| p.direction.shared_axis(dir).is_none()) {
-                        continue;
+                if let Some(parent) = parent.filter(|_| derived) {
+                    for (dir, label) in projection_options(parent.direction, lang) {
+                        ui.selectable_value(&mut cmd.direction, Some(dir), label);
                     }
-                    if ui.selectable_value(&mut cmd.direction, Some(dir), super::direction_label(lang, dir)).clicked() {
-                        cmd.support = None;
-                        cmd.plane = None;
-                        if let Some(source) = &mut cmd.source {
-                            source.pick_error = None;
+                } else {
+                    for dir in ProjectionDirection::STANDARD {
+                        if ui.selectable_value(&mut cmd.direction, Some(dir), super::direction_label(lang, dir)).clicked() {
+                            cmd.support = None;
+                            cmd.plane = None;
+                            if let Some(source) = &mut cmd.source {
+                                source.pick_error = None;
+                            }
                         }
                     }
                 }
-                if let Some(direction) = cmd.direction.filter(|direction| !ProjectionDirection::STANDARD.contains(direction)) {
+                if let Some(direction) = cmd.direction.filter(|direction| !derived && !ProjectionDirection::STANDARD.contains(direction)) {
                     ui.selectable_value(&mut cmd.direction, Some(direction), super::direction_label(lang, direction));
                 }
                 if cmd.direction.is_some() && cmd.source.as_ref().is_none_or(|s| s.outputs.as_ref().is_some_and(|o| !o.choices.is_empty())) {
@@ -728,12 +740,11 @@ impl Standalone {
             cmd.apply_pick(pick);
         }
         let result = result.and_then(|_| {
-            let id = next_view_id(sheet).ok_or("view IDs exhausted")?;
+            let id = self.doc().ok_or("missing drawing")?.next_view_id(index)?;
             cmd.instance = Some(id);
             if derived && cmd.direction.is_none() {
-                let compatible =
-                    parent.is_some_and(|parent| ProjectionDirection::STANDARD.iter().any(|&d| parent.direction.shared_axis(d).is_some()));
-                if !compatible || cmd.draft.as_ref().is_some_and(|draft| draft.sheet != page.name || draft.view.parent != parent.map(View::key)) {
+                if parent.is_none() || cmd.draft.as_ref().is_some_and(|draft| draft.sheet != page.name || draft.view.parent != parent.map(View::key))
+                {
                     cmd.draft = None;
                 }
                 Ok(())
@@ -782,40 +793,9 @@ impl Standalone {
     fn place_arrow_projection(&mut self, side: Side) -> Result<bool, String> {
         let Some((page_index, key)) = self.selection() else { return Ok(false) };
         let page = self.pages().get(page_index).ok_or("missing drawing page")?;
-        let parent = page.views.iter().find(|view| view.key() == key).copied().ok_or("missing drawing view")?;
-        let Some(direction) = side_direction(parent.direction, side) else { return Ok(false) };
-        let sheet_name = page.name.clone();
-        let target = page.targets.get(&parent.key()).ok_or("missing parent output")?;
-        let parent_size = target.size;
-        let projection = page.project_body(target.value.body().ok_or("missing body")?, direction)?;
-        let sheet_index = self
-            .doc()
-            .and_then(|doc| doc.sheets().iter().position(|sheet| sheet.get("name").and_then(Value::as_str) == Some(sheet_name.as_str())))
-            .ok_or("missing drawing sheet")?;
-        let id = self.doc().and_then(|doc| doc.sheets().get(sheet_index)).and_then(next_view_id).ok_or("view IDs exhausted")?;
-        let gap = self.doc().ok_or("the drawing is not open")?.sheet_standard(sheet_index)?.view_gap_mm;
-        let mut view = View {
-            id: Some(id),
-            direction,
-            scale: parent.scale,
-            parent: Some(parent.key()),
-            origin: parent.origin,
-            support: None,
-            plane: None,
-            detached: false,
-        };
-        let child = projection.view_size(view);
-        let axis = parent.direction.shared_axis(direction).ok_or("incompatible projection")?;
-        view.origin[axis] = parent.origin[axis];
-        match side {
-            Side::Above => view.origin[1] = parent.origin[1] + parent_size[1] + gap,
-            Side::Below => view.origin[1] = parent.origin[1] - gap - child[1],
-            Side::Right => view.origin[0] = parent.origin[0] + parent_size[0] + gap,
-            Side::Left => view.origin[0] = parent.origin[0] - gap - child[0],
-        }
-        if !projection.fits_placement(page, view) {
-            return Err("projected view does not fit on the sheet".into());
-        }
+        let doc = self.doc().ok_or("missing drawing")?;
+        let sheet_index = doc.sheets().iter().position(|sheet| sheet["name"] == page.name).ok_or("missing drawing sheet")?;
+        let view = doc.projected_view(sheet_index, page, key, side)?;
         self.session_edit(|session| session.add_view(sheet_index, view, None))?;
         Ok(true)
     }
@@ -1253,9 +1233,9 @@ mod tests {
     }
 
     #[test]
-    fn standalone_views_projection_rejects_unsupported_side_of_top() {
+    fn standalone_views_projection_rolls_back_view_below_top() {
         let path = temp_drawing(
-            "unsupported-top",
+            "rolled-back",
             serde_json::json!([
                 {"direction":"front","origin":[30,180],"scale":1,"source":source_output()},
                 {"direction":"top","parent":"front","origin":[30,120],"scale":1}
@@ -1296,17 +1276,11 @@ mod tests {
         let below = [center_x, parent_rect[1] - 35.];
         let pos = screen_on(&h, 0, sheet_size, below);
         hover_at(&mut h, pos);
-        assert!(h.state().view.creation.as_ref().unwrap().draft.is_none(), "unsupported side kept a preview");
-        assert!(preview_segments(&h).is_empty(), "unsupported side still draws preview lines");
+        let draft = h.state().view.creation.as_ref().unwrap().draft.as_ref().unwrap();
+        assert_eq!(draft.view.direction, ProjectionDirection::Inclined { x_axis: [1., 0., 0.], normal: [0., 1., 0.] });
+        assert_eq!(draft.view.parent, Some(parent_key));
         assert!(!h.state().can_undo());
         let before = h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY].clone();
-        click_at(&mut h, pos);
-        assert_eq!(h.state().selection(), Some((0, parent_key)));
-        assert!(h.state().view.creation.is_some(), "command ended on a rejected click");
-        assert!(!h.state().can_undo());
-        assert_eq!(h.state().pages()[0].views.len(), 2);
-        assert_eq!(h.state().doc().unwrap().sheets()[0]["metadata"][VIEWS_KEY], before);
-        assert!(preview_segments(&h).is_empty());
 
         let pos = screen_on(&h, 0, sheet_size, blocked);
         hover_at(&mut h, pos);
@@ -1460,9 +1434,34 @@ mod tests {
             (Right, [("right", right, Some(Front)), ("left", left, Some(Back)), ("above", above, None), ("below", below, None)]),
         ];
         for (parent, sides) in cases {
-            let view = View { support: None, plane: None, parent: None, detached: false, id: None, direction: parent, origin, scale: 1. };
+            let view = View {
+                support: None,
+                plane: None,
+                parent: None,
+                side: None,
+                legacy_key: None,
+                detached: false,
+                id: None,
+                direction: parent,
+                origin,
+                scale: 1.,
+            };
             for (side, at, expected) in sides {
-                assert_eq!(cursor_direction(view, size, at), expected, "parent {parent:?} side {side}");
+                let child = cursor_direction(view, size, at).unwrap();
+                if let Some(expected) = expected {
+                    assert_eq!(child, expected);
+                } else {
+                    assert!(matches!(child, Inclined { .. }));
+                }
+                let axis = usize::from(side == "left" || side == "right");
+                assert_eq!(parent.shared_axis(child), Some(axis));
+                let reverse = match side {
+                    "left" => Side::Right,
+                    "right" => Side::Left,
+                    "above" => Side::Below,
+                    _ => Side::Above,
+                };
+                assert_eq!(side_direction(child, reverse), Some(parent));
             }
         }
     }

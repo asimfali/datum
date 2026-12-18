@@ -1,6 +1,7 @@
 //! An editing session and the command registry (ARCHITECTURE §6.1): one table of commands with
 //! JSON parameters, used by MCP and any other front end.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,6 +55,8 @@ pub struct Session {
     /// Bodies laid flat (D164), by the body's hash and the settings: a perforated sheet is not
     /// unfolded again for an edit that leaves it as it was.
     flat_memo: BTreeMap<[u8; 32], Arc<Result<Flat, String>>>,
+    /// Body drawing projections reused across previews and edits (В1.5 §5, D452).
+    drawing_cache: RefCell<crate::drawing::ProjectionCache>,
 }
 
 /// A moment of a session to come back to.
@@ -91,6 +94,7 @@ impl Default for Session {
             undo: Vec::new(),
             redo: Vec::new(),
             flat_memo: BTreeMap::new(),
+            drawing_cache: RefCell::new(crate::drawing::ProjectionCache::default()),
         }
     }
 }
@@ -246,6 +250,19 @@ const COMMANDS: &[Command] = &[
         run: |_s, p| {
             let params: crate::drawing::DrawingCommand = serde_json::from_value(Value::Object(p.clone())).map_err(|e| format!("drawing: {e}"))?;
             crate::drawing::run_drawing(&params)
+        },
+    },
+    Command {
+        name: "extract_drawing",
+        description: "Move embedded drawing sheets out of a legacy model into files beside it: write a new model copy without \
+                      `drawing_sheet` features (`.mpt`) and a standalone drawing (`.mdw`) referencing that copy by relative path. \
+                      The source file is left unchanged; existing outputs are never overwritten; an error leaves no partial pair. \
+                      Optional `model` and `drawing` paths override the adjacent defaults. Returns `model`, `drawing` and `sheets`.",
+        params: || json!(schemars::schema_for!(crate::drawing::ExtractDrawingCommand)),
+        run: |_s, p| {
+            let params: crate::drawing::ExtractDrawingCommand =
+                serde_json::from_value(Value::Object(p.clone())).map_err(|e| format!("extract_drawing: {e}"))?;
+            crate::drawing::run_extract_drawing(&params)
         },
     },
     Command {
@@ -2299,10 +2316,19 @@ impl Session {
         Ok(())
     }
 
+    /// Projection counts of the latest drawing preview: `(computed, reused)`.
+    pub fn drawing_projection_counts(&self) -> (usize, usize) {
+        self.drawing_cache.borrow().counts()
+    }
+
     /// Drawing sheets and their fonts for a preview of the current document level.
     pub fn drawing_pages(&self) -> Result<(Vec<crate::drawing::DrawingPage>, mcadr_drawing::font::FontStore), String> {
         let project = self.project();
-        let (mut pages, fonts) = crate::drawing::document_pages(&self.graph, &self.last, project.as_deref())?;
+        let (mut pages, fonts) = {
+            let mut cache = self.drawing_cache.borrow_mut();
+            cache.reset_counts();
+            crate::drawing::document_pages_with_cache(&self.graph, &self.last, project.as_deref(), &mut cache)?
+        };
         if !pages.is_empty() {
             let lib = library::load("drawing", project.as_deref());
             let names: Arc<[String]> = lib.entries.iter().map(|entry| entry.name().to_owned()).collect();
@@ -2338,7 +2364,7 @@ impl Session {
             _ => return Err("params must be an object".into()),
         };
         // `level` of these is what they work on (a library's level, too), not where they run.
-        if !matches!(c.name, "activate" | "choose" | "library" | "put_library" | "remove_library" | "drawing")
+        if !matches!(c.name, "activate" | "choose" | "library" | "put_library" | "remove_library" | "drawing" | "extract_drawing")
             && let Some(level) = p.remove("level")
         {
             let back = self.active.clone();
@@ -2351,7 +2377,7 @@ impl Session {
     }
 
     fn run(&mut self, c: &Command, p: &Map<String, Value>) -> Result<Value, String> {
-        if matches!(c.name, "undo" | "redo" | "drawing") {
+        if matches!(c.name, "undo" | "redo" | "drawing" | "extract_drawing") {
             return (c.run)(self, p);
         }
         // A command changes the model whole or not at all: one that fails halfway leaves it as

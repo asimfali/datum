@@ -31,10 +31,10 @@ mod command;
 pub mod deletion;
 pub mod dimensions;
 mod document;
-pub use command::{DrawingCommand, DrawingEdit, run_drawing};
+pub use command::{DrawingCommand, DrawingEdit, ExtractDrawingCommand, run_drawing, run_extract_drawing};
 pub use document::{
-    DrawingDocument, DrawingPreview, DrawingSession, LocalFragment, PreviewResult, SketchChoice, SketchView, ViewChoicePlane, ViewChoices,
-    ViewSource, load_pdf_graph,
+    DrawingDocument, DrawingPreview, DrawingSession, ExtractedDrawing, LocalFragment, PreviewResult, SketchChoice, SketchView, ViewChoicePlane,
+    ViewChoices, ViewSource, extract_embedded_drawing, load_pdf_graph,
 };
 mod linked;
 mod standard;
@@ -824,7 +824,18 @@ pub fn layout_graph_sheets(
     doc_props: &BTreeMap<String, String>,
     fonts: &FontStore,
 ) -> Result<Vec<DrawingPage>, String> {
-    layout_sources(graph, evaluation, project, doc_props, fonts, &document::Models::default(), &mut ProjectionCache::default())
+    layout_graph_sheets_with_cache(graph, evaluation, project, doc_props, fonts, &mut ProjectionCache::default())
+}
+
+pub(crate) fn layout_graph_sheets_with_cache(
+    graph: &Graph,
+    evaluation: &Evaluation,
+    project: Option<&Path>,
+    doc_props: &BTreeMap<String, String>,
+    fonts: &FontStore,
+    cache: &mut ProjectionCache,
+) -> Result<Vec<DrawingPage>, String> {
+    layout_sources(graph, evaluation, project, doc_props, fonts, &document::Models::default(), cache)
 }
 
 fn layout_sources(
@@ -1470,6 +1481,36 @@ pub enum ProjectionDirection {
     Inclined { x_axis: [f64; 3], normal: [f64; 3] },
 }
 
+/// Relative side in first-angle projection, independent of subsequent moves on paper.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionSide {
+    Above,
+    Below,
+    Left,
+    Right,
+}
+
+impl ProjectionSide {
+    pub const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Above, Self::Below];
+
+    pub fn axis(self) -> usize {
+        match self {
+            Self::Above | Self::Below => 0,
+            Self::Left | Self::Right => 1,
+        }
+    }
+
+    fn rotate(self, [x, y, n]: [Vec3; 3]) -> [Vec3; 3] {
+        match self {
+            Self::Above => [x, n, -y],
+            Self::Below => [x, -n, y],
+            Self::Left => [-n, y, x],
+            Self::Right => [n, y, -x],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DrawingView {
@@ -1479,6 +1520,12 @@ pub struct DrawingView {
     pub plane: Option<ViewReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<DimensionView>,
+    /// Authoritative for linked views. Older files specify only the resulting direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<ProjectionSide>,
+    /// Preserve pre-instance references when a legacy direction doubles as a view ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_key: Option<DimensionView>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detached: bool,
     /// Omit for the original instance identified by its direction.
@@ -1492,8 +1539,15 @@ pub struct DrawingView {
 }
 
 impl DrawingView {
+    fn reorient(&mut self, direction: ProjectionDirection) {
+        if self.id.is_none() && self.direction != direction {
+            self.legacy_key = Some(self.key());
+        }
+        self.direction = direction;
+    }
+
     pub fn key(self) -> DimensionView {
-        self.id.map(DimensionView::Instance).unwrap_or(match self.direction {
+        self.id.map(DimensionView::Instance).or(self.legacy_key).unwrap_or(match self.direction {
             ProjectionDirection::Front => DimensionView::Front,
             ProjectionDirection::Top => DimensionView::Top,
             ProjectionDirection::Left => DimensionView::Left,
@@ -1530,13 +1584,25 @@ impl ProjectionDirection {
         Self::STANDARD.iter().position(|&d| d == self).map(|i| STANDARD_FRAMES[i]).ok_or("invalid projection direction".into())
     }
 
+    pub fn projected(self, side: ProjectionSide) -> Result<Self, String> {
+        Ok(Self::from_frame(side.rotate(self.frame()?)))
+    }
+
+    pub fn side_of(self, child: Self) -> Option<ProjectionSide> {
+        let frame = self.frame().ok()?;
+        ProjectionSide::ALL.into_iter().find(|side| Self::from_frame(side.rotate(frame)) == child)
+    }
+
+    pub fn from_frame([x, y, normal]: [Vec3; 3]) -> Self {
+        STANDARD_FRAMES
+            .iter()
+            .position(|f| *f == [x, y, normal])
+            .map(|i| Self::STANDARD[i])
+            .unwrap_or_else(|| Self::Inclined { x_axis: x.into(), normal: normal.into() })
+    }
+
     pub fn shared_axis(self, other: Self) -> Option<usize> {
-        use ProjectionDirection::*;
-        match (self, other) {
-            (Front, Top | Bottom) | (Top | Bottom, Front) => Some(0),
-            (Front | Back, Left | Right) | (Left | Right, Front | Back) => Some(1),
-            _ => None,
-        }
+        self.side_of(other).map(ProjectionSide::axis)
     }
 }
 
@@ -1549,6 +1615,11 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
     let mut children = vec![Vec::new(); views.len()];
     let mut ready = Vec::new();
     for (i, v) in views.iter().enumerate() {
+        if let Some(key) = v.legacy_key
+            && (v.id.is_some() || !matches!(key, DimensionView::Front | DimensionView::Top | DimensionView::Left))
+        {
+            return Err("invalid legacy view key".into());
+        }
         if v.key() == DimensionView::Flat {
             return Err("additional projection directions require an instance ID".into());
         }
@@ -1560,11 +1631,13 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
                 return Err("only root views can reference a face or plane".into());
             }
             let &j = indices.get(&parent).ok_or_else(|| format!("missing parent {parent:?}"))?;
-            let axis = v.direction.shared_axis(views[j].direction).ok_or("incompatible projection directions")?;
+            let side = v.side.or_else(|| views[j].direction.side_of(v.direction)).ok_or("incompatible projection directions")?;
             if !v.detached && v.scale != views[j].scale {
                 return Err("aligned views require equal scales".into());
             }
-            children[j].push((i, axis));
+            children[j].push((i, side));
+        } else if v.side.is_some() {
+            return Err("projection side requires a parent".into());
         } else if v.detached {
             return Err("detached view requires a parent".into());
         } else {
@@ -1574,7 +1647,11 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
     let mut count = 0;
     while let Some(i) = ready.pop() {
         count += 1;
-        for &(j, axis) in &children[i] {
+        for &(j, side) in &children[i] {
+            let direction = views[i].direction.projected(side)?;
+            views[j].side = Some(side);
+            views[j].reorient(direction);
+            let axis = side.axis();
             if !views[j].detached {
                 views[j].origin[axis] = views[i].origin[axis];
             }
@@ -1612,31 +1689,115 @@ impl<'a> ProjectionBody<'a> {
     }
 }
 
-// The evaluator returns the same immutable value on a cache hit. Keep every source
-// Arc alive while comparing identities, never use addresses for ordering or IDs.
-#[derive(Clone)]
-struct ProjectionSource {
-    value: mcadr_graph::ValueRef,
-    placement: mcadr_math::Rigid,
-    occurrence: Option<TopoId>,
-}
-
-impl ProjectionSource {
-    fn matches(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.value, &other.value) && self.placement == other.placement && self.occurrence == other.occurrence
-    }
-}
-
-struct PreparedProjection {
-    line_sources: Vec<Option<TopoId>>,
-    sources: Vec<ProjectionSource>,
-    bounds: (Vec3, Vec3),
+/// Projected body geometry in model coordinates (frame, bounds, visible lines and dimension
+/// targets). Paper placement, scale, label and style live in [`ProjectionPreview`], so moving,
+/// scaling or editing a label never invalidates this cached geometry.
+struct ProjectionGeometry {
     direction: ProjectionDirection,
     frame: [Vec3; 3],
+    minimum: [f64; 2],
+    size: [f64; 2],
     lines: Arc<Vec<[Vec2; 2]>>,
+    line_sources: Vec<Option<TopoId>>,
     targets: Arc<dimensions::ProjectionTargets>,
     holes: BTreeMap<TopoId, TopoId>,
     symmetric: bool,
+}
+
+impl ProjectionGeometry {
+    fn new(
+        direction: ProjectionDirection,
+        frame: [Vec3; 3],
+        bounds: (Vec3, Vec3),
+        mut projection: mcadr_brep::OrthographicProjection,
+        with_targets: bool,
+    ) -> Self {
+        let (lo, hi) = bounds;
+        let [x, y, _] = frame;
+        let (minimum, size) = if matches!(direction, ProjectionDirection::Inclined { .. }) {
+            let mut min = [f64::INFINITY; 2];
+            let mut max = [f64::NEG_INFINITY; 2];
+            for p in projection.lines.iter().flatten() {
+                for (i, value) in [p.x, p.y].into_iter().enumerate() {
+                    min[i] = min[i].min(value);
+                    max[i] = max[i].max(value);
+                }
+            }
+            (min, [max[0] - min[0], max[1] - min[1]])
+        } else {
+            ([x.dot(lo).min(x.dot(hi)), y.dot(lo).min(y.dot(hi))], [x.dot(hi - lo).abs(), y.dot(hi - lo).abs()])
+        };
+        let symmetric = direction == ProjectionDirection::Top && vertical_row_axis(&projection, f64::midpoint(lo.x, hi.x));
+        let targets =
+            if with_targets { DimensionGeometry::projection_targets(&mut projection) } else { Arc::new(dimensions::ProjectionTargets::default()) };
+        Self {
+            direction,
+            frame,
+            minimum,
+            size,
+            lines: Arc::new(projection.lines),
+            line_sources: projection.line_sources,
+            targets,
+            holes: projection.hole_faces,
+            symmetric,
+        }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.lines.len() * std::mem::size_of::<[Vec2; 2]>()
+            + self.line_sources.len() * std::mem::size_of::<Option<TopoId>>()
+            + self.holes.len() * 2 * std::mem::size_of::<TopoId>()
+            + self.targets.estimated_bytes()
+            + 512
+    }
+}
+
+fn hash_direction(hasher: &mut blake3::Hasher, direction: ProjectionDirection) {
+    use ProjectionDirection::{Back, Bottom, Front, Inclined, Left, Right, Top};
+    hasher.update(&[match direction {
+        Front => 0,
+        Top => 1,
+        Left => 2,
+        Back => 3,
+        Bottom => 4,
+        Right => 5,
+        Inclined { .. } => 6,
+    }]);
+    if let Inclined { x_axis, normal } = direction {
+        for vector in [x_axis, normal] {
+            for value in vector {
+                hasher.update(&value.to_bits().to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Content-key prefix for a batch of directions: every source's body hash (geometry and
+/// topology), placement bits and occurrence ID, sorted once by occurrence so the key is
+/// independent of the input order and matches the projection's own canonical order. Paper
+/// placement, scale, labels and styles are intentionally absent.
+fn projection_hasher(bodies: &[ProjectionBody<'_>]) -> blake3::Hasher {
+    let mut parts: Vec<_> = bodies.iter().map(|body| (body.occurrence, body.value.hash(), body.placement.to_bits())).collect();
+    parts.sort_unstable_by_key(|(occurrence, hash, placement)| (*occurrence, *hash, *placement));
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"drawing.projection/1");
+    hasher.update(&(parts.len() as u64).to_le_bytes());
+    for (occurrence, hash, placement) in parts {
+        hasher.update(&hash);
+        match occurrence {
+            Some(id) => {
+                hasher.update(&[1]);
+                hasher.update(&id.0.to_le_bytes());
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+        for bits in placement {
+            hasher.update(&bits.to_le_bytes());
+        }
+    }
+    hasher
 }
 
 fn bodies_bounds(bodies: &[ViewBody<'_>]) -> Option<(Vec3, Vec3)> {
@@ -1659,64 +1820,123 @@ fn bodies_bounds(bodies: &[ViewBody<'_>]) -> Option<(Vec3, Vec3)> {
     Some((Vec3::new(lo[0], lo[1], lo[2]), Vec3::new(hi[0], hi[1], hi[2])))
 }
 
-#[derive(Default)]
-struct ProjectionCache {
-    entries: Vec<Arc<PreparedProjection>>,
+const PROJECTION_CACHE_ENTRIES: usize = 64;
+const PROJECTION_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+struct ProjectionCacheEntry {
+    geometry: Arc<ProjectionGeometry>,
+    bytes: usize,
+    used: u64,
+}
+
+pub(crate) struct ProjectionCache {
+    entries: BTreeMap<[u8; 32], ProjectionCacheEntry>,
+    bytes: usize,
+    clock: u64,
+    max_entries: usize,
+    max_bytes: usize,
     computed: usize,
     reused: usize,
 }
 
+impl Default for ProjectionCache {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            bytes: 0,
+            clock: 0,
+            max_entries: PROJECTION_CACHE_ENTRIES,
+            max_bytes: PROJECTION_CACHE_BYTES,
+            computed: 0,
+            reused: 0,
+        }
+    }
+}
+
 impl ProjectionCache {
-    fn prepare(&mut self, bodies: &[ProjectionBody<'_>], directions: &[ProjectionDirection]) -> Result<Vec<Arc<PreparedProjection>>, String> {
-        let sources: Vec<ProjectionSource> = bodies
-            .iter()
-            .map(|body| ProjectionSource { value: Arc::clone(body.value), placement: body.placement, occurrence: body.occurrence })
-            .collect();
-        let matches = |entry: &PreparedProjection| {
-            entry.sources.len() == sources.len() && entry.sources.iter().zip(&sources).all(|(stored, current)| stored.matches(current))
-        };
-        let mut ready: Vec<_> =
-            directions.iter().map(|&direction| self.entries.iter().find(|p| matches(p) && p.direction == direction).cloned()).collect();
-        let missing: Vec<_> = directions.iter().zip(&ready).filter_map(|(&d, p)| p.is_none().then_some(d)).collect();
+    pub(crate) fn reset_counts(&mut self) {
+        self.computed = 0;
+        self.reused = 0;
+    }
+
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.computed, self.reused)
+    }
+
+    #[cfg(test)]
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self { max_entries, max_bytes, ..Self::default() }
+    }
+
+    fn lookup(&mut self, key: &[u8; 32]) -> Option<Arc<ProjectionGeometry>> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.used = self.clock;
+        Some(Arc::clone(&entry.geometry))
+    }
+
+    fn insert(&mut self, key: [u8; 32], geometry: Arc<ProjectionGeometry>) {
+        let bytes = geometry.estimated_bytes();
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.bytes += bytes;
+        self.entries.insert(key, ProjectionCacheEntry { geometry, bytes, used: self.clock });
+        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, entry)| entry.used).map(|(key, _)| *key) else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+
+    fn prepare(&mut self, bodies: &[ProjectionBody<'_>], directions: &[ProjectionDirection]) -> Result<Vec<Arc<ProjectionGeometry>>, String> {
+        if directions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ready = Vec::with_capacity(directions.len());
+        let mut missing = Vec::new();
+        let bodies_hasher = projection_hasher(bodies);
+        for (slot, &direction) in directions.iter().enumerate() {
+            let mut hasher = bodies_hasher.clone();
+            hash_direction(&mut hasher, direction);
+            let key = *hasher.finalize().as_bytes();
+            if let Some(geometry) = self.lookup(&key) {
+                ready.push(Some(geometry));
+            } else {
+                ready.push(None);
+                missing.push((slot, key, direction));
+            }
+        }
         if missing.is_empty() {
             self.reused += directions.len();
             return ready.into_iter().map(|p| p.ok_or_else(|| "missing drawing projection".to_owned())).collect();
         }
         let views: Vec<ViewBody<'_>> = bodies.iter().map(|body| body.view()).collect::<Result<_, _>>()?;
         let bounds = bodies_bounds(&views).ok_or("missing drawing body")?;
-        let frames = missing.iter().map(|d| d.frame()).collect::<Result<Vec<_>, _>>()?;
+        let frames = missing.iter().map(|(_, _, direction)| direction.frame()).collect::<Result<Vec<_>, _>>()?;
         let projections = projections_of_bodies_in_frames(&views, &frames).map_err(|e| e.to_string())?;
         self.computed += missing.len();
         self.reused += directions.len() - missing.len();
-        let (lo, hi) = bounds;
-        for (((direction, frame), mut projection), slot) in
-            missing.into_iter().zip(frames).zip(projections).zip(ready.iter_mut().filter(|p| p.is_none()))
-        {
-            let symmetric = direction == ProjectionDirection::Top && vertical_row_axis(&projection, f64::midpoint(lo.x, hi.x));
-            let item = Arc::new(PreparedProjection {
-                sources: sources.clone(),
-                bounds,
-                direction,
-                frame,
-                symmetric,
-                targets: DimensionGeometry::projection_targets(&mut projection),
-                lines: Arc::new(projection.lines),
-                line_sources: projection.line_sources,
-                holes: projection.hole_faces,
-            });
-            self.entries.push(Arc::clone(&item));
-            *slot = Some(item);
+        for (((slot, key, direction), frame), projection) in missing.into_iter().zip(frames).zip(projections) {
+            let geometry = Arc::new(ProjectionGeometry::new(direction, frame, bounds, projection, true));
+            self.insert(key, Arc::clone(&geometry));
+            ready[slot] = Some(geometry);
         }
         ready.into_iter().map(|p| p.ok_or_else(|| "missing drawing projection".to_owned())).collect()
     }
 }
 
+/// Paper layout wrapper over cached model-space [`ProjectionGeometry`]: adds view label margin,
+/// style and face while translating, scaling and centering views on a sheet.
 pub struct ProjectionPreview {
-    direction: ProjectionDirection,
-    frame: [Vec3; 3],
-    lines: Arc<Vec<[Vec2; 2]>>,
-    minimum: [f64; 2],
-    size: [f64; 2],
+    geometry: Arc<ProjectionGeometry>,
     label_margin: f64,
     label_style: TextStyle,
     label_face: Option<FontFace>,
@@ -1822,7 +2042,7 @@ impl DrawingPage {
     }
 
     pub fn projection(&self, direction: ProjectionDirection) -> Option<&Arc<ProjectionPreview>> {
-        self.projections.iter().find(|p| p.direction == direction)
+        self.projections.iter().find(|p| p.geometry.direction == direction)
     }
 
     /// The exact projection of a placed view, falling back to the sheet-wide direction
@@ -1844,44 +2064,14 @@ impl DrawingPage {
         let frame = direction.frame()?;
         let projection =
             projections_of_bodies_in_frames(&[ViewBody::single(body)], &[frame]).map_err(|e| e.to_string())?.pop().ok_or("missing projection")?;
-        Ok(Arc::new(ProjectionPreview::new(
-            direction,
-            frame,
-            body.bounds(),
-            Arc::new(projection.lines),
-            self.label_margin,
-            self.label_style.clone(),
-            self.label_face.clone(),
-        )))
+        let geometry = Arc::new(ProjectionGeometry::new(direction, frame, body.bounds(), projection, false));
+        Ok(Arc::new(ProjectionPreview::new(geometry, self.label_margin, self.label_style.clone(), self.label_face.clone())))
     }
 }
 
 impl ProjectionPreview {
-    fn new(
-        direction: ProjectionDirection,
-        frame: [Vec3; 3],
-        bounds: (Vec3, Vec3),
-        lines: Arc<Vec<[Vec2; 2]>>,
-        label_margin: f64,
-        label_style: TextStyle,
-        label_face: Option<FontFace>,
-    ) -> Self {
-        let (lo, hi) = bounds;
-        let [x, y, _] = frame;
-        let (minimum, size) = if matches!(direction, ProjectionDirection::Inclined { .. }) {
-            let mut min = [f64::INFINITY; 2];
-            let mut max = [f64::NEG_INFINITY; 2];
-            for p in lines.iter().flatten() {
-                for (i, v) in [p.x, p.y].into_iter().enumerate() {
-                    min[i] = min[i].min(v);
-                    max[i] = max[i].max(v);
-                }
-            }
-            (min, [max[0] - min[0], max[1] - min[1]])
-        } else {
-            ([x.dot(lo).min(x.dot(hi)), y.dot(lo).min(y.dot(hi))], [x.dot(hi - lo).abs(), y.dot(hi - lo).abs()])
-        };
-        Self { direction, frame, lines, minimum, size, label_margin, label_style, label_face }
+    fn new(geometry: Arc<ProjectionGeometry>, label_margin: f64, label_style: TextStyle, label_face: Option<FontFace>) -> Self {
+        Self { geometry, label_margin, label_style, label_face }
     }
 
     /// Scale inscription text, its baseline anchor and measured width in sheet millimetres.
@@ -1914,11 +2104,11 @@ impl ProjectionPreview {
     }
 
     pub fn view_size(&self, view: DrawingView) -> [f64; 2] {
-        self.size.map(|v| v / view.scale)
+        self.geometry.size.map(|v| v / view.scale)
     }
 
     pub fn initial_scale(&self, page: &DrawingPage) -> f64 {
-        let [w, h] = self.size;
+        let [w, h] = self.geometry.size;
         let [width, height] = page.sheet.size_mm;
         page.views
             .first()
@@ -1954,7 +2144,7 @@ impl ProjectionPreview {
         let [x, y] = view.origin;
         let new_contour = [x, y, x + w, y + h];
         let new_label = self.label_bounds(view);
-        page.views.iter().all(|other| {
+        page.views.iter().filter(|other| other.key() != view.key()).all(|other| {
             let projection = page.view_projection(*other);
             let size = page.targets.get(&other.key()).map(|target| target.size).or_else(|| projection.map(|projection| projection.view_size(*other)));
             let Some([width, height]) = size else { return true };
@@ -1975,11 +2165,11 @@ impl ProjectionPreview {
     }
 
     fn transform(&self, view: DrawingView) -> ViewTransform {
-        ViewTransform { origin: view.origin, minimum: self.minimum, scale: view.scale }
+        ViewTransform { origin: view.origin, minimum: self.geometry.minimum, scale: view.scale }
     }
 
     pub fn project_point(&self, view: DrawingView, world: Vec3) -> [f64; 2] {
-        let [x, y, _] = self.frame;
+        let [x, y, _] = self.geometry.frame;
         self.transform(view).paper([world.dot(x), world.dot(y)])
     }
 
@@ -1989,7 +2179,7 @@ impl ProjectionPreview {
 
     pub fn view_lines(&self, view: DrawingView) -> impl Iterator<Item = [[f64; 2]; 2]> {
         let transform = self.transform(view);
-        self.lines.iter().map(move |line| line.map(|p| transform.paper(p.into())))
+        self.geometry.lines.iter().map(move |line| line.map(|p| transform.paper(p.into())))
     }
 }
 
@@ -2021,6 +2211,8 @@ fn automatic_views(size: mcadr_math::Vec3, area: SheetRect, style: &TextStyle) -
             support: None,
             plane: None,
             parent: (i != 0).then_some(DimensionView::Front),
+            legacy_key: None,
+            side: [None, Some(ProjectionSide::Below), Some(ProjectionSide::Right)][i],
             detached: false,
             id: None,
             direction: ProjectionDirection::STANDARD[i],
@@ -2045,13 +2237,16 @@ fn layout_body(
     let (placements, automatic_y) = if let Some(value) = data {
         let mut views: Vec<DrawingView> = serde::Deserialize::deserialize(value).map_err(|e| format!("{VIEWS_KEY}: {e}"))?;
         views.sort_by_key(|v| v.key());
-        let parents: BTreeSet<_> = views.iter().filter_map(|v| v.parent).collect();
+        // Recover legacy sides before a linked work plane can turn the root.
+        if views.iter().any(|v| v.plane.is_some()) && views.iter().any(|v| v.parent.is_some() && v.side.is_none()) {
+            resolve_view_links(&mut views)?;
+        }
         for view in &mut views {
             if let Some(id) = view.plane {
                 match page.work_planes.values().find(|(key, _)| *key == id) {
                     Some((_, dir)) if view.direction == *dir => {}
-                    Some((_, dir)) if view.id.is_some() && !parents.contains(&view.key()) => {
-                        view.direction = *dir;
+                    Some((_, dir)) if view.id.is_some() => {
+                        view.reorient(*dir);
                     }
                     Some(_) => {
                         page.lost_supports.insert(view.key(), SupportError::DirectionChanged);
@@ -2086,17 +2281,7 @@ fn layout_body(
     let label_face = page.label_face.clone();
     page.projections = views
         .iter()
-        .map(|p| {
-            Arc::new(ProjectionPreview::new(
-                p.direction,
-                p.frame,
-                p.bounds,
-                Arc::clone(&p.lines),
-                page.label_margin,
-                label_style.clone(),
-                label_face.clone(),
-            ))
-        })
+        .map(|geometry| Arc::new(ProjectionPreview::new(Arc::clone(geometry), page.label_margin, label_style.clone(), label_face.clone())))
         .collect();
     page.views = placements;
     for &placement in &page.views {
@@ -2587,9 +2772,19 @@ fn flat_strokes(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn document_pages(graph: &Graph, evaluation: &Evaluation, project: Option<&Path>) -> Result<(Vec<DrawingPage>, FontStore), String> {
+    document_pages_with_cache(graph, evaluation, project, &mut ProjectionCache::default())
+}
+
+pub(crate) fn document_pages_with_cache(
+    graph: &Graph,
+    evaluation: &Evaluation,
+    project: Option<&Path>,
+    cache: &mut ProjectionCache,
+) -> Result<(Vec<DrawingPage>, FontStore), String> {
     let fonts = FontStore::load_dirs(&workspace::font_dirs(project)?).map_err(|e| e.to_string())?;
-    let pages = layout_graph_sheets(graph, evaluation, project, &BTreeMap::new(), &fonts)?;
+    let pages = layout_graph_sheets_with_cache(graph, evaluation, project, &BTreeMap::new(), &fonts, cache)?;
     Ok((pages, fonts))
 }
 
@@ -2614,8 +2809,9 @@ pub fn write_pdf_rows_with_options(
     path: &Path,
     options: PdfOverrides,
 ) -> Result<usize, String> {
+    let mut cache = ProjectionCache::default();
     export_rows(rows, project, path, options, |(graph, evaluation), fonts| {
-        layout_graph_sheets(graph.borrow(), evaluation.borrow(), project, &BTreeMap::new(), fonts)
+        layout_graph_sheets_with_cache(graph.borrow(), evaluation.borrow(), project, &BTreeMap::new(), fonts, &mut cache)
     })
 }
 
@@ -2725,6 +2921,24 @@ mod tests {
     }
 
     #[test]
+    fn projection_quarter_turns_preserve_the_local_axis_and_close() {
+        use ProjectionSide::*;
+        let oblique = ProjectionDirection::Inclined { x_axis: [2., 3., 4.], normal: [1., -4., 3.] };
+        for direction in ProjectionDirection::STANDARD.into_iter().chain([ProjectionDirection::from_cube([1, -1, 1]), oblique]) {
+            let frame = direction.frame().unwrap();
+            for (side, opposite) in [(Above, Below), (Below, Above), (Left, Right), (Right, Left)] {
+                let child = side.rotate(frame);
+                assert_eq!(child[side.axis()], frame[side.axis()]);
+                assert_eq!(opposite.rotate(child), frame);
+                assert_eq!(side.rotate(side.rotate(side.rotate(child))), frame);
+                let projected = direction.projected(side).unwrap();
+                assert_eq!(direction.side_of(projected), Some(side));
+                assert_eq!(projected, ProjectionDirection::from_frame(child));
+            }
+        }
+    }
+
+    #[test]
     fn projection_geometry_preparation_accepts_placed_occurrences_and_scopes_supports() {
         let source = r#"{
           "format":"datum/1",
@@ -2795,6 +3009,143 @@ mod tests {
         let after = cache.prepare(&[first, after_body], &directions).unwrap();
         assert_eq!(cache.computed, 2, "the changed second source invalidates the entry");
         assert_ne!(after[0].lines, before[0].lines);
+    }
+
+    #[test]
+    fn projection_cache_keys_content_placements_occurrences_and_stays_bounded() {
+        let evaluate = |height: f64| {
+            let source = format!(
+                r#"{{"format":"datum/1","features":[{{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":{height}}}]}}"#
+            );
+            let graph = crate::parse(&source).unwrap();
+            let evaluation = Evaluator::default().evaluate(&graph);
+            evaluation.results[0].as_ref().unwrap().clone()
+        };
+        let first_value = evaluate(10.0);
+        let same_content = evaluate(10.0);
+        assert!(!Arc::ptr_eq(&first_value, &same_content), "separately evaluated bodies are different allocations");
+        assert_eq!(first_value.hash(), same_content.hash());
+        let directions = [ProjectionDirection::Front];
+        let mut cache = ProjectionCache::default();
+        let first = cache.prepare(&[ProjectionBody::single(&first_value)], &directions).unwrap();
+        assert_eq!((cache.computed, cache.reused), (1, 0));
+        // Equal content from another evaluation (another document or undo) shares the geometry.
+        let second = cache.prepare(&[ProjectionBody::single(&same_content)], &directions).unwrap();
+        assert_eq!((cache.computed, cache.reused), (1, 1));
+        assert!(Arc::ptr_eq(&first[0], &second[0]), "the same content uses the cached geometry");
+
+        let occurrence = TopoId::derive("test.occurrence").tag("a").finish();
+        let other = TopoId::derive("test.occurrence").tag("b").finish();
+        let placed = ProjectionBody::placed(&first_value, mcadr_math::Rigid::translation(Vec3::new(50., 0., 0.)), occurrence);
+        cache.prepare(&[placed], &directions).unwrap();
+        assert_eq!(cache.computed, 2, "the placement and occurrence are part of the key");
+        let other_id = ProjectionBody::placed(&first_value, mcadr_math::Rigid::translation(Vec3::new(50., 0., 0.)), other);
+        cache.prepare(&[other_id], &directions).unwrap();
+        assert_eq!(cache.computed, 3, "the occurrence ID is part of the key");
+        let front = cache.prepare(&[ProjectionBody::single(&first_value)], &directions).unwrap();
+        assert_eq!((cache.computed, cache.reused), (3, 2));
+        assert_eq!(front[0].direction, ProjectionDirection::Front);
+        cache.prepare(&[ProjectionBody::single(&first_value)], &[ProjectionDirection::Top]).unwrap();
+        assert_eq!(cache.computed, 4, "the direction is part of the key");
+
+        let mut limited = ProjectionCache::with_limits(2, usize::MAX);
+        let directions = [ProjectionDirection::Front, ProjectionDirection::Top, ProjectionDirection::Left];
+        limited.prepare(&[ProjectionBody::single(&first_value)], &directions).unwrap();
+        assert_eq!(limited.computed, 3);
+        assert_eq!(limited.entries.len(), 2, "the cache evicts old entries");
+        let _ = limited.prepare(&[ProjectionBody::single(&first_value)], &[ProjectionDirection::Front]).unwrap();
+        assert_eq!(limited.computed, 4, "the evicted entry is recomputed");
+        let mut tiny = ProjectionCache::with_limits(100, 1);
+        tiny.prepare(&[ProjectionBody::single(&first_value)], &[ProjectionDirection::Front]).unwrap();
+        assert!(tiny.entries.is_empty(), "an entry over the byte budget is not retained");
+        tiny.prepare(&[ProjectionBody::single(&first_value)], &[ProjectionDirection::Front]).unwrap();
+        assert_eq!(tiny.computed, 2);
+
+        let geometry = cache.prepare(&[ProjectionBody::single(&first_value)], &[ProjectionDirection::Top]).unwrap().remove(0);
+        let target_bytes = geometry.targets.estimated_bytes();
+        assert!(target_bytes > 0, "the target estimate must include the anchor tables");
+        let total = geometry.estimated_bytes();
+        assert!(total > target_bytes, "the geometry estimate includes the targets");
+        let mut below = ProjectionCache::with_limits(100, total - 1);
+        below.prepare(&[ProjectionBody::single(&first_value)], &directions).unwrap();
+        assert!(below.entries.is_empty(), "a budget below lines+targets does not retain the geometry");
+        let mut exact = ProjectionCache::with_limits(100, total);
+        exact.prepare(&[ProjectionBody::single(&first_value)], &directions).unwrap();
+        assert_eq!(exact.entries.len(), 1, "the exact line+targets budget retains the geometry");
+    }
+
+    #[test]
+    fn projection_cache_reprojects_when_a_moving_occurrence_changes_neighbor_visibility() {
+        let source = r#"{"format":"datum/1","features":[{"name":"box","op":"prism","polygon":[[0,0],[10,0],[10,10],[0,10]],"z0":0,"z1":2}]}"#;
+        let graph = crate::parse(source).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let value = evaluation.results[0].as_ref().unwrap().clone();
+        let front = TopoId::derive("test.occurrence").tag("front").finish();
+        let back = TopoId::derive("test.occurrence").tag("back").finish();
+        let front_body = ProjectionBody::placed(&value, mcadr_math::Rigid::IDENTITY, front);
+        let back_body = ProjectionBody::placed(&value, mcadr_math::Rigid::translation(Vec3::new(5., 10., 0.)), back);
+        let directions = [ProjectionDirection::Front];
+        let mut cache = ProjectionCache::default();
+        let both = cache.prepare(&[front_body, back_body], &directions).unwrap();
+        assert_eq!(cache.computed, 1);
+        let reversed = cache.prepare(&[back_body, front_body], &directions).unwrap();
+        assert_eq!(cache.computed, 1, "the body order does not change the cache key");
+        assert!(Arc::ptr_eq(&both[0], &reversed[0]));
+        assert_eq!(both[0].lines, reversed[0].lines);
+        let moved_front = ProjectionBody::placed(&value, mcadr_math::Rigid::translation(Vec3::new(20., 0., 0.)), front);
+        let apart = cache.prepare(&[moved_front, back_body], &directions).unwrap();
+        assert_eq!(cache.computed, 2, "moving one occurrence changes the key");
+        assert_ne!(apart[0].lines, both[0].lines, "moving the occurrence changes the neighbor's visible lines");
+        assert!(apart[0].lines.len() > both[0].lines.len(), "the moved front occurrence no longer hides the back one");
+        let repeated = cache.prepare(&[moved_front, back_body], &directions).unwrap();
+        assert_eq!(cache.computed, 2);
+        assert_eq!(repeated[0].lines, apart[0].lines);
+    }
+
+    #[test]
+    fn embedded_sheet_edits_and_undo_reuse_projection_geometry() {
+        use serde_json::json;
+        let mut session = crate::Session::default();
+        session.execute("add", &json!({"name": "body", "op": "prism", "polygon": [[0, 0], [40, 0], [40, 20], [0, 20]], "z0": 0, "z1": 10})).unwrap();
+        session.execute("add", &json!({"name": "drawing", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4"})).unwrap();
+        let (pages, _) = session.drawing_pages().unwrap();
+        let initial = session.drawing_projection_counts();
+        assert!(initial.1 > 0, "the warmed sheet uses cached projections");
+        let mut views = pages[0].views.clone();
+        assert!(!views.is_empty());
+        views[0].origin[0] += 2.0;
+        views[0].origin[1] += 2.0;
+        session.execute("set_drawing_views", &json!({"sheet": "drawing", "views": serde_json::to_value(&views).unwrap()})).unwrap();
+        let _ = session.drawing_pages().unwrap();
+        let moved = session.drawing_projection_counts();
+        assert_eq!(moved.0, 0, "moving a view must not re-project");
+        assert!(moved.1 > 0);
+
+        session.execute("set_technical_requirements", &json!({"sheet": "drawing", "lines": ["1. Размеры для справок."]})).unwrap();
+        let _ = session.drawing_pages().unwrap();
+        let labelled = session.drawing_projection_counts();
+        assert_eq!(labelled.0, 0, "editing a label must not re-project");
+        assert!(labelled.1 > 0);
+
+        let mut scaled = views;
+        for view in &mut scaled {
+            view.scale = 2.0;
+        }
+        session.execute("set_drawing_views", &json!({"sheet": "drawing", "views": serde_json::to_value(&scaled).unwrap()})).unwrap();
+        let _ = session.drawing_pages().unwrap();
+        let rescaled = session.drawing_projection_counts();
+        assert_eq!(rescaled.0, 0, "changing scale must not re-project");
+        assert!(rescaled.1 > 0);
+
+        session.execute("edit", &json!({"name": "body", "z1": 15})).unwrap();
+        let _ = session.drawing_pages().unwrap();
+        let edited = session.drawing_projection_counts();
+        assert!(edited.0 > 0, "editing the source computes the changed body");
+        session.execute("undo", &json!({})).unwrap();
+        let _ = session.drawing_pages().unwrap();
+        let undone = session.drawing_projection_counts();
+        assert_eq!(undone.0, 0, "undo reuses the old projection geometry");
+        assert!(undone.1 > 0);
     }
 
     #[test]
@@ -5923,6 +6274,8 @@ mod tests {
             layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
         };
         let view = |id, direction, origin| DrawingView {
+            legacy_key: None,
+            side: None,
             support: None,
             plane: None,
             parent: None,

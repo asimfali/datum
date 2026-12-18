@@ -3,7 +3,7 @@
 use mcadr_model::drawing::{DrawingDocument, DrawingPreview, DrawingSession, ProjectionDirection, VIEWS_KEY};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use mcadr_brep::TopoId;
@@ -153,12 +153,16 @@ pub(crate) struct Standalone {
     /// Selected local sketch ID (or the first when none chosen).
     fragment: Option<String>,
     sketch_tool: sketch_view::SketchViewTool,
+    /// Model projection cache shared by every preview of this document, including undo/redo.
+    preview: Arc<Mutex<DrawingPreview>>,
     pub(crate) isolation: Option<crate::app::Isolation>,
 }
 
 struct LoadedDrawing {
     preview: Preview,
     warnings: BTreeMap<PathBuf, Vec<String>>,
+    #[cfg(test)]
+    projections: (usize, usize),
 }
 
 struct Replacement {
@@ -205,6 +209,8 @@ impl Replacement {
 
 impl LoadedDrawing {
     fn from_result(doc: &DrawingDocument, result: mcadr_model::drawing::PreviewResult) -> Result<Self, String> {
+        #[cfg(test)]
+        let projections = (result.computed_projections, result.reused_projections);
         let mcadr_model::drawing::PreviewResult { fonts, pages, unavailable, unavailable_sketches, .. } = result;
         let mut warnings = BTreeMap::<PathBuf, Vec<String>>::new();
         for ((sheet, view), error) in unavailable {
@@ -217,11 +223,19 @@ impl LoadedDrawing {
             let source = doc.sketch_views(index)?.get(view).ok_or("missing sketch view")?.document.clone();
             warnings.entry(source).or_default().push(format!("{sheet} · sketch {} — {error}", view + 1));
         }
-        Ok(Self { preview: Preview { pages, fonts }, warnings })
+        Ok(Self {
+            preview: Preview { pages, fonts },
+            warnings,
+            #[cfg(test)]
+            projections,
+        })
     }
 }
 
 fn metadata_view_key(view: &Value) -> Option<DimensionView> {
+    if let Some(key) = view.get("legacy_key") {
+        return DimensionView::deserialize(key).ok();
+    }
     if let Some(id) = view.get("id").and_then(Value::as_u64) {
         return u32::try_from(id).ok().map(DimensionView::Instance);
     }
@@ -402,13 +416,13 @@ fn linked_family(page: &DrawingPage, view: DimensionView) -> BTreeSet<DimensionV
 /// The coordinate axes (0 = X, 1 = Y) shared with the parent or with non-detached
 /// directly aligned children.
 fn linked_axes(page: &DrawingPage, view: &mcadr_model::drawing::DrawingView) -> BTreeSet<usize> {
-    if let Some(parent) = view.parent.and_then(|key| page.views.iter().find(|candidate| candidate.key() == key)) {
-        return parent.direction.shared_axis(view.direction).into_iter().collect();
+    if let Some(side) = view.side {
+        return BTreeSet::from([side.axis()]);
     }
     page.views
         .iter()
         .filter(|child| child.parent == Some(view.key()) && !child.detached)
-        .filter_map(|child| view.direction.shared_axis(child.direction))
+        .filter_map(|child| child.side.map(|side| side.axis()))
         .collect()
 }
 
@@ -433,18 +447,11 @@ fn detached_for_move(page: &DrawingPage, selected: DimensionView, delta: [f64; 2
     }
     let Some(view) = page.views.iter().find(|view| view.key() == selected) else { return BTreeSet::new() };
     let mut detached = BTreeSet::new();
-    if view.parent.is_some() {
-        let keeps_alignment = view
-            .parent
-            .and_then(|parent| page.views.iter().find(|candidate| candidate.key() == parent))
-            .and_then(|parent| parent.direction.shared_axis(view.direction))
-            .is_some_and(|axis| delta[axis] == 0.0);
-        if !keeps_alignment {
-            detached.insert(selected);
-        }
+    if view.side.is_some_and(|side| delta[side.axis()] != 0.) {
+        detached.insert(selected);
     }
     for child in page.views.iter().filter(|child| child.parent == Some(selected) && !child.detached) {
-        if view.direction.shared_axis(child.direction).is_none_or(|axis| delta[axis] != 0.0) {
+        if child.side.is_some_and(|side| delta[side.axis()] != 0.) {
             detached.insert(child.key());
         }
     }
@@ -529,6 +536,7 @@ impl Standalone {
             render_needed: false,
             fragment: None,
             sketch_tool: Default::default(),
+            preview: Arc::new(Mutex::new(DrawingPreview::default())),
             isolation: None,
         };
         match DrawingSession::open(&standalone.path) {
@@ -541,25 +549,27 @@ impl Standalone {
         standalone
     }
 
-    fn render_doc(doc: &DrawingDocument, sources: &OpenModels) -> Result<LoadedDrawing, String> {
-        let result = DrawingPreview::default().render_with(doc, &|path| sources.lookup(path))?;
+    fn render_doc(preview: &mut DrawingPreview, doc: &DrawingDocument, sources: &OpenModels) -> Result<LoadedDrawing, String> {
+        let result = preview.render_with(doc, &|path| sources.lookup(path))?;
         LoadedDrawing::from_result(doc, result)
     }
 
     #[cfg(test)]
     fn load(path: &std::path::Path, sources: &OpenModels) -> Result<LoadedDrawing, String> {
         let doc = DrawingDocument::open(path)?;
-        Self::render_doc(&doc, sources)
+        Self::render_doc(&mut DrawingPreview::default(), &doc, sources)
     }
 
     fn start_render(&mut self, ctx: egui::Context, sources: OpenModels) {
         let Some(session) = &self.session else { return };
         let doc = session.doc().clone();
+        let preview = Arc::clone(&self.preview);
         let (tx, pending) = std::sync::mpsc::channel();
         self.pending = Some(pending);
         self.render_needed = false;
         std::thread::spawn(move || {
-            let _ = tx.send(Self::render_doc(&doc, &sources));
+            let mut preview = preview.lock().unwrap_or_else(|error| error.into_inner());
+            let _ = tx.send(Self::render_doc(&mut preview, &doc, &sources));
             ctx.request_repaint();
         });
     }
@@ -826,7 +836,6 @@ impl Standalone {
         self.session_edit(|session| session.replace_local_sketch(id, sketch))
     }
 
-    #[cfg(test)]
     pub(crate) fn command_active(&self) -> bool {
         self.view.dimension.is_some() || self.view.creation.is_some()
     }
@@ -1321,6 +1330,7 @@ impl Standalone {
         self.view.dimension_panel(ui, lang);
         let reload = ui
             .horizontal(|ui| {
+                self.orientation_menu(ui, lang, &mut sources);
                 let clicked = ui.button(lang.t("drawing-reload", "Refresh drawing")).clicked();
                 ui.label(self.path.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(self.path.display().to_string());
                 clicked
@@ -1977,6 +1987,39 @@ mod tests {
             drawing.show(ui, &Default::default(), &crate::i18n::I18n::of("en"), |_| None, OpenModels::default);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn standalone_window_reuses_projection_geometry_for_move_and_undo() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/variants/example.drawing.json");
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path, ctx.clone(), OpenModels::default());
+        wait_for_preview(&mut drawing);
+        let first = drawing.loaded.as_ref().unwrap().as_ref().unwrap().projections;
+        assert!(first.0 > 0, "the first window preview computes projections");
+
+        drawing
+            .session_edit(|session| {
+                session.edit(|doc| {
+                    let views = doc.sheets_mut()[0]["metadata"][VIEWS_KEY].as_array_mut().unwrap();
+                    let origin = views[0]["origin"].as_array_mut().unwrap();
+                    origin[0] = serde_json::json!(origin[0].as_f64().unwrap() + 5.0);
+                    Ok(())
+                })
+            })
+            .unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        let moved = drawing.loaded.as_ref().unwrap().as_ref().unwrap().projections;
+        assert_eq!(moved.0, 0, "moving a view in the window must not re-project");
+        assert!(moved.1 > 0);
+
+        drawing.undo().unwrap();
+        run_show(&mut drawing, &ctx);
+        wait_for_preview(&mut drawing);
+        let undone = drawing.loaded.as_ref().unwrap().as_ref().unwrap().projections;
+        assert_eq!(undone.0, 0, "undo in the window must not re-project");
+        assert!(undone.1 > 0);
     }
 
     #[test]
