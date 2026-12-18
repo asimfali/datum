@@ -1684,6 +1684,7 @@ name = "mcadr-model"
 version = "0.6.2"
 dependencies = [
  "blake3",
+ "criterion",
  "libm",
  "mcadr-brep",
  "mcadr-drawing",
@@ -1691,6 +1692,7 @@ dependencies = [
  "mcadr-math",
  "mcadr-ops",
  "mcadr-sketch",
+ "rayon",
  "schemars",
  "serde",
  "serde_json",

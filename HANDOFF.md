@@ -4,7 +4,9 @@
 
 ## Задача
 
-**[В1.5 §5](status/drawing-documents.md), D485.** После #391 в ветке `feat/drawing-top-overflow` разрешён вынос вида и подписи вверх. В mcadr-model и mcadr-view изменены drawing.rs, тесты в drawing/document.rs и drawing/creation.rs. DeepSeek провёл ревью и scripts/check.sh. В Windows проверить выбор и перенос за верхней кромкой и приёмку проекций D483–D484 на копии drawing.mdw с test25.json. В PDF видна только часть на бумаге. Далее общая подготовка геометрии и параллельный расчёт независимых видов.
+**[В1.5 §5](status/drawing-documents.md), D486.** В `feat/drawing-top-overflow` после 0c1cd27 кэш в mcadr-model/src/drawing.rs объединяет повторные направления перед параллельным расчётом ядра. DeepSeek провёл ревью, scripts/check.sh и Criterion (mcadr-model/benches/drawing.rs, результаты в плане). Линии и PDF совпали на 1/4/16 потоках. Далее [В2](status/ESKD/views.md), ключи следов разрезов и замер пространственного отбора на 10 000 отверстий.
+
+**[В1.5 §5](status/drawing-documents.md), D485.** После #391 в ветке `feat/drawing-top-overflow` разрешён вынос вида и подписи вверх. В mcadr-model и mcadr-view изменены drawing.rs, тесты в drawing/document.rs и drawing/creation.rs. DeepSeek провёл ревью и scripts/check.sh. В Windows проверить выбор и перенос за верхней кромкой и приёмку проекций D483–D484 на копии drawing.mdw с test25.json. В PDF видна только часть на бумаге.
 
 **В1.5 §4, D482.** 51f10b6 — [перенос на копии](architecture/commands.md#перенос-встроенных-листов-d482) через CLI и MCP. PDF книги совпал после переноса папки. Листы с правками в levels не поддержаны. Запись встроенных листов сохраняем до приёмки автором.
 

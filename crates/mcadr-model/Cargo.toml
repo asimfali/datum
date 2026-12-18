@@ -22,3 +22,11 @@ mcadr-drawing = { workspace = true }
 libm = { workspace = true }
 blake3 = { workspace = true }
 
+[dev-dependencies]
+criterion = { workspace = true }
+rayon = { workspace = true }
+
+[[bench]]
+name = "drawing"
+harness = false
+

@@ -1900,36 +1900,58 @@ impl ProjectionCache {
         if directions.is_empty() {
             return Ok(Vec::new());
         }
-        let mut ready = Vec::with_capacity(directions.len());
-        let mut missing = Vec::new();
+        enum Slot {
+            Ready(Arc<ProjectionGeometry>),
+            Missing(usize),
+        }
         let bodies_hasher = projection_hasher(bodies);
-        for (slot, &direction) in directions.iter().enumerate() {
+        let mut slots = Vec::with_capacity(directions.len());
+        let mut misses: Vec<([u8; 32], ProjectionDirection)> = Vec::new();
+        let mut miss_by_key: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+        for &direction in directions {
             let mut hasher = bodies_hasher.clone();
             hash_direction(&mut hasher, direction);
             let key = *hasher.finalize().as_bytes();
             if let Some(geometry) = self.lookup(&key) {
-                ready.push(Some(geometry));
+                slots.push(Slot::Ready(geometry));
+            } else if let Some(&index) = miss_by_key.get(&key) {
+                slots.push(Slot::Missing(index));
             } else {
-                ready.push(None);
-                missing.push((slot, key, direction));
+                let index = misses.len();
+                miss_by_key.insert(key, index);
+                misses.push((key, direction));
+                slots.push(Slot::Missing(index));
             }
         }
-        if missing.is_empty() {
+        if misses.is_empty() {
             self.reused += directions.len();
-            return ready.into_iter().map(|p| p.ok_or_else(|| "missing drawing projection".to_owned())).collect();
+            return slots
+                .into_iter()
+                .map(|slot| match slot {
+                    Slot::Ready(geometry) => Ok(geometry),
+                    Slot::Missing(_) => Err("missing drawing projection".to_owned()),
+                })
+                .collect();
         }
         let views: Vec<ViewBody<'_>> = bodies.iter().map(|body| body.view()).collect::<Result<_, _>>()?;
         let bounds = bodies_bounds(&views).ok_or("missing drawing body")?;
-        let frames = missing.iter().map(|(_, _, direction)| direction.frame()).collect::<Result<Vec<_>, _>>()?;
+        let frames = misses.iter().map(|(_, direction)| direction.frame()).collect::<Result<Vec<_>, _>>()?;
         let projections = projections_of_bodies_in_frames(&views, &frames).map_err(|e| e.to_string())?;
-        self.computed += missing.len();
-        self.reused += directions.len() - missing.len();
-        for (((slot, key, direction), frame), projection) in missing.into_iter().zip(frames).zip(projections) {
-            let geometry = Arc::new(ProjectionGeometry::new(direction, frame, bounds, projection, true));
+        let mut unique = Vec::with_capacity(misses.len());
+        for (index, ((key, direction), projection)) in misses.into_iter().zip(projections).enumerate() {
+            let geometry = Arc::new(ProjectionGeometry::new(direction, frames[index], bounds, projection, true));
             self.insert(key, Arc::clone(&geometry));
-            ready[slot] = Some(geometry);
+            unique.push(geometry);
         }
-        ready.into_iter().map(|p| p.ok_or_else(|| "missing drawing projection".to_owned())).collect()
+        self.computed += unique.len();
+        self.reused += directions.len() - unique.len();
+        slots
+            .into_iter()
+            .map(|slot| match slot {
+                Slot::Ready(geometry) => Ok(geometry),
+                Slot::Missing(index) => Ok(Arc::clone(&unique[index])),
+            })
+            .collect()
     }
 }
 
@@ -2879,6 +2901,10 @@ mod tests {
         FontStore::load_dirs(&[root.join("fonts")]).unwrap()
     }
 
+    fn line_bits(lines: &[[Vec2; 2]]) -> Vec<[u64; 4]> {
+        lines.iter().map(|[a, b]| [a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()]).collect()
+    }
+
     fn layout_narrow_a4_views(fonts: &FontStore, views: Value) -> Result<Vec<DrawingPage>, String> {
         let source = r#"{
             "format":"datum/1",
@@ -3162,6 +3188,132 @@ mod tests {
         let undone = session.drawing_projection_counts();
         assert_eq!(undone.0, 0, "undo reuses the old projection geometry");
         assert!(undone.1 > 0);
+    }
+
+    #[test]
+    fn projection_cache_deduplicates_repeated_miss_directions() {
+        let source = r#"{"format":"datum/1","features":[{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10}]}"#;
+        let graph = crate::parse(source).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let value = evaluation.results[0].as_ref().unwrap().clone();
+        let directions = [
+            ProjectionDirection::Front,
+            ProjectionDirection::Top,
+            ProjectionDirection::Front,
+            ProjectionDirection::Left,
+            ProjectionDirection::Top,
+            ProjectionDirection::Front,
+        ];
+        let mut cache = ProjectionCache::default();
+        let first = cache.prepare(&[ProjectionBody::single(&value)], &directions).unwrap();
+        assert_eq!((cache.computed, cache.reused), (3, 3), "each unique direction is computed once");
+        for (a, b) in [(0, 2), (0, 5), (2, 5), (1, 4)] {
+            assert!(Arc::ptr_eq(&first[a], &first[b]), "duplicate slots share the computed geometry");
+        }
+        assert!(!Arc::ptr_eq(&first[0], &first[1]));
+        assert_eq!(first[0].lines, first[2].lines);
+        let second = cache.prepare(&[ProjectionBody::single(&value)], &directions).unwrap();
+        assert_eq!((cache.computed, cache.reused), (3, 9));
+        assert!(Arc::ptr_eq(&first[0], &second[0]));
+    }
+
+    #[test]
+    fn projection_cache_reuses_unchanged_directions_when_a_new_direction_is_requested() {
+        let source = r#"{"format":"datum/1","features":[{"name":"box","op":"prism","polygon":[[0,0],[30,0],[30,20],[0,20]],"z0":0,"z1":10}]}"#;
+        let graph = crate::parse(source).unwrap();
+        let evaluation = Evaluator::default().evaluate(&graph);
+        let value = evaluation.results[0].as_ref().unwrap().clone();
+        let mut cache = ProjectionCache::default();
+        let front_and_top = cache.prepare(&[ProjectionBody::single(&value)], &[ProjectionDirection::Front, ProjectionDirection::Top]).unwrap();
+        assert_eq!((cache.computed, cache.reused), (2, 0));
+        let front_and_back = cache.prepare(&[ProjectionBody::single(&value)], &[ProjectionDirection::Front, ProjectionDirection::Back]).unwrap();
+        assert_eq!((cache.computed, cache.reused), (3, 1), "only the changed orientation is projected");
+        assert!(Arc::ptr_eq(&front_and_top[0], &front_and_back[0]), "the unchanged direction keeps its geometry");
+        assert_eq!(front_and_top[1].direction, ProjectionDirection::Top);
+        assert_eq!(front_and_back[1].direction, ProjectionDirection::Back);
+    }
+
+    #[test]
+    fn layout_edits_and_views_above_the_top_reuse_projection_geometry() {
+        use serde_json::json;
+        let mut session = crate::Session::default();
+        session.execute("add", &json!({"name": "body", "op": "prism", "polygon": [[0, 0], [40, 0], [40, 20], [0, 20]], "z0": 0, "z1": 10})).unwrap();
+        session.execute("add", &json!({"name": "drawing", "op": "drawing_sheet", "inputs": ["body"], "standard": "ESKD", "format": "A4"})).unwrap();
+        let (pages, _) = session.drawing_pages().unwrap();
+        let initial = session.drawing_projection_counts();
+        assert_eq!(initial.0 + initial.1, 3);
+        let views = pages[0].views.clone();
+        assert_eq!(views.len(), 3);
+
+        let mut moved = views.clone();
+        for view in &mut moved {
+            view.origin[1] += 1.0;
+        }
+        session.execute("set_drawing_views", &json!({"sheet": "drawing", "views": serde_json::to_value(&moved).unwrap()})).unwrap();
+        let _ = session.drawing_pages().unwrap();
+        let shifted = session.drawing_projection_counts();
+        assert_eq!((shifted.0, shifted.1), (0, 3), "moving views must not re-project");
+
+        let mut above = moved;
+        for view in &mut above {
+            view.origin[1] = 310.0;
+        }
+        session.execute("set_drawing_views", &json!({"sheet": "drawing", "views": serde_json::to_value(&above).unwrap()})).unwrap();
+        let (above_pages, _) = session.drawing_pages().unwrap();
+        assert!(above_pages[0].views.iter().any(|view| view.origin[1] > above_pages[0].sheet.size_mm[1]));
+        let overflow = session.drawing_projection_counts();
+        assert_eq!((overflow.0, overflow.1), (0, 3), "moving views above the top must not re-project");
+    }
+
+    #[test]
+    fn drawing_projection_lines_and_pdf_are_bitwise_stable_across_thread_pools() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+        let text = std::fs::read_to_string(root.join("tests/models/flange.json")).unwrap();
+        let mut model: Value = serde_json::from_str(&text).unwrap();
+        model["features"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": "drawing_sheet",
+            "op": "drawing_sheet",
+            "inputs": ["flange"],
+            "standard": "ESKD",
+            "format": "A4"
+        }));
+        let graph = crate::parse(&model.to_string()).unwrap();
+        let evaluator = Evaluator::default();
+        let evaluation = evaluator.evaluate(&graph);
+        let source = graph.find("flange").unwrap();
+        let value = evaluation.results[source as usize].as_ref().unwrap().clone();
+        let fonts = repo_fonts();
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let mut cache = ProjectionCache::default();
+                let geometries = cache.prepare(&[ProjectionBody::single(&value)], &ProjectionDirection::STANDARD[..3]).unwrap();
+                assert_eq!((cache.computed, cache.reused), (3, 0));
+                let lines: Vec<_> = geometries.iter().map(|geometry| line_bits(&geometry.lines)).collect();
+                let sources: Vec<_> = geometries.iter().map(|geometry| geometry.line_sources.clone()).collect();
+                let pages = layout_graph_sheets(&graph, &evaluation, None, &BTreeMap::new(), &fonts).unwrap();
+                let [page] = pages.as_slice() else { panic!("expected one drawing sheet") };
+                assert_eq!(page.views.len(), 3);
+                let views: Vec<_> = page
+                    .views
+                    .iter()
+                    .map(|&view| {
+                        let projection = page.projection(view.direction).unwrap();
+                        projection.view_lines(view).map(|[a, b]| [a[0].to_bits(), a[1].to_bits(), b[0].to_bits(), b[1].to_bits()]).collect::<Vec<_>>()
+                    })
+                    .collect();
+                let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+                assert!(!lines.iter().all(Vec::is_empty) && !pdf.is_empty());
+                (lines, sources, views, pdf)
+            })
+        };
+        let expected = run(1);
+        for threads in [4, 16] {
+            let actual = run(threads);
+            assert_eq!(actual.0, expected.0, "{threads} threads: projection geometry lines");
+            assert_eq!(actual.1, expected.1, "{threads} threads: line sources");
+            assert_eq!(actual.2, expected.2, "{threads} threads: view lines");
+            assert_eq!(actual.3, expected.3, "{threads} threads: PDF bytes");
+        }
     }
 
     #[test]
