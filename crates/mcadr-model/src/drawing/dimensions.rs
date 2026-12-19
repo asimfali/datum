@@ -1333,7 +1333,7 @@ impl DimensionGeometry {
                 ));
             }
         }
-        if matches!(style, DiameterStyle::Outside | DiameterStyle::Stepped) {
+        if matches!(style, DiameterStyle::Outside | DiameterStyle::Stepped | DiameterStyle::Broken) {
             for (&id, cyl) in &self.data.cylinders {
                 for segment in cyl.visible_sides.iter().flatten() {
                     let [from, to] = segment.map(|point| self.transform.paper(point.into()));
@@ -1378,7 +1378,7 @@ impl DimensionGeometry {
         {
             return arc_fraction(arc, local);
         }
-        if matches!(style, DiameterStyle::Outside | DiameterStyle::Stepped | DiameterStyle::Holes)
+        if matches!(style, DiameterStyle::Outside | DiameterStyle::Stepped | DiameterStyle::Holes | DiameterStyle::Broken)
             && let Some(cyl) = self.data.cylinders.get(&id)
         {
             let (min_t, max_t) = cylinder_axial_bounds(cyl)?;
@@ -1524,26 +1524,46 @@ impl DimensionGeometry {
                         nominal_mm: circle.radius * 2.0,
                     });
                 }
-                let arc = self.data.arcs.get(&id)?;
-                let radius_mm = arc.radius / self.transform.scale;
+                if let Some(arc) = self.data.arcs.get(&id) {
+                    let radius_mm = arc.radius / self.transform.scale;
+                    if !(radius_mm.is_finite() && radius_mm > 0.0) {
+                        return None;
+                    }
+                    let angle = arc.start + dimension.fraction * arc.sweep;
+                    let (sin, cos) = libm::sincos(angle);
+                    let fraction = if arc.visible.is_empty() {
+                        dimension.fraction
+                    } else {
+                        let source = Vec2::new(arc.center.x + arc.radius * cos, arc.center.y + arc.radius * sin);
+                        arc_fraction(arc, source)?
+                    };
+                    let (sin, cos) = libm::sincos(arc.start + fraction * arc.sweep);
+                    return Some(DiameterLine::Broken {
+                        center: self.transform.paper(arc.center.into()),
+                        radius_mm,
+                        direction: [cos, sin],
+                        placement: dimension.placement,
+                        nominal_mm: arc.radius * 2.0,
+                    });
+                }
+                let cyl = self.data.cylinders.get(&id)?;
+                let (min_t, max_t) = cylinder_axial_bounds(cyl)?;
+                let t = min_t + dimension.fraction * (max_t - min_t);
+                let normal = Vec2::new(-cyl.axis_dir.y, cyl.axis_dir.x);
+                let local_place = Vec2::from(self.transform.local(dimension.placement));
+                let signed = (local_place.x - cyl.axis_origin.x) * normal.x + (local_place.y - cyl.axis_origin.y) * normal.y;
+                let sign = if signed >= 0.0 { 1.0 } else { -1.0 };
+                let center_model = [cyl.axis_origin.x + cyl.axis_dir.x * t, cyl.axis_origin.y + cyl.axis_dir.y * t];
+                let radius_mm = cyl.radius / self.transform.scale;
                 if !(radius_mm.is_finite() && radius_mm > 0.0) {
                     return None;
                 }
-                let angle = arc.start + dimension.fraction * arc.sweep;
-                let (sin, cos) = libm::sincos(angle);
-                let fraction = if arc.visible.is_empty() {
-                    dimension.fraction
-                } else {
-                    let source = Vec2::new(arc.center.x + arc.radius * cos, arc.center.y + arc.radius * sin);
-                    arc_fraction(arc, source)?
-                };
-                let (sin, cos) = libm::sincos(arc.start + fraction * arc.sweep);
                 Some(DiameterLine::Broken {
-                    center: self.transform.paper(arc.center.into()),
+                    center: self.transform.paper(center_model),
                     radius_mm,
-                    direction: [cos, sin],
+                    direction: [normal.x * sign, normal.y * sign],
                     placement: dimension.placement,
-                    nominal_mm: arc.radius * 2.0,
+                    nominal_mm: cyl.radius * 2.0,
                 })
             }
             DiameterStyle::Stepped => {

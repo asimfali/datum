@@ -4,7 +4,9 @@
 
 ## Задача
 
-**[В3, рис. 61](status/ESKD/views.md).** В `feat/eskd-v3-flange-61` реализованы прослеживаемые цилиндры разреза (`cylindrical_section_xy_detailed`), осевые и `DimensionGeometry` для разрезов, концентрические группы отверстий и `hole_group`, выноска «8 отв. ⌀10» по ГОСТ 2.307-2011 (`layout_holes_with_leaders`), подсветка и подтверждение группы в `mcadr-view` (`Step::ConfirmHoleGroup`), диагностика потерянных размеров в `Standalone::show`. Тесты и рендер (`render/eskd.YSUL8qry/flange-61-section-1.png`) готовы к ручной приёмке автором.
+**[В4, сечения и совмещение с видом](status/ESKD/views.md).** В `feat/eskd-v4-sections` реализованы `SectionKind` (`Full`, `Removed`, `Superimposed`, `HalfView`), `HalfSectionSide`, поворот `rotation_deg` с символом `↺`, ГОСТ 2.305 п. 7.9/7.10, `HalfView` (проверка симметрии, волнистая граница при ребре на оси по п. 6.14, обрезка штриховки и осевых), `DiameterStyle::Broken` на цилиндрах разрезов и половин видов (ГОСТ 2.307 п. 5.18а), UI выбора режима в `mcadr-view`. Рендеры: `render/eskd.m8vOmVgS/v4-sections-1.png`, `render/eskd.50v520Vy/v4-half-view-1.png`.
+
+**[В3, рис. 61](status/ESKD/views.md), D494.** Принято автором по PDF `render/eskd.YSUL8qry/flange-61-section-1.png` (`41ec2f7`).
 
 **[Настройка размеров и выносок](status/ESKD/dimension-tuning.md), D493.** Влито (`b987386`).
 
@@ -44,7 +46,7 @@
 
 ## Следующий шаг
 
-- Ручная приёмка В3 (рис. 61) и UX редактора чертежа (удаление видов по `Del` на самостоятельных листах, разделение создания/свойств); далее по видам — В4–В8 ([план](status/ESKD/views.md)).
+- Ручная приёмка В4 по PDF и UX редактора чертежа (удаление видов по `Del` на самостоятельных листах, разделение создания/свойств); далее по видам — В5–В8 ([план](status/ESKD/views.md)).
 - Массив и зеркало: осталась ручная приёмка (`test17.json`). [План](status/mirror-flange-group.md).
 - Массив листа (D339–D341): дальше — ветвящиеся развёртки и перенос узлов. [План](status/part-feature-pattern.md).
 - Осталась ручная приёмка «Кромки». [План](status/part-feature-selection.md). Уточнить приёмку `test11.json` (фланец до грани, [план](status/flange-to-face-side.md)).
