@@ -9220,9 +9220,9 @@ impl Viewer {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for (s, label) in [
-                            (SettingsSection::Keys, i18n.t("settings-tab-keys", "Hotkeys")),
                             (SettingsSection::Interface, i18n.t("settings-tab-interface", "Interface")),
                             (SettingsSection::Drawings, i18n.t("settings-tab-drawings", "Drawings")),
+                            (SettingsSection::Keys, i18n.t("settings-tab-keys", "Hotkeys")),
                         ] {
                             if ui.selectable_label(section == s, label).clicked() {
                                 tab = Some(s);
@@ -22064,30 +22064,26 @@ mod tests {
             .with_size([1100.0, 700.0])
             .build_ui_state(|ui, v: &mut Viewer| v.settings_window_at(ui.ctx(), None, Some(&path)), v);
         h.run();
-        assert_eq!(h.state().settings_tab, SettingsSection::Keys);
-        assert!(h.query_by_label("Create file").is_none(), "the file buttons are the interface's");
-        h.get_by_label("Interface").click();
-        h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Interface);
         assert!(h.query_by_label("Create file").is_some(), "the interface has them");
         h.get_by_label("Hotkeys").click();
         h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Keys);
-        assert!(h.query_by_label("Create file").is_none());
+        assert!(h.query_by_label("Create file").is_none(), "the file buttons are the interface's");
         h.get_by_label("Drawings").click();
         h.run();
         assert_eq!(h.state().settings_tab, SettingsSection::Drawings);
         assert!(h.query_by_label("Save standard").is_some());
         assert!(h.query_by_label("Create file").is_none());
         // The tab stays chosen when the window is opened again in the session.
-        h.get_by_label("Interface").click();
+        h.get_by_label("Hotkeys").click();
         h.run();
         h.state_mut().settings_editor = None;
         h.run();
         h.state_mut().settings_editor = Some(Default::default());
         h.run();
-        assert_eq!(h.state().settings_tab, SettingsSection::Interface, "the tab outlives the window");
-        assert!(h.query_by_label("Create file").is_some());
+        assert_eq!(h.state().settings_tab, SettingsSection::Keys, "the tab outlives the window");
+        assert!(h.query_by_label("Create file").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -22161,6 +22157,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("datum-settings-capture-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
+        v.settings_tab = crate::table::SettingsSection::Keys;
         v.settings_editor = Some(Default::default());
         let mut h = egui_kittest::Harness::builder()
             .with_size([1100.0, 700.0])
@@ -22195,6 +22192,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("datum-settings-escape-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
+        v.settings_tab = crate::table::SettingsSection::Keys;
         v.settings_editor = Some(Default::default());
         let mut h = egui_kittest::Harness::builder()
             .with_size([1100.0, 700.0])
@@ -22222,6 +22220,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("datum-settings-taken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
+        v.settings_tab = crate::table::SettingsSection::Keys;
         v.settings_editor = Some(Default::default());
         let mut h = egui_kittest::Harness::builder()
             .with_size([1100.0, 700.0])

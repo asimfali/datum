@@ -1359,13 +1359,13 @@ fn context_word(context: Context, i18n: &I18n) -> &str {
 /// The tab of the settings window whose table is built (D377).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsSection {
-    /// The actions and the keys in force.
-    #[default]
-    Keys,
     /// The interface's own settings and the settings file.
+    #[default]
     Interface,
     /// The drawing standard editor.
     Drawings,
+    /// The actions and the keys in force.
+    Keys,
 }
 
 /// The header both settings tables share.
