@@ -293,6 +293,7 @@ mod tests {
     fn old_parent_defaults_stay_inherited_when_editing_pagination() {
         let mut template = json!(load_standard("ESKD", None).unwrap());
         template.as_object_mut().unwrap().remove("table_pagination");
+        template.as_object_mut().unwrap().remove("leaders");
         template["dimensions"]
             .as_object_mut()
             .unwrap()
@@ -301,6 +302,7 @@ mod tests {
         let old = json!({"name":"Company","parent":parent,"overrides":{}});
         let mut draft = resolve_standard(&old).unwrap();
         assert_eq!(draft.table_pagination, Default::default());
+        assert_eq!(draft.leaders, Default::default());
         assert!(updated_parent(&old, &library::load("drawing", None)).unwrap().is_none());
         draft.table_pagination.max_body_rows = Some(12);
         let mut next = json!(draft);

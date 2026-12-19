@@ -135,6 +135,14 @@
   },
   "frame": "frame.json",
   "dimensions": "dimensions.json",
+  "leaders": {
+    "text_gap_mm": null,
+    "shelf_overrun_left_mm": null,
+    "shelf_overrun_right_mm": null,
+    "min_shelf_length_mm": 0.0,
+    "ending": "arrow",
+    "dot_diameter_mm": null
+  },
   "hatch": {
     "angle_deg": 45.0,
     "step_mm": 2.5,

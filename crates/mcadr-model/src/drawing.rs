@@ -646,7 +646,7 @@ impl DrawingPage {
         masks.reserve(placement_items.len());
         for (number, placement, preview, own_strokes, other_views) in placement_items {
             let shelf = overlay.strokes.len();
-            if let Some(label) = number.place(
+            if let Some(label) = number.with_leaders(geometry.leaders).place(
                 face,
                 geometry.width_mm(),
                 self.sheet.frame,
@@ -735,7 +735,7 @@ impl DrawingPage {
                 }
             }
             let [a, b] = resolved.anchors.map(|p| project(p, normal));
-            let first = geometry.style.first_offset(geometry.text_style().height_mm);
+            let first = geometry.style.first_offset();
             consider(a.max(b) + first);
             consider(a.min(b) - first);
         }
@@ -3742,7 +3742,7 @@ fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts:
     let DrawingPage { sheet, strokes, dimension_views, dimensions, .. } = page;
     // GOST 2.307-2011, 5.10 and 5.11: extension overrun and contour-to-dimension clearance.
     let text_height = template.text.height_mm;
-    let offset = template.dimensions.first_offset(text_height);
+    let offset = template.dimensions.first_offset();
     let overrun = template.dimensions.extension(text_height);
     let text_gap = template.dimensions.text_gap(text_height);
     let gutter = (4.0 * text_height).max(offset + overrun.max(text_gap + text_height)).max(1.5 * template.dimensions.arrow_length_mm);
