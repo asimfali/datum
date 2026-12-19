@@ -407,6 +407,24 @@ pub enum DimensionArrow {
     OutlineTriangle,
 }
 
+/// Replacement for arrowheads in tight dimension chains (GOST 2.307-2011 cl. 5.22, figs. 27-28).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainTightEnd {
+    #[default]
+    Dot,
+    Tick,
+}
+
+/// Ending shape for callout leader lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaderEnding {
+    #[default]
+    Arrow,
+    Dot,
+}
+
 /// Appearance of linear dimensions in sheet millimetres.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -418,8 +436,16 @@ pub struct DimensionStyle {
     pub first_offset_mm: f64,
     pub spacing_mm: f64,
     pub extension_mm: Option<f64>,
+    pub extension_gap_mm: f64,
     pub text_gap_mm: Option<f64>,
+    pub text_side_gap_mm: Option<f64>,
     pub arrow_gap_mm: Option<f64>,
+    pub outside_arrow_tail_mm: Option<f64>,
+    pub outside_text_offset_mm: Option<f64>,
+    pub outside_line_overrun_mm: Option<f64>,
+    pub broken_past_center_mm: Option<f64>,
+    pub chain_tight_end: ChainTightEnd,
+    pub dot_diameter_mm: Option<f64>,
     pub stagger_gap_mm: Option<f64>,
     pub shelf_angle_deg: f64,
     pub leader_angle_deg: f64,
@@ -428,8 +454,8 @@ pub struct DimensionStyle {
 }
 
 impl DimensionStyle {
-    pub fn first_offset(self, height: f64) -> f64 {
-        self.first_offset_mm.max(2.0 * height)
+    pub fn first_offset(self) -> f64 {
+        self.first_offset_mm
     }
 
     pub fn extension(self, height: f64) -> f64 {
@@ -440,12 +466,45 @@ impl DimensionStyle {
         self.text_gap_mm.unwrap_or_else(|| crate::dimension::text_gap_mm(height))
     }
 
+    pub fn text_side_gap(self, height: f64) -> f64 {
+        self.text_side_gap_mm.unwrap_or_else(|| self.text_gap(height))
+    }
+
+    pub fn outside_arrow_tail(self) -> f64 {
+        self.outside_arrow_tail_mm.unwrap_or(self.arrow_length_mm)
+    }
+
+    pub fn outside_text_offset(self, height: f64) -> f64 {
+        self.outside_text_offset_mm.unwrap_or_else(|| self.text_side_gap(height))
+    }
+
+    pub fn outside_line_overrun(self, height: f64) -> f64 {
+        self.outside_line_overrun_mm.unwrap_or_else(|| self.text_side_gap(height).max(1.5))
+    }
+
+    pub fn broken_past_center(self) -> f64 {
+        self.broken_past_center_mm.unwrap_or(2.0 * self.arrow_length_mm)
+    }
+
+    pub fn dot_diameter(self) -> f64 {
+        self.dot_diameter_mm.unwrap_or(self.arrow_width_mm)
+    }
+
+    pub fn tick_length(self) -> f64 {
+        self.dot_diameter_mm.unwrap_or(self.arrow_length_mm)
+    }
+
     pub fn stagger_gap(self, height: f64) -> f64 {
         self.stagger_gap_mm.unwrap_or(3.0 * height)
     }
 
     pub fn arrow_gap(self) -> f64 {
         self.arrow_gap_mm.unwrap_or(self.arrow_width_mm)
+    }
+
+    /// Apex angle of the arrowhead triangle in degrees.
+    pub fn arrow_angle_deg(self) -> f64 {
+        2.0 * libm::atan2(self.arrow_width_mm * 0.5, self.arrow_length_mm).to_degrees()
     }
 
     /// Round the displayed length only, never the underlying measurement.
@@ -462,9 +521,22 @@ impl DimensionStyle {
 
     pub fn valid_rules(self) -> bool {
         let positive = |n: f64| n.is_finite() && n > 0.0;
+        let non_negative = |n: f64| n.is_finite() && n >= 0.0;
         [self.first_offset_mm, self.spacing_mm].into_iter().all(positive)
-            && [self.extension_mm, self.arrow_gap_mm, self.stagger_gap_mm].into_iter().flatten().all(|n| n.is_finite() && n >= 0.0)
-            && [self.text_gap_mm, self.rounding_mm].into_iter().flatten().all(positive)
+            && non_negative(self.extension_gap_mm)
+            && [
+                self.extension_mm,
+                self.text_side_gap_mm,
+                self.arrow_gap_mm,
+                self.outside_arrow_tail_mm,
+                self.outside_text_offset_mm,
+                self.outside_line_overrun_mm,
+                self.stagger_gap_mm,
+            ]
+            .into_iter()
+            .flatten()
+            .all(non_negative)
+            && [self.text_gap_mm, self.broken_past_center_mm, self.dot_diameter_mm, self.rounding_mm].into_iter().flatten().all(positive)
             && self.shelf_angle_deg > 0.0
             && self.shelf_angle_deg < 90.0
             && self.leader_angle_deg > 30.0
@@ -492,13 +564,72 @@ impl Default for DimensionStyle {
             first_offset_mm: 10.0,
             spacing_mm: 7.0,
             extension_mm: None,
+            extension_gap_mm: 0.0,
             text_gap_mm: None,
+            text_side_gap_mm: None,
             arrow_gap_mm: None,
+            outside_arrow_tail_mm: None,
+            outside_text_offset_mm: None,
+            outside_line_overrun_mm: None,
+            broken_past_center_mm: None,
+            chain_tight_end: ChainTightEnd::default(),
+            dot_diameter_mm: None,
             stagger_gap_mm: None,
             shelf_angle_deg: 60.0,
             leader_angle_deg: 45.0,
             decimals: 2,
             rounding_mm: None,
+        }
+    }
+}
+
+/// Appearance of callout leaders and shelves in sheet millimetres.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct LeaderStyle {
+    pub text_gap_mm: Option<f64>,
+    pub shelf_overrun_left_mm: Option<f64>,
+    pub shelf_overrun_right_mm: Option<f64>,
+    pub min_shelf_length_mm: f64,
+    pub ending: LeaderEnding,
+    pub dot_diameter_mm: Option<f64>,
+}
+
+impl LeaderStyle {
+    pub fn text_gap(self, height: f64) -> f64 {
+        self.text_gap_mm.unwrap_or_else(|| crate::dimension::text_gap_mm(height))
+    }
+
+    pub fn shelf_overrun_left(self, height: f64) -> f64 {
+        self.shelf_overrun_left_mm.unwrap_or_else(|| self.text_gap(height).max(1.0))
+    }
+
+    pub fn shelf_overrun_right(self, height: f64) -> f64 {
+        self.shelf_overrun_right_mm.unwrap_or_else(|| self.text_gap(height).max(1.0))
+    }
+
+    pub fn dot_diameter(self, fallback_mm: f64) -> f64 {
+        self.dot_diameter_mm.unwrap_or(fallback_mm)
+    }
+
+    pub fn valid(self) -> bool {
+        let positive = |n: f64| n.is_finite() && n > 0.0;
+        let non_negative = |n: f64| n.is_finite() && n >= 0.0;
+        [self.text_gap_mm, self.dot_diameter_mm].into_iter().flatten().all(positive)
+            && [self.shelf_overrun_left_mm, self.shelf_overrun_right_mm].into_iter().flatten().all(non_negative)
+            && non_negative(self.min_shelf_length_mm)
+    }
+}
+
+impl Default for LeaderStyle {
+    fn default() -> Self {
+        Self {
+            text_gap_mm: None,
+            shelf_overrun_left_mm: None,
+            shelf_overrun_right_mm: None,
+            min_shelf_length_mm: 0.0,
+            ending: LeaderEnding::default(),
+            dot_diameter_mm: None,
         }
     }
 }
@@ -826,6 +957,8 @@ pub struct StandardTemplate {
     #[serde(default)]
     pub dimensions: DimensionStyle,
     #[serde(default)]
+    pub leaders: LeaderStyle,
+    #[serde(default)]
     pub hatch: HatchStyle,
     #[serde(default)]
     pub section_mark: SectionMarkStyle,
@@ -872,6 +1005,9 @@ impl StandardTemplate {
         }
         if !self.dimensions.valid_rules() {
             return Err(SheetError::InvalidTemplate("invalid dimension spacing, precision, rounding or angle".into()));
+        }
+        if !self.leaders.valid() {
+            return Err(SheetError::InvalidTemplate("invalid leader text gap, shelf overrun, minimum length or dot diameter".into()));
         }
         if !self.hatch.valid() {
             return Err(SheetError::InvalidTemplate(
@@ -2777,7 +2913,7 @@ mod tests {
         let eskd = eskd_template();
         assert_eq!(d, eskd.dimensions);
         assert_eq!(eskd.table_pagination, TablePaginationRule::default());
-        assert_eq!((d.first_offset(3.5), d.spacing_mm, d.extension(3.5), d.stagger_gap(3.5)), (10., 7., 1.75, 10.5));
+        assert_eq!((d.first_offset(), d.spacing_mm, d.extension(3.5), d.stagger_gap(3.5)), (10., 7., 1.75, 10.5));
         assert_eq!(d.format_length(10.126), "10,13");
         d.rounding_mm = Some(0.25);
         assert_eq!(d.format_length(10.126), "10,25");
@@ -2790,6 +2926,18 @@ mod tests {
         {
             assert!(!serde_json::from_str::<DimensionStyle>(invalid).unwrap().valid_rules());
         }
+        assert_eq!(DimensionStyle { first_offset_mm: 5.0, ..Default::default() }.first_offset(), 5.0);
+        assert!((DimensionStyle::default().arrow_angle_deg() - 22.619864948).abs() < 1e-6);
+        assert!(!serde_json::from_str::<DimensionStyle>(r#"{"extension_gap_mm":-0.1}"#).unwrap().valid_rules());
+        assert!(!serde_json::from_str::<DimensionStyle>(r#"{"outside_arrow_tail_mm":-1}"#).unwrap().valid_rules());
+        assert!(!serde_json::from_str::<DimensionStyle>(r#"{"broken_past_center_mm":0}"#).unwrap().valid_rules());
+        assert!(!serde_json::from_str::<DimensionStyle>(r#"{"dot_diameter_mm":0}"#).unwrap().valid_rules());
+        let leaders: LeaderStyle = serde_json::from_str("{}").unwrap();
+        assert_eq!(leaders, eskd.leaders);
+        assert!(leaders.valid());
+        assert!(!serde_json::from_str::<LeaderStyle>(r#"{"text_gap_mm":0}"#).unwrap().valid());
+        assert!(!serde_json::from_str::<LeaderStyle>(r#"{"min_shelf_length_mm":-1}"#).unwrap().valid());
+        assert!(!serde_json::from_str::<LeaderStyle>(r#"{"dot_diameter_mm":0}"#).unwrap().valid());
         let mut template = eskd_template();
         template.table_pagination.max_body_rows = Some(0);
         assert!(template.validate().is_err());

@@ -10,7 +10,7 @@ use mcadr_drawing::dimension::{
 };
 use mcadr_drawing::font::{FontFace, TextStyle};
 use mcadr_drawing::pdf::{Geometry, Stroke};
-use mcadr_drawing::sheet::{DimensionStyle, DrawingElement, ResolvedLayer, StandardTemplate};
+use mcadr_drawing::sheet::{DimensionStyle, DrawingElement, LeaderStyle, ResolvedLayer, StandardTemplate};
 use mcadr_math::{Vec2, orient2d_det, parallel2d};
 use mcadr_ops::{Flat, FlatPiece};
 use schemars::JsonSchema;
@@ -488,6 +488,7 @@ pub struct DimensionGeometry {
     chamfer_legs: BTreeMap<TopoId, Option<f64>>,
     transform: super::ViewTransform,
     pub(super) style: DimensionStyle,
+    pub(super) leaders: LeaderStyle,
     dim_line: ResolvedLayer,
     arrow: ResolvedLayer,
     ext_line: ResolvedLayer,
@@ -606,6 +607,7 @@ impl DimensionGeometry {
             }),
             transform,
             style: template.dimensions,
+            leaders: template.leaders,
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
             arrow: template.resolved_layer(DrawingElement::DimensionArrow),
             ext_line: template.resolved_layer(DrawingElement::ExtensionLine),
@@ -714,6 +716,7 @@ impl DimensionGeometry {
             data,
             transform,
             style: template.dimensions,
+            leaders: template.leaders,
             dim_line: template.resolved_layer(DrawingElement::DimensionLine),
             arrow: template.resolved_layer(DrawingElement::DimensionArrow),
             ext_line: template.resolved_layer(DrawingElement::ExtensionLine),
@@ -879,7 +882,7 @@ impl DimensionGeometry {
 
     pub(super) fn layout_shared_radius(&self, line: &SharedRadiusLine, face: &FontFace, strokes: &mut Vec<Stroke<'static>>) -> DimensionLayout {
         let start = strokes.len();
-        let layout = line.layout(self.style, self.dim_line.width_mm, &self.text_style, face, strokes);
+        let layout = line.layout_with_leaders(self.style, self.leaders, self.dim_line.width_mm, &self.text_style, face, strokes);
         self.apply_dimension_layers(&mut strokes[start..]);
         layout
     }

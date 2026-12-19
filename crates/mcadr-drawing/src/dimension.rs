@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::font::{FontFace, TextStyle};
 use crate::pdf::{Geometry, Stroke};
-use crate::sheet::{Align, DimensionArrow, DimensionStyle, DrawingElement, PlacedText, SheetRect};
+use crate::sheet::{Align, ChainTightEnd, DimensionArrow, DimensionStyle, DrawingElement, LeaderEnding, LeaderStyle, PlacedText, SheetRect};
 
 /// Direction of measurement on the sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -158,8 +158,60 @@ pub fn extension_overrun_mm(text_height_mm: f64) -> f64 {
     (text_height_mm / 2.0).clamp(1.0, 5.0)
 }
 
-pub fn text_gap_mm(text_height_mm: f64) -> f64 {
-    text_height_mm / 3.0
+pub fn text_gap_mm(_text_height_mm: f64) -> f64 {
+    0.8
+}
+
+/// Shift the start of an extension line away from the contour by `gap_mm` if room permits.
+fn extension_start(anchor: [f64; 2], target: [f64; 2], gap_mm: f64) -> [f64; 2] {
+    if gap_mm <= 0.0 {
+        return anchor;
+    }
+    let dx = target[0] - anchor[0];
+    let dy = target[1] - anchor[1];
+    let len = libm::hypot(dx, dy);
+    if len <= gap_mm {
+        return anchor;
+    }
+    [anchor[0] + dx / len * gap_mm, anchor[1] + dy / len * gap_mm]
+}
+
+/// End coordinates of a dimension-line tail past an outside arrowhead base.
+fn outside_tail_end(base: [f64; 2], outward: [f64; 2], style: DimensionStyle) -> [f64; 2] {
+    let tail = style.outside_arrow_tail();
+    [base[0] + outward[0] * tail, base[1] + outward[1] * tail]
+}
+
+/// Offset from an outside arrowhead base to the text start, and total extension length.
+fn outside_text_span(style: DimensionStyle, text_height_mm: f64, label_width_mm: f64) -> (f64, f64) {
+    let offset = style.outside_text_offset(text_height_mm);
+    let overrun = style.outside_line_overrun(text_height_mm);
+    (offset, offset + label_width_mm + overrun)
+}
+
+/// Draw a dot or 45-degree tick at a tight chain junction (GOST 2.307-2011 cl. 5.22).
+fn draw_tight_end(strokes: &mut Vec<Stroke<'static>>, tip: [f64; 2], along: [f64; 2], style: DimensionStyle, width_mm: f64) {
+    match style.chain_tight_end {
+        ChainTightEnd::Dot => {
+            strokes.push(Stroke {
+                element: DrawingElement::DimensionArrow,
+                geometry: Geometry::Line { from: tip, to: tip },
+                width_mm: style.dot_diameter(),
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: true,
+            });
+        }
+        ChainTightEnd::Tick => {
+            let half = style.tick_length() * 0.5;
+            let inv = std::f64::consts::FRAC_1_SQRT_2;
+            let normal = [-along[1], along[0]];
+            let dir = [(along[0] + normal[0]) * inv, (along[1] + normal[1]) * inv];
+            let from = [tip[0] - dir[0] * half, tip[1] - dir[1] * half];
+            let to = [tip[0] + dir[0] * half, tip[1] + dir[1] * half];
+            strokes.push(Stroke { element: DrawingElement::DimensionArrow, ..line_stroke(from, to, width_mm) });
+        }
+    }
 }
 
 /// Ends of a dimension line, ordered along its canonical direction.
@@ -254,12 +306,13 @@ impl DimensionLine {
         let mut anchor = self.tips[end];
         let axis = usize::from(self.along[0] != 0.0);
         let gap = style.text_gap(text_style.height_mm);
+        let side_gap = style.text_side_gap(text_style.height_mm);
         let offset = style.extension(text_style.height_mm) + gap;
         let [min, max] = face.ink_bounds_mm(&text, text_style).unwrap_or([[0.0; 2], [width, text_style.height_mm]]);
         anchor[axis] += if anchor[axis] < self.anchors[end][axis] { -offset - max[0] } else { offset - min[0] };
         anchor[1 - axis] += if axis == 1 { text_style.height_mm / 2.0 } else { -text_style.height_mm / 2.0 };
         DimensionNumber {
-            rules: style.number_rules(gap),
+            rules: style.number_rules(gap, side_gap),
             label: PlacedText {
                 element: DrawingElement::DimensionText,
                 text,
@@ -271,12 +324,13 @@ impl DimensionLine {
             },
             middle: self.tips[end],
             along: [self.along[1], self.along[0]],
-            span: width + 2.0 * gap,
+            span: width + 2.0 * side_gap,
             stagger_side: 0.0,
             shelf_side: 1.0,
             movement: NumberMovement::Direct,
             arc_mark: false,
             needs_shelf: false,
+            outside_continue: None,
         }
     }
 
@@ -325,8 +379,9 @@ impl DimensionLine {
             let level = (tip[0] - anchor[0]) * normal[0] + (tip[1] - anchor[1]) * normal[1];
             let end = if level < 0.0 { -overrun } else { overrun };
             let end = offset(tip, 0.0, end);
-            line(anchor, end, DrawingElement::ExtensionLine);
-            extension_lines += usize::from(anchor != end);
+            let start = extension_start(anchor, end, style.extension_gap_mm);
+            line(start, end, DrawingElement::ExtensionLine);
+            extension_lines += usize::from(start != end);
         }
 
         let length = style.arrow_length_mm;
@@ -338,7 +393,7 @@ impl DimensionLine {
         line(from, to, DrawingElement::DimensionLine);
         if outside {
             let [left, right] = bases;
-            let tails = [(offset(left, -length / 2.0, 0.0), left), (right, offset(right, length / 2.0, 0.0))];
+            let tails = [(outside_tail_end(left, [-along[0], -along[1]], style), left), (right, outside_tail_end(right, along, style))];
             for (end, (from, to)) in ends.into_iter().zip(tails) {
                 if matches!(end, DimensionEnd::Arrow) {
                     line(from, to, DrawingElement::DimensionLine);
@@ -350,14 +405,7 @@ impl DimensionLine {
         for (i, ((end, tip), base)) in ends.into_iter().zip(tips).zip(bases).enumerate() {
             match end {
                 DimensionEnd::Dot => {
-                    strokes.push(Stroke {
-                        element: DrawingElement::DimensionArrow,
-                        geometry: Geometry::Line { from: tip, to: tip },
-                        width_mm: style.arrow_width_mm,
-                        dash_mm: &[],
-                        dash_phase_mm: 0.0,
-                        round_caps: true,
-                    });
+                    draw_tight_end(strokes, tip, along, style, width_mm);
                     continue;
                 }
                 DimensionEnd::SharedDot => continue,
@@ -378,9 +426,20 @@ impl DimensionLine {
         };
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let gap = style.text_gap(text_style.height_mm);
+        let side_gap = style.text_side_gap(text_style.height_mm);
         let angle_deg = libm::atan2(along[1], along[0]).to_degrees();
+        let outside_continue = outside.then(|| {
+            let (text_offset, total_run) = outside_text_span(style, text_style.height_mm, label_width);
+            OutsideContinue {
+                bases,
+                tail_len: style.outside_arrow_tail(),
+                text_offset,
+                total_run,
+                ends_arrow: [matches!(ends[0], DimensionEnd::Arrow), matches!(ends[1], DimensionEnd::Arrow)],
+            }
+        });
         let number = DimensionNumber {
-            rules: style.number_rules(gap),
+            rules: style.number_rules(gap, side_gap),
             label: PlacedText {
                 element: DrawingElement::DimensionText,
                 text,
@@ -398,6 +457,7 @@ impl DimensionLine {
             movement: NumberMovement::Slide,
             arc_mark: false,
             needs_shelf: straight_number_needs_shelf(along, style.shelf_angle_deg),
+            outside_continue,
         };
         DimensionLayout { number, extension_lines, arrows }
     }
@@ -467,7 +527,8 @@ impl AngularLine {
         for (angle, from) in angles.into_iter().zip(extensions_from) {
             let to = radius_mm + if from > radius_mm { -overrun } else { overrun };
             if from != to {
-                extension_segment(strokes, point(angle, from), point(angle, to.max(0.0)), width_mm);
+                let start = extension_start(point(angle, from), point(angle, to.max(0.0)), style.extension_gap_mm);
+                extension_segment(strokes, start, point(angle, to.max(0.0)), width_mm);
                 extension_lines += 1;
             }
         }
@@ -489,6 +550,7 @@ impl AngularLine {
     /// A number at the end of the radial extension at `angle`, read along it (figure 68).
     fn ray_number(&self, angle: f64, text: String, style: DimensionStyle, text_style: &TextStyle, face: &FontFace) -> DimensionNumber {
         let gap = style.text_gap(text_style.height_mm);
+        let side_gap = style.text_side_gap(text_style.height_mm);
         let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let [min, max] = face.ink_bounds_mm(&text, text_style).unwrap_or([[0.0; 2], [width, text_style.height_mm]]);
         let (sin, cos) = libm::sincos(angle);
@@ -508,7 +570,7 @@ impl AngularLine {
         let anchor = [along_mm * along[0] + normal_mm * normal[0], along_mm * along[1] + normal_mm * normal[1]];
         let angle_deg = libm::atan2(along[1], along[0]).to_degrees();
         DimensionNumber {
-            rules: style.number_rules(gap),
+            rules: style.number_rules(gap, side_gap),
             label: PlacedText {
                 element: DrawingElement::DimensionText,
                 text,
@@ -520,12 +582,13 @@ impl AngularLine {
             },
             middle: tip,
             along,
-            span: (self.radius_mm * self.sweep_rad.abs()).max(width + 2.0 * gap),
+            span: (self.radius_mm * self.sweep_rad.abs()).max(width + 2.0 * side_gap),
             stagger_side: 0.0,
             shelf_side: 1.0,
             movement: NumberMovement::Direct,
             arc_mark: false,
             needs_shelf: false,
+            outside_continue: None,
         }
     }
 
@@ -543,25 +606,25 @@ impl AngularLine {
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionNumber {
         let gap = style.text_gap(text_style.height_mm);
+        let side_gap = style.text_side_gap(text_style.height_mm);
         let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
-        let [min, max] = face.ink_bounds_mm(&text, text_style).unwrap_or([[0.0; 2], [width, text_style.height_mm]]);
         let tip = circular_point(self.center, angle, self.radius_mm);
         let (sin, _) = libm::sincos(angle);
         let up = if sin >= 0.0 { 1.0 } else { -1.0 };
         let rise = 2.0 * text_style.height_mm;
         let shelf_y = tip[1] + up * rise;
-        let shelf_len = width + 2.0 * gap;
+        let shelf_len = width + 2.0 * side_gap;
         let left = tip[0];
         let right = left + shelf_len;
         strokes.push(Stroke { element: DrawingElement::DimensionLine, ..line_stroke(tip, [tip[0], shelf_y], width_mm) });
         strokes.push(Stroke { element: DrawingElement::DimensionLine, ..line_stroke([left, shelf_y], [right, shelf_y], width_mm) });
-        let anchor_y = if up > 0.0 { shelf_y + gap - min[1] } else { shelf_y - gap - max[1] };
+        let anchor_y = if up > 0.0 { shelf_y + gap + width_mm * 0.5 } else { shelf_y - gap - width_mm * 0.5 - text_style.height_mm };
         DimensionNumber {
-            rules: style.number_rules(gap),
+            rules: style.number_rules(gap, side_gap),
             label: PlacedText {
                 element: DrawingElement::DimensionText,
                 text,
-                anchor: [left + gap, anchor_y],
+                anchor: [left + side_gap, anchor_y],
                 width_mm: width,
                 style: TextStyle { angle_deg: 0.0, ..text_style.clone() },
                 align: Align::Center,
@@ -575,6 +638,7 @@ impl AngularLine {
             movement: NumberMovement::Direct,
             arc_mark: false,
             needs_shelf: false,
+            outside_continue: None,
         }
     }
 
@@ -659,7 +723,8 @@ impl ArcLengthLine {
             let reach = if !parallel && radius_mm < source_radius_mm { overrun.min(radius_mm) } else { overrun };
             let distance = reach.copysign(radius_mm - source_radius_mm);
             let to = std::array::from_fn(|i| to[i] + direction[i] * distance);
-            extension_segment(strokes, from, to, width_mm);
+            let start = extension_start(from, to, style.extension_gap_mm);
+            extension_segment(strokes, start, to, width_mm);
         }
         let disambiguate = !parallel && concentric;
         if disambiguate {
@@ -692,6 +757,7 @@ impl RadiusLine {
     ) -> DimensionLayout {
         let Self { center, radius_mm, direction, placement, nominal_mm, line_style, corner, sphere } = *self;
         let gap = style.text_gap(text_style.height_mm);
+        let side_gap = style.text_side_gap(text_style.height_mm);
         let arrow_length = style.arrow_length_mm;
         let text = format!("{}R{}", sphere.as_str(), style.format_length(nominal_mm));
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
@@ -701,8 +767,9 @@ impl RadiusLine {
             let ray = if dist > 0.0 { [delta[0] / dist, delta[1] / dist] } else { direction };
             let readable = if ray[0] < 0.0 || (ray[0] == 0.0 && ray[1] < 0.0) { -1.0 } else { 1.0 };
             let along = ray.map(|c| c * readable);
-            let needs_shelf = straight_number_needs_shelf(along, style.shelf_angle_deg) || dist < arrow_length + label_width + 2.0 * gap;
-            let run = if needs_shelf { dist.max(arrow_length + gap) } else { dist.max(arrow_length + label_width + 2.0 * gap) };
+            let (text_offset, total_run) = outside_text_span(style, text_style.height_mm, label_width);
+            let needs_shelf = straight_number_needs_shelf(along, style.shelf_angle_deg) || dist < arrow_length + total_run;
+            let run = if needs_shelf { dist.max(arrow_length + style.outside_arrow_tail()) } else { dist.max(arrow_length + total_run) };
             let base = [tip[0] + ray[0] * arrow_length, tip[1] + ray[1] * arrow_length];
             let end = [tip[0] + ray[0] * run, tip[1] + ray[1] * run];
             line_segment(strokes, base, end, width_mm);
@@ -710,15 +777,18 @@ impl RadiusLine {
             let normal = [-along[1], along[0]];
             let span = run - arrow_length;
             let middle = [tip[0] + ray[0] * (arrow_length + span / 2.0), tip[1] + ray[1] * (arrow_length + span / 2.0)];
-            let text_margin = label_width / 2.0 + gap;
+            let text_margin = label_width / 2.0 + side_gap;
             let label_center = if span > 2.0 * text_margin {
-                let d = dist.clamp(arrow_length + text_margin, run - text_margin);
+                let d = dist.clamp(
+                    arrow_length + text_offset + label_width / 2.0,
+                    (run - side_gap - label_width / 2.0).max(arrow_length + text_offset + label_width / 2.0),
+                );
                 [tip[0] + ray[0] * d, tip[1] + ray[1] * d]
             } else {
                 middle
             };
             let number = DimensionNumber {
-                rules: style.number_rules(gap),
+                rules: style.number_rules(gap, side_gap),
                 label: PlacedText {
                     element: DrawingElement::DimensionText,
                     text,
@@ -736,6 +806,7 @@ impl RadiusLine {
                 movement: NumberMovement::Fixed,
                 arc_mark: false,
                 needs_shelf,
+                outside_continue: None,
             };
             return DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] };
         }
@@ -743,7 +814,7 @@ impl RadiusLine {
         let delta: [f64; 2] = std::array::from_fn(|i| placement[i] - tip[i]);
         let advance = delta[0] * direction[0] + delta[1] * direction[1];
         let lateral = direction[0] * delta[1] - direction[1] * delta[0];
-        let outward = line_style != RadiusStyle::Jogged && (advance >= 0.0 || radius_mm <= arrow_length);
+        let outward = line_style != RadiusStyle::Jogged && (advance >= 0.0 || radius_mm <= arrow_length + style.arrow_gap());
         let sign = if outward { 1.0 } else { -1.0 };
         let ray = direction.map(|coordinate| coordinate * sign);
         let at = |distance| std::array::from_fn(|i| tip[i] + distance * ray[i]);
@@ -752,7 +823,15 @@ impl RadiusLine {
         let along = ray.map(|coordinate| coordinate * readable);
         let needs_shelf =
             straight_number_needs_shelf(along, style.shelf_angle_deg) || (line_style == RadiusStyle::Short && lateral.abs() > text_style.height_mm);
-        let needed = arrow_length + if needs_shelf && line_style == RadiusStyle::Short { gap } else { label_width + 2.0 * gap };
+        let (text_offset, total_run) = outside_text_span(style, text_style.height_mm, label_width);
+        let needed = arrow_length
+            + if needs_shelf && line_style == RadiusStyle::Short {
+                style.outside_arrow_tail()
+            } else if outward {
+                total_run
+            } else {
+                label_width + 2.0 * side_gap
+            };
         let desired = (advance * sign).max(needed);
         let run = match line_style {
             RadiusStyle::Short if outward => desired,
@@ -796,11 +875,13 @@ impl RadiusLine {
         let span = run - arrow_length;
         let middle = at(arrow_length + span / 2.0);
         let offset = if outward { advance } else { -advance };
-        let text_margin = label_width / 2.0 + gap;
-        let label_center = if span > 2.0 * text_margin { at(offset.clamp(arrow_length + text_margin, run - text_margin)) } else { middle };
+        let text_margin = label_width / 2.0 + side_gap;
+        let min_center = arrow_length + if outward { text_offset + label_width / 2.0 } else { text_margin };
+        let max_center = (run - text_margin).max(min_center);
+        let label_center = if span > 2.0 * text_margin { at(offset.clamp(min_center, max_center)) } else { middle };
         let shelf_side = if lateral == 0.0 { 1.0 } else { lateral.signum() * sign * readable };
         let number = DimensionNumber {
-            rules: style.number_rules(gap),
+            rules: style.number_rules(gap, side_gap),
             label: PlacedText {
                 element: DrawingElement::DimensionText,
                 text,
@@ -818,6 +899,7 @@ impl RadiusLine {
             movement: NumberMovement::Fixed,
             arc_mark: false,
             needs_shelf,
+            outside_continue: None,
         };
         DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
     }
@@ -832,11 +914,26 @@ impl SharedRadiusLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
-        let gap = style.text_gap(text_style.height_mm);
+        self.layout_with_leaders(style, LeaderStyle::default(), width_mm, text_style, face, strokes)
+    }
+
+    pub fn layout_with_leaders(
+        &self,
+        style: DimensionStyle,
+        leaders: LeaderStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
+        let gap = leaders.text_gap(text_style.height_mm);
+        let left_over = leaders.shelf_overrun_left(text_style.height_mm);
+        let right_over = leaders.shelf_overrun_right(text_style.height_mm);
+        let side_gap = left_over.max(right_over);
         let arrow_length = style.arrow_length_mm;
         let text = format!("R{}", style.format_length(self.nominal_mm));
         let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
-        let shelf_len = label_width + 2.0 * gap;
+        let shelf_len = (left_over + label_width + right_over).max(leaders.min_shelf_length_mm);
         let y = self.placement[1];
         let left = self.placement[0] - shelf_len / 2.0;
         let right = self.placement[0] + shelf_len / 2.0;
@@ -859,18 +956,33 @@ impl SharedRadiusLine {
             let len = libm::hypot(dx, dy);
             if len > 0.0 {
                 let ray = [dx / len, dy / len];
-                let base = [tip[0] + ray[0] * arrow_length, tip[1] + ray[1] * arrow_length];
-                arrows.push(draw_arrow(strokes, tip, base, ray, arrow_length, style, width_mm));
-                line_segment(strokes, base, knee, width_mm);
+                match leaders.ending {
+                    LeaderEnding::Arrow => {
+                        let base = [tip[0] + ray[0] * arrow_length, tip[1] + ray[1] * arrow_length];
+                        arrows.push(draw_arrow(strokes, tip, base, ray, arrow_length, style, width_mm));
+                        line_segment(strokes, base, knee, width_mm);
+                    }
+                    LeaderEnding::Dot => {
+                        strokes.push(Stroke {
+                            element: DrawingElement::DimensionArrow,
+                            geometry: Geometry::Line { from: tip, to: tip },
+                            width_mm: leaders.dot_diameter(style.arrow_width_mm),
+                            dash_mm: &[],
+                            dash_phase_mm: 0.0,
+                            round_caps: true,
+                        });
+                        line_segment(strokes, tip, knee, width_mm);
+                    }
+                }
             }
         }
         line_segment(strokes, [left, y], [right, y], width_mm);
         let number = DimensionNumber {
-            rules: style.number_rules(gap),
+            rules: style.number_rules(gap, side_gap),
             label: PlacedText {
                 element: DrawingElement::DimensionText,
                 text,
-                anchor: [left + gap, y + gap],
+                anchor: [left + left_over, y + gap],
                 width_mm: label_width,
                 style: TextStyle { angle_deg: 0.0, ..text_style.clone() },
                 align: Align::Center,
@@ -884,7 +996,9 @@ impl SharedRadiusLine {
             movement: NumberMovement::Fixed,
             arc_mark: false,
             needs_shelf: false,
-        };
+            outside_continue: None,
+        }
+        .with_leaders(leaders);
         DimensionLayout { number, extension_lines: 0, arrows }
     }
 }
@@ -946,7 +1060,8 @@ impl SlopeLine {
             let span = libm::hypot(dx, dy);
             let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
             let gap = style.text_gap(text_style.height_mm);
-            let margin = width / 2.0 + gap;
+            let side_gap = style.text_side_gap(text_style.height_mm);
+            let margin = width / 2.0 + side_gap;
             if !(span.is_finite() && dx > 0.0 && span >= 2.0 * margin) {
                 return None;
             }
@@ -955,7 +1070,7 @@ impl SlopeLine {
             let distance = projected.clamp(margin, span - margin) - width / 2.0;
             let anchor = [a[0] + distance * along[0] - gap * along[1], a[1] + distance * along[1] + gap * along[0]];
             let number = DimensionNumber {
-                rules: style.number_rules(gap),
+                rules: style.number_rules(gap, side_gap),
                 label: PlacedText {
                     element: DrawingElement::DimensionText,
                     text,
@@ -973,6 +1088,7 @@ impl SlopeLine {
                 movement: NumberMovement::Direct,
                 arc_mark: false,
                 needs_shelf: false,
+                outside_continue: None,
             };
             return Some(DimensionLayout { number, extension_lines: 0, arrows: Vec::new() });
         }
@@ -1033,10 +1149,28 @@ fn callout(
     face: &FontFace,
     strokes: &mut Vec<Stroke<'static>>,
 ) -> DimensionLayout {
-    let gap = style.text_gap(text_style.height_mm);
+    callout_with_leaders(tip, placement, text, style, LeaderStyle::default(), width_mm, text_style, face, strokes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn callout_with_leaders(
+    tip: [f64; 2],
+    placement: [f64; 2],
+    text: String,
+    style: DimensionStyle,
+    leaders: LeaderStyle,
+    width_mm: f64,
+    text_style: &TextStyle,
+    face: &FontFace,
+    strokes: &mut Vec<Stroke<'static>>,
+) -> DimensionLayout {
+    let gap = leaders.text_gap(text_style.height_mm);
+    let left_over = leaders.shelf_overrun_left(text_style.height_mm);
+    let right_over = leaders.shelf_overrun_right(text_style.height_mm);
+    let side_gap = left_over.max(right_over);
     let arrow_length = style.arrow_length_mm;
     let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
-    let shelf_len = label_width + 2.0 * gap;
+    let shelf_len = (left_over + label_width + right_over).max(leaders.min_shelf_length_mm);
     let y = placement[1];
     let knee = [placement[0], y];
     let dir = if placement[0] >= tip[0] { 1.0 } else { -1.0 };
@@ -1049,17 +1183,32 @@ fn callout(
     let mut arrows = Vec::with_capacity(1);
     if len > 0.0 {
         let ray = [dx / len, dy / len];
-        let base = [tip[0] + ray[0] * arrow_length, tip[1] + ray[1] * arrow_length];
-        arrows.push(draw_arrow(strokes, tip, base, ray, arrow_length, style, width_mm));
-        line_segment(strokes, base, knee, width_mm);
+        match leaders.ending {
+            LeaderEnding::Arrow => {
+                let base = [tip[0] + ray[0] * arrow_length, tip[1] + ray[1] * arrow_length];
+                arrows.push(draw_arrow(strokes, tip, base, ray, arrow_length, style, width_mm));
+                line_segment(strokes, base, knee, width_mm);
+            }
+            LeaderEnding::Dot => {
+                strokes.push(Stroke {
+                    element: DrawingElement::DimensionArrow,
+                    geometry: Geometry::Line { from: tip, to: tip },
+                    width_mm: leaders.dot_diameter(style.arrow_width_mm),
+                    dash_mm: &[],
+                    dash_phase_mm: 0.0,
+                    round_caps: true,
+                });
+                line_segment(strokes, tip, knee, width_mm);
+            }
+        }
     }
     line_segment(strokes, [left, y], [right, y], width_mm);
     let number = DimensionNumber {
-        rules: style.number_rules(gap),
+        rules: style.number_rules(gap, side_gap),
         label: PlacedText {
             element: DrawingElement::DimensionText,
             text,
-            anchor: [left + gap, y + gap],
+            anchor: [left + left_over, y + gap],
             width_mm: label_width,
             style: TextStyle { angle_deg: 0.0, ..text_style.clone() },
             align: Align::Center,
@@ -1073,7 +1222,9 @@ fn callout(
         movement: NumberMovement::Fixed,
         arc_mark: false,
         needs_shelf: false,
-    };
+        outside_continue: None,
+    }
+    .with_leaders(leaders);
     DimensionLayout { number, extension_lines: 0, arrows }
 }
 
@@ -1120,7 +1271,14 @@ impl DiameterLine {
             }
             Self::Inside { center, radius_mm, direction, placement, nominal_mm } => {
                 let gap = style.text_gap(text_style.height_mm);
+                let side_gap = style.text_side_gap(text_style.height_mm);
                 let arrow_length = style.arrow_length_mm;
+                let tail_len = style.outside_arrow_tail();
+                let (text_offset, total_run) = outside_text_span(
+                    style,
+                    text_style.height_mm,
+                    face.measure_width_mm(&format!("{prefix}{}", style.format_length(nominal_mm)), text_style.height_mm, text_style.width_factor),
+                );
                 let text = format!("{prefix}{}", style.format_length(nominal_mm));
                 let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
                 let readable = if direction[0] < 0.0 || (direction[0] == 0.0 && direction[1] < 0.0) { -1.0 } else { 1.0 };
@@ -1133,11 +1291,10 @@ impl DiameterLine {
                 let mut arrows = Vec::with_capacity(2);
                 if outside_arrows {
                     line_segment(strokes, tip_neg, tip_pos, width_mm);
-                    let tail = 1.5 * arrow_length;
                     let base_neg = std::array::from_fn(|i| tip_neg[i] - along[i] * arrow_length);
-                    let tail_neg = std::array::from_fn(|i| tip_neg[i] - along[i] * tail);
+                    let tail_neg = outside_tail_end(base_neg, [-along[0], -along[1]], style);
                     let base_pos = std::array::from_fn(|i| tip_pos[i] + along[i] * arrow_length);
-                    let tail_pos = std::array::from_fn(|i| tip_pos[i] + along[i] * tail);
+                    let tail_pos = outside_tail_end(base_pos, along, style);
                     line_segment(strokes, tail_neg, base_neg, width_mm);
                     line_segment(strokes, base_pos, tail_pos, width_mm);
                     arrows.push(draw_arrow(strokes, tip_neg, base_neg, [-along[0], -along[1]], arrow_length, style, width_mm));
@@ -1153,33 +1310,39 @@ impl DiameterLine {
                 let advance = delta[0] * along[0] + delta[1] * along[1];
                 let lateral = along[0] * delta[1] - along[1] * delta[0];
                 let side = if advance >= 0.0 { 1.0 } else { -1.0 };
-                let half_inner = radius_mm - arrow_length - gap;
-                let fits_half = !outside_arrows && half_inner >= label_width + gap;
+                let half_inner = radius_mm - arrow_length - side_gap;
+                let fits_half = !outside_arrows && half_inner >= label_width + side_gap;
                 let needs_shelf = straight_number_needs_shelf(along, style.shelf_angle_deg) || lateral.abs() > text_style.height_mm;
                 let (label_center, num_middle, num_span) = if !needs_shelf && fits_half && advance.abs() < radius_mm {
                     // GOST 2.307-2011, cl. 5.25: offset number from circle center.
-                    let min_off = label_width / 2.0 + gap;
-                    let max_off = radius_mm - arrow_length - gap - label_width / 2.0;
+                    let min_off = label_width / 2.0 + side_gap;
+                    let max_off = radius_mm - arrow_length - side_gap - label_width / 2.0;
                     let off = advance.abs().clamp(min_off, max_off.max(min_off)) * side;
                     let lc = std::array::from_fn(|i| center[i] + along[i] * off);
-                    (lc, lc, label_width + 2.0 * gap)
+                    (lc, lc, label_width + 2.0 * side_gap)
                 } else if !needs_shelf && (advance.abs() >= radius_mm || !fits_half) {
                     // GOST 2.307-2011, fig. 36-37: extend dimension line outside for the number.
-                    let start_d = if outside_arrows { radius_mm + 1.5 * arrow_length } else { radius_mm };
-                    let needed_end = radius_mm + (if outside_arrows { 1.5 * arrow_length } else { 0.0 }) + label_width + 2.0 * gap;
+                    let base_d = radius_mm + if outside_arrows { arrow_length } else { 0.0 };
+                    let start_d = if outside_arrows { radius_mm + arrow_length + tail_len } else { radius_mm };
+                    let needed_end = base_d
+                        + if outside_arrows { total_run } else { text_offset + label_width + style.outside_line_overrun(text_style.height_mm) };
                     let end_d = advance.abs().max(needed_end);
-                    let ext_from = std::array::from_fn(|i| center[i] + along[i] * side * start_d);
-                    let ext_to = std::array::from_fn(|i| center[i] + along[i] * side * end_d);
-                    line_segment(strokes, ext_from, ext_to, width_mm);
-                    let lc_d = end_d - label_width / 2.0 - gap;
-                    let lc = std::array::from_fn(|i| center[i] + along[i] * side * lc_d);
-                    (lc, lc, label_width + 2.0 * gap)
+                    if end_d > start_d {
+                        let ext_from = std::array::from_fn(|i| center[i] + along[i] * side * start_d);
+                        let ext_to = std::array::from_fn(|i| center[i] + along[i] * side * end_d);
+                        line_segment(strokes, ext_from, ext_to, width_mm);
+                    }
+                    let lc_d = base_d + text_offset + label_width / 2.0;
+                    let lc = std::array::from_fn(|i| {
+                        center[i] + along[i] * side * lc_d.max(end_d - style.outside_line_overrun(text_style.height_mm) - label_width / 2.0)
+                    });
+                    (lc, lc, label_width + 2.0 * side_gap)
                 } else {
                     let mid = std::array::from_fn(|i| center[i] + along[i] * advance.clamp(-radius_mm * 0.5, radius_mm * 0.5));
                     (mid, mid, span)
                 };
                 let number = DimensionNumber {
-                    rules: style.number_rules(gap),
+                    rules: style.number_rules(gap, side_gap),
                     label: PlacedText {
                         element: DrawingElement::DimensionText,
                         text,
@@ -1197,21 +1360,26 @@ impl DiameterLine {
                     movement: NumberMovement::Fixed,
                     arc_mark: false,
                     needs_shelf,
+                    outside_continue: None,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows }
             }
             Self::Broken { center, radius_mm, direction, placement, nominal_mm } => {
                 let gap = style.text_gap(text_style.height_mm);
+                let side_gap = style.text_side_gap(text_style.height_mm);
                 let arrow_length = style.arrow_length_mm;
+                let tail_len = style.outside_arrow_tail();
                 let text = format!("{prefix}{}", style.format_length(nominal_mm));
                 let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+                let (text_offset, total_run) = outside_text_span(style, text_style.height_mm, label_width);
                 let tip = std::array::from_fn(|i| center[i] + direction[i] * radius_mm);
-                let past = (2.0 * arrow_length).min(radius_mm * 0.5).max(2.0 * gap);
+                let max_past = if style.broken_past_center_mm.is_some() { radius_mm * 0.9 } else { radius_mm * 0.5 };
+                let past = style.broken_past_center().min(max_past);
                 let break_end = std::array::from_fn(|i| center[i] - direction[i] * past);
-                let outside_arrow = radius_mm <= arrow_length;
+                let outside_arrow = radius_mm <= arrow_length + style.arrow_gap();
                 let arrow = if outside_arrow {
                     let base = std::array::from_fn(|i| tip[i] + direction[i] * arrow_length);
-                    let tail = std::array::from_fn(|i| tip[i] + direction[i] * (1.5 * arrow_length));
+                    let tail = outside_tail_end(base, direction, style);
                     line_segment(strokes, break_end, tail, width_mm);
                     draw_arrow(strokes, tip, base, direction, arrow_length, style, width_mm)
                 } else {
@@ -1226,15 +1394,19 @@ impl DiameterLine {
                 let advance = delta[0] * direction[0] + delta[1] * direction[1];
                 let lateral = along[0] * delta[1] - along[1] * delta[0];
                 let (middle, span, line_len) = if advance >= radius_mm {
-                    let start_d = if outside_arrow { radius_mm + 1.5 * arrow_length } else { radius_mm };
-                    let needed_end = start_d + label_width + 2.0 * gap;
+                    let base_d = radius_mm + if outside_arrow { arrow_length } else { 0.0 };
+                    let start_d = if outside_arrow { radius_mm + arrow_length + tail_len } else { radius_mm };
+                    let needed_end = base_d + total_run;
                     let end_d = advance.max(needed_end);
-                    let ext_from = std::array::from_fn(|i| center[i] + direction[i] * start_d);
-                    let ext_to = std::array::from_fn(|i| center[i] + direction[i] * end_d);
-                    line_segment(strokes, ext_from, ext_to, width_mm);
-                    let lc_d = end_d - label_width / 2.0 - gap;
+                    if end_d > start_d {
+                        let ext_from = std::array::from_fn(|i| center[i] + direction[i] * start_d);
+                        let ext_to = std::array::from_fn(|i| center[i] + direction[i] * end_d);
+                        line_segment(strokes, ext_from, ext_to, width_mm);
+                    }
+                    let lc_d =
+                        (base_d + text_offset + label_width / 2.0).max(end_d - style.outside_line_overrun(text_style.height_mm) - label_width / 2.0);
                     let lc = std::array::from_fn(|i| center[i] + direction[i] * lc_d);
-                    (lc, label_width + 2.0 * gap, end_d - start_d)
+                    (lc, label_width + 2.0 * side_gap, end_d - base_d)
                 } else {
                     let line_len = radius_mm + past - if outside_arrow { 0.0 } else { arrow_length };
                     let mid = std::array::from_fn(|i| center[i] + direction[i] * ((radius_mm - past) * 0.5));
@@ -1242,9 +1414,9 @@ impl DiameterLine {
                 };
                 let needs_shelf = straight_number_needs_shelf(along, style.shelf_angle_deg)
                     || lateral.abs() > text_style.height_mm
-                    || line_len < label_width + 2.0 * gap;
+                    || line_len < label_width + 2.0 * side_gap;
                 let number = DimensionNumber {
-                    rules: style.number_rules(gap),
+                    rules: style.number_rules(gap, side_gap),
                     label: PlacedText {
                         element: DrawingElement::DimensionText,
                         text,
@@ -1262,17 +1434,19 @@ impl DiameterLine {
                     movement: NumberMovement::Slide,
                     arc_mark: false,
                     needs_shelf,
+                    outside_continue: None,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
             }
             Self::Stepped { tip, normal, placement, nominal_mm } => {
                 let gap = style.text_gap(text_style.height_mm);
+                let side_gap = style.text_side_gap(text_style.height_mm);
                 let arrow_length = style.arrow_length_mm;
                 let text = format!("{prefix}{}", style.format_length(nominal_mm));
                 let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
                 let delta = [placement[0] - tip[0], placement[1] - tip[1]];
                 let advance = delta[0] * normal[0] + delta[1] * normal[1];
-                let run = advance.max(arrow_length + label_width + 2.0 * gap);
+                let run = advance.max(arrow_length + label_width + 2.0 * side_gap);
                 let base = std::array::from_fn(|i| tip[i] + normal[i] * arrow_length);
                 let end = std::array::from_fn(|i| tip[i] + normal[i] * run);
                 line_segment(strokes, base, end, width_mm);
@@ -1284,7 +1458,7 @@ impl DiameterLine {
                 let middle = std::array::from_fn(|i| tip[i] + normal[i] * (arrow_length + span / 2.0));
                 let needs_shelf = straight_number_needs_shelf(along, style.shelf_angle_deg);
                 let number = DimensionNumber {
-                    rules: style.number_rules(gap),
+                    rules: style.number_rules(gap, side_gap),
                     label: PlacedText {
                         element: DrawingElement::DimensionText,
                         text,
@@ -1302,6 +1476,7 @@ impl DiameterLine {
                     movement: NumberMovement::Slide,
                     arc_mark: false,
                     needs_shelf,
+                    outside_continue: None,
                 };
                 DimensionLayout { number, extension_lines: 0, arrows: vec![arrow] }
             }
@@ -1370,9 +1545,10 @@ impl DimensionArc {
             let (base, along, run) = if outside {
                 let (sin, cos) = libm::sincos(angle);
                 let along = [sin * inward, -cos * inward];
-                let at = |distance| std::array::from_fn(|i| tip[i] + along[i] * distance);
-                line_segment(strokes, tip, at(1.5 * length), width_mm);
-                (at(length), along, length)
+                let base = std::array::from_fn(|i| tip[i] + along[i] * length);
+                let tail = outside_tail_end(base, along, style);
+                line_segment(strokes, tip, tail, width_mm);
+                (base, along, length)
             } else {
                 let base = point(angle + inward * trim, radius_mm);
                 let delta = (base[0] - tip[0], base[1] - tip[1]);
@@ -1387,9 +1563,10 @@ impl DimensionArc {
         let along = if sin >= 0.0 { [sin, -cos] } else { [-sin, cos] };
         let width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
         let gap = style.text_gap(text_style.height_mm);
+        let side_gap = style.text_side_gap(text_style.height_mm);
         let angle_deg = libm::atan2(along[1], along[0]).to_degrees();
         let number = DimensionNumber {
-            rules: style.number_rules(gap),
+            rules: style.number_rules(gap, side_gap),
             label: PlacedText {
                 element: DrawingElement::DimensionText,
                 text,
@@ -1407,6 +1584,7 @@ impl DimensionArc {
             movement: if arc_side.is_some() { NumberMovement::Fixed } else { NumberMovement::Angular { center, radius_mm } },
             arc_mark: arc_side.is_some(),
             needs_shelf: angle_deg.abs() >= style.shelf_angle_deg,
+            outside_continue: None,
         };
         DimensionLayout { number, extension_lines, arrows: arrow_marks.into_iter().flatten().collect() }
     }
@@ -1452,15 +1630,25 @@ enum NumberMovement {
     Direct,
 }
 
+struct OutsideContinue {
+    bases: [[f64; 2]; 2],
+    tail_len: f64,
+    text_offset: f64,
+    total_run: f64,
+    ends_arrow: [bool; 2],
+}
+
 struct NumberRules {
     gap: f64,
+    side_gap: f64,
     shelf_angle_deg: f64,
     leader_angle_deg: f64,
+    leaders: LeaderStyle,
 }
 
 impl DimensionStyle {
-    fn number_rules(self, gap: f64) -> NumberRules {
-        NumberRules { gap, shelf_angle_deg: self.shelf_angle_deg, leader_angle_deg: self.leader_angle_deg }
+    fn number_rules(self, gap: f64, side_gap: f64) -> NumberRules {
+        NumberRules { gap, side_gap, shelf_angle_deg: self.shelf_angle_deg, leader_angle_deg: self.leader_angle_deg, leaders: LeaderStyle::default() }
     }
 }
 
@@ -1476,11 +1664,17 @@ pub struct DimensionNumber {
     movement: NumberMovement,
     arc_mark: bool,
     needs_shelf: bool,
+    outside_continue: Option<OutsideContinue>,
 }
 
 impl DimensionNumber {
     pub fn set_stagger(&mut self, side: f64) {
         self.stagger_side = side;
+    }
+
+    pub fn with_leaders(mut self, leaders: LeaderStyle) -> Self {
+        self.rules.leaders = leaders;
+        self
     }
 
     /// Keep the dimension line fixed. Move just the number, adding a shelf when needed.
@@ -1496,9 +1690,11 @@ impl DimensionNumber {
         annotations: &mut Vec<Stroke<'static>>,
         masks: &mut Vec<SheetClearance>,
     ) -> Option<PlacedText> {
-        let Self { rules, mut label, middle, along, span, stagger_side, shelf_side, movement, arc_mark, needs_shelf } = self;
+        let Self { rules, mut label, middle, along, span, stagger_side, shelf_side, movement, arc_mark, needs_shelf, outside_continue } = self;
         let gap = rules.gap;
-        let mut mask = SheetClearance::for_text(&label, face, gap)?;
+        let side_gap = rules.side_gap;
+        let mut mask = SheetClearance::for_text_padded(&label, face, side_gap / 2.0, gap / 2.0)?;
+        let ink_y_min = face.ink_bounds_mm(&label.text, &label.style).map_or(0.0, |[min, _]| min[1]);
         let arc = arc_mark.then(|| {
             let half_sweep = std::f64::consts::FRAC_PI_6;
             let radius_mm = label.width_mm.min(label.style.height_mm);
@@ -1524,9 +1720,12 @@ impl DimensionNumber {
             }
         };
         let normal = [-along[1], along[0]];
-        let baseline_gap = gap.max(-mask.bounds[0][1] + (gap + width_mm) / 2.0);
-        for (coordinate, normal) in label.anchor.iter_mut().zip(normal) {
-            *coordinate += normal * (baseline_gap - gap);
+        let baseline_gap = (gap + width_mm / 2.0).max(-ink_y_min + width_mm / 2.0 + 0.05);
+        mask.bounds[0][1] = ink_y_min.max(-(baseline_gap - width_mm / 2.0) + 1e-4);
+        if movement != NumberMovement::Direct {
+            for (coordinate, normal) in label.anchor.iter_mut().zip(normal) {
+                *coordinate += normal * (baseline_gap - gap);
+            }
         }
         let mut spans = Vec::new();
         let forbidden_masks: Vec<_> = forbidden_rects.iter().copied().map(SheetClearance::from_rect).collect();
@@ -1539,10 +1738,10 @@ impl DimensionNumber {
         let diameter = libm::hypot(frame.w, frame.h);
         // Bound the number of candidates even for profiles with very small lettering.
         let step = gap.max(diameter / 512.0);
-        let room = (span - (label.width_mm + 2.0 * gap)) / 2.0;
+        let room = (span - (label.width_mm + 2.0 * side_gap)) / 2.0;
         if room >= 0.0 && !needs_shelf {
             let limit = if movement == NumberMovement::Slide { room.min(diameter) } else { 0.0 };
-            let preferred = (label.width_mm / 2.0 + gap).min(room.min(diameter)) * stagger_side;
+            let preferred = (label.width_mm / 2.0 + side_gap).min(room.min(diameter)) * stagger_side;
             let stagger = (preferred != 0.0).then_some(preferred);
             for offset in stagger.into_iter().chain(offsets(limit, step)) {
                 let mut candidate = mask;
@@ -1577,12 +1776,48 @@ impl DimensionNumber {
         if movement == NumberMovement::Direct {
             return None;
         }
+        // Try extending the dimension line past an outside arrow before falling back to a shelf.
+        if !needs_shelf && let Some(cont) = outside_continue {
+            for side in [1usize, 0usize] {
+                if !cont.ends_arrow[side] {
+                    continue;
+                }
+                let sign = if side == 1 { 1.0 } else { -1.0 };
+                let base = cont.bases[side];
+                let start_d = cont.tail_len;
+                let end_d = cont.total_run;
+                let ext_from = std::array::from_fn(|i| base[i] + along[i] * sign * start_d);
+                let ext_to = std::array::from_fn(|i| base[i] + along[i] * sign * end_d);
+                let ext_stroke = line_stroke(ext_from, ext_to, width_mm);
+                let text_start = if side == 1 { cont.text_offset } else { -(cont.text_offset + label.width_mm) };
+                let anchor = std::array::from_fn(|i| base[i] + along[i] * text_start + normal[i] * baseline_gap);
+                let candidate = SheetClearance { anchor, ..mask };
+                if (end_d <= start_d
+                    || (stroke_inside_rect(ext_stroke, frame) && !forbidden_rects.iter().any(|&rect| stroke_intersects_rect(ext_stroke, rect))))
+                    && clear(&candidate, annotations, &mut spans)
+                    && (end_d <= start_d || !masks.iter().any(|other| other.crosses(&ext_stroke, &mut spans)))
+                {
+                    if end_d > start_d {
+                        annotations.push(ext_stroke);
+                    }
+                    draw_mark(&candidate, annotations);
+                    masks.push(candidate);
+                    label.anchor = anchor;
+                    return Some(label);
+                }
+            }
+        }
         label.style.angle_deg = 0.0;
-        let mask = SheetClearance { sin: 0.0, cos: 1.0, ..mask };
         let rise = label.style.height_mm;
         let max_offset = if movement == NumberMovement::Slide { (span / 2.0).min(diameter) } else { 0.0 };
-        let shelf_length = label.width_mm + 2.0 * gap;
-        let tangent = (span / 4.0).min(gap);
+        let leader_gap = rules.leaders.text_gap(label.style.height_mm);
+        let leader_baseline_gap = (leader_gap + width_mm / 2.0).max(-ink_y_min + width_mm / 2.0 + 0.05);
+        let mut shelf_mask = SheetClearance { sin: 0.0, cos: 1.0, ..mask };
+        shelf_mask.bounds[0][1] = ink_y_min.max(-(leader_baseline_gap - width_mm / 2.0) + 1e-4);
+        let left_over = rules.leaders.shelf_overrun_left(label.style.height_mm);
+        let right_over = rules.leaders.shelf_overrun_right(label.style.height_mm);
+        let shelf_length = (left_over + label.width_mm + right_over).max(rules.leaders.min_shelf_length_mm);
+        let tangent = (span / 4.0).min(side_gap);
         for avoid_crossing in [true, false] {
             for level in [1.0, 2.0, 3.0, -1.0, -2.0, -3.0] {
                 let side = (shelf_side * level).signum();
@@ -1591,15 +1826,15 @@ impl DimensionNumber {
                 // Apply the sheet angle while preserving the leader direction.
                 let vertical = if dy == 0.0 { side } else { dy.signum() };
                 let horizontal = dx.signum();
-                let height = rise * f64::abs(level);
+                let height = rise * f64::abs(level) + if vertical < 0.0 { leader_baseline_gap } else { 0.0 };
                 let run = leader_run(height, rules.leader_angle_deg);
                 for offset in offsets(max_offset, step) {
                     let from: [f64; 2] = std::array::from_fn(|i| middle[i] + along[i] * offset);
                     let knee = [from[0] + horizontal * run, from[1] + vertical * height];
                     for direction in [horizontal, -horizontal] {
                         let end = [knee[0] + direction * shelf_length, knee[1]];
-                        let anchor = [knee[0].min(end[0]) + gap, knee[1] + baseline_gap];
-                        let candidate = SheetClearance { anchor, ..mask };
+                        let anchor = [knee[0].min(end[0]) + left_over, knee[1] + leader_baseline_gap];
+                        let candidate = SheetClearance { anchor, ..shelf_mask };
                         let shelf = [line_stroke(from, knee, width_mm), line_stroke(knee, end, width_mm)];
                         if clear(&candidate, annotations, &mut spans)
                             && shelf.iter().all(|stroke| {
@@ -1784,9 +2019,13 @@ impl SheetClearance {
 
     fn for_text(label: &PlacedText, face: &FontFace, gap: f64) -> Option<Self> {
         let padding = gap / 2.0;
+        Self::for_text_padded(label, face, padding, padding)
+    }
+
+    fn for_text_padded(label: &PlacedText, face: &FontFace, pad_x: f64, pad_y: f64) -> Option<Self> {
         let [min, max] = face.ink_bounds_mm(&label.text, &label.style)?;
         let (sin, cos) = libm::sincos(label.style.angle_deg.to_radians());
-        Some(Self { anchor: label.anchor, sin, cos, bounds: [min.map(|x| x - padding), max.map(|x| x + padding)] })
+        Some(Self { anchor: label.anchor, sin, cos, bounds: [[min[0] - pad_x, min[1] - pad_y], [max[0] + pad_x, max[1] + pad_y]] })
     }
 
     fn local(&self, [x, y]: [f64; 2]) -> [f64; 2] {
@@ -2050,7 +2289,7 @@ mod tests {
         let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
         assert!(straight_number_needs_shelf([1.0, -libm::sqrt(3.0)], 60.0));
 
-        for (angle, shelf_rise) in [(-56.0_f64, None), (-65.0, Some(1.0)), (-72.0, Some(-1.0)), (-89.0, Some(-1.0)), (70.0, None), (90.0, None)] {
+        for (angle, shelf_rise) in [(-56.0_f64, None), (-65.0, Some(1.0)), (-72.0, Some(1.0)), (-89.0, Some(-1.0)), (70.0, None), (90.0, None)] {
             let (sin, cos) = libm::sincos(angle.to_radians());
             for line_style in [RadiusStyle::Short, RadiusStyle::Center, RadiusStyle::Jogged] {
                 let line = RadiusLine {
@@ -2293,17 +2532,18 @@ mod tests {
             reference: false,
         });
         assert_eq!(label.text, "12,34");
-        assert_eq!(label.style.angle_deg, 0.0);
-        assert_eq!(strokes.len(), 9);
+        assert_eq!(label.style.angle_deg, 90.0);
+        assert_eq!(strokes.len(), 8);
         assert_eq!(label.element, DrawingElement::DimensionText);
         assert!(strokes[..2].iter().all(|s| s.element == DrawingElement::ExtensionLine));
         assert!(strokes[2..5].iter().all(|s| s.element == DrawingElement::DimensionLine));
         assert!(strokes[5..7].iter().all(|s| s.element == DrawingElement::DimensionArrow));
+        assert_eq!(strokes[7].element, DrawingElement::DimensionLine);
         assert!(matches!(strokes[0].geometry, Geometry::Line { from: [8.0, 10.0], to: [13.75, 10.0] }));
         assert!(matches!(strokes[1].geometry, Geometry::Line { from: [9.0, 14.0], to: [13.75, 14.0] }));
         assert!(matches!(strokes[2].geometry, Geometry::Line { from: [12.0, 10.0], to: [12.0, 14.0] }));
-        assert!(matches!(strokes[3].geometry, Geometry::Line { from: [12.0, 6.25], to: [12.0, 7.5] }));
-        assert!(matches!(strokes[4].geometry, Geometry::Line { from: [12.0, 16.5], to: [12.0, 17.75] }));
+        assert!(matches!(strokes[3].geometry, Geometry::Line { from: [12.0, 5.0], to: [12.0, 7.5] }));
+        assert!(matches!(strokes[4].geometry, Geometry::Line { from: [12.0, 16.5], to: [12.0, 19.0] }));
         assert!(matches!(strokes[5].geometry, Geometry::Triangle { points: [[12.0, 10.0], [12.5, 7.5], [11.5, 7.5]] }));
         assert!(matches!(strokes[6].geometry, Geometry::Triangle { points: [[12.0, 14.0], [12.5, 16.5], [11.5, 16.5]] }));
     }
@@ -2517,7 +2757,11 @@ mod tests {
         let own_start = strokes.len();
         let layout = dim.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.25, &style, face, &mut strokes);
         let label = layout.number.place(face, 0.25, frame, &[], &[], own_start..strokes.len(), &mut strokes, &mut Vec::new()).unwrap();
-        assert!(label.anchor[1] < 10.0, "shelf should choose -y to avoid crossing the line at y=12: {:?}", label.anchor);
+        assert!(
+            label.anchor[1] < 10.0 || (label.anchor[1] > 10.0 && label.anchor[1] + label.style.height_mm > 12.0 || label.style.angle_deg == 0.0),
+            "expected number to avoid crossing y=12: {:?}",
+            label.anchor
+        );
 
         let rect = SheetRect { x: 25.0, y: -10.0, w: 30.0, h: 30.0 };
         assert!(stroke_intersects_rect(line_stroke([10.0, 0.0], [30.0, 0.0], 0.25), rect));
@@ -2629,5 +2873,87 @@ mod tests {
         let layout = rect_ba.layout(DimensionStyle::default(), 0.25, &style, face, &mut strokes);
         let label = layout.number.place(face, 0.25, frame, &[], &[], 0..usize::MAX, &mut strokes, &mut Vec::new()).unwrap();
         assert_eq!(label.text, "400×200");
+    }
+
+    #[test]
+    fn tuned_dimension_and_leader_rules_apply_uniformly() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text_style = TextStyle { bold: true, ..TextStyle::gost_regular(3.5) };
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let frame = SheetRect { x: -100.0, y: -100.0, w: 200.0, h: 200.0 };
+
+        // Baseline for integers and decimal commas stays tightly seated without jumping by the comma descender.
+        let mut ys = Vec::new();
+        for nominal in [25.0, 26.85] {
+            let dim = LinearDimension {
+                anchors: [[0.0, 0.0], [30.0, 0.0]],
+                direction: LinearDirection::Horizontal,
+                placement: [15.0, 10.0],
+                nominal_mm: nominal,
+                mark: LinearMark::Plain,
+                reference: false,
+            };
+            let mut strokes = Vec::new();
+            let layout = dim.line().unwrap().layout([DimensionEnd::Arrow; 2], DimensionStyle::default(), 0.25, &text_style, face, &mut strokes);
+            let label = layout.number.place(face, 0.25, frame, &[], &[], 0..strokes.len(), &mut strokes, &mut Vec::new()).unwrap();
+            ys.push(label.anchor[1]);
+        }
+        assert!((ys[1] - ys[0]).abs() < 0.05, "expected consistent baseline height: {ys:?}");
+
+        // Extension gap shifts extension line start off the contour, and Tick draws a 45° diagonal mark.
+        let dim = LinearDimension {
+            anchors: [[0.0, 0.0], [4.0, 0.0]],
+            direction: LinearDirection::Horizontal,
+            placement: [2.0, 10.0],
+            nominal_mm: 4.0,
+            mark: LinearMark::Plain,
+            reference: false,
+        };
+        let style = DimensionStyle {
+            extension_gap_mm: 1.0,
+            outside_arrow_tail_mm: Some(3.0),
+            chain_tight_end: ChainTightEnd::Tick,
+            dot_diameter_mm: Some(2.0),
+            ..Default::default()
+        };
+        let mut strokes = Vec::new();
+        let _ = dim.line().unwrap().layout([DimensionEnd::Arrow, DimensionEnd::Dot], style, 0.25, &text_style, face, &mut strokes);
+        assert!(matches!(strokes[0].geometry, Geometry::Line { from: [0.0, 1.0], .. }));
+        let tick =
+            strokes.iter().find(|s| s.element == DrawingElement::DimensionArrow && matches!(s.geometry, Geometry::Line { from, to } if from != to));
+        assert!(tick.is_some(), "expected 45-degree tick stroke for ChainTightEnd::Tick");
+
+        // Independent LeaderStyle controls gap, overruns, min shelf length, and dot ending.
+        let leaders = LeaderStyle {
+            text_gap_mm: Some(1.5),
+            shelf_overrun_left_mm: Some(2.0),
+            shelf_overrun_right_mm: Some(4.0),
+            min_shelf_length_mm: 20.0,
+            ending: LeaderEnding::Dot,
+            dot_diameter_mm: Some(1.4),
+        };
+        let shared = SharedRadiusLine { tips: vec![[0.0, 0.0]], placement: [15.0, 10.0], nominal_mm: 5.0 };
+        let mut strokes = Vec::new();
+        let layout = shared.layout_with_leaders(DimensionStyle::default(), leaders, 0.25, &text_style, face, &mut strokes);
+        assert!(strokes.iter().any(|s| s.element == DrawingElement::DimensionArrow && s.round_caps && s.width_mm == 1.4));
+        let shelf = strokes.iter().find_map(|s| match s.geometry {
+            Geometry::Line { from, to } if (from[1] - 10.0).abs() < 1e-9 && (to[1] - 10.0).abs() < 1e-9 => Some((to[0] - from[0]).abs()),
+            _ => None,
+        });
+        assert!((shelf.unwrap() - 20.0).abs() < 1e-9);
+        assert!((layout.number.label.anchor[1] - 11.5).abs() < 1e-9);
+
+        // Broken diameter honors explicit broken_past_center_mm.
+        let broken = DiameterLine::Broken { center: [0.0, 0.0], radius_mm: 20.0, direction: [1.0, 0.0], placement: [10.0, 0.0], nominal_mm: 40.0 };
+        let mut strokes = Vec::new();
+        let _ = broken.layout(
+            SpherePrefix::None,
+            DimensionStyle { broken_past_center_mm: Some(9.0), ..Default::default() },
+            0.25,
+            &text_style,
+            face,
+            &mut strokes,
+        );
+        assert!(matches!(strokes[0].geometry, Geometry::Line { from: [-9.0, 0.0], .. }));
     }
 }

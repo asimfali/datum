@@ -5,9 +5,9 @@ use mcadr_drawing::font::{DEFAULT_FONT_FAMILY, GOST_HEIGHTS_MM, Slant};
 use mcadr_drawing::pdf::PdfSettings;
 use mcadr_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParagraph};
 use mcadr_drawing::sheet::{
-    BUILTIN_LINE_TYPES, DefaultText, DimensionArrow, DimensionStyle, DrawingElement, FormatSpec, HatchStyle, LayerAssignments, LayerStyle, Margins,
-    Orientation, SectionMarkStyle, SheetSpec, StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages,
-    line_type_dash_mm, parse_hex_color,
+    BUILTIN_LINE_TYPES, ChainTightEnd, DefaultText, DimensionArrow, DimensionStyle, DrawingElement, FormatSpec, HatchStyle, LayerAssignments,
+    LayerStyle, LeaderEnding, Margins, Orientation, SectionMarkStyle, SheetSpec, StandardTemplate, Strokes, TableTemplate, default_layers,
+    format_hex_color, layout_table_pages, line_type_dash_mm, parse_hex_color,
 };
 use mcadr_model::drawing::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 use mcadr_model::library::{self, Library, Source};
@@ -26,6 +26,7 @@ enum DrawingSettingsSection {
     Layers,
     Fonts,
     Dimensions,
+    Leaders,
     Hatch,
     SectionMark,
     TechReq,
@@ -39,6 +40,7 @@ const APPEARANCE_SECTIONS: &[DrawingSettingsSection] = &[
     DrawingSettingsSection::Layers,
     DrawingSettingsSection::Fonts,
     DrawingSettingsSection::Dimensions,
+    DrawingSettingsSection::Leaders,
     DrawingSettingsSection::Hatch,
     DrawingSettingsSection::SectionMark,
     DrawingSettingsSection::TechReq,
@@ -56,6 +58,7 @@ impl DrawingSettingsSection {
             Self::Layers => i18n.t("drawing-settings-sec-layers", "Layers & assignments").to_owned(),
             Self::Fonts => i18n.t("drawing-settings-sec-fonts", "Fonts").to_owned(),
             Self::Dimensions => i18n.t("drawing-settings-sec-dimensions", "Dimensions").to_owned(),
+            Self::Leaders => i18n.t("drawing-settings-sec-leaders", "Leaders & shelves").to_owned(),
             Self::Hatch => i18n.t("drawing-settings-sec-hatch", "Section hatching").to_owned(),
             Self::SectionMark => i18n.t("drawing-settings-sec-section-mark", "Section designation").to_owned(),
             Self::TechReq => i18n.t("drawing-settings-sec-text", "Text & notes").to_owned(),
@@ -197,6 +200,7 @@ impl DrawingSettings {
         let valid_strokes = valid_strokes(state.draft.strokes_mm);
         let valid_dimensions = state.draft.dimensions.valid_arrow_size();
         let valid_rules = state.draft.dimensions.valid_rules();
+        let valid_leaders = state.draft.leaders.valid();
         let valid_hatch = state.draft.hatch.valid();
         let valid_section_mark = state.draft.section_mark.valid();
         let valid_pagination = state.draft.valid_pagination();
@@ -212,6 +216,7 @@ impl DrawingSettings {
         let all_valid = valid_strokes
             && valid_dimensions
             && valid_rules
+            && valid_leaders
             && valid_hatch
             && valid_section_mark
             && valid_pagination
@@ -259,6 +264,15 @@ impl DrawingSettings {
                 i18n.t(
                     "drawing-settings-rules-error",
                     "Use positive offsets, spacing, text gap and rounding step, non-negative clearances, shelf angle between 0° and 90°, leader angle strictly between 30° and 90°.",
+                ),
+            );
+        }
+        if !valid_leaders {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                i18n.t(
+                    "drawing-settings-leaders-error",
+                    "Use positive leader text gap and dot diameter, and non-negative shelf overruns and minimum shelf length.",
                 ),
             );
         }
@@ -353,6 +367,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::Layers => state.show_layers_section(ui, i18n),
                 DrawingSettingsSection::Fonts => state.show_fonts_section(ui, i18n),
                 DrawingSettingsSection::Dimensions => state.show_dimensions_section(ui, i18n),
+                DrawingSettingsSection::Leaders => state.show_leaders_section(ui, i18n),
                 DrawingSettingsSection::Hatch => state.show_hatch_section(ui, i18n),
                 DrawingSettingsSection::SectionMark => state.show_section_mark_section(ui, i18n),
                 DrawingSettingsSection::TechReq => state.show_tech_req_section(ui, i18n),
@@ -522,6 +537,7 @@ impl DrawingSettings {
             .filter(|v| *v)
             .count(),
             DrawingSettingsSection::Dimensions => changed_fields("dimensions", json!(d.dimensions)),
+            DrawingSettingsSection::Leaders => changed_fields("leaders", json!(d.leaders)),
             DrawingSettingsSection::Hatch => changed_fields("hatch", json!(d.hatch)),
             DrawingSettingsSection::SectionMark => changed_fields("section_mark", json!(d.section_mark)),
             DrawingSettingsSection::Pdf => changed_fields("pdf", json!(d.pdf)),
@@ -1199,6 +1215,14 @@ impl DrawingSettings {
             );
             grid.row(ui, "arrow_length_mm", i18n.t("drawing-settings-arrow-length", "Arrow length, mm"), |d| &mut d.arrow_length_mm, edit_distance);
             grid.row(ui, "arrow_width_mm", i18n.t("drawing-settings-arrow-width", "Arrow width, mm"), |d| &mut d.arrow_width_mm, edit_distance);
+            let arrow_angle = grid.draft.arrow_angle_deg();
+            if arrow_angle.is_finite() {
+                ui.label(i18n.t("drawing-settings-arrow-angle", "Apex angle"));
+                ui.weak(format!("{arrow_angle:.1}°"));
+                ui.label("");
+                ui.label("");
+                ui.end_row();
+            }
             grid.row(
                 ui,
                 "arrow",
@@ -1235,6 +1259,13 @@ impl DrawingSettings {
             );
             grid.row(
                 ui,
+                "extension_gap_mm",
+                i18n.t("drawing-settings-extension-gap", "Gap from contour to extension, mm"),
+                |d| &mut d.extension_gap_mm,
+                edit_distance,
+            );
+            grid.row(
+                ui,
                 "text_gap_mm",
                 i18n.t("drawing-settings-text-gap", "Number gap, mm"),
                 |d| &mut d.text_gap_mm,
@@ -1242,10 +1273,70 @@ impl DrawingSettings {
             );
             grid.row(
                 ui,
+                "text_side_gap_mm",
+                i18n.t("drawing-settings-text-side-gap", "Side clearance of number, mm"),
+                |d| &mut d.text_side_gap_mm,
+                |ui, v| edit_limit(ui, v, current.text_side_gap(h), i18n, edit_distance),
+            );
+            grid.row(
+                ui,
                 "arrow_gap_mm",
                 i18n.t("drawing-settings-arrow-gap", "Clearance between arrows, mm"),
                 |d| &mut d.arrow_gap_mm,
                 |ui, v| edit_limit(ui, v, current.arrow_gap(), i18n, edit_distance),
+            );
+            grid.row(
+                ui,
+                "outside_arrow_tail_mm",
+                i18n.t("drawing-settings-outside-arrow-tail", "Tail behind outside arrow, mm"),
+                |d| &mut d.outside_arrow_tail_mm,
+                |ui, v| edit_limit(ui, v, current.outside_arrow_tail(), i18n, edit_distance),
+            );
+            grid.row(
+                ui,
+                "outside_text_offset_mm",
+                i18n.t("drawing-settings-outside-text-offset", "Offset to outside number, mm"),
+                |d| &mut d.outside_text_offset_mm,
+                |ui, v| edit_limit(ui, v, current.outside_text_offset(h), i18n, edit_distance),
+            );
+            grid.row(
+                ui,
+                "outside_line_overrun_mm",
+                i18n.t("drawing-settings-outside-line-overrun", "Line overrun past outside number, mm"),
+                |d| &mut d.outside_line_overrun_mm,
+                |ui, v| edit_limit(ui, v, current.outside_line_overrun(h), i18n, edit_distance),
+            );
+            grid.row(
+                ui,
+                "broken_past_center_mm",
+                i18n.t("drawing-settings-broken-past-center", "Broken line past center, mm"),
+                |d| &mut d.broken_past_center_mm,
+                |ui, v| edit_limit(ui, v, current.broken_past_center(), i18n, edit_distance),
+            );
+            grid.row(
+                ui,
+                "chain_tight_end",
+                i18n.t("drawing-settings-chain-tight-end", "Tight chain junction mark"),
+                |d| &mut d.chain_tight_end,
+                |ui, v| {
+                    let dot = i18n.t("drawing-settings-mark-dot", "Dot");
+                    let tick = i18n.t("drawing-settings-mark-tick", "Tick 45°");
+                    let selected = match v {
+                        ChainTightEnd::Dot => dot,
+                        ChainTightEnd::Tick => tick,
+                    };
+                    egui::ComboBox::from_id_salt("dimension-chain-end").selected_text(selected).show_ui(ui, |ui| {
+                        ui.selectable_value(v, ChainTightEnd::Dot, dot);
+                        ui.selectable_value(v, ChainTightEnd::Tick, tick);
+                    });
+                },
+            );
+            grid.row(
+                ui,
+                "dot_diameter_mm",
+                i18n.t("drawing-settings-dot-diameter", "Dot diameter / tick length, mm"),
+                |d| &mut d.dot_diameter_mm,
+                |ui, v| edit_limit(ui, v, current.dot_diameter(), i18n, edit_distance),
             );
             grid.row(
                 ui,
@@ -1282,7 +1373,86 @@ impl DrawingSettings {
             ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
         }
         ui.separator();
-        if self.draft.dimensions.valid_arrow_size() && self.draft.dimensions.valid_rules() && self.draft.text.is_valid() {
+        if self.draft.dimensions.valid_arrow_size() && self.draft.dimensions.valid_rules() && self.draft.leaders.valid() && self.draft.text.is_valid()
+        {
+            draw_dimension_preview(ui, &self.draft, i18n);
+        }
+    }
+
+    fn show_leaders_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        let h = self.draft.text.height_mm;
+        let arrow_width = self.draft.dimensions.arrow_width_mm;
+        let mut grid = RuleGrid {
+            i18n,
+            provenance: self.provenance.as_ref(),
+            only_overridden: self.only_overridden,
+            section: "leaders",
+            draft: &mut self.draft.leaders,
+            parent: self.provenance.as_ref().and_then(StandardProvenance::base_template).map(|t| t.leaders),
+            shown: false,
+        };
+        show_param_grid("drawing-leaders-grid", ui, i18n, |ui| {
+            let current = *grid.draft;
+            grid.row(
+                ui,
+                "text_gap_mm",
+                i18n.t("drawing-settings-leader-text-gap", "Gap between text and shelf, mm"),
+                |l| &mut l.text_gap_mm,
+                |ui, v| edit_limit(ui, v, current.text_gap(h), i18n, edit_distance),
+            );
+            grid.row(
+                ui,
+                "shelf_overrun_left_mm",
+                i18n.t("drawing-settings-leader-overrun-left", "Shelf overrun left, mm"),
+                |l| &mut l.shelf_overrun_left_mm,
+                |ui, v| edit_limit(ui, v, current.shelf_overrun_left(h), i18n, edit_distance),
+            );
+            grid.row(
+                ui,
+                "shelf_overrun_right_mm",
+                i18n.t("drawing-settings-leader-overrun-right", "Shelf overrun right, mm"),
+                |l| &mut l.shelf_overrun_right_mm,
+                |ui, v| edit_limit(ui, v, current.shelf_overrun_right(h), i18n, edit_distance),
+            );
+            grid.row(
+                ui,
+                "min_shelf_length_mm",
+                i18n.t("drawing-settings-leader-min-shelf", "Minimum shelf length, mm"),
+                |l| &mut l.min_shelf_length_mm,
+                edit_distance,
+            );
+            grid.row(
+                ui,
+                "ending",
+                i18n.t("drawing-settings-leader-ending", "Leader ending"),
+                |l| &mut l.ending,
+                |ui, v| {
+                    let arrow = i18n.t("drawing-settings-leader-ending-arrow", "Arrow");
+                    let dot = i18n.t("drawing-settings-mark-dot", "Dot");
+                    let selected = match v {
+                        LeaderEnding::Arrow => arrow,
+                        LeaderEnding::Dot => dot,
+                    };
+                    egui::ComboBox::from_id_salt("leader-ending").selected_text(selected).show_ui(ui, |ui| {
+                        ui.selectable_value(v, LeaderEnding::Arrow, arrow);
+                        ui.selectable_value(v, LeaderEnding::Dot, dot);
+                    });
+                },
+            );
+            grid.row(
+                ui,
+                "dot_diameter_mm",
+                i18n.t("drawing-settings-leader-dot-diameter", "Leader dot diameter, mm"),
+                |l| &mut l.dot_diameter_mm,
+                |ui, v| edit_limit(ui, v, current.dot_diameter(arrow_width), i18n, edit_distance),
+            );
+        });
+        if !grid.shown {
+            ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
+        }
+        ui.separator();
+        if self.draft.dimensions.valid_arrow_size() && self.draft.dimensions.valid_rules() && self.draft.leaders.valid() && self.draft.text.is_valid()
+        {
             draw_dimension_preview(ui, &self.draft, i18n);
         }
     }
@@ -2109,33 +2279,38 @@ fn draw_dimension_preview(ui: &mut egui::Ui, draft: &StandardTemplate, i18n: &I1
         return;
     };
 
-    // Exercise staggered numbers, a shelf on a steep line and the arrow clearance on a short one.
-    let first = dims.first_offset(h);
+    // Exercise staggered numbers, a shelf on a steep line, outside arrows and a tight chain.
+    let first = dims.first_offset();
     let next = first + dims.spacing_mm;
     let height = (next + dims.extension(h).max(h + dims.text_gap(h)) + 7.).max(34.);
-    let frame = SheetRect { x: 0., y: 0., w: 110., h: height };
+    let frame = SheetRect { x: 0., y: 0., w: 128., h: height };
     let width_mm = draft.resolved_layer(DrawingElement::DimensionLine).width_mm;
     let mut strokes = Vec::new();
     let mut masks = Vec::new();
     let mut labels = Vec::new();
     let stagger = dims.spacing_mm <= dims.stagger_gap(h);
-    let mut add = |anchors, placement, direction, nominal_mm, side| {
+    let mut add = |anchors, placement, direction, nominal_mm, side, ends: [DimensionEnd; 2]| {
         let sample = LinearDimension { anchors, placement, direction, nominal_mm, mark: LinearMark::Plain, reference: false };
         let Some(line) = sample.line() else { return };
         let start = strokes.len();
-        let mut layout = line.layout([DimensionEnd::Arrow; 2], dims, width_mm, &style, face, &mut strokes);
+        let mut layout = line.layout(ends, dims, width_mm, &style, face, &mut strokes);
         if stagger {
             layout.number.set_stagger(side);
         }
-        if let Some(text) = layout.number.place(face, width_mm, frame, &[], &[], start..strokes.len(), &mut strokes, &mut masks) {
+        if let Some(text) =
+            layout.number.with_leaders(draft.leaders).place(face, width_mm, frame, &[], &[], start..strokes.len(), &mut strokes, &mut masks)
+        {
             labels.push(text);
         }
     };
     for (span, level, side) in [(26.847, first, -1.), (45.123456, next, 1.)] {
-        add([[30. - span / 2., 3.], [30. + span / 2., 3.]], [30., 3. + level], LinearDirection::Horizontal, span, side);
+        add([[30. - span / 2., 3.], [30. + span / 2., 3.]], [30., 3. + level], LinearDirection::Horizontal, span, side, [DimensionEnd::Arrow; 2]);
     }
-    add([[63., 23.], [73., 3.]], [78., 18.], LinearDirection::Aligned, libm::hypot(10., 20.), 0.);
-    add([[93., 3.], [99., 3.]], [96., 3. + first], LinearDirection::Horizontal, 6., 0.);
+    add([[63., 23.], [73., 3.]], [78., 18.], LinearDirection::Aligned, libm::hypot(10., 20.), 0., [DimensionEnd::Arrow; 2]);
+    add([[93., 3.], [97., 3.]], [95., 3. + first], LinearDirection::Horizontal, 4., 0., [DimensionEnd::Arrow; 2]);
+    // Tight two-span chain to preview Dot / Tick 45° junction mark.
+    add([[108., 3.], [112., 3.]], [110., 3. + first], LinearDirection::Horizontal, 4., 0., [DimensionEnd::Arrow, DimensionEnd::Dot]);
+    add([[112., 3.], [116., 3.]], [114., 3. + first], LinearDirection::Horizontal, 4., 0., [DimensionEnd::SharedDot, DimensionEnd::Arrow]);
     ui.label(i18n.t("drawing-settings-preview", "Preview"));
     let scale = (ui.available_width() / frame.w as f32).min(5.).min(230. / frame.h as f32);
     if !scale.is_finite() || scale <= 0. {
@@ -2153,13 +2328,25 @@ fn draw_dimension_preview(ui: &mut egui::Ui, draft: &StandardTemplate, i18n: &I1
     for stroke in strokes {
         let line = pen(stroke.element);
         match stroke.geometry {
+            Geometry::Line { from, to } if from == to && stroke.round_caps => {
+                painter.circle_filled(point(from), (stroke.width_mm as f32 * 0.5 * scale).max(1.0), line.color);
+            }
             Geometry::Line { from, to } => {
                 painter.line_segment([point(from), point(to)], line);
             }
             Geometry::Triangle { points } => {
                 painter.add(egui::Shape::convex_polygon(points.map(point).to_vec(), line.color, egui::Stroke::NONE));
             }
-            Geometry::Arc { .. } => {}
+            Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                let steps = ((sweep_rad.abs() * radius_mm * scale as f64).ceil() as usize).clamp(8, 64);
+                let pts: Vec<_> = (0..=steps)
+                    .map(|i| {
+                        let a = start_rad + sweep_rad * (i as f64 / steps as f64);
+                        point([center[0] + radius_mm * libm::cos(a), center[1] + radius_mm * libm::sin(a)])
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(pts, line));
+            }
         }
     }
     if let Some(family) = crate::fonts::project_family(ui.ctx(), face) {
@@ -2227,6 +2414,7 @@ fn placeholder_template() -> StandardTemplate {
             min_width_factor: 0.65,
         },
         dimensions: DimensionStyle::default(),
+        leaders: Default::default(),
         hatch: HatchStyle::default(),
         section_mark: SectionMarkStyle::default(),
         table_pagination: Default::default(),
@@ -2380,6 +2568,7 @@ mod tests {
         stp.layer_assignments.dimension_text = "Текст".into();
         stp.dimensions.decimals = 3;
         stp.dimensions.text_gap_mm = Some(1.25);
+        stp.leaders.min_shelf_length_mm = 8.0;
         stp.hatch.angle_deg = 30.0;
         stp.hatch.step_mm = 4.0;
         stp.section_mark.stroke_length_mm = 12.0;
@@ -2399,6 +2588,7 @@ mod tests {
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Layers), 3);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SheetFrame), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Dimensions), 2);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Leaders), 1);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Hatch), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SectionMark), 4);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Tables), 2);
@@ -2445,6 +2635,7 @@ mod tests {
             DrawingSettingsSection::Layers,
             DrawingSettingsSection::Fonts,
             DrawingSettingsSection::Dimensions,
+            DrawingSettingsSection::Leaders,
             DrawingSettingsSection::Hatch,
             DrawingSettingsSection::SectionMark,
             DrawingSettingsSection::TechReq,
@@ -2454,6 +2645,7 @@ mod tests {
             render(sec, false);
         }
         render(DrawingSettingsSection::Dimensions, true);
+        render(DrawingSettingsSection::Leaders, true);
         render(DrawingSettingsSection::Hatch, true);
         render(DrawingSettingsSection::SectionMark, true);
         render(DrawingSettingsSection::Tables, true);
