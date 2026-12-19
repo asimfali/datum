@@ -4,9 +4,9 @@
 
 ## Задача
 
-**[Настройка размеров и выносок](status/ESKD/dimension-tuning.md), D493.** В `feat/dimension-tuning` расширены `DimensionStyle` и добавлен `LeaderStyle` / раздел «Выноски и полки» в СТП, `text_gap_mm = 0.8 мм` (ГОСТ 2.307-2011), убран порог `first_offset` и скачок запятой, добавлен вынос тесных линейных на продолжение, вкладки: Интерфейс · Чертежи · Горячие клавиши. Проверено в Windows, открыт PR.
+**[Настройка размеров и выносок](status/ESKD/dimension-tuning.md), D493.** В `feat/dimension-tuning` расширены `DimensionStyle` и добавлен `LeaderStyle` / раздел «Выноски и полки» в СТП; `text_gap_mm = 0.8 мм` (ГОСТ 2.307-2011), убраны порог `first_offset` и скачок запятой, вынос тесных линейных на продолжение, вкладки: Интерфейс · Чертежи · Горячие клавиши. Проверено в Windows, открыт PR.
 
-**[В2](status/ESKD/views.md), D492.** В `feat/section-designation` готово и проверено в Windows (`3740f14`) обозначение разреза по ГОСТ 2.305-2008: след, стрелки с ножкой, буквы, «А—А» (с масштабом), правило п. 6.7 (`symmetric_about_z` с границами граней, отвязка при `Top ↔ Bottom`), `section.letter`, `rename_section`, `SectionMarkStyle` (алфавит/исключения в СТП). `scripts/check.sh` зелёный, PDF совпал на 1/4/16 потоках. Открыт PR.
+**[В2](status/ESKD/views.md), D492.** Влито: обозначение разреза по ГОСТ 2.305-2008, п. 6.7 (`symmetric_about_z`), `section.letter`, `rename_section`, `SectionMarkStyle` в СТП.
 
 **[В1.5 §5](status/drawing-documents.md), D485–D487.** Вынос вверх, параллельные проекции и кэш контуров. Замеры Criterion в плане. В Windows проверить перенос за верхней кромкой и D483–D484 на копии drawing.mdw с test25.json.
 
