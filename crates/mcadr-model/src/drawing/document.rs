@@ -12,7 +12,7 @@ use std::fs;
 
 use super::{
     DimensionView, DrawingView, FRAGMENTS_KEY, ProjectionDirection, SKETCH_VIEWS_KEY, STANDARD_KEY, SectionView, VIEWS_KEY, ViewReference,
-    load_standard, resolve_standard, resolve_view_links,
+    expected_section_side, load_standard, next_free_section_letter, resolve_standard, resolve_view_links, valid_section_letter,
 };
 use crate::session::UNDO_DEPTH;
 use crate::{add_feature, build_graph, patch_sketch};
@@ -460,6 +460,7 @@ impl DrawingDocument {
         direction: ProjectionDirection,
         section: SectionView,
     ) -> Result<(), String> {
+        let allowed = self.sheet_standard(index)?.section_mark.allowed_letters();
         let sheet = self.sheets_mut().get_mut(index).ok_or("unknown drawing sheet")?;
         let entries = sheet.get_mut("metadata").and_then(|m| m.get_mut(VIEWS_KEY)).and_then(Value::as_array_mut).ok_or("missing views")?;
         let mut views = Vec::with_capacity(entries.len());
@@ -475,8 +476,36 @@ impl DrawingDocument {
         if views[position].section.is_none() {
             return Err("view is not a section contour".into());
         }
+        let old_side = views[position].side;
+        let old_detached = views[position].detached;
+        let old_direction = views[position].direction;
         views[position].direction = direction;
+        let mut section = section;
+        // The stored letter is the single source of truth; renaming goes through `rename_section`.
+        section.letter = views[position].section.as_ref().and_then(|existing| existing.letter.clone());
+        if let Some(letter) = section.letter.as_deref()
+            && !valid_section_letter(letter, &allowed)
+        {
+            return Err(format!("invalid section letter `{letter}`"));
+        }
         views[position].section = Some(section);
+        let direction_changed = old_direction != direction;
+        views[position].detached = old_detached;
+        if old_side.is_some() {
+            if let Some(expected) = expected_section_side(direction) {
+                views[position].side = Some(expected);
+                if direction_changed && !old_detached {
+                    // The view stayed on the paper side of the old direction; changing the view
+                    // breaks the projection link, so it becomes freely placed.
+                    views[position].detached = true;
+                }
+            } else if !old_detached {
+                // Keep the old side so resolve_view_links rejects the unsupported direction.
+                views[position].side = old_side;
+            } else {
+                views[position].side = old_side;
+            }
+        }
         resolve_view_links(&mut views)?;
         let source = entries[position].as_object_mut().and_then(|object| object.remove("source"));
         entries[position] = serde_json::to_value(&views[position]).map_err(|e| e.to_string())?;
@@ -591,6 +620,24 @@ impl DrawingDocument {
         if self.sheets().is_empty() {
             return Err("expected at least one drawing sheet".into());
         }
+        let mut section_letters = BTreeSet::new();
+        for (index, sheet) in self.sheets().iter().enumerate() {
+            let Some(views) = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array) else { continue };
+            let allowed = self.sheet_standard(index)?.section_mark.allowed_letters();
+            for (position, view) in views.iter().enumerate() {
+                let Some(section) = view.get("section").and_then(Value::as_object) else { continue };
+                let Some(letter) = section.get("letter").filter(|value| !value.is_null()) else { continue };
+                let Some(letter) = letter.as_str() else {
+                    return Err(format!("sheets[{index}]: views[{position}]: section letter must be a string"));
+                };
+                if !valid_section_letter(letter, &allowed) {
+                    return Err(format!("sheets[{index}]: views[{position}]: invalid section letter `{letter}`"));
+                }
+                if !section_letters.insert(letter.to_owned()) {
+                    return Err(format!("sheets[{index}]: duplicate section letter `{letter}`"));
+                }
+            }
+        }
         for (id, sketch) in &self.file.sketches {
             if id.trim().is_empty() {
                 return Err("local sketch ID cannot be empty".into());
@@ -643,10 +690,146 @@ impl DrawingDocument {
         Ok(())
     }
 
+    /// Assign a deterministic free letter to every section view missing one (legacy files).
+    /// Explicit letters are kept and must already be valid and unique across the document.
+    pub fn materialize_section_letters(&mut self) -> Result<(), String> {
+        let allowed_per_sheet: Vec<Option<Vec<char>>> = (0..self.file.sheets.len())
+            .map(|index| {
+                let has_views =
+                    self.file.sheets[index].get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).is_some();
+                if !has_views {
+                    return Ok(None);
+                }
+                Ok(Some(self.sheet_standard(index)?.section_mark.allowed_letters()))
+            })
+            .collect::<Result<_, String>>()?;
+        let mut used = BTreeSet::new();
+        for (index, sheet) in self.file.sheets.iter().enumerate() {
+            let Some(views) = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array) else { continue };
+            let allowed = allowed_per_sheet[index].as_deref().ok_or("missing views")?;
+            for (position, view) in views.iter().enumerate() {
+                let Some(section) = view.get("section").and_then(Value::as_object) else { continue };
+                let Some(letter) = section.get("letter").filter(|value| !value.is_null()) else { continue };
+                let Some(letter) = letter.as_str() else {
+                    return Err(format!("sheets[{index}]: views[{position}]: section letter must be a string"));
+                };
+                if !valid_section_letter(letter, allowed) {
+                    return Err(format!("sheets[{index}]: views[{position}]: invalid section letter `{letter}`"));
+                }
+                if !used.insert(letter.to_owned()) {
+                    return Err(format!("sheets[{index}]: duplicate section letter `{letter}`"));
+                }
+            }
+        }
+        for (index, sheet) in self.file.sheets.iter_mut().enumerate() {
+            let allowed = allowed_per_sheet[index].as_deref();
+            let Some(views) = sheet.get_mut("metadata").and_then(|metadata| metadata.get_mut(VIEWS_KEY)).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let allowed = allowed.ok_or("missing views")?;
+            for (position, view) in views.iter_mut().enumerate() {
+                let Some(section) = view.as_object_mut().and_then(|object| object.get_mut("section")).and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                match section.get("letter").filter(|value| !value.is_null()) {
+                    Some(Value::String(_)) => {}
+                    Some(_) => return Err(format!("sheets[{index}]: views[{position}]: section letter must be a string")),
+                    None => {
+                        let letter = next_free_section_letter(&used, allowed).ok_or("section letters exhausted")?;
+                        used.insert(letter.clone());
+                        section.insert("letter".into(), Value::String(letter));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicit section letters used across all sheets of the document.
+    pub fn used_section_letters(&self) -> Result<BTreeSet<String>, String> {
+        let mut used = BTreeSet::new();
+        for (index, sheet) in self.file.sheets.iter().enumerate() {
+            let Some(views) = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array) else { continue };
+            let allowed = self.sheet_standard(index)?.section_mark.allowed_letters();
+            for (position, view) in views.iter().enumerate() {
+                let Some(section) = view.get("section").and_then(Value::as_object) else { continue };
+                let Some(letter) = section.get("letter").filter(|value| !value.is_null()) else { continue };
+                let Some(letter) = letter.as_str() else {
+                    return Err(format!("sheets[{index}]: views[{position}]: section letter must be a string"));
+                };
+                if !valid_section_letter(letter, &allowed) {
+                    return Err(format!("sheets[{index}]: views[{position}]: invalid section letter `{letter}`"));
+                }
+                used.insert(letter.to_owned());
+            }
+        }
+        Ok(used)
+    }
+
+    /// First free section letter for the sheet's standard, accounting for every explicit letter
+    /// across the document.
+    pub fn next_section_letter(&self, index: usize) -> Result<String, String> {
+        let allowed = self.sheet_standard(index)?.section_mark.allowed_letters();
+        next_free_section_letter(&self.used_section_letters()?, &allowed).ok_or_else(|| "section letters exhausted".into())
+    }
+
+    /// Rename a section view's designation letter after checking its format and uniqueness across
+    /// the whole document. Repeating the same letter for the same view is a no-op.
+    pub fn rename_section(&mut self, index: usize, view: DimensionView, letter: &str) -> Result<(), String> {
+        let allowed = self.sheet_standard(index)?.section_mark.allowed_letters();
+        if !valid_section_letter(letter, &allowed) {
+            return Err(format!("invalid section letter `{letter}`"));
+        }
+        let sheet = self.file.sheets.get(index).ok_or("unknown drawing sheet")?;
+        let entries = sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array).ok_or("missing views")?;
+        let mut views = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut value = entry.clone();
+            if let Some(object) = value.as_object_mut() {
+                object.remove("source");
+            }
+            views.push(serde::Deserialize::deserialize(&value).map_err(|e: serde_json::Error| e.to_string())?);
+        }
+        resolve_view_links(&mut views)?;
+        let position = views.iter().position(|candidate| candidate.key() == view).ok_or("unknown view")?;
+        if views[position].section.is_none() {
+            return Err("view is not a section contour".into());
+        }
+        let existing = views[position].section.as_ref().and_then(|section| section.letter.clone());
+        if existing.as_deref() == Some(letter) {
+            return Ok(());
+        }
+        for (sheet_index, other_sheet) in self.file.sheets.iter().enumerate() {
+            let Some(other_views) = other_sheet.get("metadata").and_then(|metadata| metadata.get(VIEWS_KEY)).and_then(Value::as_array) else {
+                continue;
+            };
+            for (other_position, other) in other_views.iter().enumerate() {
+                if sheet_index == index && other_position == position {
+                    continue;
+                }
+                if other.get("section").and_then(Value::as_object).and_then(|section| section.get("letter")).and_then(Value::as_str) == Some(letter) {
+                    return Err(format!("section letter `{letter}` is already used"));
+                }
+            }
+        }
+        views[position].section.as_mut().ok_or("view is not a section contour")?.letter = Some(letter.to_owned());
+        let target = self.sheets_mut().get_mut(index).ok_or("unknown drawing sheet")?;
+        let entries =
+            target.get_mut("metadata").and_then(|metadata| metadata.get_mut(VIEWS_KEY)).and_then(Value::as_array_mut).ok_or("missing views")?;
+        let source = entries[position].as_object_mut().and_then(|object| object.remove("source"));
+        entries[position] = serde_json::to_value(&views[position]).map_err(|e| e.to_string())?;
+        if let Some(source) = source {
+            entries[position]["source"] = source;
+        }
+        Ok(())
+    }
+
     /// Validate edits before replacing the drawing. Never serialize the PDF graph.
     pub fn save(&self) -> Result<(), String> {
-        self.validate()?;
-        let mut bytes = serde_json::to_vec_pretty(&self.file).map_err(|e| e.to_string())?;
+        let mut materialized = self.clone();
+        materialized.materialize_section_letters()?;
+        materialized.validate()?;
+        let mut bytes = serde_json::to_vec_pretty(&materialized.file).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         write_file_atomic(&self.path, &bytes)
     }
@@ -898,9 +1081,12 @@ impl DrawingSession {
     }
 
     /// Apply a change to a copy; only a changed, validated document becomes a history step.
+    /// Legacy sections without a letter are materialized on the first successful edit.
     pub fn edit<R>(&mut self, edit: impl FnOnce(&mut DrawingDocument) -> Result<R, String>) -> Result<R, String> {
         let mut candidate = self.doc.clone();
+        candidate.materialize_section_letters()?;
         let result = edit(&mut candidate)?;
+        candidate.materialize_section_letters()?;
         candidate.validate()?;
         if candidate.file == self.doc.file {
             return Ok(result);
@@ -915,7 +1101,10 @@ impl DrawingSession {
     }
 
     pub fn save(&mut self) -> Result<(), String> {
-        self.doc.save()?;
+        let mut candidate = self.doc.clone();
+        candidate.materialize_section_letters()?;
+        candidate.save()?;
+        self.doc = candidate;
         self.saved = self.doc.file.clone();
         Ok(())
     }
@@ -948,10 +1137,27 @@ impl DrawingSession {
         Ok(())
     }
 
-    /// Add a section contour view only after its layout and fit checks succeed.
-    pub fn add_section_view(&mut self, index: usize, view: DrawingView, preview: &mut DrawingPreview, lookup: &Lookup<'_>) -> Result<(), String> {
+    /// Add a section contour view only after its layout and fit checks succeed. A missing letter
+    /// is assigned the first free one; an explicit invalid or duplicate letter is an error.
+    pub fn add_section_view(&mut self, index: usize, mut view: DrawingView, preview: &mut DrawingPreview, lookup: &Lookup<'_>) -> Result<(), String> {
         self.edit(|doc| {
             let key = view.key();
+            let allowed = doc.sheet_standard(index)?.section_mark.allowed_letters();
+            let used = doc.used_section_letters()?;
+            let section = view.section.as_mut().ok_or("view is not a section contour")?;
+            match &section.letter {
+                Some(letter) => {
+                    if !valid_section_letter(letter, &allowed) {
+                        return Err(format!("invalid section letter `{letter}`"));
+                    }
+                    if used.contains(letter) {
+                        return Err(format!("section letter `{letter}` is already used"));
+                    }
+                }
+                None => {
+                    section.letter = Some(next_free_section_letter(&used, &allowed).ok_or("section letters exhausted")?);
+                }
+            }
             doc.append_view(index, view, None)?;
             Self::check_section_view(doc, index, key, preview, lookup)
         })
@@ -997,6 +1203,21 @@ impl DrawingSession {
     ) -> Result<(), String> {
         self.edit(|doc| {
             doc.update_section_view(index, view, direction, section)?;
+            Self::check_section_view(doc, index, view, preview, lookup)
+        })
+    }
+
+    /// Rename a section designation letter as one undoable edit after layout/fit verification.
+    pub fn rename_section(
+        &mut self,
+        index: usize,
+        view: DimensionView,
+        letter: &str,
+        preview: &mut DrawingPreview,
+        lookup: &Lookup<'_>,
+    ) -> Result<(), String> {
+        self.edit(|doc| {
+            doc.rename_section(index, view, letter)?;
             Self::check_section_view(doc, index, view, preview, lookup)
         })
     }

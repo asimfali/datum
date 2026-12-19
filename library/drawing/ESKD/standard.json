@@ -141,6 +141,17 @@
     "narrow_fill_mm": 2.0,
     "text_gap_mm": 1.0
   },
+  "section_mark": {
+    "stroke_length_mm": 10.0,
+    "stroke_width_factor": 1.5,
+    "offset_mm": 2.5,
+    "arrow_length_mm": 5.0,
+    "arrow_width_mm": 1.5,
+    "arrow_stem_mm": 5.0,
+    "letter_height_factor": 2.0,
+    "alphabet": "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ",
+    "excluded_letters": "ЙОХЪЫЬ"
+  },
   "pdf": {
     "monochrome": false,
     "thin_lines": false,

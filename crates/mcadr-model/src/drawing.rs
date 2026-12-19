@@ -20,8 +20,8 @@ use mcadr_drawing::font::{FontFace, FontStore, TextStyle};
 use mcadr_drawing::hatch::{HatchRegion, hatch_regions, text_masks};
 use mcadr_drawing::pdf::{Geometry, Stroke};
 use mcadr_drawing::sheet::{
-    Align, DrawingElement, HatchStyle, Orientation, PlacedText, ResolvedLayer, SheetLayout, SheetRect, SheetSpec, StandardTemplate, ViewCenters,
-    layout_sheet, layout_technical_requirements, merge_properties, reserved_rects, view_area,
+    Align, DrawingElement, HatchStyle, Orientation, PlacedText, ResolvedLayer, SectionMarkStyle, SheetLayout, SheetRect, SheetSpec, StandardTemplate,
+    ViewCenters, layout_sheet, layout_technical_requirements, merge_properties, reserved_rects, view_area,
 };
 use mcadr_graph::{Evaluation, Graph};
 use mcadr_math::expr::{ExprError, parameter_values};
@@ -122,6 +122,7 @@ pub struct DrawingPage {
     view_area: SheetRect,
     projections: Vec<Arc<ProjectionPreview>>,
     sections: BTreeMap<DimensionView, Arc<SectionPreview>>,
+    section_marks: BTreeMap<DimensionView, SectionMarkGeometry>,
     label_margin: f64,
     label_style: TextStyle,
     label_face: Option<FontFace>,
@@ -136,6 +137,12 @@ pub struct DrawingPage {
     pub table_rows: Vec<TableRow>,
     /// Hatch style of the sheet standard, reused by draft previews on screen.
     pub hatch: HatchStyle,
+    /// Section designation style of the sheet standard, reused by draft previews on screen.
+    pub section_mark: SectionMarkStyle,
+    /// Basic thick line width of the sheet standard in millimetres.
+    pub thick_line_mm: f64,
+    /// First free section letter across the whole drawing, used by draft previews.
+    pub next_section_letter: String,
     dimensions: DimensionLayers,
     pub name: String,
     pub sheet: SheetLayout,
@@ -918,11 +925,53 @@ fn layout_sources(
             plans.push((node, index, spec, free, None, None));
         }
     }
+    // Legacy views without an explicit section letter get a deterministic free letter in sheet
+    // and metadata order, avoiding every explicit letter of the document. This resolution is
+    // for layout only; the document is materialized on its first edit or explicit save.
+    let mut section_letters = BTreeMap::<(String, u32), String>::new();
+    let mut used_letters = BTreeSet::new();
+    for (node, index, ..) in &plans {
+        let Some(views) = node.metadata.get(VIEWS_KEY).and_then(Value::as_array) else { continue };
+        let allowed = templates[*index].0.section_mark.allowed_letters();
+        for (position, view) in views.iter().enumerate() {
+            let Some(section) = view.get("section").filter(|value| !value.is_null()) else { continue };
+            let Some(letter) = section.get("letter").filter(|value| !value.is_null()) else { continue };
+            let Some(letter) = letter.as_str() else {
+                return Err(format!("sheet `{}`: views[{position}]: section letter must be a string", node.name));
+            };
+            if !valid_section_letter(letter, &allowed) {
+                return Err(format!("sheet `{}`: views[{position}]: invalid section letter `{letter}`", node.name));
+            }
+            if !used_letters.insert(letter.to_owned()) {
+                return Err(format!("sheet `{}`: duplicate section letter `{letter}`", node.name));
+            }
+        }
+    }
+    for (node, index, ..) in &plans {
+        let Some(views) = node.metadata.get(VIEWS_KEY).and_then(Value::as_array) else { continue };
+        let allowed = templates[*index].0.section_mark.allowed_letters();
+        for view in views {
+            let Some(section) = view.get("section").filter(|value| !value.is_null()) else { continue };
+            let Some(id) = view.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()) else { continue };
+            let letter = match section.get("letter").filter(|value| !value.is_null()) {
+                Some(Value::String(letter)) => letter.clone(),
+                None | Some(Value::Null) => {
+                    let letter = next_free_section_letter(&used_letters, &allowed).ok_or("section letters exhausted")?;
+                    used_letters.insert(letter.clone());
+                    letter
+                }
+                Some(_) => continue,
+            };
+            section_letters.insert((node.name.clone(), id), letter);
+        }
+    }
     let total = plans.len();
     let mut out = Vec::with_capacity(total);
     let mut cursor_x = 0.0;
     for (idx, (node, index, spec, can_fill_table, table, source)) in plans.into_iter().enumerate() {
         let (template, standard_tables) = &templates[index];
+        let allowed = template.section_mark.allowed_letters();
+        let next_section_letter = next_free_section_letter(&used_letters, &allowed).ok_or("section letters exhausted")?;
         let auto_props = BTreeMap::from([("sheet".to_string(), (idx + 1).to_string()), ("sheets".to_string(), total.to_string())]);
         let merged = merge_properties(&[&proj_props, doc_props, &auto_props]);
         let mut laid = layout_sheet(template, &spec, &merged, fonts, cursor_x).map_err(|e| format!("sheet `{}`: {e}", node.name))?;
@@ -959,6 +1008,7 @@ fn layout_sources(
             views: Vec::new(),
             projections: Vec::new(),
             sections: BTreeMap::new(),
+            section_marks: BTreeMap::new(),
             label_margin,
             label_style,
             label_face,
@@ -972,6 +1022,9 @@ fn layout_sources(
             linked_table,
             table_rows,
             hatch: template.hatch,
+            section_mark: template.section_mark.clone(),
+            thick_line_mm: template.strokes_mm.thick,
+            next_section_letter,
             dimensions: DimensionLayers::default(),
             name: node.name.clone(),
             sheet: laid,
@@ -1025,7 +1078,7 @@ fn layout_sources(
                     let body =
                         feature.body().ok_or_else(|| format!("sheet `{}`: input `{}` must be a body or enabled unfold", node.name, source.name))?;
                     page.body_name = Some(source.name.clone());
-                    layout_body(body, template, &mut page, views, cache, drawing_source.is_some())
+                    layout_body(body, template, &mut page, views, cache, drawing_source.is_some(), &section_letters)
                 }
             };
             result.map_err(|e| format!("sheet `{}`: {e}", node.name))?;
@@ -1146,6 +1199,9 @@ fn layout_sources(
         let hatch_start = page.strokes.len();
         push_flat_strokes(&mut page, hatch_strokes);
         page.dimensions.hatch = hatch_start..page.strokes.len();
+        let section_mark_strokes: Vec<Stroke<'static>> =
+            page.views.iter().filter_map(|view| page.section_marks.get(&view.key())).flat_map(|mark| mark.strokes.iter().copied()).collect();
+        push_flat_strokes(&mut page, section_mark_strokes);
         if let Some(value) = node.metadata.get(FRAGMENTS_KEY) {
             let layer = template.resolved_layer(DrawingElement::Contour);
             push_flat_strokes(&mut page, local_fragment_strokes(value, &models.sketches, &node.name, &layer)?);
@@ -1561,6 +1617,16 @@ pub enum ProjectionSide {
     Right,
 }
 
+/// Projection side of an attached section view in first-angle projection (GOST 2.305-2008):
+/// Top below the parent, Bottom above it.
+pub fn expected_section_side(direction: ProjectionDirection) -> Option<ProjectionSide> {
+    match direction {
+        ProjectionDirection::Top => Some(ProjectionSide::Below),
+        ProjectionDirection::Bottom => Some(ProjectionSide::Above),
+        _ => None,
+    }
+}
+
 impl ProjectionSide {
     pub const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Above, Self::Below];
 
@@ -1581,6 +1647,48 @@ impl ProjectionSide {
     }
 }
 
+/// Parses a section letter: one allowed uppercase letter plus an optional positive decimal index
+/// without leading zeros (`А`, `А1`, `Я12`).
+fn parse_section_letter(letter: &str, allowed: &[char]) -> Option<(char, u64)> {
+    let mut chars = letter.chars();
+    let first = chars.next()?;
+    if !allowed.contains(&first) {
+        return None;
+    }
+    let rest = chars.as_str();
+    if rest.is_empty() {
+        return Some((first, 0));
+    }
+    if rest.starts_with('0') || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let index = rest.parse::<u64>().ok()?;
+    (index > 0).then_some((first, index))
+}
+
+/// Whether `letter` is a valid section designation letter for the allowed alphabet.
+pub fn valid_section_letter(letter: &str, allowed: &[char]) -> bool {
+    parse_section_letter(letter, allowed).is_some()
+}
+
+/// First free section letter in alphabet order: А, Б, …, Я, А1, Б1, … (or the sheet standard's
+/// alphabet).
+pub fn next_free_section_letter(used: &BTreeSet<String>, allowed: &[char]) -> Option<String> {
+    if allowed.is_empty() {
+        return None;
+    }
+    let mut suffix = 0_u64;
+    loop {
+        for &letter in allowed {
+            let candidate = if suffix == 0 { letter.to_string() } else { format!("{letter}{suffix}") };
+            if !used.contains(&candidate) {
+                return Some(candidate);
+            }
+        }
+        suffix = suffix.checked_add(1)?;
+    }
+}
+
 /// Cutting-plane trace on the parent view. Only anchors or the horizontal view axis are stored;
 /// contours are derived from the body for the current plane and never serialized.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -1590,6 +1698,9 @@ pub struct SectionView {
     /// Offset along +Z in model millimetres from the trace plane.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub offset: f64,
+    /// Unique section designation letter across the whole drawing; omitted in legacy files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter: Option<String>,
 }
 
 fn is_zero(value: &f64) -> bool {
@@ -1729,11 +1840,14 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
             if v.id.is_none() {
                 return Err("section contours require an instance ID".into());
             }
-            if v.side.is_some() {
-                return Err("section contours cannot have a projection side".into());
-            }
             if v.parent.is_none() {
                 return Err("section contours require a parent view".into());
+            }
+            if let Some(side) = v.side
+                && !v.detached
+                && expected_section_side(v.direction) != Some(side)
+            {
+                return Err("section contour side does not match its viewing direction".into());
             }
         }
         if let Some(parent) = v.parent {
@@ -1769,6 +1883,12 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
         count += 1;
         for &(j, side) in &children[i] {
             if views[j].section.is_some() {
+                if let Some(side) = views[j].side
+                    && !views[j].detached
+                {
+                    let axis = side.axis();
+                    views[j].origin[axis] = views[i].origin[axis];
+                }
                 ready.push(j);
                 continue;
             }
@@ -2098,20 +2218,251 @@ fn compute_section_geometry(
     Ok(SectionGeometry { minimum, size, lines: Arc::new(lines), regions })
 }
 
+/// Vector lines and texts of a section designation: the open-line trace, arrows and letters on
+/// the parent view plus the designation label above the section, in sheet millimetres.
+#[derive(Clone, Default)]
+pub struct SectionMarkGeometry {
+    pub strokes: Vec<Stroke<'static>>,
+    pub texts: Vec<PlacedText>,
+    /// Bounds of the designation label above the section when the designation is shown.
+    pub label_bounds: Option<[f64; 4]>,
+    /// Union of all designation primitives, `None` when the designation is omitted.
+    pub bounds: Option<[f64; 4]>,
+}
+
 /// Section geometry for one view direction: shared from the layout cache, or computed by the
 /// same helper for a draft preview without caching.
 pub struct SectionPreview {
     geometry: Arc<SectionGeometry>,
     plane_z: f64,
     trace: [[f64; 2]; 2],
+    symmetric: bool,
     label_margin: f64,
     label_style: TextStyle,
     label_face: Option<FontFace>,
 }
 
+struct SectionLabelLayout {
+    text: String,
+    anchor: [f64; 2],
+    width_mm: f64,
+    style: TextStyle,
+    bounds: [f64; 4],
+}
+
+fn rect_union(a: Option<[f64; 4]>, b: [f64; 4]) -> [f64; 4] {
+    match a {
+        None => b,
+        Some(a) => [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])],
+    }
+}
+
+fn text_box(anchor: [f64; 2], width_mm: f64, height_mm: f64) -> [f64; 4] {
+    [anchor[0], anchor[1], anchor[0] + width_mm, anchor[1] + height_mm]
+}
+
+fn section_mark_text_style(base: &TextStyle, mark: &SectionMarkStyle) -> TextStyle {
+    let mut style = base.clone();
+    style.height_mm = base.height_mm * mark.letter_height_factor;
+    style
+}
+
+/// Scale of the root ancestor of the section's parent (or of the parent when it is a root).
+fn section_main_scale(page: &DrawingPage, view: &DrawingView) -> f64 {
+    let Some(parent_key) = view.parent else { return view.scale };
+    let Some(parent) = page.views.iter().find(|candidate| candidate.key() == parent_key) else { return view.scale };
+    let mut current = parent;
+    let mut seen = BTreeSet::new();
+    while let Some(key) = current.parent {
+        if !seen.insert(current.key()) {
+            break;
+        }
+        let Some(next) = page.views.iter().find(|candidate| candidate.key() == key) else { break };
+        current = next;
+    }
+    current.scale
+}
+
+fn section_letter_for(page: &DrawingPage, view: &DrawingView) -> Option<String> {
+    let section = view.section.as_ref()?;
+    let allowed = page.section_mark.allowed_letters();
+    if let Some(letter) = &section.letter {
+        return valid_section_letter(letter, &allowed).then(|| letter.clone());
+    }
+    valid_section_letter(&page.next_section_letter, &allowed).then(|| page.next_section_letter.clone())
+}
+
+fn section_label_layout(
+    page: &DrawingPage,
+    view: &DrawingView,
+    size: [f64; 2],
+    face: &FontFace,
+    base_style: &TextStyle,
+    mark: &SectionMarkStyle,
+    letter: &str,
+) -> SectionLabelLayout {
+    let main = section_main_scale(page, view);
+    let text =
+        if view.scale == main { format!("{letter}\u{2014}{letter}") } else { format!("{letter}\u{2014}{letter} ({})", scale_label(view.scale)) };
+    let style = section_mark_text_style(base_style, mark);
+    let width_mm = face.measure_width_mm(&text, style.height_mm, style.width_factor);
+    let [w, h] = size;
+    let [x, y] = view.origin;
+    let anchor = [x + (w - width_mm) / 2.0, y + h + style.height_mm];
+    let bounds = text_box(anchor, width_mm, style.height_mm);
+    SectionLabelLayout { text, anchor, width_mm, style, bounds }
+}
+
+fn section_label_bounds_for(page: &DrawingPage, view: &DrawingView, size: [f64; 2]) -> Option<[f64; 4]> {
+    let face = page.label_face.as_ref()?;
+    let letter = section_letter_for(page, view)?;
+    Some(section_label_layout(page, view, size, face, &page.label_style, &page.section_mark, &letter).bounds)
+}
+
+/// Axis-aligned ink bounds of a view's contour and label (scale label for projections,
+/// designation label for sections) for the no-intermediate-images rule. The size is passed for
+/// the section itself because a draft view is not in `page.sections` yet.
+fn section_bounds_with_size(page: &DrawingPage, view: &DrawingView, size: [f64; 2]) -> ([f64; 4], Option<[f64; 4]>) {
+    let [width, height] = size;
+    let [x, y] = view.origin;
+    let contour = [x, y, x + width, y + height];
+    let label = if view.is_section() {
+        // Use the potential designation-label bounds independent of the mark pass order.
+        page.label_face
+            .as_ref()
+            .zip(section_letter_for(page, view))
+            .map(|(face, letter)| section_label_layout(page, view, size, face, &page.label_style, &page.section_mark, &letter).bounds)
+    } else {
+        page.view_projection(view).and_then(|projection| projection.label_bounds(view))
+    };
+    (contour, label)
+}
+
+fn section_blocker_bounds(page: &DrawingPage, view: &DrawingView) -> Option<([f64; 4], Option<[f64; 4]>)> {
+    let size = page.view_size(view)?;
+    Some(section_bounds_with_size(page, view, size))
+}
+
+/// GOST 2.305-2008 cl. 6.7: the designation is omitted only when the cutting plane is a symmetry
+/// plane of the whole body, the section is attached in direct projection connection with its
+/// parent, and no other image lies between them.
+fn section_designation_omitted(page: &DrawingPage, view: &DrawingView, preview: &SectionPreview) -> bool {
+    if !preview.symmetric {
+        return false;
+    }
+    let Some(expected) = expected_section_side(view.direction) else { return false };
+    if view.detached || view.side != Some(expected) {
+        return false;
+    }
+    let Some(parent_key) = view.parent else { return false };
+    let Some(parent) = page.views.iter().find(|candidate| candidate.key() == parent_key) else { return false };
+    let Some((parent_contour, parent_label)) = section_blocker_bounds(page, parent) else { return false };
+    let section_size = preview.view_size(view);
+    let (section_contour, _) = section_bounds_with_size(page, view, section_size);
+    let section_label = section_label_bounds_for(page, view, section_size);
+    let mut parent_extent = parent_contour;
+    if let Some(label) = parent_label {
+        parent_extent = rect_union(Some(parent_extent), label);
+    }
+    let mut section_extent = section_contour;
+    if let Some(label) = section_label {
+        section_extent = rect_union(Some(section_extent), label);
+    }
+    // The band spans horizontally the union of the parent's and section's extents and vertically
+    // the open interval between their facing edges (parent bottom / section top for Below, parent
+    // top / section bottom for Above). The section itself, its label, the parent and the parent's
+    // label are excluded; every other view blocks the band by its contour or label bounds with
+    // exact strict-inequality overlap.
+    // The section must actually lie on the required side of its parent: a detached-like move that
+    // places an attached section on the opposite side never omits the designation.
+    match expected {
+        ProjectionSide::Below if section_contour[3] <= parent_contour[1] => {}
+        ProjectionSide::Above if section_contour[1] >= parent_contour[3] => {}
+        ProjectionSide::Left | ProjectionSide::Right => return false,
+        _ => return false,
+    }
+    let x0 = parent_extent[0].min(section_extent[0]);
+    let x1 = parent_extent[2].max(section_extent[2]);
+    let (low, high) = match expected {
+        ProjectionSide::Below => (section_extent[3], parent_extent[1]),
+        ProjectionSide::Above => (parent_extent[3], section_extent[1]),
+        ProjectionSide::Left | ProjectionSide::Right => return false,
+    };
+    if low >= high {
+        return false;
+    }
+    let strip = [x0, low, x1, high];
+    for other in &page.views {
+        if other.key() == view.key() || other.key() == parent_key {
+            continue;
+        }
+        let Some((contour, label)) = section_blocker_bounds(page, other) else { continue };
+        if rects_overlap(strip, contour) || label.is_some_and(|label| rects_overlap(strip, label)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn stroke_rect(geometry: Geometry) -> Option<[f64; 4]> {
+    match geometry {
+        Geometry::Line { from, to } => Some([from[0].min(to[0]), from[1].min(to[1]), from[0].max(to[0]), from[1].max(to[1])]),
+        Geometry::Triangle { points } => {
+            let mut min = [f64::INFINITY; 2];
+            let mut max = [f64::NEG_INFINITY; 2];
+            for point in points {
+                for axis in 0..2 {
+                    min[axis] = min[axis].min(point[axis]);
+                    max[axis] = max[axis].max(point[axis]);
+                }
+            }
+            Some([min[0], min[1], max[0], max[1]])
+        }
+        Geometry::Arc { center, radius_mm, .. } => Some([center[0] - radius_mm, center[1] - radius_mm, center[0] + radius_mm, center[1] + radius_mm]),
+    }
+}
+
+fn mark_part_rects(mark: &SectionMarkGeometry) -> Vec<[f64; 4]> {
+    let mut parts = Vec::new();
+    for stroke in &mark.strokes {
+        if let Some(rect) = stroke_rect(stroke.geometry) {
+            parts.push(rect);
+        }
+    }
+    for text in &mark.texts {
+        parts.push(text_box(text.anchor, text.width_mm, text.style.height_mm));
+    }
+    parts
+}
+
+fn section_fits_placement(page: &DrawingPage, view: &DrawingView, size: [f64; 2], label: Option<[f64; 4]>) -> bool {
+    if !preview_fits_sheet(page, view, size, label) {
+        return false;
+    }
+    let [width, height] = size;
+    let [x, y] = view.origin;
+    let contour = [x, y, x + width, y + height];
+    page.views.iter().filter(|other| other.key() != view.key()).all(|other| {
+        let Some([other_w, other_h]) = page.view_size(other) else { return true };
+        let [a, b] = other.origin;
+        let other_contour = [a, b, a + other_w, b + other_h];
+        let other_label = page.view_label_bounds(other);
+        !rects_overlap(contour, other_contour)
+            && !other_label.is_some_and(|label| rects_overlap(contour, label))
+            && label.is_none_or(|label| !rects_overlap(label, other_contour) && other_label.is_none_or(|other| !rects_overlap(label, other)))
+    })
+}
+
 impl SectionPreview {
-    fn new(geometry: Arc<SectionGeometry>, plane: SectionPlane, label_margin: f64, label_style: TextStyle, label_face: Option<FontFace>) -> Self {
-        Self { geometry, plane_z: plane.z, trace: plane.trace, label_margin, label_style, label_face }
+    fn new(
+        geometry: Arc<SectionGeometry>,
+        plane: SectionPlane,
+        symmetric: bool,
+        label_margin: f64,
+        label_style: TextStyle,
+        label_face: Option<FontFace>,
+    ) -> Self {
+        Self { geometry, plane_z: plane.z, trace: plane.trace, symmetric, label_margin, label_style, label_face }
     }
 
     /// Height of the cutting plane in model millimetres.
@@ -2122,6 +2473,11 @@ impl SectionPreview {
     /// Horizontal black trace endpoints in the parent projection's model frame coordinates.
     pub fn trace(&self) -> [[f64; 2]; 2] {
         self.trace
+    }
+
+    /// Whether the cutting plane is a symmetry plane of the whole body (GOST 2.305-2008 cl. 6.7).
+    pub fn symmetric_about_cut_plane(&self) -> bool {
+        self.symmetric
     }
 
     fn transform(&self, view: &DrawingView) -> ViewTransform {
@@ -2142,38 +2498,151 @@ impl SectionPreview {
         view.origin = std::array::from_fn(|i| center[i] - size[i] / 2.);
     }
 
-    pub fn scale_label_text(&self, view: &DrawingView) -> Option<(String, [f64; 2], f64)> {
-        preview_label_text(self.label_face.as_ref(), &self.label_style, view, self.view_size(view))
-    }
+    /// Geometry and texts of the section designation (trace, arrows, letters on the parent and
+    /// the `А—А` label above the section) in sheet millimetres. Works for a draft view that is
+    /// not placed in `page.views` so screen preview and PDF share one implementation.
+    pub fn section_mark_geometry(&self, page: &DrawingPage, view: &DrawingView) -> Option<SectionMarkGeometry> {
+        if section_designation_omitted(page, view, self) {
+            return Some(SectionMarkGeometry::default());
+        }
+        let letter = section_letter_for(page, view)?;
+        let face = self.label_face.as_ref()?;
+        let mark = &page.section_mark;
+        let width_mm = mark.stroke_width_factor * page.thick_line_mm;
+        if !width_mm.is_finite() || width_mm <= 0.0 || !mark.offset_mm.is_finite() || !page.thick_line_mm.is_finite() || page.thick_line_mm <= 0.0 {
+            return None;
+        }
+        let parent_key = view.parent?;
+        let parent = page.views.iter().find(|candidate| candidate.key() == parent_key)?;
+        let parent_size = page.view_size(parent)?;
+        let projection = page.view_projection(parent)?;
+        let trace_y = projection.project_frame_point(parent, self.trace[0])[1];
+        let [px0, _] = parent.origin;
+        let px1 = px0 + parent_size[0];
+        let left_outer = px0 - mark.offset_mm - mark.stroke_length_mm;
+        let left_inner = px0 - mark.offset_mm;
+        let right_inner = px1 + mark.offset_mm;
+        let right_outer = px1 + mark.offset_mm + mark.stroke_length_mm;
+        let mut geometry = SectionMarkGeometry::default();
+        let mut bounds: Option<[f64; 4]> = None;
+        let add_line = |from: [f64; 2], to: [f64; 2], width: f64, geometry: &mut SectionMarkGeometry, bounds: &mut Option<[f64; 4]>| {
+            geometry.strokes.push(Stroke {
+                element: DrawingElement::Contour,
+                geometry: Geometry::Line { from, to },
+                width_mm: width,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: false,
+            });
+            *bounds = Some(rect_union(*bounds, [from[0].min(to[0]), from[1].min(to[1]), from[0].max(to[0]), from[1].max(to[1])]));
+        };
+        add_line([left_outer, trace_y], [left_inner, trace_y], width_mm, &mut geometry, &mut bounds);
+        add_line([right_inner, trace_y], [right_outer, trace_y], width_mm, &mut geometry, &mut bounds);
 
-    pub fn label_bounds(&self, view: &DrawingView) -> Option<[f64; 4]> {
-        preview_label_bounds(self.label_face.as_ref(), &self.label_style, view, self.view_size(view))
+        let sign = match view.direction {
+            ProjectionDirection::Top => -1.0,
+            ProjectionDirection::Bottom => 1.0,
+            _ => return None,
+        };
+        for arrow_x in [left_outer + mark.offset_mm, right_outer - mark.offset_mm] {
+            let base_y = trace_y - sign * mark.arrow_length_mm;
+            let half = mark.arrow_width_mm * 0.5;
+            let points = [[arrow_x, trace_y], [arrow_x - half, base_y], [arrow_x + half, base_y]];
+            geometry.strokes.push(Stroke {
+                element: DrawingElement::Contour,
+                geometry: Geometry::Triangle { points },
+                width_mm,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: false,
+            });
+            let arrow_rect = [arrow_x - half, trace_y.min(base_y), arrow_x + half, trace_y.max(base_y)];
+            bounds = Some(rect_union(bounds, arrow_rect));
+            // Stem from the middle of the arrowhead base away from the tip, a thick main line.
+            let stem_end_y = base_y - sign * mark.arrow_stem_mm;
+            add_line([arrow_x, base_y], [arrow_x, stem_end_y], page.thick_line_mm, &mut geometry, &mut bounds);
+        }
+
+        let letter_style = section_mark_text_style(&self.label_style, mark);
+        let letter_width = face.measure_width_mm(&letter, letter_style.height_mm, letter_style.width_factor);
+        let base_y = trace_y - sign * mark.arrow_length_mm;
+        for (outer_x, left) in [(left_outer, true), (right_outer, false)] {
+            let anchor_x = if left { outer_x - mark.offset_mm - letter_width } else { outer_x + mark.offset_mm };
+            let anchor_y = if sign < 0.0 { base_y } else { base_y - letter_style.height_mm };
+            let anchor = [anchor_x, anchor_y];
+            geometry.texts.push(PlacedText {
+                element: DrawingElement::Text,
+                text: letter.clone(),
+                anchor,
+                width_mm: letter_width,
+                style: letter_style.clone(),
+                align: Align::Left,
+                compressed: false,
+            });
+            bounds = Some(rect_union(bounds, text_box(anchor, letter_width, letter_style.height_mm)));
+        }
+
+        let section_size = self.view_size(view);
+        let label = section_label_layout(page, view, section_size, face, &self.label_style, mark, &letter);
+        geometry.texts.push(PlacedText {
+            element: DrawingElement::Text,
+            text: label.text,
+            anchor: label.anchor,
+            width_mm: label.width_mm,
+            style: label.style,
+            align: Align::Center,
+            compressed: false,
+        });
+        geometry.label_bounds = Some(label.bounds);
+        bounds = Some(rect_union(bounds, label.bounds));
+        geometry.bounds = bounds;
+        Some(geometry)
     }
 
     pub fn initial_scale(&self, page: &DrawingPage) -> f64 {
         let [w, h] = self.geometry.size;
         let [width, height] = page.sheet.size_mm;
-        page.views
-            .first()
-            .map(|v| v.scale)
-            .into_iter()
-            .chain(SCALE_DENOMINATORS)
-            .find(|&s| w / s <= width && h / s + self.label_margin <= height)
-            .unwrap_or(1.)
+        let letter_height = self.label_style.height_mm * page.section_mark.letter_height_factor;
+        let margin = self.label_margin.max(2.0 * letter_height);
+        page.views.first().map(|v| v.scale).into_iter().chain(SCALE_DENOMINATORS).find(|&s| w / s <= width && h / s + margin <= height).unwrap_or(1.)
     }
 
     pub fn fits(&self, page: &DrawingPage, view: &DrawingView) -> bool {
-        preview_fits(page, view, self.view_size(view))
+        let size = self.view_size(view);
+        if !preview_fits(page, view, size) {
+            return false;
+        }
+        let Some(mark) = self.section_mark_geometry(page, view) else { return false };
+        mark.bounds.is_none_or(|bounds| rect_fits_sheet(page, bounds))
     }
 
     pub fn fits_sheet(&self, page: &DrawingPage, view: &DrawingView) -> bool {
         let size = self.view_size(view);
-        preview_fits_sheet(page, view, size, self.label_bounds(view))
+        let Some(mark) = self.section_mark_geometry(page, view) else { return false };
+        if !preview_fits_sheet(page, view, size, mark.label_bounds) {
+            return false;
+        }
+        mark.bounds.is_none_or(|bounds| rect_fits_sheet(page, bounds))
     }
 
     pub fn fits_placement(&self, page: &DrawingPage, view: &DrawingView) -> bool {
         let size = self.view_size(view);
-        preview_fits_placement(page, view, size, self.label_bounds(view), self.label_margin)
+        let Some(mark) = self.section_mark_geometry(page, view) else { return false };
+        if !section_fits_placement(page, view, size, mark.label_bounds) {
+            return false;
+        }
+        let Some(bounds) = mark.bounds else { return true };
+        if !rect_fits_sheet(page, bounds) {
+            return false;
+        }
+        let parts = mark_part_rects(&mark);
+        page.views.iter().filter(|other| other.key() != view.key() && Some(other.key()) != view.parent).all(|other| {
+            let Some([other_w, other_h]) = page.view_size(other) else { return true };
+            let [a, b] = other.origin;
+            let other_contour = [a, b, a + other_w, b + other_h];
+            let other_label = page.view_label_bounds(other);
+            parts.iter().all(|part| !rects_overlap(*part, other_contour) && !other_label.is_some_and(|label| rects_overlap(*part, label)))
+        })
     }
 
     pub fn view_lines(&self, view: &DrawingView) -> impl Iterator<Item = [[f64; 2]; 2]> {
@@ -2238,6 +2707,11 @@ fn preview_fits_sheet(page: &DrawingPage, view: &DrawingView, size: [f64; 2], la
     let Some(label) = label else { return true };
     let [width, _] = page.sheet.size_mm;
     label[0] >= 0.0 && label[1] >= 0.0 && label[2] <= width
+}
+
+fn rect_fits_sheet(page: &DrawingPage, rect: [f64; 4]) -> bool {
+    let [width, _] = page.sheet.size_mm;
+    rect[0] >= 0.0 && rect[1] >= 0.0 && rect[2] <= width
 }
 
 fn preview_fits_placement(page: &DrawingPage, view: &DrawingView, size: [f64; 2], new_label: Option<[f64; 4]>, label_margin: f64) -> bool {
@@ -2707,6 +3181,12 @@ impl DrawingPage {
         self.sections.get(&view.key())
     }
 
+    /// Designation geometry of a placed section view, recomputed for the supplied placement.
+    pub fn section_mark_geometry(&self, view: impl std::borrow::Borrow<DrawingView>) -> Option<SectionMarkGeometry> {
+        let view = view.borrow();
+        self.sections.get(&view.key())?.section_mark_geometry(self, view)
+    }
+
     pub fn view_size(&self, view: impl std::borrow::Borrow<DrawingView>) -> Option<[f64; 2]> {
         let view = view.borrow();
         if view.is_section() {
@@ -2718,7 +3198,10 @@ impl DrawingPage {
     pub fn view_label_bounds(&self, view: impl std::borrow::Borrow<DrawingView>) -> Option<[f64; 4]> {
         let view = view.borrow();
         if view.is_section() {
-            self.sections.get(&view.key()).and_then(|preview| preview.label_bounds(view))
+            if let Some(mark) = self.section_marks.get(&view.key()) {
+                return mark.label_bounds;
+            }
+            self.sections.get(&view.key()).and_then(|preview| preview.section_mark_geometry(self, view)).and_then(|mark| mark.label_bounds)
         } else {
             self.view_projection(view).and_then(|projection| projection.label_bounds(view))
         }
@@ -2865,7 +3348,8 @@ impl DrawingPage {
             return Err(SupportError::EmptySection);
         }
         let geometry = Arc::new(compute_section_geometry(body, direction, plane.z, &contours)?);
-        let preview = SectionPreview::new(geometry, plane, self.label_margin, self.label_style.clone(), self.label_face.clone());
+        let symmetric = body.symmetric_about_z(plane.z);
+        let preview = SectionPreview::new(geometry, plane, symmetric, self.label_margin, self.label_style.clone(), self.label_face.clone());
         Ok(Arc::new(preview))
     }
 
@@ -3021,6 +3505,7 @@ fn automatic_views(size: mcadr_math::Vec3, area: SheetRect, style: &TextStyle) -
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_body(
     body: &Body,
     template: &StandardTemplate,
@@ -3028,12 +3513,22 @@ fn layout_body(
     data: Option<&Value>,
     cache: &mut ProjectionCache,
     editing: bool,
+    section_letters: &BTreeMap<(String, u32), String>,
 ) -> Result<(), String> {
     let (lo, hi) = body.bounds();
     let size = hi - lo;
     let style = view_text_style(template);
     let (placements, automatic_y) = if let Some(value) = data {
         let mut views: Vec<DrawingView> = serde::Deserialize::deserialize(value).map_err(|e| format!("{VIEWS_KEY}: {e}"))?;
+        for view in &mut views {
+            if let Some(section) = &mut view.section
+                && section.letter.is_none()
+                && let Some(id) = view.id
+                && let Some(letter) = section_letters.get(&(page.name.clone(), id))
+            {
+                section.letter = Some(letter.clone());
+            }
+        }
         views.sort_by_key(|v| v.key());
         // Recover legacy sides before a linked work plane can turn the root.
         if views.iter().any(|v| v.plane.is_some()) && views.iter().any(|v| v.parent.is_some() && v.side.is_none()) {
@@ -3188,8 +3683,9 @@ fn layout_body(
                 continue;
             }
         };
-        let preview = Arc::new(SectionPreview::new(geometry, plane, page.label_margin, page.label_style.clone(), page.label_face.clone()));
-        if data.is_some() && !preview.fits(page, &placement) {
+        let symmetric = body.symmetric_about_z(plane.z);
+        let preview = Arc::new(SectionPreview::new(geometry, plane, symmetric, page.label_margin, page.label_style.clone(), page.label_face.clone()));
+        if data.is_some() && !preview_fits(page, &placement, preview.view_size(&placement)) {
             return Err(format!("view {view:?} lies outside the sheet"));
         }
         page.sections.insert(view, Arc::clone(&preview));
@@ -3208,17 +3704,35 @@ fn layout_body(
             ));
         }
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
-        if data.is_some() {
-            let (text, anchor, width_mm) = preview.scale_label_text(&placement).ok_or_else(|| format!("missing scale label font for {view:?}"))?;
-            page.sheet.texts.push(PlacedText {
-                element: DrawingElement::Text,
-                text,
-                anchor,
-                width_mm,
-                style: style.clone(),
-                align: Align::Center,
-                compressed: false,
-            });
+    }
+    // Designations are computed after every section geometry exists so the no-intermediate-images
+    // rule sees all views on the sheet. Their texts enter `sheet.texts` before hatching masks.
+    let mut marks = Vec::new();
+    for view in &page.views {
+        if !view.is_section() {
+            continue;
+        }
+        let Some(preview) = page.sections.get(&view.key()).cloned() else { continue };
+        let Some(mark) = preview.section_mark_geometry(page, view) else {
+            return Err(format!("missing section mark font for {:?}", view.key()));
+        };
+        marks.push((view.key(), mark));
+    }
+    for (key, mark) in marks {
+        if !mark.texts.is_empty() {
+            page.sheet.append_texts(mark.texts.clone());
+        }
+        page.section_marks.insert(key, mark);
+    }
+    if data.is_some() {
+        for view in &page.views {
+            if !view.is_section() {
+                continue;
+            }
+            let Some(preview) = page.sections.get(&view.key()) else { continue };
+            if !preview.fits(page, view) {
+                return Err(format!("view {:?} lies outside the sheet", view.key()));
+            }
         }
     }
     Ok(())
@@ -4850,7 +5364,7 @@ mod tests {
         assert!(!pdf_path.exists());
         let preview = anchored.prepare_section(
             anchored.views.iter().find(|view| view.key() == DimensionView::Instance(1)).unwrap(),
-            &SectionView { supports: SectionSupports::Axis, offset: f64::NAN },
+            &SectionView { supports: SectionSupports::Axis, offset: f64::NAN, letter: None },
             ProjectionDirection::Top,
         );
         assert!(matches!(preview, Err(SupportError::InvalidOffset)));
@@ -5006,7 +5520,8 @@ mod tests {
         assert!(!page.targets.contains_key(&section.key()));
         let preview = page.section_preview(&section).expect("section geometry");
         assert_eq!(preview.view_size(&section), [35., 17.5]);
-        assert_eq!(page.sheet.texts.iter().filter(|text| text.text == "1:2").count(), 2, "parent and section scale labels");
+        assert_eq!(page.sheet.texts.iter().filter(|text| text.text == "1:2").count(), 1, "parent scale label only");
+        assert!(page.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"), "section designation replaces its scale label");
         let lines: Vec<_> = preview.view_lines(&section).collect();
         assert!(lines.len() > 20, "four closed rings plus visible edges behind the plane: {}", lines.len());
         let (flange_graph, flange_eval) = drawing_flange();
@@ -5026,12 +5541,866 @@ mod tests {
         let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &rendered.fonts).unwrap();
         assert!(pdf.starts_with(b"%PDF-") && pdf.len() > 1000, "example section PDF is not empty");
 
-        // Saving stores only supports and offset, never the computed rings.
+        // Saving stores only supports, offset and the derived letter, never computed rings.
         let saved = serde_json::to_value(&page.views).unwrap();
         let section_json = saved.as_array().unwrap().iter().find(|view| view.get("section").is_some()).unwrap();
         let fields: BTreeSet<_> = section_json["section"].as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(fields, BTreeSet::from(["supports"]), "zero offset is omitted");
+        assert_eq!(fields, BTreeSet::from(["letter", "supports"]), "zero offset is omitted");
         assert!(!saved.to_string().contains("contour"));
+    }
+
+    #[test]
+    fn section_designation_rules_and_geometry_follow_gost() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let template = load_standard("ESKD", None).unwrap();
+        let mark = &template.section_mark;
+        assert!((2.0..=3.0).contains(&mark.offset_mm));
+        assert!((8.0..=20.0).contains(&mark.stroke_length_mm));
+        assert!((mark.arrow_length_mm + mark.arrow_stem_mm) >= 10.0);
+        assert_eq!(mark.arrow_length_mm, 5.0);
+        assert_eq!(mark.arrow_width_mm, 1.5);
+        assert_eq!(mark.arrow_stem_mm, 5.0);
+        let anchors = json!({"kind":"anchors","anchors":[section_anchor(SECTION_ANCHOR_A), section_anchor(SECTION_ANCHOR_B)]});
+        let layout = |views: Value| {
+            let (graph, eval) = flange_with_views(views);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let front = json!({"direction":"front","id":1,"origin":[60.,120.],"scale":2.});
+        let section_json = |id: u32, origin: [f64; 2], extra: Value| {
+            let mut view = json!({
+                "direction":"top","id":id,"parent":{"instance":1},"origin":origin,"scale":2.,
+                "section":{"supports":anchors,"offset":0.}
+            });
+            if let (Some(target), Some(extra)) = (view.as_object_mut(), extra.as_object()) {
+                for (key, value) in extra {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            view
+        };
+
+        // (a) z=0 is the flange symmetry plane; an attached section below the front view with no
+        // images in between omits the trace, arrows, letters and its label (GOST 2.305 cl. 6.7).
+        let (graph, eval) = drawing_flange();
+        let body = eval.results[graph.find("drill").unwrap() as usize].as_ref().unwrap().body().unwrap();
+        assert!(body.symmetric_about_z(0.0), "flange drill is symmetric about z=0");
+        assert!(!body.symmetric_about_z(3.0), "z=3 is not a symmetry plane");
+
+        let attached = layout(json!([front.clone(), section_json(2, [60., 80.], json!({"side":"below"}))]));
+        assert!(attached.lost_supports.is_empty(), "{:?}", attached.lost_supports);
+        let section = attached.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(section.side, Some(ProjectionSide::Below));
+        assert_eq!(section.origin[0], 60., "attached section shares the parent horizontal origin");
+        let preview = attached.section_preview(&section).unwrap();
+        assert!(preview.symmetric_about_cut_plane());
+        let mark_geometry = attached.section_mark_geometry(&section).unwrap();
+        assert!(mark_geometry.strokes.is_empty() && mark_geometry.texts.is_empty(), "designation is omitted");
+        assert!(mark_geometry.bounds.is_none() && mark_geometry.label_bounds.is_none());
+        assert!(!attached.sheet.texts.iter().any(|text| text.text.contains("А\u{2014}А")));
+        assert!(!attached.sheet.texts.iter().any(|text| text.text == "А"));
+        assert_eq!(attached.sheet.texts.iter().filter(|text| text.text == "1:2").count(), 1, "parent keeps its scale label");
+        let mut draft_view = section.clone();
+        draft_view.id = Some(9);
+        draft_view.section.as_mut().unwrap().letter = None;
+        let draft_mark = preview.section_mark_geometry(&attached, &draft_view).unwrap();
+        assert!(
+            draft_mark.strokes.is_empty() && draft_mark.texts.is_empty() && draft_mark.bounds.is_none(),
+            "a draft attached to the symmetric parent omits the designation like the final layout"
+        );
+
+        // A permanently attached section moved vertically past the parent to the opposite side is
+        // not in the required projection side: the full designation stays visible.
+        let below_flipped = layout(json!([front.clone(), section_json(2, [60., 160.], json!({"side":"below"}))]));
+        assert!(below_flipped.lost_supports.is_empty(), "{:?}", below_flipped.lost_supports);
+        let section = below_flipped.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!((section.side, section.detached), (Some(ProjectionSide::Below), false));
+        assert!(below_flipped.section_preview(&section).unwrap().symmetric_about_cut_plane());
+        let geometry = below_flipped.section_mark_geometry(&section).unwrap();
+        assert_eq!((geometry.strokes.len(), geometry.texts.len()), (6, 3));
+        assert!(below_flipped.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+
+        let above_flipped = layout(json!([
+            front.clone(),
+            {"direction":"bottom","id":2,"parent":{"instance":1},"side":"above","origin":[60.,40.],"scale":2.,
+             "section":{"supports":anchors,"offset":0.}}
+        ]));
+        assert!(above_flipped.lost_supports.is_empty(), "{:?}", above_flipped.lost_supports);
+        let section = above_flipped.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!((section.side, section.detached), (Some(ProjectionSide::Above), false));
+        assert!(above_flipped.section_preview(&section).unwrap().symmetric_about_cut_plane());
+        let geometry = above_flipped.section_mark_geometry(&section).unwrap();
+        assert_eq!((geometry.strokes.len(), geometry.texts.len()), (6, 3));
+        assert!(above_flipped.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+
+        // A shifted plane breaks symmetry and restores the full designation.
+        let shifted =
+            layout(json!([front.clone(), section_json(2, [60., 80.], json!({"side":"below","section":{"supports":anchors,"offset":3.0}}))]));
+        let section = shifted.views.iter().find(|view| view.is_section()).unwrap().clone();
+        let preview = shifted.section_preview(&section).unwrap();
+        assert!(!preview.symmetric_about_cut_plane());
+        let geometry = shifted.section_mark_geometry(&section).unwrap();
+        assert_eq!(geometry.strokes.len(), 6, "two end strokes, two filled arrows and two stems");
+        assert_eq!(geometry.texts.len(), 3, "two letters and the section label");
+        let lines: Vec<_> = geometry
+            .strokes
+            .iter()
+            .filter_map(|stroke| match stroke.geometry {
+                Geometry::Line { from, to } => Some([from, to]),
+                _ => None,
+            })
+            .collect();
+        let traces: Vec<_> = lines.iter().copied().filter(|[from, to]| from[1] == to[1]).collect();
+        let stems: Vec<_> = lines.iter().copied().filter(|[from, to]| from[0] == to[0]).collect();
+        let arrows: Vec<_> = geometry
+            .strokes
+            .iter()
+            .filter_map(|stroke| match stroke.geometry {
+                Geometry::Triangle { points } => Some(points),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((traces.len(), stems.len(), arrows.len()), (2, 2, 2));
+        let parent = shifted.views.iter().find(|view| view.key() == DimensionView::Instance(1)).unwrap();
+        let projection = shifted.view_projection(parent).unwrap();
+        let [pw, ph] = shifted.view_size(parent).unwrap();
+        let [px, py] = parent.origin;
+        let trace_y = projection.project_frame_point(parent, preview.trace()[0])[1];
+        assert!(trace_y >= py && trace_y <= py + ph, "trace lies at the cutting-plane height of the parent view");
+        let left = [px - mark.offset_mm - mark.stroke_length_mm, trace_y];
+        let left_inner = [px - mark.offset_mm, trace_y];
+        let right_inner = [px + pw + mark.offset_mm, trace_y];
+        let right = [px + pw + mark.offset_mm + mark.stroke_length_mm, trace_y];
+        let line_matches =
+            |expected: [[f64; 2]; 2]| traces.iter().any(|&[a, b]| (a == expected[0] && b == expected[1]) || (a == expected[1] && b == expected[0]));
+        assert!(line_matches([left, left_inner]), "left stroke starts at the outer end");
+        assert!(line_matches([right_inner, right]), "right stroke ends at the outer end");
+        for stroke in geometry.strokes.iter().filter(|stroke| matches!(stroke.geometry, Geometry::Line { .. })) {
+            let Geometry::Line { from, to } = stroke.geometry else { unreachable!() };
+            assert!(!stroke.round_caps && stroke.dash_mm.is_empty());
+            let horizontal = from[1] == to[1];
+            if horizontal {
+                assert_eq!(stroke.width_mm, mark.stroke_width_factor * template.strokes_mm.thick);
+                assert_eq!((from[0] - to[0]).abs().max((from[1] - to[1]).abs()), mark.stroke_length_mm);
+            } else {
+                assert_eq!(stroke.width_mm, template.strokes_mm.thick, "stem is a thick main line");
+                assert_eq!((from[0] - to[0]).abs().max((from[1] - to[1]).abs()), mark.arrow_stem_mm);
+            }
+            let rect = [from[0].min(to[0]), from[1].min(to[1]), from[0].max(to[0]), from[1].max(to[1])];
+            assert!(!rects_overlap(rect, [px, py, px + pw, py + ph]), "strokes must not cross the parent contour");
+        }
+        // Top view arrows point down; each arrow sits offset_mm inward from its stroke outer end,
+        // with a stem behind the base.
+        for points in &arrows {
+            let [tip, left_base, right_base] = *points;
+            assert_eq!(tip[1], trace_y, "arrow tip reaches the section line");
+            assert!(left_base[1] > trace_y && right_base[1] > trace_y, "Top arrow points down the paper");
+            let arrow_x = tip[0];
+            let outer = if arrow_x < px { left[0] } else { right[0] };
+            assert_eq!((arrow_x - outer).abs(), mark.offset_mm, "arrow offset from the stroke outer end");
+            assert_eq!((left_base[0] - right_base[0]).abs(), mark.arrow_width_mm);
+            assert_eq!(left_base[1] - tip[1], mark.arrow_length_mm);
+            let base_y = left_base[1];
+            let stem_end = [arrow_x, base_y + mark.arrow_stem_mm];
+            assert!(
+                stems.iter().any(|&[a, b]| (a == [arrow_x, base_y] && b == stem_end) || (a == stem_end && b == [arrow_x, base_y])),
+                "stem runs backward from the arrow base midpoint"
+            );
+        }
+        let letters: Vec<_> = geometry.texts.iter().filter(|text| text.text == "А").collect();
+        assert_eq!(letters.len(), 2);
+        let label = geometry.texts.iter().find(|text| text.text == "А\u{2014}А").expect("section label");
+        assert_eq!(label, geometry.texts.last().unwrap());
+        let letter_height = mark.letter_height_factor * template.text.height_mm;
+        for text in letters.iter().copied().chain([label]) {
+            assert_eq!(text.style.height_mm, letter_height);
+            assert!(text.width_mm > 0.0);
+        }
+        assert_eq!(geometry.label_bounds, Some(preview_label_box(label)));
+        // Left letter starts at the arrowhead base height and sits outside the stroke outer end
+        // with an offset gap; right symmetric.
+        let base_y = trace_y + mark.arrow_length_mm;
+        for text in &letters {
+            let left_letter = text.anchor[0] < px;
+            if left_letter {
+                assert_eq!(text.anchor[0] + text.width_mm, left[0] - mark.offset_mm);
+            } else {
+                assert_eq!(text.anchor[0], right[0] + mark.offset_mm);
+            }
+            assert_eq!(text.anchor[1], base_y, "letter bottom starts at the base of a downward arrow");
+        }
+        // Output goes through page.strokes and sheet.texts, never into dimension supports.
+        for stroke in &geometry.strokes {
+            assert!(shifted.strokes.iter().any(|candidate| {
+                candidate.width_mm == stroke.width_mm
+                    && match (candidate.geometry, stroke.geometry) {
+                        (Geometry::Line { from: a, to: b }, Geometry::Line { from: c, to: d }) => (a == c && b == d) || (a == d && b == c),
+                        (Geometry::Triangle { points: a }, Geometry::Triangle { points: b }) => a == b,
+                        _ => false,
+                    }
+            }));
+        }
+        for text in &geometry.texts {
+            assert!(shifted.sheet.texts.contains(text));
+        }
+        assert!(
+            !shifted
+                .dimensions
+                .contours
+                .iter()
+                .any(|(stroke, _)| { matches!(stroke.geometry, Geometry::Line { from, to } if from[1] == trace_y && to[1] == trace_y) })
+        );
+        assert!(!shifted.dimensions.contours.iter().any(|(stroke, _)| matches!(stroke.geometry, Geometry::Triangle { .. })));
+        assert!(!shifted.dimension_views.contains_key(&section.key()));
+        assert!(!shifted.targets.contains_key(&section.key()));
+        // Mark texts reach the hatch text masks.
+        let masks = text_masks(shifted.sheet.texts.iter(), &fonts);
+        let mark_masks = text_masks(geometry.texts.iter(), &fonts);
+        assert_eq!(mark_masks.len(), 3);
+        assert!(mark_masks.iter().all(|mask| masks.contains(mask)));
+
+        // Detached and legacy (side missing) sections always show the designation.
+        let detached = layout(json!([front.clone(), section_json(2, [110., 80.], json!({"side":"below","detached":true}))]));
+        let section = detached.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert!(section.detached && section.origin[0] == 110.);
+        assert!(!detached.section_mark_geometry(&section).unwrap().strokes.is_empty());
+        assert!(detached.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+        let legacy = layout(json!([front.clone(), section_json(2, [110., 80.], json!({}))]));
+        let section = legacy.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(section.side, None);
+        assert!(legacy.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+
+        // Another image in the band between parent and section forces the designation.
+        let blocked = layout(json!([
+            front.clone(),
+            section_json(2, [60., 80.], json!({"side":"below"})),
+            {"direction":"left","id":3,"origin":[60., 104.],"scale":2.}
+        ]));
+        let section = blocked.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert!(blocked.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+        assert_eq!(blocked.section_mark_geometry(&section).unwrap().strokes.len(), 6);
+
+        // Two legacy sections receive deterministic distinct letters А and Б.
+        let two = layout(json!([front.clone(), section_json(2, [110., 80.], json!({})), section_json(3, [160., 80.], json!({}))]));
+        let texts: Vec<_> = two.sheet.texts.iter().filter(|text| text.text.contains('\u{2014}')).map(|text| text.text.clone()).collect();
+        assert!(texts.contains(&"А\u{2014}А".to_string()) && texts.contains(&"Б\u{2014}Б".to_string()), "{texts:?}");
+
+        // A different section scale adds the scale in parentheses.
+        let scaled = layout(json!([
+            {"direction":"front","id":1,"origin":[60.,120.],"scale":1.},
+            {"direction":"top","id":2,"parent":{"instance":1},"side":"below","origin":[60.,80.],"scale":2.,
+             "section":{"supports":anchors,"offset":3.}}
+        ]));
+        assert!(
+            scaled.sheet.texts.iter().any(|text| text.text == "А\u{2014}А (1:2)"),
+            "{:?}",
+            scaled.sheet.texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+
+        // Bottom arrows point up and their letters sit below the arrow tails.
+        let bottom = layout(json!([
+            front.clone(),
+            {"direction":"bottom","id":2,"parent":{"instance":1},"side":"above","origin":[60.,170.],"scale":2.,
+             "section":{"supports":anchors,"offset":3.}}
+        ]));
+        let bottom_section = bottom.views.iter().find(|view| view.is_section()).unwrap().clone();
+        let bottom_mark = bottom.section_mark_geometry(&bottom_section).unwrap();
+        let bottom_parent = bottom.views.iter().find(|view| view.key() == DimensionView::Instance(1)).unwrap();
+        let bottom_preview = bottom.section_preview(&bottom_section).unwrap();
+        let bottom_trace_y = bottom.view_projection(bottom_parent).unwrap().project_frame_point(bottom_parent, bottom_preview.trace()[0])[1];
+        let [bpx, _] = bottom_parent.origin;
+        let [bpw, _] = bottom.view_size(bottom_parent).unwrap();
+        let bottom_left_outer = bpx - mark.offset_mm - mark.stroke_length_mm;
+        let bottom_right_outer = bpx + bpw + mark.offset_mm + mark.stroke_length_mm;
+        let bottom_stems: Vec<_> = bottom_mark
+            .strokes
+            .iter()
+            .filter_map(|stroke| match stroke.geometry {
+                Geometry::Line { from, to } if from[0] == to[0] => Some([from, to]),
+                _ => None,
+            })
+            .collect();
+        let bottom_base_y = bottom_trace_y - mark.arrow_length_mm;
+        assert_eq!(bottom_stems.len(), 2);
+        for stroke in &bottom_mark.strokes {
+            if let Geometry::Triangle { points: [tip, left_base, right_base] } = stroke.geometry {
+                assert_eq!(tip[1], bottom_trace_y);
+                assert!(left_base[1] < bottom_trace_y && right_base[1] < bottom_trace_y, "Bottom arrow points up");
+                let stem_end = [tip[0], left_base[1] - mark.arrow_stem_mm];
+                assert!(
+                    bottom_stems
+                        .iter()
+                        .any(|&[a, b]| (a == [tip[0], left_base[1]] && b == stem_end) || (a == stem_end && b == [tip[0], left_base[1]])),
+                    "Bottom stem runs backward below the arrow base"
+                );
+                assert!(left_base[1] == bottom_base_y);
+            }
+        }
+        for text in bottom_mark.texts.iter().filter(|text| text.text == "А") {
+            assert_eq!(text.anchor[1] + text.style.height_mm, bottom_base_y, "letter top sits at the base of an upward arrow");
+            if text.anchor[0] < bpx {
+                assert_eq!(text.anchor[0] + text.width_mm, bottom_left_outer - mark.offset_mm);
+            } else {
+                assert_eq!(text.anchor[0], bottom_right_outer + mark.offset_mm);
+            }
+        }
+
+        // Designation bounds participate in sheet fit checks.
+        let overflow = json!([
+            {"direction":"front","id":1,"origin":[5.,120.],"scale":2.},
+            {"direction":"top","id":2,"parent":{"instance":1},"side":"below","origin":[5.,80.],"scale":2.,
+             "section":{"supports":anchors,"offset":3.}}
+        ]);
+        let (graph, eval) = flange_with_views(overflow);
+        let error = match layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts) {
+            Err(error) => error,
+            Ok(_) => panic!("the designation must not fit outside the sheet"),
+        };
+        assert!(error.contains("lies outside the sheet"), "{error}");
+    }
+
+    #[test]
+    fn section_letters_validate_materialize_rename_and_side_links() {
+        use serde_json::json;
+
+        let allowed = load_standard("ESKD", None).unwrap().section_mark.allowed_letters();
+        assert_eq!(allowed.iter().collect::<String>(), "АБВГДЕЁЖЗИКЛМНПРСТУФЦЧШЩЭЮЯ");
+        assert!(allowed.iter().all(|letter| !"ЙОХЪЫЬ".contains(*letter)));
+        assert!(valid_section_letter("А", &allowed));
+        assert!(valid_section_letter("Ё", &allowed));
+        assert!(valid_section_letter("Я12", &allowed));
+        assert!(valid_section_letter("А1", &allowed));
+        for bad in ["", "а", "A", "Й", "О", "Х", "Ъ", "Ы", "Ь", "А0", "А01", "А-1", "А 1", "А1Б", "1", "А+1"] {
+            assert!(!valid_section_letter(bad, &allowed), "{bad:?} must be rejected");
+        }
+        let up_to_e: BTreeSet<String> = "АБВГДЕ".chars().map(String::from).collect();
+        assert_eq!(next_free_section_letter(&up_to_e, &allowed).as_deref(), Some("Ё"));
+        let all: BTreeSet<String> = allowed.iter().map(char::to_string).collect();
+        assert_eq!(next_free_section_letter(&all, &allowed).as_deref(), Some("А1"));
+        let mut used = all.clone();
+        used.insert("А1".into());
+        used.insert("Б1".into());
+        assert_eq!(next_free_section_letter(&used, &allowed).as_deref(), Some("В1"));
+        let some: BTreeSet<String> = ["А", "Б", "Я"].into_iter().map(str::to_owned).collect();
+        assert_eq!(next_free_section_letter(&some, &allowed).as_deref(), Some("В"));
+
+        // Attached sections align their shared origin index; wrong sides and detached views behave.
+        let view = |side: Option<ProjectionSide>, detached: bool, origin: [f64; 2]| DrawingView {
+            support: None,
+            plane: None,
+            parent: Some(DimensionView::Instance(1)),
+            section: Some(SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: None }),
+            side,
+            legacy_key: None,
+            detached,
+            id: Some(2),
+            direction: ProjectionDirection::Top,
+            origin,
+            scale: 2.0,
+        };
+        let front = DrawingView {
+            support: None,
+            plane: None,
+            parent: None,
+            section: None,
+            side: None,
+            legacy_key: None,
+            detached: false,
+            id: Some(1),
+            direction: ProjectionDirection::Front,
+            origin: [40.0, 140.0],
+            scale: 2.0,
+        };
+        let mut attached = vec![front.clone(), view(Some(ProjectionSide::Below), false, [110.0, 100.0])];
+        resolve_view_links(&mut attached).unwrap();
+        assert_eq!(attached[1].side, Some(ProjectionSide::Below));
+        assert_eq!(attached[1].origin, [40.0, 100.0], "attached section aligns the shared index");
+        let mut wrong = vec![front.clone(), view(Some(ProjectionSide::Above), false, [110.0, 100.0])];
+        assert!(resolve_view_links(&mut wrong).is_err(), "wrong side for Top must be rejected");
+        let mut detached = vec![front.clone(), view(Some(ProjectionSide::Below), true, [110.0, 100.0])];
+        resolve_view_links(&mut detached).unwrap();
+        assert_eq!(detached[1].origin, [110.0, 100.0], "detached section keeps its origin");
+        let mut free = vec![front.clone(), view(None, false, [110.0, 100.0])];
+        resolve_view_links(&mut free).unwrap();
+        assert_eq!((free[1].side, free[1].origin), (None, [110.0, 100.0]), "legacy section is freely placed");
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+        let model_src = root.join("tests/drawings/flange-drill.json");
+        let drawing_src = root.join("tests/drawings/flange-section.drawing.json");
+        let temp = |name: &str| {
+            let dir = std::env::temp_dir().join(format!("mcadr-section-letters-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::copy(&model_src, dir.join("flange-drill.json")).unwrap();
+            let drawing = dir.join("flange-section.drawing.json");
+            std::fs::copy(&drawing_src, &drawing).unwrap();
+            (dir, drawing)
+        };
+
+        // Legacy file without letter loads and renders a derived letter, but is not rewritten.
+        let (dir, drawing) = temp("open");
+        let original_bytes = std::fs::read(&drawing).unwrap();
+        let mut session = DrawingSession::open(&drawing).unwrap();
+        let rendered = DrawingPreview::default().render(session.doc()).unwrap();
+        let page = &rendered.pages[0];
+        let section = page.views.iter().find(|view| view.is_section()).unwrap().clone();
+        assert_eq!(section.section.as_ref().unwrap().letter.as_deref(), Some("А"));
+        assert_eq!(section.side, None, "legacy section without side stays free");
+        assert!(page.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+        assert!(!page.section_mark_geometry(&section).unwrap().strokes.is_empty());
+        assert_eq!(std::fs::read(&drawing).unwrap(), original_bytes, "opening and rendering never rewrites the drawing");
+        session.save().unwrap();
+        let saved_json: Value = serde_json::from_slice(&std::fs::read(&drawing).unwrap()).unwrap();
+        let saved_sections: Vec<_> =
+            saved_json["sheets"][0]["metadata"][VIEWS_KEY].as_array().unwrap().iter().filter(|view| view.get("section").is_some()).collect();
+        assert_eq!(saved_sections.len(), 1);
+        assert_eq!(saved_sections[0]["section"]["letter"], json!("А"));
+        assert!(saved_sections[0].get("side").is_none(), "legacy free placement stays without side");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // First edit materializes letters deterministically in document order.
+        let (dir, drawing) = temp("edit");
+        let mut session = DrawingSession::open(&drawing).unwrap();
+        session
+            .edit(|doc| {
+                doc.sheets_mut()[0]["metadata"].as_object_mut().unwrap().entry(VIEWS_KEY).or_insert_with(|| json!([]));
+                Ok(())
+            })
+            .unwrap();
+        let edited: Value = doc_sheet_value(session.doc());
+        assert_eq!(edited["sheets"][0]["metadata"][VIEWS_KEY][1]["section"]["letter"], json!("А"));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Invalid and duplicate letters fail loading.
+        let (dir, drawing) = temp("invalid");
+        let mut bad: Value = serde_json::from_slice(&std::fs::read(&drawing).unwrap()).unwrap();
+        bad["sheets"][0]["metadata"][VIEWS_KEY][1]["section"]["letter"] = json!("Х");
+        std::fs::write(&drawing, serde_json::to_vec_pretty(&bad).unwrap()).unwrap();
+        assert!(DrawingDocument::open(&drawing).unwrap_err().contains("invalid section letter"));
+        bad["sheets"][0]["metadata"][VIEWS_KEY][1]["section"]["letter"] = json!("Я1");
+        std::fs::write(&drawing, serde_json::to_vec_pretty(&bad).unwrap()).unwrap();
+        let reopened = DrawingDocument::open(&drawing).unwrap();
+        let rendered = DrawingPreview::default().render(&reopened).unwrap();
+        assert!(rendered.pages[0].sheet.texts.iter().any(|text| text.text == "Я1\u{2014}Я1"));
+        let mut duplicate = bad.clone();
+        duplicate["sheets"][0]["metadata"][VIEWS_KEY][1]["section"]["letter"] = json!("А");
+        let mut second = duplicate["sheets"][0]["metadata"][VIEWS_KEY][1].clone();
+        second["id"] = json!(3);
+        duplicate["sheets"][0]["metadata"][VIEWS_KEY].as_array_mut().unwrap().push(second);
+        std::fs::write(&drawing, serde_json::to_vec_pretty(&duplicate).unwrap()).unwrap();
+        assert!(DrawingDocument::open(&drawing).unwrap_err().contains("duplicate section letter"));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Add assigns the first free letter, rejects conflicts, deletion keeps letters.
+        let (dir, drawing) = temp("add");
+        let mut session = DrawingSession::open(&drawing).unwrap();
+        session.save().unwrap();
+        let mut preview = DrawingPreview::default();
+        preview.render(session.doc()).unwrap();
+        let new_section = DrawingView {
+            id: Some(3),
+            direction: ProjectionDirection::Top,
+            scale: 2.0,
+            parent: Some(DimensionView::Instance(1)),
+            section: Some(SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: None }),
+            legacy_key: None,
+            side: None,
+            origin: [180.0, 120.0],
+            support: None,
+            plane: None,
+            detached: false,
+        };
+        session.add_section_view(0, new_section.clone(), &mut preview, &|_| None).unwrap();
+        let rendered = preview.render(session.doc()).unwrap();
+        let added = rendered.pages[0].views.iter().find(|view| view.key() == DimensionView::Instance(3)).unwrap();
+        assert_eq!(added.section.as_ref().unwrap().letter.as_deref(), Some("Б"));
+        let before_conflict = session.doc().sheets().to_vec();
+        let mut conflict = new_section.clone();
+        conflict.id = Some(4);
+        conflict.section.as_mut().unwrap().letter = Some("Б".into());
+        assert!(session.add_section_view(0, conflict, &mut preview, &|_| None).unwrap_err().contains("already used"));
+        let mut invalid_add = new_section.clone();
+        invalid_add.id = Some(4);
+        invalid_add.section.as_mut().unwrap().letter = Some("Х".into());
+        assert!(session.add_section_view(0, invalid_add, &mut preview, &|_| None).unwrap_err().contains("invalid section letter"));
+        assert_eq!(session.doc().sheets(), before_conflict.as_slice());
+        session
+            .edit(|doc| {
+                let views = doc.sheets_mut()[0]["metadata"][VIEWS_KEY].as_array_mut().unwrap();
+                views.retain(|view| view.get("id") != Some(&json!(2)));
+                Ok(())
+            })
+            .unwrap();
+        let remaining: Value = doc_sheet_value(session.doc());
+        let kept: Vec<_> =
+            remaining["sheets"][0]["metadata"][VIEWS_KEY].as_array().unwrap().iter().filter(|view| view.get("section").is_some()).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["section"]["letter"], json!("Б"), "deleting a section does not rename the others");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Rename changes the label and trace, rejects duplicates, and undoes as one step.
+        let (dir, drawing) = temp("rename");
+        let mut session = DrawingSession::open(&drawing).unwrap();
+        let mut preview = DrawingPreview::default();
+        preview.render(session.doc()).unwrap();
+        let second = DrawingView {
+            id: Some(3),
+            direction: ProjectionDirection::Top,
+            scale: 2.0,
+            parent: Some(DimensionView::Instance(1)),
+            section: Some(SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: Some("Б".into()) }),
+            legacy_key: None,
+            side: None,
+            origin: [180.0, 120.0],
+            support: None,
+            plane: None,
+            detached: false,
+        };
+        session.add_section_view(0, second, &mut preview, &|_| None).unwrap();
+        session.save().unwrap();
+        let mut session = DrawingSession::open(&drawing).unwrap();
+        let mut preview = DrawingPreview::default();
+        let before = preview.render(session.doc()).unwrap();
+        let section_before = before.pages[0].views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap().clone();
+        assert!(section_before.section.as_ref().unwrap().letter.as_deref() == Some("А"));
+        assert!(before.pages[0].sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+        session.rename_section(0, DimensionView::Instance(2), "В", &mut preview, &|_| None).unwrap();
+        let renamed = preview.render(session.doc()).unwrap();
+        assert!(renamed.pages[0].sheet.texts.iter().any(|text| text.text == "В\u{2014}В"));
+        assert!(renamed.pages[0].sheet.texts.iter().any(|text| text.text == "Б\u{2014}Б"));
+        assert!(!renamed.pages[0].sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+        let renamed_view = renamed.pages[0].views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap();
+        let renamed_mark = renamed.pages[0].section_mark_geometry(renamed_view).unwrap();
+        assert_eq!(renamed_mark.texts.iter().filter(|text| text.text == "В").count(), 2);
+        assert!(!renamed_mark.texts.iter().any(|text| text.text == "А"));
+        let before_invalid = session.doc().sheets().to_vec();
+        assert!(session.rename_section(0, DimensionView::Instance(2), "Б", &mut preview, &|_| None).is_err());
+        assert!(session.rename_section(0, DimensionView::Instance(2), "Х", &mut preview, &|_| None).is_err());
+        assert_eq!(session.doc().sheets(), before_invalid.as_slice());
+        assert!(session.rename_section(0, DimensionView::Instance(2), "В", &mut preview, &|_| None).is_ok());
+        assert!(session.can_undo());
+        session.undo().unwrap();
+        let undone = preview.render(session.doc()).unwrap();
+        let undone_section = undone.pages[0].views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap();
+        assert_eq!(undone_section.section.as_ref().unwrap().letter.as_deref(), Some("А"));
+        assert!(undone.pages[0].sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+        assert!(!session.can_undo(), "rename is one undo step");
+        // Repeating the current letter for the same view is a no-op and adds no history.
+        session.rename_section(0, DimensionView::Instance(2), "А", &mut preview, &|_| None).unwrap();
+        assert!(!session.can_undo());
+        // update_section keeps the stored letter and ignores an incoming conflicting one.
+        let current = preview.render(session.doc()).unwrap();
+        let current_section = current.pages[0].views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap().section.clone().unwrap();
+        let mut incoming = current_section.clone();
+        incoming.offset = 1.0;
+        incoming.letter = Some("Б".into());
+        session.update_section(0, DimensionView::Instance(2), ProjectionDirection::Top, incoming, &mut preview, &|_| None).unwrap();
+        let updated = preview.render(session.doc()).unwrap();
+        let updated_view = updated.pages[0].views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap();
+        assert_eq!(updated_view.section.as_ref().unwrap().letter.as_deref(), Some("А"));
+        assert_eq!(updated_view.section.as_ref().unwrap().offset, 1.0);
+        let updated_json: Value = doc_sheet_value(session.doc());
+        let letters: Vec<_> = updated_json["sheets"][0]["metadata"][VIEWS_KEY]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|view| view["section"]["letter"].as_str())
+            .collect();
+        assert_eq!(letters, vec!["А", "Б"]);
+        assert!(updated.pages[0].sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+        assert!(updated.pages[0].sheet.texts.iter().any(|text| text.text == "Б\u{2014}Б"));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // update_section_view follows direction for attached sides and preserves detached placement.
+        let update_file = |name: &str, extra: Value| {
+            let (dir, drawing) = temp(name);
+            let mut doc: Value = serde_json::from_slice(&std::fs::read(&drawing).unwrap()).unwrap();
+            let view = &mut doc["sheets"][0]["metadata"][VIEWS_KEY][1];
+            if let (Some(target), Some(extra)) = (view.as_object_mut(), extra.as_object()) {
+                for (key, value) in extra {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            std::fs::write(&drawing, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+            let document = DrawingDocument::open(&drawing).unwrap();
+            (dir, document)
+        };
+        let (dir, mut document) = update_file("update-attached", json!({"side":"below","origin":[60.,80.]}));
+        // The incoming letter is ignored: the existing (here missing) letter stays the source.
+        let section = SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: Some("Б".into()) };
+        document.update_section_view(0, DimensionView::Instance(2), ProjectionDirection::Bottom, section.clone()).unwrap();
+        let views: Vec<DrawingView> = serde_json::from_value(doc_sheet_value(&document)["sheets"][0]["metadata"][VIEWS_KEY].clone()).unwrap();
+        assert_eq!(views[1].side, Some(ProjectionSide::Above));
+        assert!(views[1].detached, "changing the viewing direction detaches an attached section");
+        assert_eq!(views[1].origin, [60.0, 80.0], "the section stays at its old paper side");
+        assert_eq!(views[1].section.as_ref().unwrap().letter, None, "update_section_view never writes an incoming letter");
+        document.materialize_section_letters().unwrap();
+        let views: Vec<DrawingView> = serde_json::from_value(doc_sheet_value(&document)["sheets"][0]["metadata"][VIEWS_KEY].clone()).unwrap();
+        assert_eq!(views[1].section.as_ref().unwrap().letter.as_deref(), Some("А"));
+        std::fs::remove_dir_all(dir).unwrap();
+        let (dir, mut document) = update_file("update-detached", json!({"side":"below","detached":true,"origin":[110.,80.]}));
+        document.update_section_view(0, DimensionView::Instance(2), ProjectionDirection::Bottom, SectionView { letter: None, ..section }).unwrap();
+        let views: Vec<DrawingView> = serde_json::from_value(doc_sheet_value(&document)["sheets"][0]["metadata"][VIEWS_KEY].clone()).unwrap();
+        assert!(views[1].detached, "detached placement is preserved on direction change");
+        assert_eq!(views[1].origin, [110.0, 80.0]);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A draft on the second sheet uses the next free letter of the whole document.
+        let (dir, drawing) = temp("two-sheets");
+        let mut two: Value = serde_json::from_slice(&std::fs::read(&drawing).unwrap()).unwrap();
+        let mut second_sheet = two["sheets"][0].clone();
+        second_sheet["name"] = json!("second");
+        two["sheets"].as_array_mut().unwrap().push(second_sheet);
+        std::fs::write(&drawing, serde_json::to_vec_pretty(&two).unwrap()).unwrap();
+        let document = DrawingDocument::open(&drawing).unwrap();
+        let rendered = DrawingPreview::default().render(&document).unwrap();
+        assert_eq!(rendered.pages.len(), 2);
+        assert_eq!(rendered.pages[0].next_section_letter, "В");
+        assert_eq!(rendered.pages[1].next_section_letter, "В");
+        assert!(rendered.pages[0].sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+        assert!(rendered.pages[1].sheet.texts.iter().any(|text| text.text == "Б\u{2014}Б"));
+        let page = &rendered.pages[1];
+        let placed = page.views.iter().find(|view| view.is_section()).unwrap().clone();
+        let preview = page.section_preview(&placed).unwrap();
+        let mut draft = placed.clone();
+        draft.id = Some(9);
+        draft.section.as_mut().unwrap().letter = None;
+        let draft_mark = preview.section_mark_geometry(page, &draft).unwrap();
+        assert!(draft_mark.texts.iter().any(|text| text.text == "В"), "draft uses the document-wide next free letter");
+        assert!(draft_mark.texts.iter().any(|text| text.text == "В\u{2014}В"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn section_direction_change_detaches_attached_symmetric_section() {
+        use serde_json::json;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+        let dir = std::env::temp_dir().join(format!("mcadr-section-direction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(root.join("tests/drawings/flange-drill.json"), dir.join("flange-drill.json")).unwrap();
+        let drawing = dir.join("flange-section.drawing.json");
+        std::fs::copy(root.join("tests/drawings/flange-section.drawing.json"), &drawing).unwrap();
+        let mut file: Value = serde_json::from_slice(&std::fs::read(&drawing).unwrap()).unwrap();
+        let view = &mut file["sheets"][0]["metadata"][VIEWS_KEY][1];
+        view["side"] = json!("below");
+        view["origin"] = json!([60., 80.]);
+        std::fs::write(&drawing, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+
+        let mut session = DrawingSession::open(&drawing).unwrap();
+        let mut preview = DrawingPreview::default();
+        let key = DimensionView::Instance(2);
+        let rendered = preview.render(session.doc()).unwrap();
+        let page = &rendered.pages[0];
+        let placed = page.views.iter().find(|view| view.key() == key).unwrap();
+        assert_eq!((placed.side, placed.detached), (Some(ProjectionSide::Below), false));
+        assert!(page.section_mark_geometry(placed).unwrap().strokes.is_empty(), "attached symmetric z=0 omits the designation");
+        let section = placed.section.clone().unwrap();
+        drop(rendered);
+
+        // Changing only the offset preserves the projection link and the symmetry omission.
+        let mut shifted = section.clone();
+        shifted.offset = 3.0;
+        session.update_section(0, key, ProjectionDirection::Top, shifted, &mut preview, &|_| None).unwrap();
+        let rendered = preview.render(session.doc()).unwrap();
+        let page = &rendered.pages[0];
+        let placed = page.views.iter().find(|view| view.key() == key).unwrap();
+        assert_eq!((placed.side, placed.detached), (Some(ProjectionSide::Below), false), "offset change keeps attachment");
+        assert_eq!(page.section_mark_geometry(placed).unwrap().strokes.len(), 6);
+        drop(rendered);
+        session.update_section(0, key, ProjectionDirection::Top, section.clone(), &mut preview, &|_| None).unwrap();
+        let rendered = preview.render(session.doc()).unwrap();
+        let page = &rendered.pages[0];
+        let placed = page.views.iter().find(|view| view.key() == key).unwrap();
+        assert_eq!((placed.side, placed.detached), (Some(ProjectionSide::Below), false));
+        assert!(page.section_mark_geometry(placed).unwrap().strokes.is_empty());
+        drop(rendered);
+
+        // A direction change detaches the attached section: it stays on the old paper side and
+        // shows the full designation although the cutting plane is still symmetric.
+        session.update_section(0, key, ProjectionDirection::Bottom, section, &mut preview, &|_| None).unwrap();
+        let rendered = preview.render(session.doc()).unwrap();
+        let page = &rendered.pages[0];
+        let placed = page.views.iter().find(|view| view.key() == key).unwrap();
+        assert_eq!(placed.direction, ProjectionDirection::Bottom);
+        assert_eq!(placed.side, Some(ProjectionSide::Above));
+        assert!(placed.detached, "direction change breaks the projection link");
+        assert_eq!(placed.origin, [60.0, 80.0], "the view stays where it was on paper");
+        assert!(page.section_preview(placed).unwrap().symmetric_about_cut_plane());
+        let mark = page.section_mark_geometry(placed).unwrap();
+        assert_eq!((mark.strokes.len(), mark.texts.len()), (6, 3));
+        assert!(page.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn section_letters_follow_each_sheet_standard_alphabet() {
+        use serde_json::json;
+
+        let temp = |name: &str| {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+            let dir = std::env::temp_dir().join(format!("mcadr-section-alphabet-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::copy(root.join("tests/drawings/flange-drill.json"), dir.join("flange-drill.json")).unwrap();
+            let drawing = dir.join("flange-section.drawing.json");
+            std::fs::copy(root.join("tests/drawings/flange-section.drawing.json"), &drawing).unwrap();
+            (dir, drawing)
+        };
+
+        // ISO sheet with Latin letters and excluded I, O, Q, X, Z.
+        let mut iso = load_standard("ESKD", None).unwrap();
+        iso.name = "ISO".into();
+        iso.section_mark.alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".into();
+        iso.section_mark.excluded_letters = "IOQXZ".into();
+        let iso_allowed = iso.section_mark.allowed_letters();
+        assert_eq!(iso_allowed.iter().collect::<String>(), "ABCDEFGHJKLMNPRSTUVWY");
+        for bad in ["I", "O", "Q", "X", "Z", "Й", "А"] {
+            assert!(!valid_section_letter(bad, &iso_allowed), "{bad} must be rejected on ISO");
+        }
+        let up_to_h: BTreeSet<String> = "ABCDEFGH".chars().map(String::from).collect();
+        assert_eq!(next_free_section_letter(&up_to_h, &iso_allowed).as_deref(), Some("J"));
+        let up_to_n: BTreeSet<String> = "ABCDEFGHJKLMN".chars().map(String::from).collect();
+        assert_eq!(next_free_section_letter(&up_to_n, &iso_allowed).as_deref(), Some("P"));
+
+        let (dir, drawing) = temp("iso");
+        let mut file: Value = serde_json::from_slice(&std::fs::read(&drawing).unwrap()).unwrap();
+        file["sheets"][0]["standard"] = json!("ISO");
+        file["sheets"][0]["metadata"][STANDARD_KEY] = json!(iso);
+        std::fs::write(&drawing, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+        let mut session = DrawingSession::open(&drawing).unwrap();
+        let mut preview = DrawingPreview::default();
+        let rendered = preview.render(session.doc()).unwrap();
+        assert!(rendered.pages[0].sheet.texts.iter().any(|text| text.text == "A\u{2014}A"));
+        session.save().unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&drawing).unwrap()).unwrap();
+        assert_eq!(saved["sheets"][0]["metadata"][VIEWS_KEY][1]["section"]["letter"], json!("A"));
+
+        let new_section = DrawingView {
+            id: Some(3),
+            direction: ProjectionDirection::Top,
+            scale: 2.0,
+            parent: Some(DimensionView::Instance(1)),
+            section: Some(SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: None }),
+            legacy_key: None,
+            side: None,
+            origin: [180.0, 120.0],
+            support: None,
+            plane: None,
+            detached: false,
+        };
+        session.add_section_view(0, new_section, &mut preview, &|_| None).unwrap();
+        let rendered = preview.render(session.doc()).unwrap();
+        let added = rendered.pages[0].views.iter().find(|view| view.key() == DimensionView::Instance(3)).unwrap();
+        assert_eq!(added.section.as_ref().unwrap().letter.as_deref(), Some("B"), "the next ISO letter follows A");
+        assert!(rendered.pages[0].sheet.texts.iter().any(|text| text.text == "B\u{2014}B"));
+        let before = session.doc().sheets().to_vec();
+        for bad in ["I", "O", "Q", "X", "Z", "Й", "А"] {
+            assert!(session.rename_section(0, DimensionView::Instance(2), bad, &mut preview, &|_| None).is_err(), "{bad}");
+        }
+        assert_eq!(session.doc().sheets(), before.as_slice());
+        session.rename_section(0, DimensionView::Instance(2), "C", &mut preview, &|_| None).unwrap();
+        let rendered = preview.render(session.doc()).unwrap();
+        assert!(rendered.pages[0].sheet.texts.iter().any(|text| text.text == "C\u{2014}C"));
+        assert!(!rendered.pages[0].sheet.texts.iter().any(|text| text.text == "A\u{2014}A"));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // ESKD standard with Ё added to the excluded letters rejects it and skips it when assigning.
+        let mut eskd = load_standard("ESKD", None).unwrap();
+        eskd.section_mark.excluded_letters = "ЙОХЪЫЬЁ".into();
+        let eskd_allowed = eskd.section_mark.allowed_letters();
+        assert!(eskd_allowed.iter().all(|letter| *letter != 'Ё'));
+        let up_to_e: BTreeSet<String> = "АБВГДЕ".chars().map(String::from).collect();
+        assert_eq!(next_free_section_letter(&up_to_e, &eskd_allowed).as_deref(), Some("Ж"));
+        let (dir, drawing) = temp("eskd-no-yo");
+        let mut file: Value = serde_json::from_slice(&std::fs::read(&drawing).unwrap()).unwrap();
+        file["sheets"][0]["metadata"][STANDARD_KEY] = json!(eskd);
+        let base = file["sheets"][0]["metadata"][VIEWS_KEY][1].clone();
+        file["sheets"][0]["metadata"][VIEWS_KEY][1]["section"]["letter"] = json!("А");
+        let mut views = file["sheets"][0]["metadata"][VIEWS_KEY].as_array().unwrap().clone();
+        for (id, letter) in [(3, "Б"), (4, "В"), (5, "Г"), (6, "Д"), (7, "Е")] {
+            let mut view = base.clone();
+            view["id"] = json!(id);
+            view["section"]["letter"] = json!(letter);
+            views.push(view);
+        }
+        let mut missing = base.clone();
+        missing["id"] = json!(8);
+        missing["section"].as_object_mut().unwrap().remove("letter");
+        views.push(missing);
+        file["sheets"][0]["metadata"][VIEWS_KEY] = json!(views);
+        std::fs::write(&drawing, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+        let mut document = DrawingDocument::open(&drawing).unwrap();
+        document.materialize_section_letters().unwrap();
+        let materialized: Value = doc_sheet_value(&document);
+        assert_eq!(
+            materialized["sheets"][0]["metadata"][VIEWS_KEY].as_array().unwrap().last().unwrap()["section"]["letter"],
+            json!("Ж"),
+            "Ё is skipped when assigning the next free letter"
+        );
+        let before = document.sheets().to_vec();
+        assert!(document.rename_section(0, DimensionView::Instance(2), "Ё").unwrap_err().contains("invalid section letter"));
+        assert_eq!(document.sheets(), before.as_slice());
+        // An explicit Ё fails loading when excluded.
+        let (dir_bad, drawing_bad) = temp("eskd-no-yo-invalid");
+        let mut bad: Value = serde_json::from_slice(&std::fs::read(&drawing_bad).unwrap()).unwrap();
+        bad["sheets"][0]["metadata"][STANDARD_KEY] = json!(eskd);
+        bad["sheets"][0]["metadata"][VIEWS_KEY][1]["section"]["letter"] = json!("Ё");
+        std::fs::write(&drawing_bad, serde_json::to_vec_pretty(&bad).unwrap()).unwrap();
+        assert!(DrawingDocument::open(&drawing_bad).unwrap_err().contains("invalid section letter"));
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir_bad).unwrap();
+
+        // Cross-sheet uniqueness holds between sheets with different standards; each sheet accepts
+        // only its own alphabet.
+        let mut iso_a = load_standard("ESKD", None).unwrap();
+        iso_a.name = "ISO-A".into();
+        iso_a.section_mark.alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".into();
+        iso_a.section_mark.excluded_letters = "IOQXZ".into();
+        let mut iso_b = load_standard("ESKD", None).unwrap();
+        iso_b.name = "ISO-B".into();
+        iso_b.section_mark.alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".into();
+        iso_b.section_mark.excluded_letters = "O".into();
+        let (dir, drawing) = temp("cross-standard");
+        let mut file: Value = serde_json::from_slice(&std::fs::read(&drawing).unwrap()).unwrap();
+        file["sheets"][0]["standard"] = json!("ISO-A");
+        file["sheets"][0]["metadata"][STANDARD_KEY] = json!(iso_a);
+        file["sheets"][0]["metadata"][VIEWS_KEY][1]["section"]["letter"] = json!("A");
+        let mut second_sheet = file["sheets"][0].clone();
+        second_sheet["name"] = json!("second");
+        second_sheet["standard"] = json!("ISO-B");
+        second_sheet["metadata"][STANDARD_KEY] = json!(iso_b);
+        second_sheet["metadata"][VIEWS_KEY][1]["section"].as_object_mut().unwrap().remove("letter");
+        file["sheets"].as_array_mut().unwrap().push(second_sheet);
+        std::fs::write(&drawing, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+        let mut session = DrawingSession::open(&drawing).unwrap();
+        let rendered = preview.render(session.doc()).unwrap();
+        assert_eq!(rendered.pages.len(), 2);
+        assert!(rendered.pages[0].sheet.texts.iter().any(|text| text.text == "A\u{2014}A"));
+        assert!(rendered.pages[1].sheet.texts.iter().any(|text| text.text == "B\u{2014}B"), "A is used globally");
+        assert_eq!(rendered.pages[0].next_section_letter, "C");
+        assert_eq!(rendered.pages[1].next_section_letter, "C");
+        let before = session.doc().sheets().to_vec();
+        assert!(
+            session.rename_section(1, DimensionView::Instance(2), "A", &mut preview, &|_| None).unwrap_err().contains("already used"),
+            "letters stay unique across sheets with different standards"
+        );
+        assert!(session.rename_section(0, DimensionView::Instance(2), "I", &mut preview, &|_| None).is_err(), "I is excluded on ISO-A");
+        assert!(session.doc().sheets() == before.as_slice());
+        session.rename_section(1, DimensionView::Instance(2), "I", &mut preview, &|_| None).unwrap();
+        let rendered = preview.render(session.doc()).unwrap();
+        assert!(rendered.pages[1].sheet.texts.iter().any(|text| text.text == "I\u{2014}I"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn doc_sheet_value(doc: &DrawingDocument) -> Value {
+        serde_json::json!({"sheets": doc.sheets()})
+    }
+
+    fn preview_label_box(text: &PlacedText) -> [f64; 4] {
+        [text.anchor[0], text.anchor[1], text.anchor[0] + text.width_mm, text.anchor[1] + text.style.height_mm]
     }
 
     fn section_hatch_levels(page: &DrawingPage) -> Vec<f64> {
@@ -5191,7 +6560,7 @@ mod tests {
         };
         let one = layout(1.0, [30.0, 100.0], [120.0, 100.0], None);
         assert_hatch_spacing(&one, style.step_mm);
-        let two = layout(0.5, [20.0, 120.0], [20.0, 20.0], None);
+        let two = layout(0.5, [35.0, 120.0], [20.0, 20.0], None);
         assert_hatch_spacing(&two, style.step_mm);
         assert!(two.dimensions.hatch.len() > one.dimensions.hatch.len(), "the enlarged view has more hatch lines");
 
@@ -5450,7 +6819,7 @@ mod tests {
             direction: ProjectionDirection::Top,
             scale: 2.0,
             parent: Some(DimensionView::Instance(1)),
-            section: Some(SectionView { supports: SectionSupports::Axis, offset: 0.0 }),
+            section: Some(SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: None }),
             legacy_key: None,
             side: None,
             origin: [180.0, 120.0],
@@ -5462,7 +6831,7 @@ mod tests {
         let mut invalid_add = axis.clone();
         invalid_add.id = Some(4);
         invalid_add.origin = [230.0, 120.0];
-        invalid_add.section = Some(SectionView { supports: SectionSupports::Axis, offset: 5.0 });
+        invalid_add.section = Some(SectionView { supports: SectionSupports::Axis, offset: 5.0, letter: None });
         let before_invalid = session.doc().sheets().to_vec();
         assert!(session.add_section_view(0, invalid_add, &mut preview, &|_| None).is_err());
         assert_eq!(session.doc().sheets(), before_invalid.as_slice());
@@ -5487,7 +6856,7 @@ mod tests {
         assert!(!std::fs::read_to_string(&drawing).unwrap().contains("contour"));
         for saved in saved_views.iter().filter(|view| view.get("section").is_some()) {
             let fields: BTreeSet<_> = saved["section"].as_object().unwrap().keys().map(String::as_str).collect();
-            assert!(fields.is_subset(&BTreeSet::from(["supports", "offset"])), "{fields:?}");
+            assert!(fields.is_subset(&BTreeSet::from(["supports", "offset", "letter"])), "{fields:?}");
         }
         let reopened = DrawingDocument::open(&drawing).unwrap();
         let rendered = DrawingPreview::default().render(&reopened).unwrap();
@@ -9248,7 +10617,7 @@ mod tests {
         let region = SectionRegion { outer, holes: vec![hole] };
         let geometry =
             SectionGeometry { minimum: [-1.0, -2.0], size: [12.0, 14.0], lines: Arc::new(Vec::new()), regions: Arc::new(vec![region.clone()]) };
-        let preview = SectionPreview::new(Arc::new(geometry), SectionPlane { z: 0.0, trace: [[0.0, 0.0]; 2] }, 0.0, TextStyle::gost(2.5), None);
+        let preview = SectionPreview::new(Arc::new(geometry), SectionPlane { z: 0.0, trace: [[0.0, 0.0]; 2] }, true, 0.0, TextStyle::gost(2.5), None);
         let view = DrawingView {
             support: None,
             plane: None,
@@ -9415,7 +10784,7 @@ mod tests {
         let saved: Value = serde_json::from_str(&saved_text).unwrap();
         for saved_view in saved["sheets"][0]["metadata"][VIEWS_KEY].as_array().unwrap().iter().filter(|view| view.get("section").is_some()) {
             let fields: BTreeSet<_> = saved_view["section"].as_object().unwrap().keys().map(String::as_str).collect();
-            assert!(fields.is_subset(&BTreeSet::from(["supports", "offset"])), "{fields:?}");
+            assert!(fields.is_subset(&BTreeSet::from(["supports", "offset", "letter"])), "{fields:?}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

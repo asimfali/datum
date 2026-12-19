@@ -1,10 +1,11 @@
 //! Analytical sections of stepped parts with parallel cylindrical walls.
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use crate::orthographic::clipped_projection;
 use crate::tess::{segments_touch, triangulate_loops};
 use crate::{Body, BrepError, Ix, OrthographicProjection, Surface};
-use mcadr_math::{Sign, Vec2, Vec3, orient2d};
+use mcadr_math::{Rigid, Sign, Vec2, Vec3, orient2d};
 
 fn degenerate(message: &str) -> BrepError {
     BrepError::Degenerate(message.into())
@@ -23,7 +24,198 @@ pub struct SectionRegion {
     pub holes: Vec<Vec<Vec2>>,
 }
 
+fn coordinate_key(value: f64) -> u64 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+fn vector_key(v: Vec3) -> [u64; 3] {
+    v.to_array().map(coordinate_key)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PlaneKey {
+    normal: [u64; 3],
+    offset: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CylinderKey {
+    axis: [u64; 3],
+    origin: [u64; 3],
+    convex: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bounds {
+    min: Vec3,
+    max: Vec3,
+}
+
+impl Bounds {
+    fn new((min, max): (Vec3, Vec3)) -> Self {
+        Self { min, max }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            min: Vec3::new(self.min.x.min(other.min.x), self.min.y.min(other.min.y), self.min.z.min(other.min.z)),
+            max: Vec3::new(self.max.x.max(other.max.x), self.max.y.max(other.max.y), self.max.z.max(other.max.z)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SymmetrySurface {
+    Plane { key: PlaneKey },
+    Cylinder { key: CylinderKey, radius: f64 },
+}
+
+/// Exact surface key of a face for symmetry tests of the section class (planes and axis-aligned
+/// cylinders). Unsupported surfaces return `None`, which makes the body count as asymmetric.
+fn symmetry_surface(surface: &Surface) -> Option<SymmetrySurface> {
+    match surface {
+        Surface::Plane(plane) => {
+            let normal = plane.normal;
+            let offset = normal.dot(plane.origin);
+            if !normal.to_array().into_iter().chain([offset]).all(f64::is_finite) {
+                return None;
+            }
+            Some(SymmetrySurface::Plane { key: PlaneKey { normal: vector_key(normal), offset: coordinate_key(offset) } })
+        }
+        Surface::Cylinder(cylinder) => {
+            let mut axis = cylinder.axis;
+            if !axis.to_array().into_iter().chain(cylinder.origin.to_array()).chain([cylinder.radius]).all(f64::is_finite)
+                || !cylinder.radius.is_finite()
+                || cylinder.radius <= 0.0
+            {
+                return None;
+            }
+            let components = axis.to_array();
+            let first = components.iter().position(|&value| value != 0.0)?;
+            if components[first] < 0.0 {
+                axis = Vec3::new(-axis.x, -axis.y, -axis.z);
+            }
+            let components = axis.to_array();
+            let mut axes = components.iter().enumerate().filter(|(_, value)| **value != 0.0);
+            let (along, component) = axes.next()?;
+            if axes.next().is_some() || component.abs() != 1.0 {
+                return None;
+            }
+            // A cylinder's origin may sit anywhere on its axis line; zero the along-axis coordinate.
+            let mut origin = cylinder.origin.to_array();
+            origin[along] = 0.0;
+            let key = CylinderKey { axis: vector_key(axis), origin: origin.map(coordinate_key), convex: cylinder.convex };
+            Some(SymmetrySurface::Cylinder { key, radius: cylinder.radius })
+        }
+        Surface::Cone(_) | Surface::Torus(_) | Surface::CubicWall(_) | Surface::Bicubic(_) | Surface::Wall(_) => None,
+    }
+}
+
+// D229: the kernel's accepted rounding bound for derived coordinates, `64 * EPSILON * scale`.
+// Derived cylinder radii and face boundary boxes compare through this existing rule instead of
+// introducing a new tolerance.
+fn within_core_rounding(value: f64, scale: f64) -> bool {
+    value.abs() <= 64.0 * f64::EPSILON * scale
+}
+
+fn bounds_match(a: Bounds, b: Bounds) -> bool {
+    let close = |a: f64, b: f64| within_core_rounding(a - b, a.abs().max(b.abs()));
+    [a.min.x, a.min.y, a.min.z, a.max.x, a.max.y, a.max.z]
+        .into_iter()
+        .zip([b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z])
+        .all(|(a, b)| close(a, b))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CylinderGroup {
+    radius: f64,
+    bounds: Bounds,
+}
+
+fn collapse_cylinders(mut faces: Vec<(f64, Bounds)>) -> Vec<CylinderGroup> {
+    faces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<CylinderGroup> = Vec::new();
+    for (radius, bounds) in faces {
+        if let Some(last) = out.last_mut()
+            && within_core_rounding(radius - last.radius, radius.abs().max(last.radius.abs()))
+        {
+            last.bounds = last.bounds.union(bounds);
+            continue;
+        }
+        out.push(CylinderGroup { radius, bounds });
+    }
+    out
+}
+
+fn cylinder_groups_match(a: &[CylinderGroup], b: &[CylinderGroup]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| within_core_rounding(a.radius - b.radius, a.radius.abs().max(b.radius.abs())) && bounds_match(a.bounds, b.bounds))
+}
+
+struct SymmetrySurfaces {
+    planes: BTreeMap<PlaneKey, Bounds>,
+    cylinders: BTreeMap<CylinderKey, Vec<CylinderGroup>>,
+}
+
+fn symmetry_surfaces_match(original: &SymmetrySurfaces, mirror: &SymmetrySurfaces) -> bool {
+    original.planes.len() == mirror.planes.len()
+        && original
+            .planes
+            .iter()
+            .zip(&mirror.planes)
+            .all(|((a_key, a_bounds), (b_key, b_bounds))| a_key == b_key && bounds_match(*a_bounds, *b_bounds))
+        && original.cylinders.len() == mirror.cylinders.len()
+        && original
+            .cylinders
+            .iter()
+            .zip(&mirror.cylinders)
+            .all(|((a_key, a_groups), (b_key, b_groups))| a_key == b_key && cylinder_groups_match(a_groups, b_groups))
+}
+
+fn symmetry_surfaces(body: &Body) -> Option<SymmetrySurfaces> {
+    let mut planes: BTreeMap<PlaneKey, Bounds> = BTreeMap::new();
+    let mut cylinders: BTreeMap<CylinderKey, Vec<(f64, Bounds)>> = BTreeMap::new();
+    for (f, face) in body.faces().iter().enumerate() {
+        let key = symmetry_surface(&face.surface)?;
+        let bounds = Bounds::new(body.face_bounds(f as Ix, &Rigid::IDENTITY));
+        match key {
+            // Coplanar face splits may differ after boolean cuts; a plane is its locus, while its
+            // union face bounds keep a blind hole bottom from matching a through-hole opening.
+            SymmetrySurface::Plane { key } => {
+                let entry = planes.entry(key).or_insert(bounds);
+                *entry = entry.union(bounds);
+            }
+            // Coaxial cylinder faces split differently on opposite sides after boolean cuts; radii
+            // and union bounds of the whole cylinder must mirror.
+            SymmetrySurface::Cylinder { key, radius } => cylinders.entry(key).or_default().push((radius, bounds)),
+        }
+    }
+    let cylinders = cylinders.into_iter().map(|(key, faces)| (key, collapse_cylinders(faces))).collect();
+    Some(SymmetrySurfaces { planes, cylinders })
+}
+
 impl Body {
+    /// Whether reflection in the horizontal plane `z = plane_z` leaves the body symmetric.
+    /// Plane and cylinder-axis coordinates compare through normalized bit keys; coplanar and
+    /// coaxial face splits are grouped by exact surface key and compared by their union face
+    /// bounds and by derived cylinder radii using the kernel's existing D229 rounding bound.
+    /// Only the section class (planes and axis-aligned cylinders) is supported; other surfaces
+    /// return `false` so that the section mark stays visible.
+    pub fn symmetric_about_z(&self, plane_z: f64) -> bool {
+        if !plane_z.is_finite() {
+            return false;
+        }
+        let Ok(reflected) = self.reflected(Vec3::new(0.0, 0.0, plane_z), Vec3::new(0.0, 0.0, 1.0)) else {
+            return false;
+        };
+        let (Some(original), Some(mirror)) = (symmetry_surfaces(self), symmetry_surfaces(&reflected)) else {
+            return false;
+        };
+        symmetry_surfaces_match(&original, &mirror)
+    }
+
     /// Intersect with z = offset, returning implicit closed rings in model XY.
     /// Supports Y-axis cylinders bounded by circular rims on transverse caps.
     /// An empty result means the plane missed the part.
@@ -578,6 +770,207 @@ mod tests {
         assert!(matches!(cap_triangles(&touching), Err(BrepError::Degenerate(_))));
         let bowtie = vec![Vec2::new(0., 0.), Vec2::new(1., 1.), Vec2::new(1., 0.), Vec2::new(0., 1.)];
         assert!(matches!(cap_triangles(&[bowtie]), Err(BrepError::Degenerate(_))));
+    }
+
+    #[test]
+    fn symmetry_check_is_exact_for_cubes_prisms_and_unsupported_bodies() {
+        let feature = TopoId::derive("cube").finish();
+        let cube = crate::cuboid(feature, Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let hash = cube.hash();
+        assert!(cube.symmetric_about_z(0.0));
+        assert!(!cube.symmetric_about_z(1.0));
+        let reflected = cube.reflected(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        assert_eq!(reflected.hash(), cube.reflected(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)).unwrap().hash());
+        assert_eq!(cube.hash(), hash, "reflection and symmetry checks must not change the body hash");
+
+        let prism = crate::prism(feature, &[Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(2.0, 3.0)], 0.0, 2.0).unwrap();
+        assert!(prism.symmetric_about_z(1.0));
+        assert!(!prism.symmetric_about_z(0.0), "the cutting plane is not the prism's symmetry plane");
+
+        // Flange profile from drawing-flange.json, turned about the Y axis: symmetric about z=0.
+        let at = crate::Axis { origin: Vec3::ZERO, axis: Vec3::new(0.0, 1.0, 0.0), start: Vec3::new(1.0, 0.0, 0.0) };
+        let flange_profile = |points: &[Vec2]| crate::ProfileLoop {
+            points: points.to_vec(),
+            vertices: (0..points.len())
+                .map(|i| {
+                    let id = TopoId::derive("flange.v").index(i as u64).finish();
+                    [id, id]
+                })
+                .collect(),
+            sides: (0..points.len()).map(|i| TopoId::derive("flange.side").index(i as u64).finish()).collect(),
+            arcs: vec![None; points.len()],
+        };
+        let points =
+            [Vec2::new(0.0, 5.0), Vec2::new(35.0, 5.0), Vec2::new(35.0, 12.5), Vec2::new(15.0, 12.5), Vec2::new(15.0, 35.0), Vec2::new(0.0, 35.0)];
+        let flange = crate::revolve(
+            &crate::Region {
+                outer: flange_profile(&points),
+                holes: Vec::new(),
+                caps: [TopoId::derive("flange.c0").finish(), TopoId::derive("flange.c1").finish()],
+            },
+            &at,
+            std::f64::consts::TAU,
+        )
+        .unwrap();
+        let flange_hash = flange.hash();
+        assert!(flange.symmetric_about_z(0.0));
+        assert!(!flange.symmetric_about_z(3.0));
+        assert_eq!(flange.hash(), flange_hash);
+
+        // A cone is outside the supported section class and must count as asymmetric.
+        let profile = crate::ProfileLoop {
+            points: vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, 5.0), Vec2::new(10.0, 2.0), Vec2::new(10.0, 0.0)],
+            vertices: (0..4)
+                .map(|i| {
+                    let id = TopoId::derive("p").index(i as u64).finish();
+                    [id, id]
+                })
+                .collect(),
+            sides: (0..4).map(|i| TopoId::derive("side").index(i as u64).finish()).collect(),
+            arcs: vec![None; 4],
+        };
+        let frustum = crate::revolve(
+            &crate::Region { outer: profile, holes: Vec::new(), caps: [TopoId::derive("c0").finish(), TopoId::derive("c1").finish()] },
+            &at,
+            std::f64::consts::TAU,
+        );
+        if let Ok(frustum) = frustum {
+            assert!(!frustum.symmetric_about_z(5.0), "cone surfaces are unsupported and must report false");
+        }
+    }
+
+    #[test]
+    fn symmetry_rejects_mismatched_mirrored_cylinder_radii_and_bounds() {
+        let at = |x: f64, z: f64, radius: f64| {
+            let surface = Surface::Cylinder(crate::Cylinder { origin: Vec3::new(x, 0.0, z), axis: Vec3::new(0.0, 1.0, 0.0), radius, convex: false });
+            match symmetry_surface(&surface).unwrap() {
+                SymmetrySurface::Cylinder { key, radius } => (key, radius),
+                SymmetrySurface::Plane { .. } => panic!("expected a cylinder key"),
+            }
+        };
+        let (positive, radius_a) = at(1.0, 3.0, 5.0);
+        let (negative, radius_b) = at(1.0, -3.0, 5.1);
+        assert_eq!(radius_a, 5.0);
+        assert_eq!(radius_b, 5.1);
+        assert_ne!(positive, negative);
+        let bounds = |top: f64| Bounds { min: Vec3::new(0.0, 0.0, -1.0), max: Vec3::new(10.0, top, 1.0) };
+        let make = |first: f64, second: f64, first_bounds: Bounds, second_bounds: Bounds| SymmetrySurfaces {
+            planes: BTreeMap::new(),
+            cylinders: BTreeMap::from([
+                (positive, collapse_cylinders(vec![(first, first_bounds)])),
+                (negative, collapse_cylinders(vec![(second, second_bounds)])),
+            ]),
+        };
+        // Mirror swaps the radii between the two cylinder axes: different radii must be rejected.
+        assert!(!symmetry_surfaces_match(&make(5.0, 5.1, bounds(5.0), bounds(5.0)), &make(5.1, 5.0, bounds(5.0), bounds(5.0))));
+        // The D229 rounding bound accepts only derived ulp noise of the same radius.
+        assert!(symmetry_surfaces_match(&make(5.0, 5.1, bounds(5.0), bounds(5.0)), &make(5.0 + 1e-15, 5.1 - 1e-15, bounds(5.0), bounds(5.0))));
+        assert!(!symmetry_surfaces_match(&make(5.0, 5.0, bounds(5.0), bounds(5.0)), &make(5.0, 5.000_001, bounds(5.0), bounds(5.0))));
+        // Same key and radius, but a different face extent along the axis is not symmetric.
+        assert!(!symmetry_surfaces_match(&make(5.0, 5.0, bounds(5.0), bounds(5.0)), &make(5.0, 5.0, bounds(3.0), bounds(5.0))));
+        let plane = PlaneKey { normal: [0, 0, 1], offset: 0 };
+        let plane_surface = |bounds: Bounds| SymmetrySurfaces { planes: BTreeMap::from([(plane, bounds)]), cylinders: BTreeMap::new() };
+        assert!(symmetry_surfaces_match(&plane_surface(bounds(5.0)), &plane_surface(bounds(5.0))));
+        assert!(!symmetry_surfaces_match(&plane_surface(bounds(5.0)), &plane_surface(bounds(4.0))));
+    }
+
+    #[test]
+    fn symmetry_rejects_blind_hole_mirrored_to_through_hole() {
+        use crate::{Arc, Curve, CurveSpec, Cylinder, FaceSpec, Plane, Vertex, build_with_curves};
+
+        // Block x in [0,20], y in [0,5], z in [-10,10] with two Y-axis holes of radius 2:
+        // a through hole at (x,z)=(5,-4) and a blind hole at (5,4) drilled from y=0 to y=3.
+        // Reflection in z=0 swaps the holes: the infinite cylinders, the blind floor plane y=3
+        // and all outer planes match, but the face bounds cannot.
+        let id = |name: &str| TopoId::derive(name).finish();
+        let mut vertices = Vec::new();
+        let mut add = |name: &str, point: Vec3| {
+            let v = id(name);
+            vertices.push(Vertex { id: v, point });
+            v
+        };
+        let (b00, b10, b11, b01) = (
+            add("b00", Vec3::new(0., 0., -10.)),
+            add("b10", Vec3::new(20., 0., -10.)),
+            add("b11", Vec3::new(20., 0., 10.)),
+            add("b01", Vec3::new(0., 0., 10.)),
+        );
+        let (t00, t10, t11, t01) = (
+            add("t00", Vec3::new(0., 5., -10.)),
+            add("t10", Vec3::new(20., 5., -10.)),
+            add("t11", Vec3::new(20., 5., 10.)),
+            add("t01", Vec3::new(0., 5., 10.)),
+        );
+
+        let tb_e = add("tb.e", Vec3::new(7., 0., -4.));
+        let tb_s = add("tb.s", Vec3::new(5., 0., -6.));
+        let tb_w = add("tb.w", Vec3::new(3., 0., -4.));
+        let tb_n = add("tb.n", Vec3::new(5., 0., -2.));
+        let tt_e = add("tt.e", Vec3::new(7., 5., -4.));
+        let tt_n = add("tt.n", Vec3::new(5., 5., -2.));
+        let tt_w = add("tt.w", Vec3::new(3., 5., -4.));
+        let tt_s = add("tt.s", Vec3::new(5., 5., -6.));
+
+        let bb_e = add("bb.e", Vec3::new(7., 0., 4.));
+        let bb_s = add("bb.s", Vec3::new(5., 0., 2.));
+        let bb_w = add("bb.w", Vec3::new(3., 0., 4.));
+        let bb_n = add("bb.n", Vec3::new(5., 0., 6.));
+        let bf_e = add("bf.e", Vec3::new(7., 3., 4.));
+        let bf_n = add("bf.n", Vec3::new(5., 3., 6.));
+        let bf_w = add("bf.w", Vec3::new(3., 3., 4.));
+        let bf_s = add("bf.s", Vec3::new(5., 3., 2.));
+
+        let vx = Vec3::new(1., 0., 0.);
+        let vy = Vec3::new(0., 1., 0.);
+        let vz = Vec3::new(0., 0., 1.);
+        let plane = |origin: Vec3, normal: Vec3| Surface::Plane(Plane { origin, normal });
+        let radius = 2.0;
+        let cylinder = |origin: Vec3| Surface::Cylinder(Cylinder { origin, axis: -vy, radius, convex: false });
+        let mut faces = vec![
+            FaceSpec {
+                id: id("face.bottom"),
+                surface: plane(Vec3::ZERO, -vy),
+                loops: vec![vec![b00, b10, b11, b01], vec![tb_e, tb_s, tb_w, tb_n], vec![bb_e, bb_s, bb_w, bb_n]],
+            },
+            FaceSpec {
+                id: id("face.top"),
+                surface: plane(Vec3::new(0., 5., 0.), vy),
+                loops: vec![vec![t00, t01, t11, t10], vec![tt_e, tt_n, tt_w, tt_s]],
+            },
+            FaceSpec { id: id("face.floor"), surface: plane(Vec3::new(5., 3., 4.), -vy), loops: vec![vec![bf_e, bf_n, bf_w, bf_s]] },
+            FaceSpec { id: id("face.x0"), surface: plane(Vec3::ZERO, -vx), loops: vec![vec![b00, b01, t01, t00]] },
+            FaceSpec { id: id("face.x20"), surface: plane(Vec3::new(20., 0., 0.), vx), loops: vec![vec![b10, t10, t11, b11]] },
+            FaceSpec { id: id("face.zm10"), surface: plane(Vec3::new(0., 0., -10.), -vz), loops: vec![vec![b00, t00, t10, b10]] },
+            FaceSpec { id: id("face.zp10"), surface: plane(Vec3::new(0., 0., 10.), vz), loops: vec![vec![b01, b11, t11, t01]] },
+        ];
+        let mut curves = Vec::new();
+        let arc = |from: TopoId, to: TopoId, center: Vec3, axis: Vec3, curves: &mut Vec<CurveSpec>| {
+            curves.push(CurveSpec { from, to, curve: Curve::Arc(Arc { center, axis, radius }) });
+        };
+        let through_bottom = [[tb_e, tb_s], [tb_s, tb_w], [tb_w, tb_n], [tb_n, tb_e]];
+        let through_top = [[tt_e, tt_n], [tt_n, tt_w], [tt_w, tt_s], [tt_s, tt_e]];
+        let through_loops = [[tb_e, tt_e, tt_s, tb_s], [tb_s, tt_s, tt_w, tb_w], [tb_w, tt_w, tt_n, tb_n], [tb_n, tt_n, tt_e, tb_e]];
+        for k in 0..4 {
+            faces.push(FaceSpec {
+                id: id(&format!("hole.t.{k}")),
+                surface: cylinder(Vec3::new(5., 0., -4.)),
+                loops: vec![through_loops[k].to_vec()],
+            });
+            arc(through_bottom[k][0], through_bottom[k][1], Vec3::new(5., 0., -4.), vy, &mut curves);
+            arc(through_top[k][0], through_top[k][1], Vec3::new(5., 5., -4.), -vy, &mut curves);
+        }
+        let blind_bottom = [[bb_e, bb_s], [bb_s, bb_w], [bb_w, bb_n], [bb_n, bb_e]];
+        let blind_floor = [[bf_e, bf_n], [bf_n, bf_w], [bf_w, bf_s], [bf_s, bf_e]];
+        let blind_loops = [[bb_e, bf_e, bf_s, bb_s], [bb_s, bf_s, bf_w, bb_w], [bb_w, bf_w, bf_n, bb_n], [bb_n, bf_n, bf_e, bb_e]];
+        for k in 0..4 {
+            faces.push(FaceSpec { id: id(&format!("hole.b.{k}")), surface: cylinder(Vec3::new(5., 0., 4.)), loops: vec![blind_loops[k].to_vec()] });
+            arc(blind_bottom[k][0], blind_bottom[k][1], Vec3::new(5., 0., 4.), vy, &mut curves);
+            arc(blind_floor[k][0], blind_floor[k][1], Vec3::new(5., 3., 4.), -vy, &mut curves);
+        }
+        let body = build_with_curves(vertices, faces, curves).unwrap();
+        body.validate().unwrap();
+        assert!(body.volume() > 1800.0 && body.volume() < 1950.0, "volume {}", body.volume());
+        assert!(!body.symmetric_about_z(0.0), "a blind hole and a through hole cannot mirror each other");
     }
 
     #[test]

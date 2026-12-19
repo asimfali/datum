@@ -95,6 +95,11 @@ pub enum DrawingEdit {
         index: usize,
         standard: String,
     },
+    RenameSection {
+        index: usize,
+        view: DimensionView,
+        letter: String,
+    },
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -149,6 +154,9 @@ pub fn run_drawing(command: &DrawingCommand) -> Result<Value, String> {
                 session.update_sheet_format(*index, format, orientation.as_deref())?;
             }
             DrawingEdit::UpdateSheetStandard { index, standard } => session.update_sheet_standard(*index, standard)?,
+            DrawingEdit::RenameSection { index, view, letter } => {
+                session.rename_section(*index, *view, letter, &mut preview, &|_| None)?;
+            }
         }
     }
     if command.pdf.is_some() && session.is_modified() && !command.save {
@@ -454,6 +462,92 @@ mod tests {
         assert_eq!(fs::read(&other_json).unwrap(), b"keep");
         assert_eq!(fs::read(&first).unwrap(), original);
         assert_eq!(fs::read(&model).unwrap(), model_bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rename_section_edits_letter_and_rejects_invalid_or_used_letters() {
+        let dir = project_dir("rename-section");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings");
+        fs::copy(fixtures.join("flange-drill.json"), dir.join("drawings/flange-drill.json")).unwrap();
+        let path = dir.join("drawings/section.drawing.json");
+        let text = include_str!("../../../../tests/drawings/flange-section.drawing.json");
+        fs::write(&path, text).unwrap();
+
+        let command: DrawingCommand = serde_json::from_value(json!({
+            "path": path,
+            "edits": [{"op": "rename_section", "index": 0, "view": {"instance": 2}, "letter": "Б"}],
+            "save": true
+        }))
+        .unwrap();
+        let result = run_drawing(&command).unwrap();
+        assert_eq!(result["saved"], json!(true));
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let sections: Vec<_> =
+            saved["sheets"][0]["metadata"]["drawing.views"].as_array().unwrap().iter().filter(|view| view.get("section").is_some()).collect();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0]["section"]["letter"], json!("Б"));
+        let document = DrawingDocument::open(&path).unwrap();
+        let rendered = super::super::DrawingPreview::default().render(&document).unwrap();
+        assert!(rendered.pages[0].sheet.texts.iter().any(|text| text.text == "Б\u{2014}Б"));
+        assert!(!rendered.pages[0].sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+        let section = rendered.pages[0].views.iter().find(|view| view.is_section()).unwrap();
+        let mark = rendered.pages[0].section_mark_geometry(section).unwrap();
+        assert_eq!(mark.texts.iter().filter(|text| text.text == "Б").count(), 2);
+
+        // Without save the in-memory result changes but the file stays untouched.
+        let before = fs::read(&path).unwrap();
+        let preview = run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![DrawingEdit::RenameSection { index: 0, view: DimensionView::Instance(2), letter: "В".into() }],
+            save: false,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap();
+        assert_eq!(preview["saved"], json!(false));
+        let preview_section =
+            preview["sheets"][0]["metadata"]["drawing.views"].as_array().unwrap().iter().find(|v| v.get("section").is_some()).unwrap();
+        assert_eq!(preview_section["section"]["letter"], json!("В"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        // Invalid and already used letters are rejected with the file untouched.
+        let error = run_drawing(&DrawingCommand {
+            path: path.clone(),
+            edits: vec![DrawingEdit::RenameSection { index: 0, view: DimensionView::Instance(2), letter: "Х".into() }],
+            save: true,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap_err();
+        assert!(error.contains("invalid section letter"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let two_path = dir.join("drawings/two-sections.drawing.json");
+        let mut two: Value = serde_json::from_str(text).unwrap();
+        let views = two["sheets"][0]["metadata"]["drawing.views"].as_array_mut().unwrap();
+        views[1]["section"]["letter"] = json!("В");
+        views[1]["origin"] = json!([110.0, 80.0]);
+        let mut second = views[1].clone();
+        second["id"] = json!(3);
+        second["section"]["letter"] = json!("Б");
+        second["origin"] = json!([170.0, 80.0]);
+        views.push(second);
+        fs::write(&two_path, serde_json::to_vec_pretty(&two).unwrap()).unwrap();
+        let before_two = fs::read(&two_path).unwrap();
+        let error = run_drawing(&DrawingCommand {
+            path: two_path.clone(),
+            edits: vec![DrawingEdit::RenameSection { index: 0, view: DimensionView::Instance(2), letter: "Б".into() }],
+            save: true,
+            pdf: None,
+            monochrome: None,
+            thin_lines: None,
+        })
+        .unwrap_err();
+        assert!(error.contains("already used"), "{error}");
+        assert_eq!(fs::read(&two_path).unwrap(), before_two);
         fs::remove_dir_all(dir).unwrap();
     }
 

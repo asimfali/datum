@@ -10,7 +10,7 @@ use mcadr_brep::TopoId;
 use mcadr_drawing::font::FontStore;
 use mcadr_drawing::pdf::Geometry;
 use mcadr_model::drawing::dimensions::{DimensionView, DrawingAnnotation, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY};
-use mcadr_model::drawing::{DimensionOverlay, DrawingPage, STANDARD_KEY, TABLE_KEY};
+use mcadr_model::drawing::{DimensionOverlay, DrawingPage, STANDARD_KEY, SectionMarkGeometry, TABLE_KEY};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -24,10 +24,8 @@ mod sketch_view;
 use dimensions::DimensionTool;
 pub(crate) use placement::{Control, DirectionPick};
 
-use mcadr_drawing::sheet::LayerAssignments;
+use mcadr_drawing::sheet::{DrawingElement, LayerAssignments};
 pub(crate) const SELECTED: Color32 = Color32::from_rgb(225, 106, 32);
-/// Screen-only overlay colour for the cutting-plane trace and viewing arrow.
-pub(crate) const SECTION_TRACE: Color32 = Color32::from_rgb(128, 0, 160);
 
 pub type PreviewResult = Arc<Result<Preview, String>>;
 
@@ -121,6 +119,8 @@ pub(crate) struct DrawingView {
     sketch_place: Option<mcadr_model::drawing::SketchView>,
     /// Text being edited for the selected section contour's offset.
     section_offset: Option<(String, mcadr_model::drawing::dimensions::DimensionView, u64, String)>,
+    /// Text being edited for the selected section contour's designation letter.
+    section_letter: Option<(String, mcadr_model::drawing::dimensions::DimensionView, Option<String>, String)>,
 }
 
 pub(crate) enum DrawingAction<'a> {
@@ -499,25 +499,46 @@ fn page_area(canvas: Rect, paper: Rect) -> Rect {
     Rect::from_min_max(egui::pos2(paper.left(), canvas.top().min(paper.top())), paper.max)
 }
 
-/// Temporary screen overlay: cutting-plane trace across the parent view and a viewing arrow
-/// pointing from the chosen ±Z side. Never added to sheet strokes, texts or PDF.
-pub(crate) fn paint_section_trace(painter: &egui::Painter, point: &impl Fn([f64; 2]) -> Pos2, trace: [[f64; 2]; 2], direction: ProjectionDirection) {
-    let [a, b] = trace;
-    let trace_stroke = Stroke::new(1.5, SECTION_TRACE);
-    painter.line_segment([point(a), point(b)], trace_stroke);
-    let side = match direction {
-        ProjectionDirection::Top => 1.0,
-        ProjectionDirection::Bottom => -1.0,
-        _ => return,
-    };
-    let mid_x = f64::midpoint(a[0], b[0]);
-    let trace_y = f64::midpoint(a[1], b[1]);
-    let tail = [mid_x, trace_y + side * 8.0];
-    let head = [mid_x, trace_y + side * 1.0];
-    let wing_y = trace_y + side * 4.0;
-    painter.line_segment([point(tail), point(head)], trace_stroke);
-    painter.line_segment([point(head), point([mid_x - 2.0, wing_y])], trace_stroke);
-    painter.line_segment([point(head), point([mid_x + 2.0, wing_y])], trace_stroke);
+fn screen_color(page: &DrawingPage, screen_colors: &BTreeMap<String, [u8; 3]>, element: DrawingElement) -> Color32 {
+    let [r, g, b] = screen_colors.get(LayerAssignments::field_key(element)).copied().unwrap_or_else(|| page.sheet.color(element));
+    Color32::from_rgb(r, g, b)
+}
+
+/// Paints section designation strokes and texts with the sheet fonts, as `paint_page` does.
+pub(crate) fn paint_section_mark(
+    painter: &egui::Painter,
+    fonts: &FontStore,
+    page: &DrawingPage,
+    screen_colors: &BTreeMap<String, [u8; 3]>,
+    mark: &SectionMarkGeometry,
+    point: impl Fn([f64; 2]) -> Pos2,
+    scale: f32,
+) {
+    for stroke in &mark.strokes {
+        let color = screen_color(page, screen_colors, stroke.element);
+        let width = stroke.width_mm as f32 * scale;
+        match stroke.geometry {
+            Geometry::Line { from, to } => {
+                painter.line_segment([point(from), point(to)], Stroke::new(width, color));
+            }
+            Geometry::Triangle { points } => {
+                painter.add(egui::Shape::convex_polygon(points.map(&point).to_vec(), color, egui::Stroke::NONE));
+            }
+            Geometry::Arc { center, radius_mm, start_rad, sweep_rad } => {
+                let points = arc_points(center, radius_mm, start_rad, sweep_rad, &point);
+                painter.add(egui::Shape::line(points, Stroke::new(width, color)));
+            }
+        }
+    }
+    let mut families = BTreeMap::new();
+    for text in &mark.texts {
+        let Ok(face) = fonts.resolve_style(&text.style) else { continue };
+        let family = families.entry(face.hash().0).or_insert_with(|| crate::fonts::project_family(painter.ctx(), face));
+        if let Some(family) = family {
+            let color = screen_color(page, screen_colors, text.element);
+            crate::fonts::paint_placed(painter, face, family.clone(), text, point(text.anchor), scale, color);
+        }
+    }
 }
 
 fn moved_views(
@@ -644,6 +665,7 @@ impl Standalone {
             });
             self.pages_generation = self.pages_generation.wrapping_add(1);
             self.view.section_offset = None;
+            self.view.section_letter = None;
         }
     }
 
@@ -746,6 +768,7 @@ impl Standalone {
                 self.render_needed = true;
                 self.error = None;
                 self.view.section_offset = None;
+                self.view.section_letter = None;
             }
             Err(error) => self.error = Some(error.clone()),
         }
@@ -1054,6 +1077,7 @@ impl Standalone {
     pub(crate) fn select_view(&mut self, index: usize, key: DimensionView) {
         if self.view.selected_view != Some((index, key)) {
             self.view.section_offset = None;
+            self.view.section_letter = None;
         }
         self.view.selected_view = Some((index, key));
         let name = self.pages().get(index).map(|page| page.name.clone());
@@ -1076,6 +1100,7 @@ impl Standalone {
         self.view.selected_view = None;
         self.view.selected_edge = None;
         self.view.section_offset = None;
+        self.view.section_letter = None;
         self.isolation = None;
     }
 
@@ -1237,6 +1262,7 @@ impl Standalone {
             let command = self.view.creation.take();
             self.select_sheet(sheet);
             self.view.section_offset = None;
+            self.view.section_letter = None;
             self.view.creation = command;
             self.view.selected_view = page_index.map(|page| (page, key));
             rename = None;
@@ -1321,6 +1347,7 @@ impl Standalone {
                     self.replacement = Some(candidate);
                     self.pages_generation = self.pages_generation.wrapping_add(1);
                     self.view.section_offset = None;
+                    self.view.section_letter = None;
                 }
                 Ok(Err(error)) => self.error = Some(error),
                 Err(error) => self.error = Some(error.to_string()),
@@ -1354,6 +1381,7 @@ impl Standalone {
                         self.error = None;
                         self.pages_generation = self.pages_generation.wrapping_add(1);
                         self.view.section_offset = None;
+                        self.view.section_letter = None;
                     }
                     Err(error) => {
                         self.error = Some(error);
@@ -1549,6 +1577,7 @@ impl Preview {
             view.selected_view = None;
             view.selected_edge = None;
             view.section_offset = None;
+            view.section_letter = None;
             ui.ctx().request_repaint();
         }
         let hover = response.hover_pos();
@@ -1583,6 +1612,7 @@ impl Preview {
                     let axes = page.views.iter().find(|candidate| candidate.key() == key).map_or_else(BTreeSet::new, |view| linked_axes(page, view));
                     if view.selected_view != Some((index, key)) {
                         view.section_offset = None;
+                        view.section_letter = None;
                     }
                     view.selected_view = Some((index, key));
                     view.selected_edge = None;
@@ -1664,6 +1694,7 @@ impl Preview {
                     {
                         if view.selected_view != Some((index, v.key())) {
                             view.section_offset = None;
+                            view.section_letter = None;
                         }
                         view.selected_view = Some((index, v.key()));
                     }
@@ -1710,17 +1741,6 @@ impl Preview {
                     pick = Some(DrawingAction::Select(page, id));
                 }
             }
-            if view.creation.is_none()
-                && let Some((_, key)) = view.selected_view.filter(|(sheet, _)| *sheet == index)
-                && let Some(section) = page.views.iter().find(|view| view.key() == key && view.is_section())
-                && let Some(section_preview) = page.section_preview(section)
-                && let Some(parent_key) = section.parent
-                && let Some(parent) = page.views.iter().find(|view| view.key() == parent_key)
-                && let Some(projection) = page.view_projection(parent)
-            {
-                let trace = section_preview.trace().map(|point| projection.project_frame_point(parent, point));
-                paint_section_trace(&painter, &point, trace, section.direction);
-            }
             if let Some(drag) = view.move_drag.as_ref().filter(|drag| drag.page == index && drag.delta != [0.0, 0.0]) {
                 let keys = drag.keys();
                 let stroke = placement::preview_stroke(moved_views_fit(page, &keys, drag.delta));
@@ -1739,7 +1759,8 @@ impl Preview {
                     .filter(|(sheet, _)| *sheet == index)
                     .and_then(|(_, key)| page.views.iter().find(|view| view.key() == key).cloned());
                 let hover_pos = hover.filter(|&p| area.contains(p));
-                if let Some(candidate) = cmd.preview(page, parent, view.scale, &painter, point, local, hover_pos, pointer)
+                if let Some(candidate) =
+                    cmd.preview(page, parent, view.scale, scale, &painter, &self.fonts, screen_colors, point, local, hover_pos, pointer)
                     && pointer.is_some()
                 {
                     pick = Some(DrawingAction::Create(candidate));
@@ -1779,10 +1800,7 @@ impl Preview {
         let mut pick = None;
         let mut distance = 6.0_f32.powi(2);
         let clip = painter.clip_rect();
-        let color = |element| {
-            let [r, g, b] = screen_colors.get(LayerAssignments::field_key(element)).copied().unwrap_or_else(|| page.sheet.color(element));
-            Color32::from_rgb(r, g, b)
-        };
+        let color = |element| screen_color(page, screen_colors, element);
         for line in &page.sheet.lines {
             let [from, to] = line.stroke_endpoints().map(&point);
             let width = line.width_mm as f32 * scale;
@@ -2248,6 +2266,44 @@ mod tests {
         run_show(&mut drawing, &ctx);
         wait_for_preview(&mut drawing);
         assert!(drawing.pages()[1].unresolved_dimensions.is_empty());
+    }
+
+    #[test]
+    fn attached_section_detaches_only_when_moved_across_its_link_axis() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("datum-section-detach-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        fs::copy(root.join("tests/drawings/flange-drill.json"), dir.join("flange-drill.json")).unwrap();
+        let mut drawing: Value = serde_json::from_str(&fs::read_to_string(root.join("tests/drawings/flange-section.drawing.json")).unwrap()).unwrap();
+        let view = &mut drawing["sheets"][0]["metadata"][VIEWS_KEY][1];
+        view["side"] = serde_json::json!("below");
+        view["origin"] = serde_json::json!([60.0, 80.0]);
+        let path = dir.join("section.drawing.json");
+        fs::write(&path, serde_json::to_vec_pretty(&drawing).unwrap()).unwrap();
+        let doc = DrawingDocument::open(&path).unwrap();
+        let page = DrawingPreview::default().render(&doc).unwrap().pages.remove(0);
+        let section_key = DimensionView::Instance(2);
+        let parent_key = DimensionView::Instance(1);
+        let section = page.views.iter().find(|view| view.key() == section_key).unwrap();
+        assert_eq!(section.side, Some(mcadr_model::drawing::ProjectionSide::Below));
+        assert!(!section.detached);
+        assert_eq!(section.origin[0], page.views.iter().find(|view| view.key() == parent_key).unwrap().origin[0]);
+
+        let horizontal = detached_for_move(&page, section_key, [1.0, 0.0], false);
+        assert!(horizontal.contains(&section_key), "moving a section along its aligned axis detaches it");
+        let vertical = detached_for_move(&page, section_key, [0.0, 1.0], false);
+        assert!(vertical.is_empty(), "moving a section along the projection direction keeps the link");
+        let moved = moved_views(&page, &BTreeSet::from([section_key]), [1.0, 0.0], &horizontal);
+        let moved_section = moved.iter().find(|view| view.key() == section_key).unwrap();
+        assert!(moved_section.detached);
+        assert_eq!(moved_section.origin[0], section.origin[0] + 1.0);
+
+        let parent_detach = detached_for_move(&page, parent_key, [1.0, 0.0], false);
+        assert!(parent_detach.contains(&section_key), "moving the parent alone detaches the aligned section");
+        assert!(detached_for_move(&page, parent_key, [1.0, 0.0], true).is_empty(), "moving the whole family keeps attachments");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn scaling_fixture(tag: &str) -> (PathBuf, PathBuf) {

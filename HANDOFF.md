@@ -4,7 +4,7 @@
 
 ## Задача
 
-**[В2](status/ESKD/views.md), D488–D491.** В ветке `feat/flange-section-visibility` после #392 реализованы и приняты автором в Windows (`e23340d`) видимость за плоскостью разреза (D489), классификация областей материала `SectionRegion` и вырождения (D490), а также штриховка по ГОСТ 2.306-68 с параметрами `HatchStyle` в СТП (D491) для [фланца](tests/drawings/flange-section.drawing.json). DeepSeek провёл ревью и `scripts/check.sh`, PDF совпал на 1/4/16 потоках. Открыт PR. Далее после слияния — обозначение разреза А–А, стрелки и связь линии сечения по В2.
+**[В2](status/ESKD/views.md), D492.** В `feat/section-designation` готово и проверено в Windows (`3740f14`) обозначение разреза по ГОСТ 2.305-2008: след, стрелки с ножкой, буквы, «А—А» (с масштабом), правило п. 6.7 (`symmetric_about_z` с границами граней, отвязка при `Top ↔ Bottom`), `section.letter`, `rename_section`, `SectionMarkStyle` (алфавит/исключения в СТП). `scripts/check.sh` зелёный, PDF совпал на 1/4/16 потоках. Открыт PR.
 
 **[В1.5 §5](status/drawing-documents.md), D485–D487.** Вынос вверх, параллельные проекции и кэш контуров. Замеры Criterion в плане. В Windows проверить перенос за верхней кромкой и D483–D484 на копии drawing.mdw с test25.json.
 
@@ -20,7 +20,7 @@
 
 **[Несимметричные фаски](status/asymmetric-chamfer.md), D420–D425.** Эскиз и тело приняты в Windows, #344. Просвет стрелок D426 принят, порог 6 мм. Осталась ручная сверка пресетов и предпросмотра в Windows.
 
-**[ЕСКД, этап 3](status/ESKD/03-groups.md), D427–D449.** Принято по PDF v3; [тексты и таблицы](status/ESKD/text-and-tables.md) закрыты, [СТП](status/ESKD/settings.md) принята. **Новые параметры правил сразу добавлять в настройки СТП** ([план](status/ESKD/README.md)). [Виды](status/ESKD/views.md): В0 и В1 приняты автором в Windows. Виды, опоры и удаление — `placement.rs`, `deletion.rs`, `dimensions.rs`, `session.rs`. В2 начат в `feat/flange-section` от #362. D451 — контуры фланца в `datum-brep/src/section.rs`, тест `flange_section_xy` в `datum-model/src/drawing.rs`. Гиб 60°, угол 120° сверить на этапе 5. Сокращение лишних действий в редакторе видов — отдельная работа.
+**[ЕСКД, этап 3](status/ESKD/03-groups.md), D427–D449.** Принято по PDF v3; [тексты и таблицы](status/ESKD/text-and-tables.md) закрыты, [СТП](status/ESKD/settings.md) принята. **Новые параметры правил сразу добавлять в настройки СТП** ([план](status/ESKD/README.md)). [Виды](status/ESKD/views.md): В0–В2 выполнены (D451, D488–D492). Виды, опоры и удаление — `placement.rs`, `deletion.rs`, `dimensions.rs`, `session.rs`. Гиб 60°, угол 120° сверить на этапе 5. Сокращение лишних действий в редакторе видов — отдельная работа.
 
 **Отбортовки (D352–D373).** Влиты (PR #317, #320). Осталась приёмка зеркал и посадочных размеров в Windows, включая `test26.json`. [План](status/path-flange.md).
 
@@ -40,7 +40,7 @@
 
 ## Следующий шаг
 
-- В1.5 §3 — источники видов и фрагменты (D453), затем перенос листов и В2 (разрез, видимость, штриховка).
+- UX редактора чертежа (удаление видов по `Del` на самостоятельных листах, разделение создания/свойств), [настройка размеров](status/ESKD/dimension-tuning.md) и В3 (рис. 61).
 - Массив и зеркало: осталась ручная приёмка (`test17.json`). [План](status/mirror-flange-group.md).
 - Массив листа (D339–D341): дальше — ветвящиеся развёртки и перенос узлов. [План](status/part-feature-pattern.md).
 - Осталась ручная приёмка «Кромки». [План](status/part-feature-selection.md). Уточнить приёмку `test11.json` (фланец до грани, [план](status/flange-to-face-side.md)).
