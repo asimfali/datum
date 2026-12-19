@@ -44,7 +44,7 @@ mod linked;
 mod standard;
 use dimensions::{
     Anchor, DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, SectionCylinderView, TECHNICAL_REQUIREMENTS_KEY,
-    chain_ends, stagger_sides,
+    chain_ends, clip_segment_to_circle, stagger_sides,
 };
 pub use linked::TABLE_KEY;
 pub use linked::{LinkedTable, TableRow, TableSource};
@@ -1240,7 +1240,26 @@ fn section_hatch_strokes(page: &DrawingPage, template: &StandardTemplate, masks:
     let mut strokes = Vec::new();
     for (key, preview) in &page.sections {
         let Some(view) = page.views.iter().find(|view| view.key() == *key) else { continue };
-        let regions = preview.hatch_regions(view);
+        let (regions, detail_clip) = if let Some(detail) = &view.detail {
+            let transform = ViewTransform {
+                origin: view.origin,
+                minimum: [detail.center[0] - detail.radius, detail.center[1] - detail.radius],
+                scale: view.scale,
+            };
+            let mapped = preview
+                .material_regions()
+                .iter()
+                .map(|region| HatchRegion {
+                    outer: region.outer.iter().map(|&p| transform.paper(p.into())).collect(),
+                    holes: region.holes.iter().map(|h| h.iter().map(|&p| transform.paper(p.into())).collect()).collect(),
+                })
+                .collect();
+            let wavy_paper: Vec<Vec2> =
+                circular_wavy_polygon(Vec2::from(detail.center), detail.radius).into_iter().map(|p| Vec2::from(transform.paper(p.into()))).collect();
+            (mapped, Some(wavy_paper))
+        } else {
+            (preview.hatch_regions(view), None)
+        };
         let clip_paper = preview.geometry.hatch_clip_x.map(|(bx, keep_right)| {
             let transform = preview.transform(view);
             (transform.paper([bx, 0.0])[0], keep_right)
@@ -1248,25 +1267,35 @@ fn section_hatch_strokes(page: &DrawingPage, template: &StandardTemplate, masks:
         for geometry in hatch_regions(&regions, &template.hatch, &padded_masks) {
             match geometry {
                 Geometry::Line { from, to } => {
-                    let clipped = if let Some((bx, keep_right)) = clip_paper {
-                        let Some([a, b]) = clip_segment_x(Vec2::from(from), Vec2::from(to), bx, keep_right) else { continue };
-                        (a.into(), b.into())
-                    } else {
-                        (from, to)
-                    };
-                    strokes.push(Stroke {
-                        element: DrawingElement::Thin,
-                        geometry: Geometry::Line { from: clipped.0, to: clipped.1 },
-                        width_mm: thin.width_mm,
-                        dash_mm: &[],
-                        dash_phase_mm: 0.0,
-                        round_caps: true,
-                    });
+                    let (mut a, mut b) = (Vec2::from(from), Vec2::from(to));
+                    if let Some((bx, keep_right)) = clip_paper {
+                        let Some([ca, cb]) = clip_segment_x(a, b, bx, keep_right) else { continue };
+                        a = ca;
+                        b = cb;
+                    }
+                    let pieces = if let Some(poly) = &detail_clip { clip_segment_to_polygon(a, b, poly) } else { vec![[a, b]] };
+                    for [pa, pb] in pieces {
+                        strokes.push(Stroke {
+                            element: DrawingElement::Thin,
+                            geometry: Geometry::Line { from: pa.into(), to: pb.into() },
+                            width_mm: thin.width_mm,
+                            dash_mm: &[],
+                            dash_phase_mm: 0.0,
+                            round_caps: true,
+                        });
+                    }
                 }
                 Geometry::Triangle { points } => {
                     if let Some((bx, keep_right)) = clip_paper {
                         let cx = (points[0][0] + points[1][0] + points[2][0]) / 3.0;
                         if (keep_right && cx < bx) || (!keep_right && cx > bx) {
+                            continue;
+                        }
+                    }
+                    if let Some(poly) = &detail_clip {
+                        let cx = (points[0][0] + points[1][0] + points[2][0]) / 3.0;
+                        let cy = (points[0][1] + points[1][1] + points[2][1]) / 3.0;
+                        if !point_in_polygon(Vec2::new(cx, cy), poly) {
                             continue;
                         }
                     }
@@ -1789,6 +1818,51 @@ pub enum SectionSupports {
     Anchors { anchors: [Anchor; 2] },
 }
 
+/// Auxiliary view along a non-standard direction (GOST 2.305-2008, cl. 5.4–5.6, 9.15).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuxiliaryView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotation_deg: f64,
+}
+
+/// Boundary style for a local view (GOST 2.305-2008, cl. 5.7, fig. 12).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalBoundary {
+    #[default]
+    Natural,
+    Wavy,
+}
+
+/// Local view limited to a circular region on the parent view (GOST 2.305-2008, cl. 5.7).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LocalView {
+    pub center: [f64; 2],
+    pub radius: f64,
+    #[serde(default)]
+    pub boundary: LocalBoundary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter: Option<String>,
+}
+
+/// Enlarged detail element (GOST 2.305-2008, cl. 8.1–8.3, fig. 42).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DetailView {
+    pub center: [f64; 2],
+    pub radius: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shelf_offset: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_section: Option<SectionView>,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DrawingView {
@@ -1801,6 +1875,12 @@ pub struct DrawingView {
     /// Section contours derive their plane from the parent view, not from a fake projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<SectionView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auxiliary: Option<AuxiliaryView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<DetailView>,
     /// Authoritative for linked views. Older files specify only the resulting direction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side: Option<ProjectionSide>,
@@ -1838,6 +1918,18 @@ impl DrawingView {
 
     pub fn is_section(&self) -> bool {
         self.section.is_some()
+    }
+
+    pub fn is_auxiliary(&self) -> bool {
+        self.auxiliary.is_some()
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local.is_some()
+    }
+
+    pub fn is_detail(&self) -> bool {
+        self.detail.is_some()
     }
 }
 
@@ -1925,17 +2017,29 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
                 return Err("section contour side does not match its viewing direction".into());
             }
         }
+        if v.detail.is_some() {
+            if v.id.is_none() {
+                return Err("detail views require an instance ID".into());
+            }
+            if v.parent.is_none() {
+                return Err("detail views require a parent view".into());
+            }
+        }
         if let Some(parent) = v.parent {
-            if v.support.is_some() || v.plane.is_some() {
+            if (v.support.is_some() || v.plane.is_some()) && v.auxiliary.is_none() {
                 return Err("only root views can reference a face or plane".into());
             }
             let Some(&j) = indices.get(&parent) else {
-                if v.section.is_some() {
+                if v.section.is_some() || v.detail.is_some() {
                     ready.push(i);
                     continue;
                 }
                 return Err(format!("missing parent {parent:?}"));
             };
+            if v.detail.is_some() || v.auxiliary.is_some() || v.local.is_some() {
+                ready.push(i);
+                continue;
+            }
             if v.section.is_some() {
                 children[j].push((i, None));
             } else {
@@ -2259,6 +2363,88 @@ fn clip_segment_x(a: Vec2, b: Vec2, boundary_x: f64, keep_right: bool) -> Option
 fn vertical_edge_on_axis(lines: &[[Vec2; 2]], axis_x: f64, scale: f64) -> bool {
     let tol = scale.max(1.0) * 1e-6;
     lines.iter().any(|&[a, b]| (a.x - axis_x).abs() <= tol && (b.x - axis_x).abs() <= tol && (a.y - b.y).abs() > tol)
+}
+
+fn circular_wavy_polygon(center: Vec2, radius: f64) -> Vec<Vec2> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Vec::new();
+    }
+    let waves = 8usize;
+    let steps = 64usize;
+    let amp = (radius * 0.04).clamp(0.3, 1.0);
+    let mut out = Vec::with_capacity(steps);
+    for i in 0..steps {
+        let angle = i as f64 / steps as f64 * std::f64::consts::TAU;
+        let r = radius + amp * libm::sin(angle * waves as f64);
+        let (sin, cos) = libm::sincos(angle);
+        out.push(Vec2::new(center.x + r * cos, center.y + r * sin));
+    }
+    out
+}
+
+fn polygon_edges(poly: &[Vec2]) -> Vec<[Vec2; 2]> {
+    if poly.len() < 2 {
+        return Vec::new();
+    }
+    (0..poly.len()).map(|i| [poly[i], poly[(i + 1) % poly.len()]]).collect()
+}
+
+fn point_in_polygon(p: Vec2, poly: &[Vec2]) -> bool {
+    let mut inside = false;
+    let mut j = poly.len().saturating_sub(1);
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[j]);
+        if (a.y > p.y) != (b.y > p.y) {
+            let x_cross = a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y);
+            if p.x < x_cross {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn clip_segment_to_polygon(a: Vec2, b: Vec2, poly: &[Vec2]) -> Vec<[Vec2; 2]> {
+    if poly.len() < 3 || a == b {
+        return Vec::new();
+    }
+    let ab = Vec2::new(b.x - a.x, b.y - a.y);
+    let mut ts = vec![0.0_f64, 1.0_f64];
+    for i in 0..poly.len() {
+        let c = poly[i];
+        let d = poly[(i + 1) % poly.len()];
+        let cd = Vec2::new(d.x - c.x, d.y - c.y);
+        let denom = ab.x * cd.y - ab.y * cd.x;
+        if denom.abs() <= 1e-12 {
+            continue;
+        }
+        let ac = Vec2::new(c.x - a.x, c.y - a.y);
+        let t = (ac.x * cd.y - ac.y * cd.x) / denom;
+        let u = (ac.x * ab.y - ac.y * ab.x) / denom;
+        if t > 0.0 && t < 1.0 && (-1e-12..=1.0 + 1e-12).contains(&u) {
+            ts.push(t);
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    ts.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+    let mut out = Vec::new();
+    for pair in ts.windows(2) {
+        let (t0, t1) = (pair[0], pair[1]);
+        if t1 - t0 <= 1e-12 {
+            continue;
+        }
+        let mid_t = (t0 + t1) * 0.5;
+        let mid = Vec2::new(a.x + ab.x * mid_t, a.y + ab.y * mid_t);
+        if point_in_polygon(mid, poly) {
+            let p0 = if t0 == 0.0 { a } else { Vec2::new(a.x + ab.x * t0, a.y + ab.y * t0) };
+            let p1 = if t1 == 1.0 { b } else { Vec2::new(a.x + ab.x * t1, a.y + ab.y * t1) };
+            if p0 != p1 {
+                out.push([p0, p1]);
+            }
+        }
+    }
+    out
 }
 
 fn make_wavy_boundary(x: f64, y_min: f64, y_max: f64) -> Vec<[Vec2; 2]> {
@@ -3873,6 +4059,9 @@ fn automatic_views(size: mcadr_math::Vec3, area: SheetRect, style: &TextStyle) -
             plane: None,
             parent: (i != 0).then_some(DimensionView::Front),
             section: None,
+            auxiliary: None,
+            local: None,
+            detail: None,
             legacy_key: None,
             side: [None, Some(ProjectionSide::Below), Some(ProjectionSide::Right)][i],
             detached: false,
@@ -3945,7 +4134,7 @@ fn layout_body(
     let centerline_layer = template.resolved_layer(DrawingElement::Centerline);
     let mut directions = if editing { ProjectionDirection::STANDARD[..3].to_vec() } else { Vec::new() };
     for v in &placements {
-        if v.is_section() {
+        if v.is_section() || v.is_detail() {
             continue;
         }
         if !directions.contains(&v.direction) {
@@ -3962,7 +4151,7 @@ fn layout_body(
     page.views = placements;
     for i in 0..page.views.len() {
         let placement = page.views[i].clone();
-        if placement.is_section() {
+        if placement.is_section() || placement.is_detail() {
             continue;
         }
         let view = placement.key();
@@ -3980,22 +4169,85 @@ fn layout_body(
             return Err(format!("view {view:?} lies outside the sheet"));
         }
         let projection = &views[index];
-        let transform = page.projections[index].transform(&placement);
+        let base_transform = page.projections[index].transform(&placement);
+        let base_geometry = DimensionGeometry::orthographic(Arc::clone(&projection.targets), base_transform, template, style.clone());
+        let (transform, geometry, draw_lines, wavy_boundary) = if let Some(local) = &placement.local {
+            let center = Vec2::from(local.center);
+            let r = local.radius;
+            let wavy_poly = if local.boundary == LocalBoundary::Wavy { circular_wavy_polygon(center, r) } else { Vec::new() };
+            let clipped_lines: Vec<([Vec2; 2], Option<TopoId>)> = if !wavy_poly.is_empty() {
+                projection
+                    .lines
+                    .iter()
+                    .zip(&projection.line_sources)
+                    .flat_map(|(&[a, b], &source)| clip_segment_to_polygon(a, b, &wavy_poly).into_iter().map(move |seg| (seg, source)))
+                    .collect()
+            } else {
+                projection
+                    .lines
+                    .iter()
+                    .zip(&projection.line_sources)
+                    .filter_map(|(&[a, b], &source)| clip_segment_to_circle(a, b, center, r).map(|seg| (seg, source)))
+                    .collect()
+            };
+            let mut min = [f64::INFINITY; 2];
+            for ([a, b], _) in &clipped_lines {
+                for p in [a, b] {
+                    min[0] = min[0].min(p.x);
+                    min[1] = min[1].min(p.y);
+                }
+            }
+            let local_origin = if min[0].is_finite() { min } else { [center.x - r, center.y - r] };
+            let local_transform = ViewTransform { origin: placement.origin, minimum: local_origin, scale };
+            let wavy = polygon_edges(&wavy_poly);
+            let clipped_geom = base_geometry.clipped_to_circle(center, r, local_transform);
+            (local_transform, clipped_geom, clipped_lines, wavy)
+        } else if let Some(aux) = &placement.auxiliary
+            && aux.rotation_deg != 0.0
+        {
+            let center = Vec2::new(f64::midpoint(lo.x, hi.x), f64::midpoint(lo.y, hi.y));
+            let (sin, cos) = libm::sincos(aux.rotation_deg.to_radians());
+            let rot = |p: Vec2| rotate_vec2(p, center, sin, cos);
+            let rotated: Vec<([Vec2; 2], Option<TopoId>)> =
+                projection.lines.iter().zip(&projection.line_sources).map(|(&[a, b], &source)| ([rot(a), rot(b)], source)).collect();
+            (base_transform, base_geometry, rotated, Vec::new())
+        } else {
+            let all: Vec<([Vec2; 2], Option<TopoId>)> =
+                projection.lines.iter().zip(&projection.line_sources).map(|(&seg, &src)| (seg, src)).collect();
+            (base_transform, base_geometry, all, Vec::new())
+        };
         let point = |p: Vec2| transform.paper(p.into());
         let mid = f64::midpoint(lo.x, hi.x);
-        let geometry = DimensionGeometry::orthographic(Arc::clone(&projection.targets), transform, template, style.clone());
-        if projection.symmetric {
+        if placement.local.is_none() && projection.symmetric {
             let center = point(Vec2::new(mid, f64::midpoint(lo.y, hi.y)));
             page.dimensions.top_row_axes.insert(view, center[0]);
             let axis = centerline(center, size.y / (2. * scale), true, centerline_layer.width_mm, centerline_layer.dash_mm);
             page.dimensions.masked_lines.push((axis, None));
         }
-        let holes = geometry.hole_centers(&projection.holes);
-        let symmetry = page.dimensions.top_row_axes.get(&view).copied();
-        page.dimensions.masked_lines.extend(circle_centerlines(&geometry, holes, point, scale, symmetry).map(|stroke| (stroke, None)));
+        if !wavy_boundary.is_empty() {
+            let thin = template.resolved_layer(DrawingElement::Thin);
+            for &[a, b] in &wavy_boundary {
+                page.dimensions.masked_lines.push((
+                    Stroke {
+                        element: DrawingElement::Thin,
+                        geometry: Geometry::Line { from: point(a), to: point(b) },
+                        width_mm: thin.width_mm,
+                        dash_mm: &[],
+                        dash_phase_mm: 0.0,
+                        round_caps: true,
+                    },
+                    None,
+                ));
+            }
+        }
+        if placement.local.is_none() {
+            let holes = geometry.hole_centers(&projection.holes);
+            let symmetry = page.dimensions.top_row_axes.get(&view).copied();
+            page.dimensions.masked_lines.extend(circle_centerlines(&geometry, holes, point, scale, symmetry).map(|stroke| (stroke, None)));
+        }
         page.dimension_views.insert(view, geometry);
         let start = page.dimensions.contours.len();
-        page.dimensions.contours.extend(projection.lines.iter().zip(&projection.line_sources).map(|(&[a, b], &source)| {
+        page.dimensions.contours.extend(draw_lines.into_iter().map(|([a, b], source)| {
             (
                 Stroke {
                     element: DrawingElement::Contour,
@@ -4009,7 +4261,57 @@ fn layout_body(
             )
         }));
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
-        if data.is_some() || view == DimensionView::Left {
+        if let Some(aux) = &placement.auxiliary {
+            let needs_mark = placement.detached || aux.rotation_deg != 0.0;
+            if needs_mark && let Some(face) = page.label_face.clone() {
+                let letter = aux.letter.clone().unwrap_or_else(|| page.next_section_letter.clone());
+                let main = section_main_scale(page, &placement);
+                let base = if aux.rotation_deg != 0.0 { format!("{letter} \u{21BA}") } else { letter.clone() };
+                let text = if placement.scale == main { base } else { format!("{base} ({})", scale_label(placement.scale)) };
+                let label_style = section_mark_text_style(&style, &page.section_mark);
+                let width_mm = face.measure_width_mm(&text, label_style.height_mm, label_style.width_factor);
+                let v_size = [size.x / scale, size.y / scale];
+                let anchor = [placement.origin[0] + (v_size[0] - width_mm) / 2.0, placement.origin[1] + v_size[1] + label_style.height_mm];
+                page.sheet.texts.push(PlacedText {
+                    element: DrawingElement::Text,
+                    text,
+                    anchor,
+                    width_mm,
+                    style: label_style,
+                    align: Align::Center,
+                    compressed: false,
+                });
+                if let Some(parent_key) = placement.parent
+                    && let Some(parent_view) = page.views.iter().find(|v| v.key() == parent_key).cloned()
+                {
+                    emit_view_arrow_mark(page, &parent_view, &letter, 0, template, &face);
+                }
+            }
+        } else if let Some(local) = &placement.local {
+            if placement.detached
+                && let Some(face) = page.label_face.clone()
+            {
+                let letter = local.letter.clone().unwrap_or_else(|| page.next_section_letter.clone());
+                let label_style = section_mark_text_style(&style, &page.section_mark);
+                let width_mm = face.measure_width_mm(&letter, label_style.height_mm, label_style.width_factor);
+                let d_mm = 2.0 * local.radius / scale;
+                let anchor = [placement.origin[0] + (d_mm - width_mm) / 2.0, placement.origin[1] + d_mm + label_style.height_mm];
+                page.sheet.texts.push(PlacedText {
+                    element: DrawingElement::Text,
+                    text: letter.clone(),
+                    anchor,
+                    width_mm,
+                    style: label_style,
+                    align: Align::Center,
+                    compressed: false,
+                });
+                if let Some(parent_key) = placement.parent
+                    && let Some(parent_view) = page.views.iter().find(|v| v.key() == parent_key).cloned()
+                {
+                    emit_view_arrow_mark(page, &parent_view, &letter, 1, template, &face);
+                }
+            }
+        } else if data.is_some() || view == DimensionView::Left {
             let (text, mut anchor, width_mm) =
                 page.projections[index].scale_label_text(&placement).ok_or_else(|| format!("missing scale label font for {view:?}"))?;
             if let Some(y) = automatic_y {
@@ -4070,8 +4372,7 @@ fn layout_body(
         }
         page.sections.insert(view, Arc::clone(&preview));
         let start = page.dimensions.contours.len();
-        let line_layer =
-            if preview.geometry.kind == SectionKind::Superimposed { template.resolved_layer(DrawingElement::Thin) } else { contour };
+        let line_layer = if preview.geometry.kind == SectionKind::Superimposed { template.resolved_layer(DrawingElement::Thin) } else { contour };
         let line_element = if preview.geometry.kind == SectionKind::Superimposed { DrawingElement::Thin } else { DrawingElement::Contour };
         for [from, to] in preview.view_lines(&placement) {
             page.dimensions.contours.push((
@@ -4143,6 +4444,122 @@ fn layout_body(
         let dim_geom = DimensionGeometry::section(&preview.geometry.cylinders, parent_ref, transform, template, style.clone());
         page.dimension_views.insert(view, dim_geom);
     }
+    // Detail views (GOST 2.305-2008, cl. 8.1–8.3, fig. 42) are resolved after all parent views and
+    // sections exist so a detail element may reference either a view or a section, or turn a view
+    // into an enlarged section.
+    for i in 0..page.views.len() {
+        let placement = page.views[i].clone();
+        let Some(detail) = placement.detail.clone() else { continue };
+        let view = placement.key();
+        let Some(parent_key) = placement.parent else {
+            page.lost_supports.insert(view, SupportError::MissingParent);
+            continue;
+        };
+        let Some(parent_view) = page.views.iter().find(|v| v.key() == parent_key).cloned() else {
+            page.lost_supports.insert(view, SupportError::MissingParent);
+            continue;
+        };
+        let center = Vec2::from(detail.center);
+        let radius = detail.radius;
+        if !(radius.is_finite() && radius > 0.0) {
+            page.lost_supports.insert(view, SupportError::InvalidOffset);
+            continue;
+        }
+        let detail_origin_min = [center.x - radius, center.y - radius];
+        let detail_transform = ViewTransform { origin: placement.origin, minimum: detail_origin_min, scale: placement.scale };
+        let point = |p: Vec2| detail_transform.paper(p.into());
+        let wavy_poly = circular_wavy_polygon(center, radius);
+        let clipped_lines: Vec<[Vec2; 2]> = if let Some(sec) = &detail.as_section {
+            let Ok(plane) = page.section_plane(&parent_view, sec, body) else {
+                page.lost_supports.insert(view, SupportError::EmptySection);
+                continue;
+            };
+            let Ok(geom) = cache.section_geometry(body, ProjectionDirection::Top, plane.z, sec.kind, sec.rotation_deg, sec.half_side) else {
+                page.lost_supports.insert(view, SupportError::EmptySection);
+                continue;
+            };
+            let sec_preview = Arc::new(SectionPreview::new(
+                Arc::clone(&geom),
+                plane,
+                body.symmetric_about_z(plane.z),
+                page.label_margin,
+                page.label_style.clone(),
+                page.label_face.clone(),
+            ));
+            page.sections.insert(view, sec_preview);
+            geom.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect()
+        } else if let Some(parent_sec) = page.sections.get(&parent_key).cloned() {
+            page.sections.insert(view, Arc::clone(&parent_sec));
+            parent_sec.geometry.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect()
+        } else {
+            let Some(parent_idx) = directions.iter().position(|&d| d == parent_view.direction) else {
+                page.lost_supports.insert(view, SupportError::MissingParent);
+                continue;
+            };
+            views[parent_idx].lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect()
+        };
+        if let Some(parent_geom) = page.dimension_views.get(&parent_key).cloned() {
+            page.dimension_views.insert(view, parent_geom.clipped_to_circle(center, radius, detail_transform));
+        }
+        let start = page.dimensions.contours.len();
+        for [a, b] in clipped_lines {
+            page.dimensions.contours.push((
+                Stroke {
+                    element: DrawingElement::Contour,
+                    geometry: Geometry::Line { from: point(a), to: point(b) },
+                    width_mm: contour.width_mm,
+                    dash_mm: contour.dash_mm,
+                    dash_phase_mm: 0.0,
+                    round_caps: contour.dash_mm.is_empty(),
+                },
+                None,
+            ));
+        }
+        page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
+        // Wavy break boundary goes to masked_lines (never into ProjectionTargets).
+        let thin = template.resolved_layer(DrawingElement::Thin);
+        for &[a, b] in &polygon_edges(&wavy_poly) {
+            page.dimensions.masked_lines.push((
+                Stroke {
+                    element: DrawingElement::Thin,
+                    geometry: Geometry::Line { from: point(a), to: point(b) },
+                    width_mm: thin.width_mm,
+                    dash_mm: &[],
+                    dash_phase_mm: 0.0,
+                    round_caps: true,
+                },
+                None,
+            ));
+        }
+        if let Some(face) = page.label_face.clone() {
+            let letter = detail.letter.clone().unwrap_or_else(|| page.next_section_letter.clone());
+            let label_style = section_mark_text_style(&style, &page.section_mark);
+            let text = format!("{letter} ({})", scale_label(placement.scale));
+            let width_mm = face.measure_width_mm(&text, label_style.height_mm, label_style.width_factor);
+            let d_mm = 2.0 * radius / placement.scale;
+            let anchor = [placement.origin[0] + (d_mm - width_mm) / 2.0, placement.origin[1] + d_mm + label_style.height_mm];
+            page.sheet.texts.push(PlacedText {
+                element: DrawingElement::Text,
+                text,
+                anchor,
+                width_mm,
+                style: label_style.clone(),
+                align: Align::Center,
+                compressed: false,
+            });
+            // Draw thin circle + leader shelf + letter on the parent view (GOST 2.305-2008, fig. 42).
+            let parent_transform = if let Some(parent_sec) = page.sections.get(&parent_key) {
+                parent_sec.transform(&parent_view)
+            } else if let Some(parent_idx) = directions.iter().position(|&d| d == parent_view.direction) {
+                page.projections[parent_idx].transform(&parent_view)
+            } else {
+                continue;
+            };
+            let p_center = parent_transform.paper(center.into());
+            let p_radius = radius / parent_transform.scale;
+            emit_detail_callout_mark(page, p_center, p_radius, detail.shelf_offset, &letter, template, &face);
+        }
+    }
     // Designations are computed after every section geometry exists so the no-intermediate-images
     // rule sees all views on the sheet. Their texts enter `sheet.texts` before hatching masks.
     let mut marks = Vec::new();
@@ -4174,6 +4591,104 @@ fn layout_body(
         }
     }
     Ok(())
+}
+
+fn emit_view_arrow_mark(page: &mut DrawingPage, parent_view: &DrawingView, letter: &str, slot: usize, template: &StandardTemplate, face: &FontFace) {
+    let mark = &page.section_mark;
+    let thick = template.resolved_layer(DrawingElement::Contour);
+    let tip = [parent_view.origin[0], parent_view.origin[1] + 20.0 + slot as f64 * 16.0];
+    let tail = [tip[0] - mark.arrow_length_mm - mark.arrow_stem_mm, tip[1]];
+    let base = [tip[0] - mark.arrow_length_mm, tip[1]];
+    let hw = mark.arrow_width_mm * 0.5;
+    page.dimensions.masked_lines.push((
+        Stroke {
+            element: DrawingElement::Contour,
+            geometry: Geometry::Line { from: tail, to: base },
+            width_mm: thick.width_mm,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: true,
+        },
+        None,
+    ));
+    page.dimensions.masked_lines.push((
+        Stroke {
+            element: DrawingElement::Contour,
+            geometry: Geometry::Triangle { points: [tip, [base[0], base[1] + hw], [base[0], base[1] - hw]] },
+            width_mm: thick.width_mm,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: false,
+        },
+        None,
+    ));
+    let letter_style = section_mark_text_style(&page.label_style, mark);
+    let lw = face.measure_width_mm(letter, letter_style.height_mm, letter_style.width_factor);
+    page.sheet.texts.push(PlacedText {
+        element: DrawingElement::Text,
+        text: letter.to_owned(),
+        anchor: [tail[0] - lw - 1.5, tail[1] - letter_style.height_mm * 0.5],
+        width_mm: lw,
+        style: letter_style,
+        align: Align::Left,
+        compressed: false,
+    });
+}
+
+fn emit_detail_callout_mark(
+    page: &mut DrawingPage,
+    center: [f64; 2],
+    radius_mm: f64,
+    shelf_offset: Option<[f64; 2]>,
+    letter: &str,
+    template: &StandardTemplate,
+    face: &FontFace,
+) {
+    let thin = template.resolved_layer(DrawingElement::Thin);
+    page.dimensions.masked_lines.push((
+        Stroke {
+            element: DrawingElement::Thin,
+            geometry: Geometry::Arc { center, radius_mm, start_rad: 0.0, sweep_rad: std::f64::consts::TAU },
+            width_mm: thin.width_mm,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: false,
+        },
+        None,
+    ));
+    let offset = shelf_offset.unwrap_or([radius_mm * 0.9, radius_mm * 0.9]);
+    let angle = libm::atan2(offset[1], offset[0]);
+    let (sin, cos) = libm::sincos(angle);
+    let start = [center[0] + radius_mm * cos, center[1] + radius_mm * sin];
+    let knee = [center[0] + offset[0] + radius_mm * 0.5, center[1] + offset[1] + radius_mm * 0.5];
+    let letter_style = section_mark_text_style(&page.label_style, &page.section_mark);
+    let lw = face.measure_width_mm(letter, letter_style.height_mm, letter_style.width_factor);
+    let shelf_len = lw + 4.0;
+    let dir_x = if knee[0] >= center[0] { 1.0 } else { -1.0 };
+    let shelf_end = [knee[0] + dir_x * shelf_len, knee[1]];
+    for (from, to) in [(start, knee), (knee, shelf_end)] {
+        page.dimensions.masked_lines.push((
+            Stroke {
+                element: DrawingElement::Thin,
+                geometry: Geometry::Line { from, to },
+                width_mm: thin.width_mm,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: true,
+            },
+            None,
+        ));
+    }
+    let text_x = knee[0].min(shelf_end[0]) + 2.0;
+    page.sheet.texts.push(PlacedText {
+        element: DrawingElement::Text,
+        text: letter.to_owned(),
+        anchor: [text_x, knee[1] + 0.8],
+        width_mm: lw,
+        style: letter_style,
+        align: Align::Left,
+        compressed: false,
+    });
 }
 
 fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts: &FontStore, page: &mut DrawingPage) -> Result<(), String> {
@@ -6343,6 +6858,9 @@ mod tests {
                 rotation_deg: 0.0,
                 half_side: HalfSectionSide::Right,
             }),
+            auxiliary: None,
+            local: None,
+            detail: None,
             side,
             legacy_key: None,
             detached,
@@ -6356,6 +6874,9 @@ mod tests {
             plane: None,
             parent: None,
             section: None,
+            auxiliary: None,
+            local: None,
+            detail: None,
             side: None,
             legacy_key: None,
             detached: false,
@@ -6463,6 +6984,9 @@ mod tests {
                 rotation_deg: 0.0,
                 half_side: HalfSectionSide::Right,
             }),
+            auxiliary: None,
+            local: None,
+            detail: None,
             legacy_key: None,
             side: None,
             origin: [180.0, 120.0],
@@ -6516,6 +7040,9 @@ mod tests {
                 rotation_deg: 0.0,
                 half_side: HalfSectionSide::Right,
             }),
+            auxiliary: None,
+            local: None,
+            detail: None,
             legacy_key: None,
             side: None,
             origin: [180.0, 120.0],
@@ -6764,6 +7291,9 @@ mod tests {
                 rotation_deg: 0.0,
                 half_side: HalfSectionSide::Right,
             }),
+            auxiliary: None,
+            local: None,
+            detail: None,
             legacy_key: None,
             side: None,
             origin: [180.0, 120.0],
@@ -7307,6 +7837,9 @@ mod tests {
                 rotation_deg: 0.0,
                 half_side: HalfSectionSide::Right,
             }),
+            auxiliary: None,
+            local: None,
+            detail: None,
             legacy_key: None,
             side: None,
             origin: [180.0, 120.0],
@@ -10491,6 +11024,9 @@ mod tests {
             plane: None,
             parent: None,
             section: None,
+            auxiliary: None,
+            local: None,
+            detail: None,
             detached: false,
             id: Some(id),
             direction,
@@ -10593,6 +11129,9 @@ mod tests {
             plane: None,
             parent: None,
             section: None,
+            auxiliary: None,
+            local: None,
+            detail: None,
             detached: false,
             id: Some(id),
             direction: ProjectionDirection::Front,
@@ -11146,6 +11685,9 @@ mod tests {
             plane: None,
             parent: None,
             section: None,
+            auxiliary: None,
+            local: None,
+            detail: None,
             side: None,
             legacy_key: None,
             detached: false,
@@ -11696,5 +12238,157 @@ mod tests {
         assert!(!wavy.is_empty());
         assert!((wavy.first().unwrap()[0].y - 0.0).abs() < 1e-9);
         assert!((wavy.last().unwrap()[1].y - 35.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn v5_auxiliary_and_local_views() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let build = |views: Value| {
+            let (graph, eval) = flange_with_views(views);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let aligned_aux = build(json!([
+            {"id": 1, "direction": "front", "origin": [60.0, 155.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "origin": [60.0, 80.0], "scale": 1.0,
+             "auxiliary": {"letter": "А", "rotation_deg": 0.0}}
+        ]));
+        assert!(!aligned_aux.sheet.texts.iter().any(|t| t.text == "А"), "aligned auxiliary view omits arrow letter (GOST 2.305 fig. 11)");
+
+        let rotated_page = build(json!([
+            {"id": 1, "direction": "front", "origin": [45.0, 165.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "detached": true, "origin": [125.0, 160.0], "scale": 1.0,
+             "auxiliary": {"letter": "А", "rotation_deg": 45.0}},
+            {"id": 3, "direction": "front", "parent": {"instance": 1}, "detached": true, "origin": [40.0, 75.0], "scale": 1.0,
+             "local": {"center": [24.0, 0.0], "radius": 10.0, "boundary": "wavy", "letter": "Б"}},
+            {"id": 4, "direction": "front", "parent": {"instance": 1}, "side": "below", "origin": [125.0, 75.0], "scale": 1.0,
+             "local": {"center": [0.0, 24.0], "radius": 10.0, "boundary": "natural"}}
+        ]));
+        let texts: Vec<&str> = rotated_page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(texts.contains(&"А"), "expected arrow letter А on parent: {texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("А \u{21BA}")), "expected rotated auxiliary label А ↺: {texts:?}");
+        assert!(texts.contains(&"Б"), "expected local view letter Б: {texts:?}");
+        assert!(rotated_page.strokes.iter().any(|s| s.element == DrawingElement::Thin), "expected wavy boundary for local view");
+
+        let pdf =
+            mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &rotated_page.sheet, strokes: &rotated_page.strokes }], &fonts).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-v5-aux-local.pdf"), pdf).unwrap();
+    }
+
+    #[test]
+    fn v5_detail_view_chamfer_scale_boundary_and_section() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let build = |views: Value| {
+            let (graph, eval) = flange_with_views(views);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let views = json!([
+            {"id": 1, "direction": "front", "origin": [35.0, 145.0], "scale": 1.0},
+            {"id": 2, "direction": "front", "parent": {"instance": 1}, "detached": true, "origin": [130.0, 195.0], "scale": 0.5,
+             "detail": {"center": [24.0, 0.0], "radius": 9.0, "letter": "А", "shelf_offset": [10.0, 10.0]}},
+            {"id": 3, "direction": "front", "parent": {"instance": 1}, "detached": true, "origin": [115.0, 75.0], "scale": 0.25,
+             "detail": {"center": [24.0, 0.0], "radius": 9.0, "letter": "Б", "shelf_offset": [10.0, -10.0]}},
+            {"id": 4, "direction": "top", "parent": {"instance": 1}, "detached": true, "origin": [40.0, 65.0], "scale": 0.5,
+             "detail": {"center": [24.0, 7.5], "radius": 10.0, "letter": "В", "shelf_offset": [12.0, -10.0],
+                        "as_section": {"supports": {"kind": "axis"}, "offset": 0.0}}}
+        ]);
+        let page = build(views.clone());
+        assert!(page.lost_supports.is_empty(), "{:?}", page.lost_supports);
+        let texts: Vec<&str> = page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        for expected in ["А", "А (2:1)", "Б", "Б (4:1)", "В", "В (2:1)"] {
+            assert!(texts.contains(&expected), "missing {expected} in {texts:?}");
+        }
+        // Thin callout circles exist on the parent view (fig. 42).
+        assert!(
+            page.strokes.iter().any(|s| s.element == DrawingElement::Thin && matches!(s.geometry, Geometry::Arc { .. })),
+            "expected thin detail callout circle on parent view"
+        );
+        // Enlarged detail view has a `DimensionGeometry` whose targets do NOT include the wavy boundary.
+        let detail_key = DimensionView::Instance(2);
+        let detail_geom = &page.dimension_views[&detail_key];
+        let detail_circles = detail_geom.diameter_targets(mcadr_drawing::dimension::DiameterStyle::Inside);
+        assert!(!detail_circles.is_empty(), "expected real circle inside detail view");
+        assert!(detail_geom.edge_targets().count() < 10, "wavy boundary segments must not appear as pickable edges");
+        // Dimension on enlarged detail keeps exact model nominal across scale change, model edit and boundary shift.
+        let hole_id = detail_circles[0].0;
+        let dim = serde_json::to_value(dimensions::DiameterDimension {
+            view: detail_key,
+            diameter_target: format!("{hole_id:?}"),
+            fraction: 0.125,
+            placement: [165.0, 200.0],
+            diameter_style: mcadr_drawing::dimension::DiameterStyle::Inside,
+            sphere: SpherePrefix::None,
+            hole_group: None,
+        })
+        .unwrap();
+        let build_with_dim = |views: Value, diameter: f64| {
+            let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/drawing-flange.json")).unwrap();
+            for circle in model["features"][2]["sketch"]["circles"].as_object_mut().unwrap().values_mut() {
+                circle["diameter"] = json!(diameter);
+            }
+            model["features"][4]["metadata"] = json!({(VIEWS_KEY): views, (METADATA_KEY): [dim.clone()]});
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let eval = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let p_2x = build_with_dim(views.clone(), 10.0);
+        assert!(p_2x.sheet.texts.iter().any(|t| t.text == "⌀10"), "expected ⌀10 on 2:1 detail");
+        let mut views_4x = views.clone();
+        views_4x[1]["scale"] = json!(0.25);
+        let p_4x = build_with_dim(views_4x, 10.0);
+        assert!(p_4x.sheet.texts.iter().any(|t| t.text == "⌀10"), "nominal stays ⌀10 at 4:1");
+        let p_12 = build_with_dim(views.clone(), 12.0);
+        assert!(p_12.sheet.texts.iter().any(|t| t.text == "⌀12"), "model edit 10->12 updates detail dimension");
+        let mut views_shifted = views.clone();
+        views_shifted[1]["detail"]["center"] = json!([-24.0, 0.0]);
+        let p_lost = build_with_dim(views_shifted, 10.0);
+        assert!(!p_lost.unresolved_dimensions.is_empty(), "moving boundary away from hole loses the dimension anchor");
+        // Section detail view (id 4) produces hatching clipped cleanly to the wavy polygon boundary.
+        assert!(page.sections.contains_key(&DimensionView::Instance(4)));
+        let detail4 = page.views.iter().find(|v| v.key() == DimensionView::Instance(4)).unwrap();
+        let d4 = detail4.detail.as_ref().unwrap();
+        let d4_transform =
+            ViewTransform { origin: detail4.origin, minimum: [d4.center[0] - d4.radius, d4.center[1] - d4.radius], scale: detail4.scale };
+        let d4_poly: Vec<Vec2> =
+            circular_wavy_polygon(Vec2::from(d4.center), d4.radius).into_iter().map(|p| Vec2::from(d4_transform.paper(p.into()))).collect();
+        let hatch_in_detail: Vec<_> = page.strokes[page.dimensions.hatch.clone()]
+            .iter()
+            .filter_map(|s| match s.geometry {
+                Geometry::Line { from, to } if s.element == DrawingElement::Thin => Some([Vec2::from(from), Vec2::from(to)]),
+                _ => None,
+            })
+            .collect();
+        assert!(!hatch_in_detail.is_empty(), "expected hatching inside detail section В");
+        let dist_to_poly = |p: Vec2, poly: &[Vec2]| -> f64 {
+            (0..poly.len())
+                .map(|i| {
+                    let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                    let ab = Vec2::new(b.x - a.x, b.y - a.y);
+                    let len2 = ab.x * ab.x + ab.y * ab.y;
+                    let t = if len2 > 0.0 { (((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                    libm::hypot(p.x - (a.x + ab.x * t), p.y - (a.y + ab.y * t))
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        for [a, b] in hatch_in_detail {
+            for p in [a, b] {
+                assert!(point_in_polygon(p, &d4_poly) || dist_to_poly(p, &d4_poly) < 1e-6, "hatch endpoint {p:?} escapes wavy boundary");
+            }
+        }
+
+        let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-v5-detail.pdf"), &pdf_1).unwrap();
+
+        for threads in [4, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let pdf_n = pool.install(|| {
+                let p = build(views.clone());
+                mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
+            });
+            assert_eq!(pdf_n, pdf_1, "detail view PDF differs at {threads} threads");
+        }
     }
 }

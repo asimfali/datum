@@ -124,7 +124,7 @@ pub(crate) struct DrawingView {
 }
 
 pub(crate) enum DrawingAction<'a> {
-    Create(mcadr_model::drawing::DrawingView),
+    Create(Box<mcadr_model::drawing::DrawingView>),
     Views(&'a DrawingPage, Vec<mcadr_model::drawing::DrawingView>),
     Move(&'a DrawingPage, Vec<mcadr_model::drawing::DrawingView>),
     Select(&'a DrawingPage, TopoId),
@@ -1493,7 +1493,7 @@ impl Standalone {
                 if let Some(DrawingAction::Create(view)) = action {
                     let models = sources();
                     let lookup = |path: &Path| models.lookup(path);
-                    if let Err(error) = self.commit_view(view, &lookup) {
+                    if let Err(error) = self.commit_view(*view, &lookup) {
                         self.error = Some(error);
                     }
                 } else if let Some(DrawingAction::AddDimension(page, dimension)) = action {
@@ -1776,7 +1776,7 @@ impl Preview {
                     cmd.preview(page, parent, view.scale, scale, &painter, &self.fonts, screen_colors, point, local, hover_pos, pointer)
                     && pointer.is_some()
                 {
-                    pick = Some(DrawingAction::Create(candidate));
+                    pick = Some(DrawingAction::Create(Box::new(candidate)));
                 }
             }
             if let Some(tool) = &mut view.placement {
