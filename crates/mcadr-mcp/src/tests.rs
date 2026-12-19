@@ -514,6 +514,8 @@ fn drawing_command_edits_standalone_and_leaves_model_history() {
     let drawing_command = commands["commands"].as_array().unwrap().iter().find(|c| c["name"] == "drawing").unwrap();
     assert_eq!(drawing_command["params"]["type"], "object", "{drawing_command}");
     assert!(drawing_command["params"].to_string().contains("rename_sheet"), "{drawing_command}");
+    assert!(drawing_command["params"].to_string().contains("rename_section"), "{drawing_command}");
+    assert!(drawing_command["description"].as_str().unwrap().contains("rename_section"), "{drawing_command}");
 
     let original = std::fs::read(&drawing).unwrap();
     let (err, rejected) = tool(&mut s, "execute", json!({"command": "drawing", "params": {"path": drawing, "level": "missing"}}));

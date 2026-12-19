@@ -11,7 +11,7 @@ use mcadr_model::drawing::ProjectionSide as Side;
 use mcadr_model::drawing::dimensions::Anchor;
 use mcadr_model::drawing::{
     DrawingView as View, Lookup, ProjectionPreview, SectionPreview, SectionSupports, SectionView, SupportError, ViewChoicePlane, ViewChoices,
-    ViewReference, ViewSource,
+    ViewReference, ViewSource, expected_section_side,
 };
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -486,7 +486,7 @@ impl Command {
                 SectionSupports::Anchors { anchors: [state.anchors[0].clone(), state.anchors[1].clone()] }
             }
         };
-        let section = SectionView { supports: supports.clone(), offset: state.offset };
+        let section = SectionView { supports: supports.clone(), offset: state.offset, letter: None };
         let key = SectionCacheKey {
             sheet: page.name.clone(),
             parent: parent.key(),
@@ -512,7 +512,7 @@ impl Command {
                     parent: Some(parent.key()),
                     section: Some(section),
                     legacy_key: None,
-                    side: None,
+                    side: expected_section_side(state.direction),
                     origin: [0.; 2],
                     support: None,
                     plane: None,
@@ -580,13 +580,6 @@ impl Command {
 
     fn section_controls(&mut self, ui: &mut egui::Ui, lang: &I18n, parent: Option<&View>) {
         let Some(state) = self.section.as_mut() else { return };
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            lang.t(
-                "drawing-section-limited",
-                "Section contours, visible edges behind the plane and hatching are shown. The section mark А–А and arrows are not shown in the PDF yet.",
-            ),
-        );
         let Some(parent) = parent else {
             ui.label(lang.t("drawing-section-parent", "Select a parent view on the sheet"));
             return;
@@ -733,7 +726,10 @@ impl Command {
         page: &DrawingPage,
         parent: Option<View>,
         scale: Option<f64>,
+        canvas_scale: f32,
         painter: &egui::Painter,
+        fonts: &FontStore,
+        screen_colors: &BTreeMap<String, [u8; 3]>,
         point: impl Fn([f64; 2]) -> Pos2,
         at: [f64; 2],
         hover: Option<Pos2>,
@@ -746,14 +742,7 @@ impl Command {
             if state.mode == SectionSupportMode::Anchors && (state.anchors.len() < 2 || state.anchors.len() > before && click.is_some()) {
                 return None;
             }
-            if let Some(draft) = state.draft.as_ref().filter(|draft| draft.sheet == page.name)
-                && let Some(parent) = parent.as_ref()
-                && let Some(projection) = page.view_projection(parent)
-            {
-                let trace = draft.preview.trace().map(|point| projection.project_frame_point(parent, point));
-                super::paint_section_trace(painter, &point, trace, draft.view.direction);
-            }
-            return self.show(page, painter, point, at);
+            return self.show(page, painter, fonts, screen_colors, point, at, canvas_scale);
         }
         let result = self.instance.map_or(Ok(()), |id| self.auto_prepare(page, parent, id, scale, at));
         match result {
@@ -767,14 +756,36 @@ impl Command {
                 self.error = Some(error);
             }
         }
-        self.show(page, painter, point, at)
+        self.show(page, painter, fonts, screen_colors, point, at, canvas_scale)
     }
 
-    pub(super) fn show(&self, page: &DrawingPage, painter: &egui::Painter, point: impl Fn([f64; 2]) -> Pos2, at: [f64; 2]) -> Option<View> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show(
+        &self,
+        page: &DrawingPage,
+        painter: &egui::Painter,
+        fonts: &FontStore,
+        screen_colors: &BTreeMap<String, [u8; 3]>,
+        point: impl Fn([f64; 2]) -> Pos2,
+        at: [f64; 2],
+        canvas_scale: f32,
+    ) -> Option<View> {
         if let Some(state) = &self.section {
             let draft = state.draft.as_ref().filter(|draft| draft.sheet == page.name)?;
             let mut view = draft.view.clone();
             draft.preview.center_on(&mut view, at);
+            let expected = expected_section_side(view.direction);
+            view.side = expected;
+            let parent = view.parent.and_then(|key| page.views.iter().find(|candidate| candidate.key() == key));
+            let attached = match (view.direction, parent, parent.and_then(|parent| page.view_size(parent))) {
+                (ProjectionDirection::Top, Some(parent), Some([_, height])) => at[1] < parent.origin[1] + height / 2.0,
+                (ProjectionDirection::Bottom, Some(parent), Some([_, height])) => at[1] > parent.origin[1] + height / 2.0,
+                _ => false,
+            };
+            view.detached = !attached;
+            if attached && let (Some(side), Some(parent)) = (expected, parent) {
+                view.origin[side.axis()] = parent.origin[side.axis()];
+            }
             let valid = draft.preview.fits_placement(page, &view);
             let stroke = placement::preview_stroke(valid);
             for line in draft.preview.view_lines(&view) {
@@ -792,6 +803,9 @@ impl Command {
                     }
                     Geometry::Arc { .. } => {}
                 }
+            }
+            if let Some(mark) = draft.preview.section_mark_geometry(page, &view) {
+                super::paint_section_mark(painter, fonts, page, screen_colors, &mark, &point, canvas_scale);
             }
             return valid.then_some(view);
         }
@@ -1011,8 +1025,8 @@ impl Standalone {
         let enabled = self.preview_ready() && self.doc().is_some() && self.pages().iter().any(|p| !p.views.is_empty() || p.body_name.is_some());
         let name = lang.t("drawing-section-tool", "Section contours");
         let hint = lang.t(
-            "drawing-section-limited",
-            "Section contours, visible edges behind the plane and hatching are shown. The section mark А–А and arrows are not shown in the PDF yet.",
+            "drawing-section-tool-hint",
+            "Section contours with visible edges behind the plane, hatching and designation are shown on the sheet and in the PDF.",
         );
         if crate::icons::tile(ui, name, hint, active, enabled, |p, c, color| {
             let stroke = Stroke::new(1.4, color);
@@ -1184,19 +1198,20 @@ impl Standalone {
         let lost = page.lost_supports.get(&view.key()).copied();
         let mut new_direction = None;
         let mut new_offset = None;
+        let mut new_letter = None;
         let offset_key = (page_name.clone(), view.key(), section_offset_bits(section.offset));
         let stored =
             self.view.section_offset.as_ref().filter(|(name, key, bits, _)| name == &offset_key.0 && *key == offset_key.1 && *bits == offset_key.2);
         let mut offset_text = stored.map_or_else(|| format!("{}", section.offset), |(_, _, _, text)| text.clone());
+        let letter_key = (page_name.clone(), view.key(), section.letter.clone());
+        let stored_letter = self
+            .view
+            .section_letter
+            .as_ref()
+            .filter(|(name, key, letter, _)| name == &letter_key.0 && *key == letter_key.1 && letter == &letter_key.2);
+        let mut letter_text = stored_letter.map_or_else(|| section.letter.clone().unwrap_or_default(), |(_, _, _, text)| text.clone());
         let mut invalid_offset = false;
         egui::CollapsingHeader::new(lang.t("drawing-section-title", "Section contours")).default_open(true).show(ui, |ui| {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                lang.t(
-                    "drawing-section-limited",
-                    "Section contours, visible edges behind the plane and hatching are shown. The section mark А–А and arrows are not shown in the PDF yet.",
-                ),
-            );
             if let Some(reason) = lost {
                 ui.colored_label(ui.visuals().error_fg_color, placement::support_error(lang, reason));
             }
@@ -1229,19 +1244,69 @@ impl Standalone {
             if invalid_offset {
                 ui.colored_label(ui.visuals().error_fg_color, placement::support_error(lang, SupportError::InvalidOffset));
             }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(lang.t("drawing-section-letter", "Section letter"));
+                let response = ui.add(egui::TextEdit::singleline(&mut letter_text).id_salt("drawing-section-letter").desired_width(72.0));
+                let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let apply = ui.button(lang.t("drawing-section-letter-apply", "Apply letter")).clicked();
+                if enter || apply {
+                    new_letter = Some(letter_text.trim().to_owned());
+                }
+            });
         });
         self.view.section_offset = Some((offset_key.0.clone(), offset_key.1, offset_key.2, offset_text));
-        if new_direction.is_none() && new_offset.is_none() {
+        self.view.section_letter = Some((letter_key.0.clone(), letter_key.1, letter_key.2.clone(), letter_text));
+        if new_direction.is_none() && new_offset.is_none() && new_letter.is_none() {
             return;
         }
-        let direction = new_direction.unwrap_or(view.direction);
-        let mut updated = section;
-        if let Some(offset) = new_offset {
-            updated.offset = offset;
-        }
-        let result = self.update_section_view(&page_name, &view, &updated, direction, lang, sources);
-        if result.is_ok() {
+        if new_direction.is_some() || new_offset.is_some() {
+            let direction = new_direction.unwrap_or(view.direction);
+            let mut updated = section;
+            if let Some(offset) = new_offset {
+                updated.offset = offset;
+            }
+            if self.update_section_view(&page_name, &view, &updated, direction, lang, sources).is_err() {
+                return;
+            }
             self.view.section_offset = None;
+        }
+        if let Some(letter) = new_letter {
+            let result = self.rename_section_view(&page_name, &view, &letter, lang, sources);
+            if result.is_ok() {
+                self.view.section_letter = None;
+            }
+        }
+    }
+
+    fn rename_section_view(
+        &mut self,
+        page_name: &str,
+        view: &mcadr_model::drawing::DrawingView,
+        letter: &str,
+        lang: &I18n,
+        sources: &mut impl FnMut() -> OpenModels,
+    ) -> Result<(), String> {
+        let index = self
+            .doc()
+            .and_then(|doc| doc.sheets().iter().position(|sheet| sheet["name"].as_str() == Some(page_name)))
+            .ok_or("missing drawing sheet")?;
+        let models = sources();
+        let cache = Arc::clone(&self.preview);
+        let result = self.session_edit(|session| {
+            let mut preview = cache.lock().unwrap_or_else(|error| error.into_inner());
+            session.rename_section(index, view.key(), letter, &mut preview, &|path| models.lookup(path))
+        });
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let message = if error.contains("do not fit on the sheet") {
+                    lang.t("drawing-section-fit", "Section contours do not fit on the sheet or overlap another view.").to_owned()
+                } else {
+                    error
+                };
+                self.error = Some(message.clone());
+                Err(message)
+            }
         }
     }
 
@@ -1339,13 +1404,14 @@ mod tests {
     use egui_kittest::kittest::Queryable;
 
     fn place(drawing: &mut Standalone, ctx: &egui::Context, at: [f64; 2]) -> View {
+        let fonts = drawing.current().unwrap().preview.fonts.clone();
         let cmd = drawing.view.creation.as_ref().unwrap();
         let page = &drawing.pages()[drawing.selected_sheet()];
         let mut placed = None;
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let screen = |[x, y]: [f64; 2]| egui::pos2(x as f32, y as f32);
-            assert!(cmd.show(page, ui.painter(), screen, [1., 1.]).is_none());
-            placed = cmd.show(page, ui.painter(), screen, at);
+            assert!(cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), screen, [1., 1.], 1.0).is_none());
+            placed = cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), screen, at, 1.0);
         });
         output.textures_delta.clear();
         let view = placed.unwrap();
@@ -1511,6 +1577,15 @@ mod tests {
             match shape {
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, color, out)),
                 egui::Shape::LineSegment { points, stroke } if stroke.color == color => out.push(*points),
+                egui::Shape::Path(path) => {
+                    if let egui::epaint::ColorMode::Solid(stroke_color) = &path.stroke.color
+                        && *stroke_color == color
+                    {
+                        for pair in path.points.windows(2) {
+                            out.push([pair[0], pair[1]]);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1529,36 +1604,106 @@ mod tests {
         preview_segments_of(h, true)
     }
 
-    fn paper_segments(h: &egui_kittest::Harness<'_, Standalone>, index: usize, size: [f64; 2], color: egui::Color32) -> Vec<[[f64; 2]; 2]> {
-        let paper = paper_rect(h, index);
-        color_segments(h, color).into_iter().map(|[a, b]| [sheet_local(paper, size, a), sheet_local(paper, size, b)]).collect()
-    }
-
-    fn assert_section_trace_overlay(
-        h: &egui_kittest::Harness<'_, Standalone>,
-        index: usize,
-        size: [f64; 2],
-        expected: [[f64; 2]; 2],
-        direction: ProjectionDirection,
-    ) {
-        let segments = paper_segments(h, index, size, SECTION_TRACE);
-        let close = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 0.5 && (a[1] - b[1]).abs() < 0.5;
-        let trace = segments
-            .iter()
-            .position(|[a, b]| (close(*a, expected[0]) && close(*b, expected[1])) || (close(*a, expected[1]) && close(*b, expected[0])));
-        assert!(trace.is_some(), "cutting-plane trace {expected:?} not drawn: {segments:?}");
-        let trace_index = trace.unwrap();
-        let trace_y = f64::midpoint(expected[0][1], expected[1][1]);
-        let arrow: Vec<_> = segments.iter().enumerate().filter(|(index, _)| *index != trace_index).collect();
-        assert!(arrow.len() >= 3, "section viewing arrow must be drawn: {segments:?}");
-        for (_, [a, b]) in arrow {
-            let y = f64::midpoint(a[1], b[1]);
-            match direction {
-                ProjectionDirection::Top => assert!(y > trace_y, "Top arrow must sit on the +Z side: {segments:?}"),
-                ProjectionDirection::Bottom => assert!(y < trace_y, "Bottom arrow must sit on the -Z side: {segments:?}"),
-                _ => panic!("unexpected section direction {direction:?}"),
+    fn screen_texts(h: &egui_kittest::Harness<'_, Standalone>) -> Vec<(String, egui::Pos2)> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
+                egui::Shape::Text(text) => out.push((text.galley.text().to_owned(), text.pos)),
+                _ => {}
             }
         }
+        let mut out = Vec::new();
+        for clipped in &h.output().shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn screen_polygons(h: &egui_kittest::Harness<'_, Standalone>) -> Vec<Vec<egui::Pos2>> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<Vec<egui::Pos2>>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
+                egui::Shape::Path(path) if path.fill != egui::Color32::TRANSPARENT => out.push(path.points.clone()),
+                egui::Shape::Mesh(mesh) => out.push(mesh.vertices.iter().map(|vertex| vertex.pos).collect()),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &h.output().shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn mark_lines(mark: &mcadr_model::drawing::SectionMarkGeometry) -> Vec<[[f64; 2]; 2]> {
+        mark.strokes
+            .iter()
+            .filter_map(|stroke| match stroke.geometry {
+                Geometry::Line { from, to } => Some([from, to]),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn layer_color(page: &DrawingPage, element: mcadr_drawing::sheet::DrawingElement) -> egui::Color32 {
+        let [r, g, b] = page.sheet.color(element);
+        egui::Color32::from_rgb(r, g, b)
+    }
+
+    fn assert_mark_on_screen(
+        h: &egui_kittest::Harness<'_, Standalone>,
+        index: usize,
+        page: &DrawingPage,
+        mark: &mcadr_model::drawing::SectionMarkGeometry,
+    ) {
+        let close = |a: egui::Pos2, b: egui::Pos2| (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0;
+        let size = page.sheet.size_mm;
+        let paper = paper_rect(h, index);
+        let segments = color_segments(h, layer_color(page, mcadr_drawing::sheet::DrawingElement::Contour));
+        let polygons = screen_polygons(h);
+        for stroke in &mark.strokes {
+            match stroke.geometry {
+                Geometry::Line { from, to } => {
+                    let a = sheet_screen(paper, size, from);
+                    let b = sheet_screen(paper, size, to);
+                    assert!(
+                        segments.iter().any(|[p, q]| (close(*p, a) && close(*q, b)) || (close(*p, b) && close(*q, a))),
+                        "section mark line {from:?}->{to:?} is missing on screen"
+                    );
+                }
+                Geometry::Triangle { points } => {
+                    let expected = points.map(|point| sheet_screen(paper, size, point));
+                    assert!(
+                        polygons.iter().any(|polygon| expected.iter().all(|point| polygon.iter().any(|vertex| close(*vertex, *point)))),
+                        "section mark arrow {points:?} is missing on screen"
+                    );
+                }
+                Geometry::Arc { .. } => panic!("section marks have no arcs"),
+            }
+        }
+        let texts = screen_texts(h);
+        let mut expected = BTreeMap::<&str, usize>::new();
+        for text in &mark.texts {
+            *expected.entry(text.text.as_str()).or_default() += 1;
+        }
+        for (text, count) in expected {
+            let drawn = texts.iter().filter(|(drawn, _)| drawn == text).count();
+            assert!(drawn >= count, "section mark text `{text}` is missing on screen: {texts:?}");
+        }
+    }
+
+    fn draft_placed(drawing: &Standalone, at: [f64; 2]) -> View {
+        let fonts = drawing.current().unwrap().preview.fonts.clone();
+        let cmd = drawing.view.creation.as_ref().unwrap();
+        let page = &drawing.pages()[drawing.selected_sheet()];
+        let ctx = egui::Context::default();
+        let mut placed = None;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let screen = |[x, y]: [f64; 2]| egui::pos2(x as f32, y as f32);
+            placed = cmd.show(page, ui.painter(), &fonts, &BTreeMap::new(), screen, at, 1.0);
+        });
+        output.textures_delta.clear();
+        placed.expect("the draft section must be placeable at the cursor")
     }
 
     fn preview_local_bounds(h: &egui_kittest::Harness<'_, Standalone>, index: usize, size: [f64; 2]) -> ([f64; 2], [f64; 2]) {
@@ -1652,13 +1797,19 @@ mod tests {
         h.query_all_by_label("Section contours").next().unwrap().click();
         h.run();
         assert!(h.state().view.creation.as_ref().is_some_and(|cmd| cmd.section.is_some()));
-        assert!(h.query_by_label("Section contours, visible edges behind the plane and hatching are shown. The section mark А–А and arrows are not shown in the PDF yet.").is_some());
+        assert!(
+            h.query_by_label("Section contours, visible edges behind the plane and hatching are shown. The section mark А–А and arrows are not shown in the PDF yet.")
+                .is_none(),
+            "the old limitation warning must be gone"
+        );
+        assert!(h.query_all_by_label("Offset, mm").next().is_some());
         assert!(h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap().draft.is_some());
         h.get_by_label("From −Z").click();
         h.run();
         let draft = h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap().draft.as_ref().unwrap().view.clone();
         assert_eq!(draft.direction, ProjectionDirection::Bottom);
         assert_eq!(draft.section.as_ref().unwrap().supports, SectionSupports::Axis);
+        assert_eq!(draft.side, Some(Side::Above));
         let sheet_size = h.state().pages()[0].sheet.size_mm;
         let paper = paper_rect(&h, 0);
         let at = sheet_screen(paper, sheet_size, [200., 100.]);
@@ -1696,7 +1847,11 @@ mod tests {
         assert_eq!(section.id, Some(2));
         assert_eq!(section.parent, Some(DimensionView::Instance(1)));
         assert_eq!(section.direction, ProjectionDirection::Bottom);
-        assert_eq!(section.section, Some(SectionView { supports: SectionSupports::Axis, offset: 0.0 }));
+        assert_eq!(section.section, Some(SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: Some("А".into()) }));
+        assert_eq!(section.side, Some(Side::Above));
+        assert!(section.detached, "a click below the parent for a Bottom section is freely placed");
+        assert!(page.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"), "a free section shows its designation");
+        assert!(!page.section_mark_geometry(&section).unwrap().strokes.is_empty());
         assert!(page.section_preview(&section).is_some());
         assert!(page.view_projection(&section).is_none());
         let expected: Vec<_> = page.section_preview(&section).unwrap().view_lines(&section).collect();
@@ -1739,7 +1894,7 @@ mod tests {
         let state = h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap();
         assert_eq!(state.anchors.len(), 2);
         assert!(state.draft.is_some(), "anchors must prepare a preview: {:?}", state.error);
-        let at = sheet_screen(paper, sheet_size, [250., 100.]);
+        let at = sheet_screen(paper, sheet_size, [250., 65.]);
         click_at(&mut h, at);
         wait_ready(&mut h);
         assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
@@ -1748,6 +1903,9 @@ mod tests {
         let sections: Vec<_> = page.views.iter().filter(|view| view.is_section()).cloned().collect();
         assert_eq!(sections.len(), 2);
         assert_ne!(sections[0].key(), sections[1].key());
+        assert_eq!(sections[1].section.as_ref().unwrap().letter.as_deref(), Some("Б"));
+        assert_eq!(sections[1].side, Some(Side::Below));
+        assert!(!sections[1].detached, "a click below the parent for a Top section attaches it");
         assert!(matches!(sections[1].section.as_ref().unwrap().supports, SectionSupports::Anchors { .. }));
         assert!(sections.iter().all(|section| page.view_projection(section).is_none() && page.section_preview(section).is_some()));
         let first_lines: Vec<_> = page.section_preview(&sections[0]).unwrap().view_lines(&sections[0]).collect();
@@ -1761,11 +1919,11 @@ mod tests {
         let can_undo = h.state().can_undo();
         h.query_all_by_label("Section contours").next().unwrap().click();
         h.run();
-        let rect = h.get_by_role(egui::accesskit::Role::TextInput).rect();
+        let rect = h.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().rect();
         click_at(&mut h, rect.center());
         h.key_press(egui::Key::Backspace);
         h.run();
-        h.get_by_role(egui::accesskit::Role::TextInput).type_text("5");
+        h.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("5");
         h.run();
         h.get_by_label("Apply").click();
         h.run();
@@ -1822,7 +1980,7 @@ mod tests {
         click_at(&mut h, sheet_screen(paper, sheet_size, first));
         click_at(&mut h, sheet_screen(paper, sheet_size, last));
         h.run();
-        click_at(&mut h, sheet_screen(paper, sheet_size, [200., 100.]));
+        click_at(&mut h, sheet_screen(paper, sheet_size, [200., 180.]));
         wait_ready(&mut h);
         assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
         let page = &h.state().pages()[0];
@@ -1863,11 +2021,11 @@ mod tests {
         // Invalid offset reports the tangent diagnostic without touching the document or history.
         let before = h.state().doc().unwrap().sheets().to_vec();
         let can_undo = h.state().can_undo();
-        let rect = h.get_by_role(egui::accesskit::Role::TextInput).rect();
+        let rect = h.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().rect();
         click_at(&mut h, rect.center());
         h.key_press(egui::Key::Backspace);
         h.run();
-        h.get_by_role(egui::accesskit::Role::TextInput).type_text("5");
+        h.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("5");
         h.run();
         h.get_by_label("Apply").click();
         h.run();
@@ -1876,11 +2034,11 @@ mod tests {
         assert_eq!(h.state().can_undo(), can_undo);
 
         // Offset 3 succeeds as one undo step and changes the contours.
-        let rect = h.get_by_role(egui::accesskit::Role::TextInput).rect();
+        let rect = h.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().rect();
         click_at(&mut h, rect.center());
         h.key_press(egui::Key::Backspace);
         h.run();
-        h.get_by_role(egui::accesskit::Role::TextInput).type_text("3");
+        h.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("3");
         h.run();
         h.get_by_label("Apply").click();
         h.run();
@@ -1897,18 +2055,18 @@ mod tests {
         assert_eq!(h.state().pages()[0].views.iter().find(|view| view.key() == key).unwrap().section.as_ref().unwrap().offset, 0.0);
         h.state_mut().select_view(0, key);
         h.run();
-        assert_eq!(h.get_by_role(egui::accesskit::Role::TextInput).value().as_deref(), Some("0"));
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().value().as_deref(), Some("0"));
         h.state_mut().redo().unwrap();
         h.run();
         wait_ready(&mut h);
         h.state_mut().select_view(0, key);
         h.run();
-        assert_eq!(h.get_by_role(egui::accesskit::Role::TextInput).value().as_deref(), Some("3"));
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().value().as_deref(), Some("3"));
         h.state_mut().select_view(0, DimensionView::Instance(1));
         h.run();
         h.state_mut().select_view(0, key);
         h.run();
-        assert_eq!(h.get_by_role(egui::accesskit::Role::TextInput).value().as_deref(), Some("3"));
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().value().as_deref(), Some("3"));
 
         // Moving and scaling the section preserve its supports, offset and plane.
         let page = &h.state().pages()[0];
@@ -1960,9 +2118,109 @@ mod tests {
     }
 
     #[test]
-    fn standalone_section_trace_and_arrow_follow_creation_offset_and_side() {
+    fn standalone_section_panel_renames_letter_and_rejects_invalid_or_duplicate() {
         let path = flange_section_drawing(
-            "overlay-create",
+            "rename-letter",
+            serde_json::json!([
+                {"direction":"front","id":1,"origin":[60.,120.],"scale":2.},
+                {"direction":"top","id":2,"parent":{"instance":1},"origin":[110.,80.],"scale":2.,
+                 "section":{"supports":{"kind":"axis"},"offset":0.0,"letter":"А"}},
+                {"direction":"top","id":3,"parent":{"instance":1},"origin":[170.,80.],"scale":2.,
+                 "section":{"supports":{"kind":"axis"},"offset":0.0,"letter":"Б"}}
+            ]),
+        );
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        drawing.select_view(0, DimensionView::Instance(2));
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        h.run();
+        let initial_doc = h.state().doc().unwrap().sheets().to_vec();
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::TextInput).nth(1).unwrap().value().as_deref(), Some("А"));
+
+        // Invalid letter: show the error and keep the typed text.
+        let rect = h.get_all_by_role(egui::accesskit::Role::TextInput).nth(1).unwrap().rect();
+        click_at(&mut h, rect.center());
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        h.get_all_by_role(egui::accesskit::Role::TextInput).nth(1).unwrap().type_text("Х");
+        h.run();
+        h.get_by_label("Apply letter").click();
+        h.run();
+        assert!(h.query_all_by_label_contains("invalid section letter").next().is_some(), "error must be shown");
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::TextInput).nth(1).unwrap().value().as_deref(), Some("Х"));
+        assert_eq!(h.state().doc().unwrap().sheets(), initial_doc.as_slice());
+        assert!(!h.state().can_undo());
+
+        // Duplicate letter: rejected without losing the input.
+        let rect = h.get_all_by_role(egui::accesskit::Role::TextInput).nth(1).unwrap().rect();
+        click_at(&mut h, rect.center());
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        h.get_all_by_role(egui::accesskit::Role::TextInput).nth(1).unwrap().type_text("Б");
+        h.run();
+        h.get_by_label("Apply letter").click();
+        h.run();
+        assert!(h.query_all_by_label_contains("already used").next().is_some(), "duplicate error must be shown");
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::TextInput).nth(1).unwrap().value().as_deref(), Some("Б"));
+        assert_eq!(h.state().doc().unwrap().sheets(), initial_doc.as_slice());
+        assert!(!h.state().can_undo());
+
+        // A free letter renames the label and both trace letters as one undo step.
+        let rect = h.get_all_by_role(egui::accesskit::Role::TextInput).nth(1).unwrap().rect();
+        click_at(&mut h, rect.center());
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        h.get_all_by_role(egui::accesskit::Role::TextInput).nth(1).unwrap().type_text("В");
+        h.run();
+        h.get_by_label("Apply letter").click();
+        h.run();
+        wait_ready(&mut h);
+        h.run();
+        h.run();
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        let page = &h.state().pages()[0];
+        let section = page.views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap().clone();
+        assert_eq!(section.section.as_ref().unwrap().letter.as_deref(), Some("В"));
+        assert!(page.sheet.texts.iter().any(|text| text.text == "В\u{2014}В"));
+        assert!(page.sheet.texts.iter().any(|text| text.text == "Б\u{2014}Б"));
+        assert!(!page.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+        let mark = page.section_mark_geometry(&section).unwrap();
+        assert_eq!(mark.texts.iter().filter(|text| text.text == "В").count(), 2);
+        assert!(!mark.texts.iter().any(|text| text.text == "А"));
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::TextInput).nth(1).unwrap().value().as_deref(), Some("В"));
+        assert!(h.state().can_undo());
+
+        // Undo restores the old letter and the field follows the rendered view.
+        h.state_mut().undo().unwrap();
+        h.run();
+        wait_ready(&mut h);
+        h.run();
+        h.run();
+        let page = &h.state().pages()[0];
+        let section = page.views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap().clone();
+        assert_eq!(section.section.as_ref().unwrap().letter.as_deref(), Some("А"));
+        assert!(page.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+        assert!(!page.sheet.texts.iter().any(|text| text.text == "В\u{2014}В"));
+        h.state_mut().select_view(0, DimensionView::Instance(2));
+        h.run();
+        assert_eq!(h.get_all_by_role(egui::accesskit::Role::TextInput).nth(1).unwrap().value().as_deref(), Some("А"));
+        assert!(!h.state().can_undo());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn standalone_section_draft_designation_follows_rule_6_7_and_stays_out_of_pdf() {
+        let path = flange_section_drawing(
+            "draft-mark",
             serde_json::json!([
                 {"direction":"front","id":1,"origin":[60.,120.],"scale":2.}
             ]),
@@ -1981,7 +2239,6 @@ mod tests {
         );
         h.run();
         let sheet_size = h.state().pages()[0].sheet.size_mm;
-        let paper = paper_rect(&h, 0);
         let baseline_page = &h.state().pages()[0];
         let baseline_strokes = baseline_page.strokes.len();
         let baseline_texts = baseline_page.sheet.texts.len();
@@ -1989,64 +2246,88 @@ mod tests {
         let baseline_pdf =
             mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &baseline_page.sheet, strokes: &baseline_page.strokes }], &fonts).unwrap();
 
-        let expected = |drawing: &Standalone| -> ([[f64; 2]; 2], ProjectionDirection) {
-            let page = &drawing.pages()[0];
-            let parent = page.views.iter().find(|view| view.key() == DimensionView::Instance(1)).unwrap();
-            let projection = page.view_projection(parent).unwrap();
-            let draft = drawing.view.creation.as_ref().unwrap().section.as_ref().unwrap().draft.as_ref().unwrap();
-            (draft.preview.trace().map(|point| projection.project_frame_point(parent, point)), draft.view.direction)
-        };
-
         h.query_all_by_label("Section contours").next().unwrap().click();
         h.run();
-        hover_at(&mut h, sheet_screen(paper, sheet_size, [200., 100.]));
-        let (trace, direction) = expected(h.state());
-        assert_eq!(direction, ProjectionDirection::Top);
-        assert!((trace[0][1] - 137.5).abs() < 1e-9, "{trace:?}");
-        assert_section_trace_overlay(&h, 0, sheet_size, trace, direction);
+        let paper = paper_rect(&h, 0);
 
-        h.get_by_label("From −Z").click();
-        h.run();
-        hover_at(&mut h, sheet_screen(paper, sheet_size, [200., 100.]));
-        let (trace_bottom, direction) = expected(h.state());
-        assert_eq!(direction, ProjectionDirection::Bottom);
-        assert_section_trace_overlay(&h, 0, sheet_size, trace_bottom, direction);
+        // A Top section above the parent centre is freely placed: the full designation is drawn.
+        hover_at(&mut h, sheet_screen(paper, sheet_size, [150., 190.]));
+        let free = draft_placed(h.state(), [150., 190.]);
+        assert_eq!(free.direction, ProjectionDirection::Top);
+        assert_eq!(free.side, Some(Side::Below));
+        assert!(free.detached, "above the parent centre a Top section is free");
+        let page = &h.state().pages()[0];
+        let draft = h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap().draft.as_ref().unwrap();
+        let free_mark = draft.preview.section_mark_geometry(page, &free).unwrap();
+        assert_eq!((free_mark.strokes.len(), free_mark.texts.len()), (6, 3));
+        assert_mark_on_screen(&h, 0, page, &free_mark);
 
-        let rect = h.get_by_role(egui::accesskit::Role::TextInput).rect();
+        // Symmetric z=0 attached below the parent in direct relation omits the designation.
+        hover_at(&mut h, sheet_screen(paper, sheet_size, [150., 80.]));
+        let attached = draft_placed(h.state(), [150., 80.]);
+        assert!(!attached.detached, "below the parent centre a Top section attaches");
+        assert_eq!(attached.side, Some(Side::Below));
+        assert_eq!(attached.origin[0], 60., "attached section shares the parent horizontal origin");
+        let page = &h.state().pages()[0];
+        let draft = h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap().draft.as_ref().unwrap();
+        let attached_mark = draft.preview.section_mark_geometry(page, &attached).unwrap();
+        assert!(attached_mark.strokes.is_empty() && attached_mark.texts.is_empty() && attached_mark.bounds.is_none());
+        let texts = screen_texts(&h);
+        assert!(texts.iter().all(|(text, _)| text != "А\u{2014}А" && text != "А"), "omitted draft mark must not be drawn: {texts:?}");
+
+        // Offset +3 breaks symmetry: the designation comes back even in direct relation.
+        let rect = h.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().rect();
         click_at(&mut h, rect.center());
         h.key_press(egui::Key::Backspace);
         h.run();
-        h.get_by_role(egui::accesskit::Role::TextInput).type_text("3");
+        h.get_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("3");
         h.run();
         h.get_by_label("Apply").click();
         h.run();
-        hover_at(&mut h, sheet_screen(paper, sheet_size, [200., 100.]));
-        let (trace_offset, direction) = expected(h.state());
-        assert_eq!(direction, ProjectionDirection::Bottom);
-        assert!((trace_offset[0][1] - trace_bottom[0][1] - 1.5).abs() < 1e-6, "{trace_bottom:?} -> {trace_offset:?}");
-        assert_section_trace_overlay(&h, 0, sheet_size, trace_offset, direction);
+        hover_at(&mut h, sheet_screen(paper, sheet_size, [150., 80.]));
+        let offset = draft_placed(h.state(), [150., 80.]);
+        assert!(!offset.detached);
+        assert_eq!(offset.section.as_ref().unwrap().offset, 3.0);
+        let page = &h.state().pages()[0];
+        let draft = h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap().draft.as_ref().unwrap();
+        let offset_mark = draft.preview.section_mark_geometry(page, &offset).unwrap();
+        assert_eq!((offset_mark.strokes.len(), offset_mark.texts.len()), (6, 3));
+        assert_mark_on_screen(&h, 0, page, &offset_mark);
 
-        // The overlay stays on screen only: sheet strokes, texts and PDF do not change.
+        // While the draft is not confirmed, page strokes, texts and the PDF stay unchanged.
         let page = &h.state().pages()[0];
         assert_eq!(page.strokes.len(), baseline_strokes);
         assert_eq!(page.sheet.texts.len(), baseline_texts);
         let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
         assert_eq!(pdf, baseline_pdf);
+
+        // Confirming the draft adds the designation to page output and the PDF.
+        click_at(&mut h, sheet_screen(paper, sheet_size, [150., 80.]));
+        wait_ready(&mut h);
+        h.run();
+        h.run();
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        let page = &h.state().pages()[0];
+        let section = page.views.iter().find(|view| view.is_section()).expect("placed section").clone();
+        assert_eq!(section.section.as_ref().unwrap().letter.as_deref(), Some("А"));
+        assert_eq!(section.section.as_ref().unwrap().offset, 3.0);
+        assert_eq!(section.side, Some(Side::Below));
+        assert!(!section.detached);
+        assert_eq!(section.origin[0], 60.);
+        let mark = page.section_mark_geometry(&section).unwrap();
+        assert_eq!((mark.strokes.len(), mark.texts.len()), (6, 3));
+        assert!(page.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+        assert!(page.strokes.len() > baseline_strokes);
+        assert!(page.sheet.texts.len() > baseline_texts);
+        assert_mark_on_screen(&h, 0, page, &mark);
+        let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        assert_ne!(pdf, baseline_pdf);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
-    fn standalone_section_trace_overlay_follows_selected_view_and_parent_transform() {
+    fn standalone_section_placed_designation_is_shared_by_screen_and_pdf() {
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/drawings/flange-section.drawing.json");
-        let baseline_doc = DrawingDocument::open(&example).unwrap();
-        let baseline = DrawingPreview::default().render(&baseline_doc).unwrap();
-        let baseline_page = &baseline.pages[0];
-        let baseline_pdf =
-            mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &baseline_page.sheet, strokes: &baseline_page.strokes }], &baseline.fonts)
-                .unwrap();
-        let baseline_strokes = baseline_page.strokes.len();
-        let baseline_texts = baseline_page.sheet.texts.len();
-
         let ctx = egui::Context::default();
         let mut drawing = Standalone::open(example, ctx, OpenModels::default());
         drawing.wait_preview();
@@ -2060,42 +2341,40 @@ mod tests {
             drawing,
         );
         h.run();
-        let sheet_size = h.state().pages()[0].sheet.size_mm;
-        let expected = |drawing: &Standalone| -> ([[f64; 2]; 2], ProjectionDirection) {
-            let page = &drawing.pages()[0];
-            let section = page.views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap();
-            let parent = page.views.iter().find(|view| view.key() == DimensionView::Instance(1)).unwrap();
-            let preview = page.section_preview(section).unwrap();
-            let projection = page.view_projection(parent).unwrap();
-            (preview.trace().map(|point| projection.project_frame_point(parent, point)), section.direction)
-        };
-        let (trace_top, direction) = expected(h.state());
-        assert_eq!(direction, ProjectionDirection::Top);
-        assert_section_trace_overlay(&h, 0, sheet_size, trace_top, direction);
-
+        h.run();
         let page = &h.state().pages()[0];
-        assert_eq!(page.strokes.len(), baseline_strokes);
-        assert_eq!(page.sheet.texts.len(), baseline_texts);
+        let section = page.views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap().clone();
+        let mark = page.section_mark_geometry(&section).unwrap();
+        assert_eq!((mark.strokes.len(), mark.texts.len()), (6, 3));
+        for stroke in &mark.strokes {
+            assert!(page.strokes.iter().any(|candidate| {
+                candidate.width_mm == stroke.width_mm
+                    && match (candidate.geometry, stroke.geometry) {
+                        (Geometry::Line { from: a, to: b }, Geometry::Line { from: c, to: d }) => (a == c && b == d) || (a == d && b == c),
+                        (Geometry::Triangle { points: a }, Geometry::Triangle { points: b }) => a == b,
+                        _ => false,
+                    }
+            }));
+        }
+        for text in &mark.texts {
+            assert!(page.sheet.texts.contains(text));
+        }
+        assert_mark_on_screen(&h, 0, page, &mark);
         let fonts = DrawingPreview::default().render(h.state().doc().unwrap()).unwrap().fonts;
         let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
-        assert_eq!(pdf, baseline_pdf);
+        assert!(pdf.starts_with(b"%PDF-") && pdf.len() > 1000);
+        let trace_y = |mark: &mcadr_model::drawing::SectionMarkGeometry| {
+            mark.strokes
+                .iter()
+                .find_map(|stroke| match stroke.geometry {
+                    Geometry::Line { from, to } if from[1] == to[1] => Some(from[1]),
+                    _ => None,
+                })
+                .expect("horizontal section line")
+        };
+        let old_y = trace_y(&mark);
 
-        // Offset moves the trace with the parent's scale.
-        let rect = h.get_by_role(egui::accesskit::Role::TextInput).rect();
-        click_at(&mut h, rect.center());
-        h.key_press(egui::Key::Backspace);
-        h.run();
-        h.get_by_role(egui::accesskit::Role::TextInput).type_text("3");
-        h.run();
-        h.get_by_label("Apply").click();
-        h.run();
-        wait_ready(&mut h);
-        h.run();
-        let (trace_offset, direction) = expected(h.state());
-        assert!((trace_offset[0][1] - trace_top[0][1] - 1.5).abs() < 1e-6, "{trace_top:?} -> {trace_offset:?}");
-        assert_section_trace_overlay(&h, 0, sheet_size, trace_offset, direction);
-
-        // Moving and scaling the parent view moves the overlay trace with its transform.
+        // The designation follows the parent transform and stays part of page output.
         h.state_mut()
             .session_edit(|session| {
                 session.edit(|doc| {
@@ -2110,10 +2389,97 @@ mod tests {
         h.run();
         wait_ready(&mut h);
         h.run();
-        let (trace_moved, direction) = expected(h.state());
-        assert!((trace_moved[0][0] - trace_offset[0][0]).abs() > 1.0);
-        assert!((trace_moved[0][1] - trace_offset[0][1]).abs() > 1.0);
-        assert_section_trace_overlay(&h, 0, sheet_size, trace_moved, direction);
+        h.run();
+        let page = &h.state().pages()[0];
+        let section = page.views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap().clone();
+        let moved = page.section_mark_geometry(&section).unwrap();
+        assert!((trace_y(&moved) - old_y).abs() > 1.0, "the trace follows the moved parent");
+        assert_mark_on_screen(&h, 0, page, &moved);
+        let moved_pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        assert_ne!(moved_pdf, pdf);
+    }
+
+    #[test]
+    fn standalone_section_attached_creation_aligns_and_omits_designation() {
+        let path = flange_section_drawing(
+            "attached-mark",
+            serde_json::json!([
+                {"direction":"front","id":1,"origin":[60.,120.],"scale":2.}
+            ]),
+        );
+        let ctx = egui::Context::default();
+        let mut drawing = Standalone::open(path.clone(), ctx.clone(), OpenModels::default());
+        drawing.wait_preview();
+        drawing.select_view(0, DimensionView::Instance(1));
+        let lang = I18n::of("en");
+        let mut h = egui_kittest::Harness::builder().with_size([1200., 900.]).build_ui_state(
+            |ui, drawing: &mut Standalone| {
+                ui.horizontal(|ui| drawing.toolbar(ui, &lang));
+                drawing.show(ui, &BTreeMap::new(), &lang, |_| None, OpenModels::default);
+            },
+            drawing,
+        );
+        h.run();
+        h.query_all_by_label("Section contours").next().unwrap().click();
+        h.run();
+        let sheet_size = h.state().pages()[0].sheet.size_mm;
+        let paper = paper_rect(&h, 0);
+
+        // Top section below the parent centre attaches, aligns X and omits the designation at z=0.
+        let below = sheet_screen(paper, sheet_size, [150., 80.]);
+        hover_at(&mut h, below);
+        let draft = draft_placed(h.state(), [150., 80.]);
+        assert!(!draft.detached);
+        assert_eq!(draft.side, Some(Side::Below));
+        assert_eq!(draft.origin[0], 60.);
+        let page = &h.state().pages()[0];
+        let state = h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap();
+        let draft_preview = state.draft.as_ref().unwrap();
+        assert!(draft_preview.preview.section_mark_geometry(page, &draft).unwrap().strokes.is_empty());
+        click_at(&mut h, below);
+        wait_ready(&mut h);
+        h.run();
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        let page = &h.state().pages()[0];
+        let first = page.views.iter().find(|view| view.key() == DimensionView::Instance(2)).unwrap().clone();
+        assert_eq!(first.section.as_ref().unwrap().letter.as_deref(), Some("А"));
+        assert_eq!(first.side, Some(Side::Below));
+        assert!(!first.detached);
+        assert_eq!(first.origin[0], 60.);
+        assert!(page.section_mark_geometry(&first).unwrap().strokes.is_empty());
+        assert!(!page.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"));
+
+        // Bottom section above the parent centre attaches above and also omits the designation at z=0.
+        h.state_mut().select_view(0, DimensionView::Instance(1));
+        h.run();
+        h.query_all_by_label("Section contours").next().unwrap().click();
+        h.run();
+        h.get_by_label("From −Z").click();
+        h.run();
+        let paper = paper_rect(&h, 0);
+        let above = sheet_screen(paper, sheet_size, [150., 190.]);
+        hover_at(&mut h, above);
+        let draft = draft_placed(h.state(), [150., 190.]);
+        assert!(!draft.detached);
+        assert_eq!(draft.side, Some(Side::Above));
+        assert_eq!(draft.origin[0], 60.);
+        click_at(&mut h, above);
+        wait_ready(&mut h);
+        h.run();
+        assert!(h.state().error_text().is_none(), "{:?}", h.state().error_text());
+        let page = &h.state().pages()[0];
+        let sections: Vec<_> = page.views.iter().filter(|view| view.is_section()).cloned().collect();
+        assert_eq!(sections.len(), 2);
+        let second = sections.iter().find(|view| view.key() == DimensionView::Instance(3)).unwrap();
+        assert_eq!(second.direction, ProjectionDirection::Bottom);
+        assert_eq!(second.side, Some(Side::Above));
+        assert!(!second.detached);
+        assert_eq!(second.origin[0], 60.);
+        assert_eq!(second.section.as_ref().unwrap().letter.as_deref(), Some("Б"));
+        assert!(page.section_mark_geometry(second).unwrap().strokes.is_empty());
+        let texts = screen_texts(&h);
+        assert!(texts.iter().all(|(text, _)| text != "А\u{2014}А" && text != "Б\u{2014}Б"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -2139,12 +2505,18 @@ mod tests {
         h.run();
         h.query_all_by_label("Section contours").next().unwrap().click();
         h.run();
+        let cursor = [200., 180.];
         let paper = paper_rect(&h, 0);
         let sheet_size = h.state().pages()[0].sheet.size_mm;
-        hover_at(&mut h, sheet_screen(paper, sheet_size, [200., 100.]));
-        let old_trace = paper_segments(&h, 0, sheet_size, SECTION_TRACE);
-        assert!(!old_trace.is_empty());
+        hover_at(&mut h, sheet_screen(paper, sheet_size, cursor));
         assert!(h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap().draft.is_some());
+        let old_placed = draft_placed(h.state(), cursor);
+        assert!(old_placed.detached, "above the parent centre a Top draft is free");
+        let page = &h.state().pages()[0];
+        let draft = h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap().draft.as_ref().unwrap();
+        let old_mark = draft.preview.section_mark_geometry(page, &old_placed).unwrap();
+        assert_eq!((old_mark.strokes.len(), old_mark.texts.len()), (6, 3));
+        assert_mark_on_screen(&h, 0, page, &old_mark);
 
         // A replacement page set keeps the active command but recomputes geometry for the new parent transform.
         h.state_mut()
@@ -2160,14 +2532,18 @@ mod tests {
         h.run();
         wait_ready(&mut h);
         h.run();
-        let hover = sheet_screen(paper_rect(&h, 0), sheet_size, [200., 100.]);
+        let paper = paper_rect(&h, 0);
+        let hover = sheet_screen(paper, sheet_size, cursor);
         hover_at(&mut h, hover);
+        let page = &h.state().pages()[0];
         let state = h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap();
         assert!(state.draft.is_some(), "{:?}", state.error);
         assert!(state.error.is_none());
-        let new_trace = paper_segments(&h, 0, sheet_size, SECTION_TRACE);
-        assert!(!new_trace.is_empty());
-        assert_ne!(new_trace, old_trace, "trace must follow the replaced parent page");
+        let new_placed = draft_placed(h.state(), cursor);
+        let draft = h.state().view.creation.as_ref().unwrap().section.as_ref().unwrap().draft.as_ref().unwrap();
+        let new_mark = draft.preview.section_mark_geometry(page, &new_placed).unwrap();
+        assert_ne!(mark_lines(&new_mark), mark_lines(&old_mark), "the mark must follow the replaced parent page");
+        assert_mark_on_screen(&h, 0, page, &new_mark);
 
         // Losing the parent support invalidates the cached preview and reports the cause.
         h.state_mut()
@@ -2187,7 +2563,20 @@ mod tests {
         assert_eq!(state.error, Some(SupportError::ParentSupportLost));
         assert!(state.draft.is_none());
         assert!(preview_segments(&h).is_empty(), "stale section contours must not be previewed");
-        assert!(paper_segments(&h, 0, sheet_size, SECTION_TRACE).is_empty());
+        let page = &h.state().pages()[0];
+        let texts = screen_texts(&h);
+        assert!(texts.iter().all(|(text, _)| text != "А\u{2014}А" && text != "А"), "stale mark texts must not be drawn: {texts:?}");
+        let segments = color_segments(&h, layer_color(page, mcadr_drawing::sheet::DrawingElement::Contour));
+        let paper = paper_rect(&h, 0);
+        let close = |a: egui::Pos2, b: egui::Pos2| (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0;
+        for [from, to] in mark_lines(&new_mark) {
+            let a = sheet_screen(paper, sheet_size, from);
+            let b = sheet_screen(paper, sheet_size, to);
+            assert!(
+                !segments.iter().any(|[p, q]| (close(*p, a) && close(*q, b)) || (close(*p, b) && close(*q, a))),
+                "stale mark line {from:?}->{to:?} must not be drawn"
+            );
+        }
         assert!(h.query_by_label("The parent view lost its support.").is_some());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }

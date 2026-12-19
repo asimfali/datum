@@ -7,7 +7,7 @@
 //! Sheet coordinates are in millimetres with origin `(0, 0)` at the bottom-left corner of the
 //! sheet, `+X` right and `+Y` up (matching CAD and PDF coordinates).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use mcadr_table::{Piece, Span, Table, layout_merged, pieces, place};
@@ -537,6 +537,87 @@ impl HatchStyle {
     }
 }
 
+fn default_section_alphabet() -> String {
+    "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ".into()
+}
+
+fn default_section_excluded_letters() -> String {
+    "ЙОХЪЫЬ".into()
+}
+
+/// Section designation parameters (GOST 2.305-2008 cl. 5.8, 6.5-6.7).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SectionMarkStyle {
+    /// Length of each end stroke of the open section line on paper, millimetres.
+    pub stroke_length_mm: f64,
+    /// Thickness of section-line strokes and arrows as a factor of the standard's thick line.
+    pub stroke_width_factor: f64,
+    /// Gap between the view contour and the end strokes, and between a stroke end and its arrow.
+    pub offset_mm: f64,
+    /// Arrowhead length along the viewing direction, millimetres.
+    pub arrow_length_mm: f64,
+    /// Arrowhead base width across the viewing direction, millimetres.
+    pub arrow_width_mm: f64,
+    /// Stem length behind the arrowhead base along the viewing direction, millimetres.
+    pub arrow_stem_mm: f64,
+    /// Designation letter and section-label height as a factor of the text height.
+    pub letter_height_factor: f64,
+    /// Uppercase letters available for section designations, in assignment order.
+    #[serde(default = "default_section_alphabet")]
+    pub alphabet: String,
+    /// Letters excluded from section designations; letters absent from `alphabet` have no effect.
+    #[serde(default = "default_section_excluded_letters")]
+    pub excluded_letters: String,
+}
+
+impl Default for SectionMarkStyle {
+    fn default() -> Self {
+        Self {
+            stroke_length_mm: 10.0,
+            stroke_width_factor: 1.5,
+            offset_mm: 2.5,
+            arrow_length_mm: 5.0,
+            arrow_width_mm: 1.5,
+            arrow_stem_mm: 5.0,
+            letter_height_factor: 2.0,
+            alphabet: default_section_alphabet(),
+            excluded_letters: default_section_excluded_letters(),
+        }
+    }
+}
+
+impl SectionMarkStyle {
+    /// Letters allowed for section designations, in `alphabet` order without `excluded_letters`.
+    pub fn allowed_letters(&self) -> Vec<char> {
+        self.alphabet.chars().filter(|letter| !self.excluded_letters.contains(*letter)).collect()
+    }
+
+    pub fn valid(&self) -> bool {
+        let positive = |value: f64| value.is_finite() && value > 0.0;
+        let uppercase = |letter: char| letter.is_alphabetic() && !letter.is_lowercase();
+        let mut seen = BTreeSet::new();
+        if !self.alphabet.chars().all(|letter| uppercase(letter) && seen.insert(letter)) {
+            return false;
+        }
+        let mut excluded = BTreeSet::new();
+        if !self.excluded_letters.chars().all(|letter| uppercase(letter) && excluded.insert(letter)) {
+            return false;
+        }
+        self.stroke_length_mm.is_finite()
+            && (8.0..=20.0).contains(&self.stroke_length_mm)
+            && positive(self.stroke_width_factor)
+            && self.offset_mm.is_finite()
+            && (0.0..=10.0).contains(&self.offset_mm)
+            && self.offset_mm < self.stroke_length_mm
+            && positive(self.arrow_length_mm)
+            && positive(self.arrow_width_mm)
+            && positive(self.arrow_stem_mm)
+            && positive(self.letter_height_factor)
+            && !self.allowed_letters().is_empty()
+    }
+}
+
 /// Built-in line types (dash patterns in sheet millimetres; empty means continuous solid line).
 pub const BUILTIN_LINE_TYPES: &[(&str, &[f64])] =
     &[("solid", &[]), ("dashed", &[3.0, 1.5]), ("dash_dot", &[5.0, 1.0, 1.0, 1.0]), ("dash_double_dot", &[6.0, 1.0, 0.8, 1.0, 0.8, 1.0])];
@@ -747,6 +828,8 @@ pub struct StandardTemplate {
     #[serde(default)]
     pub hatch: HatchStyle,
     #[serde(default)]
+    pub section_mark: SectionMarkStyle,
+    #[serde(default)]
     pub table_pagination: TablePaginationRule,
     #[serde(default)]
     pub pdf: crate::pdf::PdfSettings,
@@ -793,6 +876,11 @@ impl StandardTemplate {
         if !self.hatch.valid() {
             return Err(SheetError::InvalidTemplate(
                 "invalid hatch parameters: angle must be in -89..=89 and non-zero, step in 1..=10 mm, narrow fill and text gap in 0..=5 mm".into(),
+            ));
+        }
+        if !self.section_mark.valid() {
+            return Err(SheetError::InvalidTemplate(
+                "invalid section mark parameters: stroke length must be in 8..=20 mm, offset in 0..=10 mm and less than the stroke length, factors, arrows and stem positive, alphabet and excluded letters unique uppercase letters with at least one letter allowed".into(),
             ));
         }
         if !self.pdf.valid() {
@@ -2078,6 +2166,131 @@ mod tests {
         assert!(style.valid());
         let eskd = eskd_template();
         assert_eq!(eskd.hatch, defaults);
+    }
+
+    #[test]
+    fn section_mark_style_defaults_round_trips_and_validates_limits() {
+        let defaults = SectionMarkStyle::default();
+        assert_eq!(
+            defaults,
+            SectionMarkStyle {
+                stroke_length_mm: 10.0,
+                stroke_width_factor: 1.5,
+                offset_mm: 2.5,
+                arrow_length_mm: 5.0,
+                arrow_width_mm: 1.5,
+                arrow_stem_mm: 5.0,
+                letter_height_factor: 2.0,
+                alphabet: "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ".into(),
+                excluded_letters: "ЙОХЪЫЬ".into(),
+            }
+        );
+        assert_eq!(defaults.allowed_letters().into_iter().collect::<String>(), "АБВГДЕЁЖЗИКЛМНПРСТУФЦЧШЩЭЮЯ");
+        assert_eq!(serde_json::from_str::<SectionMarkStyle>("{}").unwrap(), defaults);
+        assert!(serde_json::from_str::<SectionMarkStyle>(r#"{"offset_mm":2,"extra":1}"#).is_err());
+        // Older standards without alphabet/excluded letters receive the ESKD defaults.
+        let legacy_section = serde_json::from_str::<SectionMarkStyle>(
+            r#"{"stroke_length_mm":12,"stroke_width_factor":1.5,"offset_mm":2.5,"arrow_length_mm":5,"arrow_width_mm":1.5,"arrow_stem_mm":5,"letter_height_factor":2}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (legacy_section.alphabet.as_str(), legacy_section.excluded_letters.as_str()),
+            (defaults.alphabet.as_str(), defaults.excluded_letters.as_str())
+        );
+
+        let mut value = crate::standard_files::built_in_eskd().unwrap();
+        assert_eq!(
+            value["section_mark"],
+            serde_json::json!({
+                "stroke_length_mm":10.0,"stroke_width_factor":1.5,"offset_mm":2.5,
+                "arrow_length_mm":5.0,"arrow_width_mm":1.5,"arrow_stem_mm":5.0,"letter_height_factor":2.0,
+                "alphabet":"АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ","excluded_letters":"ЙОХЪЫЬ"
+            })
+        );
+        value.as_object_mut().unwrap().remove("section_mark");
+        let legacy = StandardTemplate::from_json(&value.to_string()).unwrap();
+        assert_eq!(legacy.section_mark, defaults);
+        let encoded = serde_json::to_string(&legacy).unwrap();
+        assert_eq!(StandardTemplate::from_json(&encoded).unwrap(), legacy);
+        value["section_mark"] = serde_json::json!({"offset_mm":2.5,"unknown":1});
+        assert!(StandardTemplate::from_json(&value.to_string()).is_err());
+
+        let mut invalid = legacy.clone();
+        invalid.section_mark.stroke_length_mm = 7.9;
+        let message = invalid.validate().unwrap_err().to_string();
+        assert!(message.contains("section mark"), "{message}");
+        invalid = legacy.clone();
+        invalid.section_mark.offset_mm = 10.1;
+        assert!(invalid.validate().is_err());
+
+        let mut style = SectionMarkStyle { stroke_length_mm: 15.0, offset_mm: 3.0, ..defaults.clone() };
+        assert_eq!(serde_json::from_str::<SectionMarkStyle>(&serde_json::to_string(&style).unwrap()).unwrap(), style);
+        for length in [8.0, 20.0] {
+            style.stroke_length_mm = length;
+            assert!(style.valid(), "length {length}");
+        }
+        for length in [7.999, 20.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            style.stroke_length_mm = length;
+            assert!(!style.valid(), "length {length}");
+        }
+        style.stroke_length_mm = 20.0;
+        for offset in [0.0, 10.0] {
+            style.offset_mm = offset;
+            assert!(style.valid(), "offset {offset}");
+        }
+        for offset in [-0.001, 10.001, f64::NAN, f64::INFINITY] {
+            style.offset_mm = offset;
+            assert!(!style.valid(), "offset {offset}");
+        }
+        // The arrow tip sits offset_mm inward from the outer stroke end, so the offset must leave
+        // stroke material: an offset at or past the stroke length is rejected.
+        style.stroke_length_mm = 10.0;
+        for (length, offset) in [(10.0, 10.0), (8.0, 8.0), (8.0, 9.0), (20.0, 20.0)] {
+            style.stroke_length_mm = length;
+            style.offset_mm = offset;
+            assert!(!style.valid(), "offset {offset} >= length {length}");
+        }
+        style.stroke_length_mm = 10.0;
+        style.offset_mm = 9.999;
+        assert!(style.valid(), "offset just below the stroke length");
+        for field in 0..5 {
+            let mut bad = defaults.clone();
+            match field {
+                0 => bad.stroke_width_factor = 0.0,
+                1 => bad.arrow_length_mm = 0.0,
+                2 => bad.arrow_width_mm = -1.0,
+                3 => bad.arrow_stem_mm = f64::NAN,
+                _ => bad.letter_height_factor = f64::NAN,
+            }
+            assert!(!bad.valid(), "field {field}");
+        }
+        // Alphabet and exclusions: uppercase unique letters; an excluded letter may be absent
+        // from the alphabet (it simply has no effect); an empty exclusion list is allowed.
+        let mut custom = defaults.clone();
+        custom.alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".into();
+        custom.excluded_letters = "IOQXZ".into();
+        assert!(custom.valid());
+        assert_eq!(custom.allowed_letters().into_iter().collect::<String>(), "ABCDEFGHJKLMNPRSTUVWY");
+        custom.excluded_letters = String::new();
+        assert!(custom.valid());
+        custom.excluded_letters = "IOQXZI".into();
+        assert!(!custom.valid(), "duplicate excluded letter");
+        custom.excluded_letters = "i".into();
+        assert!(!custom.valid(), "lowercase excluded letter");
+        custom.excluded_letters = "1".into();
+        assert!(!custom.valid(), "non-letter excluded character");
+        custom.excluded_letters = "Ё".into();
+        assert!(custom.valid(), "an excluded letter absent from the alphabet is allowed");
+        for bad_alphabet in ["", "ABCDA", "ABC1", "AB C", "ABc", "AB-"] {
+            let mut bad = defaults.clone();
+            bad.alphabet = bad_alphabet.into();
+            assert!(!bad.valid(), "alphabet {bad_alphabet:?}");
+        }
+        let mut all_excluded = defaults.clone();
+        all_excluded.excluded_letters = all_excluded.alphabet.clone();
+        assert!(!all_excluded.valid(), "all letters excluded leaves none");
+        let eskd = eskd_template();
+        assert_eq!(eskd.section_mark, defaults);
     }
 
     #[test]

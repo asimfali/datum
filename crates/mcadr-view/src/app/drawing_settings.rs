@@ -6,8 +6,8 @@ use mcadr_drawing::pdf::PdfSettings;
 use mcadr_drawing::rich_text::{ParagraphListKind, RichText, TextBlock, TextParagraph};
 use mcadr_drawing::sheet::{
     BUILTIN_LINE_TYPES, DefaultText, DimensionArrow, DimensionStyle, DrawingElement, FormatSpec, HatchStyle, LayerAssignments, LayerStyle, Margins,
-    Orientation, SheetSpec, StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages, line_type_dash_mm,
-    parse_hex_color,
+    Orientation, SectionMarkStyle, SheetSpec, StandardTemplate, Strokes, TableTemplate, default_layers, format_hex_color, layout_table_pages,
+    line_type_dash_mm, parse_hex_color,
 };
 use mcadr_model::drawing::{StandardProvenance, ValueOrigin, edited_standard, resolve_standard, updated_parent};
 use mcadr_model::library::{self, Library, Source};
@@ -27,6 +27,7 @@ enum DrawingSettingsSection {
     Fonts,
     Dimensions,
     Hatch,
+    SectionMark,
     TechReq,
     Tables,
     Pdf,
@@ -39,6 +40,7 @@ const APPEARANCE_SECTIONS: &[DrawingSettingsSection] = &[
     DrawingSettingsSection::Fonts,
     DrawingSettingsSection::Dimensions,
     DrawingSettingsSection::Hatch,
+    DrawingSettingsSection::SectionMark,
     DrawingSettingsSection::TechReq,
     DrawingSettingsSection::Tables,
     DrawingSettingsSection::Pdf,
@@ -55,6 +57,7 @@ impl DrawingSettingsSection {
             Self::Fonts => i18n.t("drawing-settings-sec-fonts", "Fonts").to_owned(),
             Self::Dimensions => i18n.t("drawing-settings-sec-dimensions", "Dimensions").to_owned(),
             Self::Hatch => i18n.t("drawing-settings-sec-hatch", "Section hatching").to_owned(),
+            Self::SectionMark => i18n.t("drawing-settings-sec-section-mark", "Section designation").to_owned(),
             Self::TechReq => i18n.t("drawing-settings-sec-text", "Text & notes").to_owned(),
             Self::Tables => i18n.t("drawing-settings-sec-tables", "Tables").to_owned(),
             Self::Pdf => i18n.t("drawing-settings-sec-pdf", "PDF output").to_owned(),
@@ -195,6 +198,7 @@ impl DrawingSettings {
         let valid_dimensions = state.draft.dimensions.valid_arrow_size();
         let valid_rules = state.draft.dimensions.valid_rules();
         let valid_hatch = state.draft.hatch.valid();
+        let valid_section_mark = state.draft.section_mark.valid();
         let valid_pagination = state.draft.valid_pagination();
         let valid_pdf = state.draft.pdf.valid();
         let valid_margins = state.draft.margins_mm.is_valid();
@@ -209,6 +213,7 @@ impl DrawingSettings {
             && valid_dimensions
             && valid_rules
             && valid_hatch
+            && valid_section_mark
             && valid_pagination
             && valid_pdf
             && valid_margins
@@ -263,6 +268,15 @@ impl DrawingSettings {
                 i18n.t(
                     "drawing-settings-hatch-error",
                     "Hatch angle must be between -89° and 89° and not 0°. Step is 1–10 mm, narrow-wall fill threshold and text gap are 0–5 mm.",
+                ),
+            );
+        }
+        if !valid_section_mark {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                i18n.t(
+                    "drawing-settings-section-mark-error",
+                    "Section line stroke length must be 8–20 mm, offset 0–10 mm and less than the stroke length, stroke width, arrow, stem and letter height factors positive, and alphabet/excluded letters unique uppercase letters leaving at least one allowed letter.",
                 ),
             );
         }
@@ -340,6 +354,7 @@ impl DrawingSettings {
                 DrawingSettingsSection::Fonts => state.show_fonts_section(ui, i18n),
                 DrawingSettingsSection::Dimensions => state.show_dimensions_section(ui, i18n),
                 DrawingSettingsSection::Hatch => state.show_hatch_section(ui, i18n),
+                DrawingSettingsSection::SectionMark => state.show_section_mark_section(ui, i18n),
                 DrawingSettingsSection::TechReq => state.show_tech_req_section(ui, i18n),
                 DrawingSettingsSection::Tables => state.show_tables_section(ui, i18n),
                 DrawingSettingsSection::Pdf => state.show_pdf_section(ui, i18n),
@@ -508,6 +523,7 @@ impl DrawingSettings {
             .count(),
             DrawingSettingsSection::Dimensions => changed_fields("dimensions", json!(d.dimensions)),
             DrawingSettingsSection::Hatch => changed_fields("hatch", json!(d.hatch)),
+            DrawingSettingsSection::SectionMark => changed_fields("section_mark", json!(d.section_mark)),
             DrawingSettingsSection::Pdf => changed_fields("pdf", json!(d.pdf)),
             DrawingSettingsSection::Tables => {
                 let changed = d.tables.iter().filter(|(k, v)| prov.table_origin("tables", k, v) == ValueOrigin::Overridden).count();
@@ -1324,6 +1340,104 @@ impl DrawingSettings {
         }
     }
 
+    fn show_section_mark_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        let mut grid = RuleGrid {
+            i18n,
+            provenance: self.provenance.as_ref(),
+            only_overridden: self.only_overridden,
+            section: "section_mark",
+            draft: &mut self.draft.section_mark,
+            parent: self.provenance.as_ref().and_then(StandardProvenance::base_template).map(|t| t.section_mark.clone()),
+            shown: false,
+        };
+        show_param_grid("drawing-section-mark-grid", ui, i18n, |ui| {
+            grid.row(
+                ui,
+                "stroke_length_mm",
+                i18n.t("drawing-settings-section-mark-stroke-length", "End stroke length, mm"),
+                |m| &mut m.stroke_length_mm,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.5).range(8.0..=20.0).min_decimals(1).max_decimals(6));
+                },
+            );
+            grid.row(
+                ui,
+                "stroke_width_factor",
+                i18n.t("drawing-settings-section-mark-stroke-width", "Stroke width factor"),
+                |m| &mut m.stroke_width_factor,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.05).min_decimals(2).max_decimals(6));
+                },
+            );
+            grid.row(
+                ui,
+                "offset_mm",
+                i18n.t("drawing-settings-section-mark-offset", "Stroke offset, mm"),
+                |m| &mut m.offset_mm,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.1).range(0.0..=10.0).min_decimals(1).max_decimals(6));
+                },
+            );
+            grid.row(
+                ui,
+                "arrow_length_mm",
+                i18n.t("drawing-settings-section-mark-arrow-length", "Arrow length, mm"),
+                |m| &mut m.arrow_length_mm,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.1).min_decimals(1).max_decimals(6));
+                },
+            );
+            grid.row(
+                ui,
+                "arrow_width_mm",
+                i18n.t("drawing-settings-section-mark-arrow-width", "Arrow width, mm"),
+                |m| &mut m.arrow_width_mm,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.05).min_decimals(2).max_decimals(6));
+                },
+            );
+            grid.row(
+                ui,
+                "arrow_stem_mm",
+                i18n.t("drawing-settings-section-mark-arrow-stem", "Arrow stem length, mm"),
+                |m| &mut m.arrow_stem_mm,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.1).min_decimals(1).max_decimals(6));
+                },
+            );
+            grid.row(
+                ui,
+                "letter_height_factor",
+                i18n.t("drawing-settings-section-mark-letter-height", "Letter height factor"),
+                |m| &mut m.letter_height_factor,
+                |ui, v| {
+                    ui.add(crate::number::drag(v).speed(0.05).min_decimals(2).max_decimals(6));
+                },
+            );
+            grid.row(
+                ui,
+                "alphabet",
+                i18n.t("drawing-settings-section-mark-alphabet", "Designation alphabet"),
+                |m| &mut m.alphabet,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(220.0));
+                },
+            );
+            grid.row(
+                ui,
+                "excluded_letters",
+                i18n.t("drawing-settings-section-mark-excluded", "Excluded letters"),
+                |m| &mut m.excluded_letters,
+                |ui, v| {
+                    ui.add(egui::TextEdit::singleline(v).desired_width(220.0));
+                },
+            );
+        });
+        if !grid.shown {
+            ui.weak(i18n.t("drawing-settings-no-overrides", "No overridden fields in this section."));
+        }
+    }
+
     fn show_tech_req_section(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
         ui.horizontal_wrapped(|ui| {
             show_save_scope(ui, &mut self.save_scope, self.project.is_some(), i18n);
@@ -2114,6 +2228,7 @@ fn placeholder_template() -> StandardTemplate {
         },
         dimensions: DimensionStyle::default(),
         hatch: HatchStyle::default(),
+        section_mark: SectionMarkStyle::default(),
         table_pagination: Default::default(),
         pdf: PdfSettings::default(),
         layers: default_layers(),
@@ -2143,6 +2258,11 @@ mod tests {
         standard["strokes_mm"] = json!({ "thick": 0.5, "thin": 0.25 });
         standard["dimensions"] = json!({ "bold": false, "arrow_length_mm": 3.0, "arrow_width_mm": 1.2, "arrow": "outline_triangle" });
         standard["hatch"] = json!({ "angle_deg": 30.0, "step_mm": 3.0, "narrow_fill_mm": 1.5, "text_gap_mm": 0.5 });
+        standard["section_mark"] = json!({
+            "stroke_length_mm": 12.0, "stroke_width_factor": 1.6, "offset_mm": 3.0,
+            "arrow_length_mm": 3.0, "arrow_width_mm": 1.0, "arrow_stem_mm": 4.0, "letter_height_factor": 2.5,
+            "alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "excluded_letters": "IOQXZ"
+        });
         let path = library::save_drawing_settings(&standard, None, Some(&root)).unwrap();
         assert_eq!(path, root.join("library/drawing/СТП/standard.json"));
         assert!(library::save_drawing_settings(&standard, None, Some(&root)).is_err());
@@ -2165,23 +2285,58 @@ mod tests {
             DimensionStyle { bold: false, arrow_length_mm: 3.0, arrow_width_mm: 1.5, arrow: DimensionArrow::OutlineTriangle, ..Default::default() }
         );
         assert_eq!(template.hatch, HatchStyle { angle_deg: 30.0, step_mm: 3.0, narrow_fill_mm: 1.5, text_gap_mm: 0.5 });
+        assert_eq!(
+            template.section_mark,
+            SectionMarkStyle {
+                stroke_length_mm: 12.0,
+                stroke_width_factor: 1.6,
+                offset_mm: 3.0,
+                arrow_length_mm: 3.0,
+                arrow_width_mm: 1.0,
+                arrow_stem_mm: 4.0,
+                letter_height_factor: 2.5,
+                alphabet: "ABCDEFGHIJKLMNOPQRSTUVWXYZ".into(),
+                excluded_letters: "IOQXZ".into(),
+            }
+        );
         let mut invalid_hatch = standard.clone();
         invalid_hatch["name"] = json!("bad-hatch");
         invalid_hatch["hatch"]["angle_deg"] = json!(0.0);
         assert!(library::save_drawing_settings(&invalid_hatch, None, Some(&root)).is_err());
+        let mut invalid_section_mark = standard.clone();
+        invalid_section_mark["name"] = json!("bad-section-mark");
+        invalid_section_mark["section_mark"]["stroke_length_mm"] = json!(7.0);
+        assert!(library::save_drawing_settings(&invalid_section_mark, None, Some(&root)).is_err());
+        let mut invalid_section_offset = standard.clone();
+        invalid_section_offset["name"] = json!("bad-section-offset");
+        invalid_section_offset["section_mark"]["offset_mm"] = json!(12.0);
+        assert!(library::save_drawing_settings(&invalid_section_offset, None, Some(&root)).is_err());
+        let mut invalid_section_alphabet = standard.clone();
+        invalid_section_alphabet["name"] = json!("bad-section-alphabet");
+        invalid_section_alphabet["section_mark"]["alphabet"] = json!("ABCDA");
+        assert!(library::save_drawing_settings(&invalid_section_alphabet, None, Some(&root)).is_err());
+        let mut invalid_section_excluded = standard.clone();
+        invalid_section_excluded["name"] = json!("bad-section-excluded");
+        invalid_section_excluded["section_mark"]["excluded_letters"] = json!("QQ");
+        assert!(library::save_drawing_settings(&invalid_section_excluded, None, Some(&root)).is_err());
         assert!(template.title_blocks["form1"].cells.iter().any(|cell| cell.text == "Разработал"));
         assert_eq!(std::fs::read_to_string(form_path).unwrap(), form_text);
         let legacy_path = root.join("library/drawing/legacy.json");
         standard["name"] = json!("legacy");
         let dimensions = standard.as_object_mut().unwrap().remove("dimensions").unwrap();
+        let section_mark = standard.as_object_mut().unwrap().remove("section_mark").unwrap();
         library::write(&legacy_path, &standard).unwrap();
+        let legacy_defaults = mcadr_model::drawing::load_standard("legacy", Some(&root)).unwrap();
+        assert_eq!(legacy_defaults.section_mark, SectionMarkStyle::default());
         standard["dimensions"] = dimensions;
+        standard["section_mark"] = section_mark;
         let library = library::load("drawing", Some(&root));
         standard["dimensions"]["bold"] = json!(true);
         library::save_drawing_settings(&standard, library.one("legacy").ok(), Some(&root)).unwrap();
         let legacy = mcadr_model::drawing::load_standard("legacy", Some(&root)).unwrap();
         assert_eq!(legacy.strokes_mm, template.strokes_mm);
         assert_eq!(legacy.dimensions, DimensionStyle { bold: true, ..template.dimensions });
+        assert_eq!(legacy.section_mark, template.section_mark);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2227,6 +2382,10 @@ mod tests {
         stp.dimensions.text_gap_mm = Some(1.25);
         stp.hatch.angle_deg = 30.0;
         stp.hatch.step_mm = 4.0;
+        stp.section_mark.stroke_length_mm = 12.0;
+        stp.section_mark.offset_mm = 3.0;
+        stp.section_mark.alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".into();
+        stp.section_mark.excluded_letters = "IOQXZ".into();
         stp.table_pagination.max_body_rows = Some(16);
         stp.table_pagination.repeat_header = false;
         stp.pdf.thin_factor = 0.4;
@@ -2241,6 +2400,7 @@ mod tests {
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SheetFrame), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Dimensions), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Hatch), 2);
+        assert_eq!(settings.section_overrides_count(DrawingSettingsSection::SectionMark), 4);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Tables), 2);
         assert_eq!(settings.section_overrides_count(DrawingSettingsSection::Pdf), 2);
         assert!(settings.draft.pdf.monochrome);
@@ -2248,7 +2408,18 @@ mod tests {
         assert_eq!(settings.draft.pdf.thin_lines, eskd.pdf.thin_lines);
         assert_eq!(settings.draft.dimensions.text_gap_mm, Some(1.25));
         assert_eq!(settings.draft.hatch, HatchStyle { angle_deg: 30.0, step_mm: 4.0, ..eskd.hatch });
+        assert_eq!(
+            settings.draft.section_mark,
+            SectionMarkStyle {
+                stroke_length_mm: 12.0,
+                offset_mm: 3.0,
+                alphabet: "ABCDEFGHIJKLMNOPQRSTUVWXYZ".into(),
+                excluded_letters: "IOQXZ".into(),
+                ..eskd.section_mark.clone()
+            }
+        );
         assert_eq!(placeholder_template().hatch, HatchStyle::default());
+        assert_eq!(placeholder_template().section_mark, SectionMarkStyle::default());
         assert_eq!(settings.draft.table_pagination.max_body_rows, Some(16));
         assert_eq!(settings.draft.view_gap_mm, 12.0);
 
@@ -2275,6 +2446,7 @@ mod tests {
             DrawingSettingsSection::Fonts,
             DrawingSettingsSection::Dimensions,
             DrawingSettingsSection::Hatch,
+            DrawingSettingsSection::SectionMark,
             DrawingSettingsSection::TechReq,
             DrawingSettingsSection::Tables,
             DrawingSettingsSection::Pdf,
@@ -2283,6 +2455,7 @@ mod tests {
         }
         render(DrawingSettingsSection::Dimensions, true);
         render(DrawingSettingsSection::Hatch, true);
+        render(DrawingSettingsSection::SectionMark, true);
         render(DrawingSettingsSection::Tables, true);
         render(DrawingSettingsSection::Pdf, true);
         std::fs::remove_dir_all(root).unwrap();
