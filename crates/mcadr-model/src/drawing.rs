@@ -8,7 +8,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use mcadr_brep::orthographic_views;
 use mcadr_brep::{
-    Body, BrepError, STANDARD_FRAMES, SectionRegion, TopoId, ViewBody, classify_section_regions, projections_of_bodies_in_frames,
+    Body, BrepError, STANDARD_FRAMES, SectionCylinder, SectionRegion, TopoId, ViewBody, classify_section_regions, projections_of_bodies_in_frames,
     section_projection_regions,
 };
 use mcadr_drawing::dimension::{
@@ -43,8 +43,8 @@ pub use document::{
 mod linked;
 mod standard;
 use dimensions::{
-    Anchor, DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY, chain_ends,
-    stagger_sides,
+    Anchor, DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, SectionCylinderView, TECHNICAL_REQUIREMENTS_KEY,
+    chain_ends, stagger_sides,
 };
 pub use linked::TABLE_KEY;
 pub use linked::{LinkedTable, TableRow, TableSource};
@@ -2020,6 +2020,7 @@ struct SectionGeometry {
     size: [f64; 2],
     lines: Arc<Vec<[Vec2; 2]>>,
     regions: Arc<Vec<SectionRegion>>,
+    cylinders: Arc<Vec<SectionCylinderView>>,
 }
 
 fn section_frame(direction: ProjectionDirection) -> Result<[Vec3; 3], SupportError> {
@@ -2161,6 +2162,7 @@ fn compute_section_geometry(
     direction: ProjectionDirection,
     plane_z: f64,
     contours: &[Vec<Vec2>],
+    section_cylinders: &[SectionCylinder],
 ) -> Result<SectionGeometry, SupportError> {
     let frame = section_frame(direction)?;
     if !plane_z.is_finite() {
@@ -2215,7 +2217,41 @@ fn compute_section_geometry(
     if lines.is_empty() || !size.iter().all(|v| v.is_finite()) || size.iter().any(|v| *v < 0.0) {
         return Err(SupportError::EmptySection);
     }
-    Ok(SectionGeometry { minimum, size, lines: Arc::new(lines), regions })
+    let cylinders = Arc::new(
+        section_cylinders
+            .iter()
+            .map(|c| {
+                let p0 = Vec3::new(c.axis_origin.x, c.y_span[0], c.axis_origin.z);
+                let p1 = Vec3::new(c.axis_origin.x, c.y_span[1], c.axis_origin.z);
+                let o = Vec3::new(c.axis_origin.x, 0.0, c.axis_origin.z);
+                let dir3 = Vec3::new(c.axis_dir.x, c.axis_dir.y, c.axis_dir.z);
+                let mut axis_dir = Vec2::new(dir3.dot(right), dir3.dot(up));
+                let len = libm::hypot(axis_dir.x, axis_dir.y);
+                if len > 0.0 {
+                    axis_dir = Vec2::new(axis_dir.x / len, axis_dir.y / len);
+                }
+                if axis_dir.x < 0.0 || (axis_dir.x == 0.0 && axis_dir.y < 0.0) {
+                    axis_dir = Vec2::new(-axis_dir.x, -axis_dir.y);
+                }
+                let q0 = Vec2::new(p0.dot(right), p0.dot(up));
+                let q1 = Vec2::new(p1.dot(right), p1.dot(up));
+                let axis_origin = Vec2::new(o.dot(right), o.dot(up));
+                let t0 = (q0.x - axis_origin.x) * axis_dir.x + (q0.y - axis_origin.y) * axis_dir.y;
+                let t1 = (q1.x - axis_origin.x) * axis_dir.x + (q1.y - axis_origin.y) * axis_dir.y;
+                SectionCylinderView {
+                    id: c.id,
+                    rim_circle_ids: c.rim_circle_ids.clone(),
+                    internal: c.internal,
+                    through_axis: c.through_axis,
+                    axis_origin,
+                    axis_dir,
+                    radius: c.radius,
+                    y_span: [t0.min(t1), t0.max(t1)],
+                }
+            })
+            .collect(),
+    );
+    Ok(SectionGeometry { minimum, size, lines: Arc::new(lines), regions, cylinders })
 }
 
 /// Vector lines and texts of a section designation: the open-line trace, arrows and letters on
@@ -2878,7 +2914,9 @@ fn section_geometry_bytes(geometry: &SectionGeometry) -> usize {
                 + region.holes.iter().map(|hole| std::mem::size_of::<Vec<Vec2>>() + hole.len() * std::mem::size_of::<Vec2>()).sum::<usize>()
         })
         .sum::<usize>();
-    std::mem::size_of::<SectionGeometry>() + geometry.lines.len() * std::mem::size_of::<[Vec2; 2]>() + regions
+    let cylinders = geometry.cylinders.len() * std::mem::size_of::<SectionCylinderView>()
+        + geometry.cylinders.iter().map(|c| c.rim_circle_ids.len() * std::mem::size_of::<TopoId>()).sum::<usize>();
+    std::mem::size_of::<SectionGeometry>() + geometry.lines.len() * std::mem::size_of::<[Vec2; 2]>() + regions + cylinders
 }
 
 pub(crate) struct ProjectionCache {
@@ -2988,7 +3026,8 @@ impl ProjectionCache {
             return Ok(geometry);
         }
         let contours = self.section_contours_brep(body, offset).map_err(section_error)?;
-        let geometry = Arc::new(compute_section_geometry(body, direction, offset, &contours)?);
+        let detailed = body.cylindrical_section_xy_detailed(offset).map_err(section_error)?;
+        let geometry = Arc::new(compute_section_geometry(body, direction, offset, &contours, &detailed.cylinders)?);
         let bytes = section_geometry_bytes(&geometry);
         self.section_geometries.insert(key, Arc::clone(&geometry), bytes);
         self.section_geometry_computed += 1;
@@ -3343,11 +3382,11 @@ impl DrawingPage {
         }
         let body = self.section_body(parent)?;
         let plane = self.section_plane(parent, section, body)?;
-        let contours = body.cylindrical_section_xy(plane.z).map_err(section_error)?;
-        if contours.is_empty() {
+        let detailed = body.cylindrical_section_xy_detailed(plane.z).map_err(section_error)?;
+        if detailed.rings.is_empty() {
             return Err(SupportError::EmptySection);
         }
-        let geometry = Arc::new(compute_section_geometry(body, direction, plane.z, &contours)?);
+        let geometry = Arc::new(compute_section_geometry(body, direction, plane.z, &detailed.rings, &detailed.cylinders)?);
         let symmetric = body.symmetric_about_z(plane.z);
         let preview = SectionPreview::new(geometry, plane, symmetric, self.label_margin, self.label_style.clone(), self.label_face.clone());
         Ok(Arc::new(preview))
@@ -3704,6 +3743,40 @@ fn layout_body(
             ));
         }
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
+        let transform = preview.transform(&placement);
+        // Merge coaxial through-axis cylinders into single centerlines (GOST 2.307-2011, fig. 61).
+        type AxisKey = (i64, i64, i64);
+        type AxisSpan = (Vec2, Vec2, f64, f64);
+        let mut axes: BTreeMap<AxisKey, AxisSpan> = BTreeMap::new();
+        for cyl in preview.geometry.cylinders.iter() {
+            if !cyl.through_axis {
+                continue;
+            }
+            let normal = Vec2::new(-cyl.axis_dir.y, cyl.axis_dir.x);
+            let across = cyl.axis_origin.x * normal.x + cyl.axis_origin.y * normal.y;
+            let key = ((cyl.axis_dir.x * 1e6).round() as i64, (cyl.axis_dir.y * 1e6).round() as i64, (across * 1e6).round() as i64);
+            axes.entry(key)
+                .and_modify(|entry| {
+                    entry.2 = entry.2.min(cyl.y_span[0]);
+                    entry.3 = entry.3.max(cyl.y_span[1]);
+                })
+                .or_insert((cyl.axis_origin, cyl.axis_dir, cyl.y_span[0], cyl.y_span[1]));
+        }
+        let cl_layer = template.resolved_layer(DrawingElement::Centerline);
+        for (origin, dir, t_min, t_max) in axes.into_values() {
+            let mid_t = (t_min + t_max) * 0.5;
+            let half = (t_max - t_min) * 0.5;
+            if half <= 0.0 || !half.is_finite() {
+                continue;
+            }
+            let center_paper = transform.paper([origin.x + dir.x * mid_t, origin.y + dir.y * mid_t]);
+            let vertical = dir.y.abs() > dir.x.abs();
+            let axis_stroke = centerline(center_paper, half / transform.scale, vertical, cl_layer.width_mm, cl_layer.dash_mm);
+            page.dimensions.masked_lines.push((axis_stroke, None));
+        }
+        let parent_ref = page.dimension_views.get(&parent_key).map(|geom| (parent_key, geom));
+        let dim_geom = DimensionGeometry::section(&preview.geometry.cylinders, parent_ref, transform, template, style.clone());
+        page.dimension_views.insert(view, dim_geom);
     }
     // Designations are computed after every section geometry exists so the no-intermediate-images
     // rule sees all views on the sheet. Their texts enter `sheet.texts` before hatching masks.
@@ -5752,7 +5825,7 @@ mod tests {
                 .any(|(stroke, _)| { matches!(stroke.geometry, Geometry::Line { from, to } if from[1] == trace_y && to[1] == trace_y) })
         );
         assert!(!shifted.dimensions.contours.iter().any(|(stroke, _)| matches!(stroke.geometry, Geometry::Triangle { .. })));
-        assert!(!shifted.dimension_views.contains_key(&section.key()));
+        assert!(shifted.dimension_views.contains_key(&section.key()));
         assert!(!shifted.targets.contains_key(&section.key()));
         // Mark texts reach the hatch text masks.
         let masks = text_masks(shifted.sheet.texts.iter(), &fonts);
@@ -7270,6 +7343,7 @@ mod tests {
             placement,
             diameter_style: DiameterStyle::Inside,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let first = dimension(DimensionView::Front, [143., 267.]);
         let second = dimension(DimensionView::Instance(17), [148., 159.]);
@@ -7398,6 +7472,7 @@ mod tests {
                 placement: if n == 4 { [hole[0] + 22., hole[1] - 4.] } else { [hole[0] + 12., hole[1] + 12. * libm::sqrt(3.)] },
                 diameter_style: DiameterStyle::Holes,
                 sphere: SpherePrefix::None,
+                hole_group: None,
             };
             let fraction = if n == 12 { 1. / 24. } else { 1. / 12. };
             let (sin, cos) = libm::sincos(fraction * std::f64::consts::TAU);
@@ -7409,6 +7484,7 @@ mod tests {
                 placement,
                 diameter_style: DiameterStyle::Inside,
                 sphere: SpherePrefix::None,
+                hole_group: None,
             };
             assert_eq!(
                 geometry.resolve_diameter(&diameter).map(|line| match line {
@@ -7516,6 +7592,7 @@ mod tests {
             placement: [right + 17., y - 17.],
             diameter_style: DiameterStyle::Holes,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let overall = linear(2, 0, [x + 30., y - 27.]);
         assert_eq!(geometry.grid_pitch(&overall), Some((2, 30.)));
@@ -7581,6 +7658,7 @@ mod tests {
             placement: [center[0] + 30., center[1] + 30.],
             diameter_style: DiameterStyle::Holes,
             sphere: SpherePrefix::None,
+            hole_group: None,
         });
         let mut corners = centers;
         corners.sort_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0]).then(a.2[0][1].total_cmp(&b.2[0][1])));
@@ -9149,6 +9227,7 @@ mod tests {
             placement: [hole_center[0] + outer_r + 8.0, hole_center[1] + outer_r + 8.0],
             diameter_style: DiameterStyle::Inside,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let broken = DiameterDimension {
             view: DimensionView::Left,
@@ -9157,6 +9236,7 @@ mod tests {
             placement: [outer_center[0] + outer_r + 8.0, outer_center[1] - outer_r - 8.0],
             diameter_style: DiameterStyle::Broken,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let collinear_hole = DiameterDimension {
             view: DimensionView::Left,
@@ -9165,6 +9245,7 @@ mod tests {
             placement: [hole_center[0] - 4.0, hole_center[1] - 4.0],
             diameter_style: DiameterStyle::Broken,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
 
         // Front view: grouped longitudinal cylinders (3 unique steps: ⌀82, ⌀72, ⌀55).
@@ -9186,6 +9267,7 @@ mod tests {
                 placement: [front_left, front_top + 12.0],
                 diameter_style: DiameterStyle::Stepped,
                 sphere: SpherePrefix::None,
+                hole_group: None,
             };
             if let Some(DiameterLine::Stepped { nominal_mm, .. }) = front.resolve_diameter(&probe) {
                 unique_cyls.push((*id, nominal_mm));
@@ -9201,6 +9283,7 @@ mod tests {
             placement: [front_left + 12.0, front_top + 16.0],
             diameter_style: DiameterStyle::Stepped,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let outside = DiameterDimension {
             view: DimensionView::Front,
@@ -9209,6 +9292,7 @@ mod tests {
             placement: [front_left - 10.0, front_mid_y],
             diameter_style: DiameterStyle::Outside,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         // Cross-view, out-of-frame, and stamp-overlap rejections.
         let cross_view = DiameterDimension {
@@ -9218,6 +9302,7 @@ mod tests {
             placement: [hole_center[0], front_mid_y],
             diameter_style: DiameterStyle::Outside,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let out_of_frame = DiameterDimension {
             view: DimensionView::Front,
@@ -9226,6 +9311,7 @@ mod tests {
             placement: [page.sheet.frame.x - 5.0, front_mid_y],
             diameter_style: DiameterStyle::Outside,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let stamp_overlap = DiameterDimension {
             view: DimensionView::Front,
@@ -9234,6 +9320,7 @@ mod tests {
             placement: [page.sheet.frame.x + 10.0, page.sheet.frame.y + page.sheet.frame.h - 5.0],
             diameter_style: DiameterStyle::Stepped,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         for (label, bad) in [("cross-view", cross_view), ("out-of-frame", out_of_frame), ("stamp-overlap", stamp_overlap)] {
             let preview = page.preview_annotation(&DrawingAnnotation::Diameter(bad), &fonts).unwrap();
@@ -9328,6 +9415,7 @@ mod tests {
             placement: [fc[0] - fr - 12.0, fc[1]],
             diameter_style: DiameterStyle::Outside,
             sphere: SpherePrefix::Word,
+            hole_group: None,
         };
         s_ball.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": sphere_r})).unwrap();
         s_ball.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": sphere_d})).unwrap();
@@ -10599,6 +10687,7 @@ mod tests {
             size: [10.0, 10.0],
             lines: Arc::new(vec![[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)]]),
             regions: Arc::new(regions),
+            cylinders: Arc::new(Vec::new()),
         };
         let outer = vec![Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)];
         let hole = vec![Vec2::new(2.0, 2.0), Vec2::new(2.0, 4.0), Vec2::new(4.0, 4.0), Vec2::new(4.0, 2.0)];
@@ -10615,8 +10704,13 @@ mod tests {
         let outer = vec![Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)];
         let hole = vec![Vec2::new(2.0, 2.0), Vec2::new(2.0, 4.0), Vec2::new(4.0, 4.0), Vec2::new(4.0, 2.0)];
         let region = SectionRegion { outer, holes: vec![hole] };
-        let geometry =
-            SectionGeometry { minimum: [-1.0, -2.0], size: [12.0, 14.0], lines: Arc::new(Vec::new()), regions: Arc::new(vec![region.clone()]) };
+        let geometry = SectionGeometry {
+            minimum: [-1.0, -2.0],
+            size: [12.0, 14.0],
+            lines: Arc::new(Vec::new()),
+            regions: Arc::new(vec![region.clone()]),
+            cylinders: Arc::new(Vec::new()),
+        };
         let preview = SectionPreview::new(Arc::new(geometry), SectionPlane { z: 0.0, trace: [[0.0, 0.0]; 2] }, true, 0.0, TextStyle::gost(2.5), None);
         let view = DrawingView {
             support: None,
@@ -10850,5 +10944,131 @@ mod tests {
         let again = exact.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
         assert!(Arc::ptr_eq(&first, &again));
         assert_eq!(exact.section_geometry_counts(), (1, 1));
+    }
+
+    fn flange_model_with_section(diameter: f64, count: usize, angle_offset_deg: f64, annotation: Option<Value>) -> Value {
+        use serde_json::json;
+        let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/drawing-flange.json")).unwrap();
+        let mut points = serde_json::Map::new();
+        let mut circles = serde_json::Map::new();
+        for k in 0..count {
+            let angle = (k as f64 * 360.0 / count as f64 + angle_offset_deg).to_radians();
+            let (s, c) = libm::sincos(angle);
+            let p_name = format!("p{k}");
+            let h_name = format!("h{k}");
+            points.insert(p_name.clone(), json!([24.0 * c, 24.0 * s]));
+            circles.insert(h_name, json!({"center": p_name, "diameter": diameter}));
+        }
+        model["features"][2]["sketch"]["points"] = Value::Object(points);
+        model["features"][2]["sketch"]["circles"] = Value::Object(circles);
+        let anchors = json!({"kind": "axis"});
+        let views = json!([
+            {"id": 1, "direction": "front", "origin": [60.0, 145.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "origin": [60.0, 65.0], "scale": 1.0,
+             "section": {"supports": anchors, "offset": 0.0}}
+        ]);
+        let mut meta = serde_json::Map::new();
+        meta.insert(VIEWS_KEY.to_owned(), views);
+        if let Some(ann) = annotation {
+            meta.insert(METADATA_KEY.to_owned(), json!([ann]));
+        }
+        model["features"][4]["metadata"] = Value::Object(meta);
+        model
+    }
+
+    #[test]
+    fn flange_61_section_hole_group_edits_loss_and_determinism() {
+        use dimensions::DiameterDimension;
+        use mcadr_drawing::dimension::DiameterStyle;
+
+        let fonts = repo_fonts();
+        let build = |model: &Value| {
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let eval = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let base_model = flange_model_with_section(10.0, 8, 0.0, None);
+        let initial = build(&base_model);
+        let section_view = DimensionView::Instance(2);
+        let section_geom = &initial.dimension_views[&section_view];
+        let targets = section_geom.diameter_targets(DiameterStyle::Holes);
+        let mut linked_ids: Vec<TopoId> = targets.iter().map(|(id, _)| *id).collect();
+        linked_ids.sort_unstable();
+        linked_ids.dedup();
+        // Exactly the two cut bolt holes (x = ±24) have a hole-group link; the axial bore (x = 0) does not.
+        assert_eq!(linked_ids.len(), 2, "expected 2 cut bolt-hole cylinders linked to parent group, got {linked_ids:?}");
+        // Pick the +X hole (h0 at angle 0), which stays on z = 0 when count changes 8 -> 10.
+        let chosen_id = targets
+            .iter()
+            .filter_map(|(id, geom)| match geom {
+                Geometry::Line { from, to } => Some((*id, from[0].max(to[0]))),
+                _ => None,
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id)
+            .unwrap();
+        let link = section_geom.section_hole_link(chosen_id).expect("linked bolt hole");
+        assert_eq!(link.parent_view, DimensionView::Instance(1));
+        assert_eq!(link.candidates.len(), 1);
+        assert_eq!(link.candidates[0].count, 8);
+        assert!((link.candidates[0].diameter_mm - 10.0).abs() < 1e-6);
+        assert_eq!(link.candidates[0].members.len(), 8);
+
+        let group_id = format!("{:?}", link.candidates[0].group_id);
+        let placement = [132.0, 108.0];
+        let dim = DiameterDimension {
+            view: section_view,
+            diameter_target: format!("{chosen_id:?}"),
+            fraction: 0.5,
+            placement,
+            diameter_style: DiameterStyle::Holes,
+            sphere: SpherePrefix::None,
+            hole_group: Some(group_id.clone()),
+        };
+        let ann_json = serde_json::to_value(&dim).unwrap();
+        let with_dim = flange_model_with_section(10.0, 8, 0.0, Some(ann_json.clone()));
+        let page = build(&with_dim);
+        assert!(page.unresolved_dimensions.is_empty(), "{:?}", page.unresolved_dimensions);
+        let labels: Vec<&str> = page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(labels.contains(&"8 отв. ⌀10"), "expected 8 отв. ⌀10 label, got {labels:?}");
+        assert!(page.strokes.iter().any(|s| s.element == DrawingElement::Centerline), "expected section centerlines");
+        assert!(page.strokes.iter().any(|s| s.element == DrawingElement::ExtensionLine), "expected extension lines");
+        assert!(page.strokes.iter().any(|s| s.element == DrawingElement::DimensionArrow), "expected dimension arrows");
+        assert!(page.strokes.iter().any(|s| s.element == DrawingElement::Thin), "expected section hatching");
+
+        // Export reference PDF for scripts/eskd-render.sh flange_61_section_hole_group.
+        let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-flange-61-section.pdf"), &pdf_1).unwrap();
+
+        // Determinism across 1, 4, and 16 threads.
+        for threads in [4, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let pdf_n = pool.install(|| {
+                let p = build(&with_dim);
+                mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
+            });
+            assert_eq!(pdf_n, pdf_1, "section hole-group PDF differs at {threads} threads");
+        }
+
+        // Model edit: ⌀10 -> ⌀12 and 8 -> 10 holes keeping p0 at angle 0 (z = 0).
+        let edited_model = flange_model_with_section(12.0, 10, 0.0, Some(ann_json.clone()));
+        let edited = build(&edited_model);
+        let edited_labels: Vec<&str> = edited.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(edited_labels.contains(&"10 отв. ⌀12"), "expected 10 отв. ⌀12 after rebuild, got {edited_labels:?}");
+        assert!(edited.unresolved_dimensions.is_empty(), "{:?}", edited.unresolved_dimensions);
+
+        // Rotate holes out of the cutting plane (z = 0): section stays valid, dimension anchor is lost.
+        let rotated_model = flange_model_with_section(10.0, 8, 22.5, Some(ann_json.clone()));
+        let rotated = build(&rotated_model);
+        assert!(rotated.lost_supports.is_empty(), "{:?}", rotated.lost_supports);
+        assert_eq!(rotated.unresolved_dimensions, vec![placement]);
+        assert!(rotated.lost_dimensions().next().is_some());
+
+        // Undo / reopen from serialized JSON restores "8 отв. ⌀10".
+        let saved = with_dim.to_string();
+        let reopened_value: Value = serde_json::from_str(&saved).unwrap();
+        let reopened = build(&reopened_value);
+        assert!(reopened.unresolved_dimensions.is_empty());
+        assert!(reopened.sheet.texts.iter().any(|t| t.text == "8 отв. ⌀10"));
     }
 }

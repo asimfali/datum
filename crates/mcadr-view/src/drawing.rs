@@ -1475,6 +1475,19 @@ impl Standalone {
         }
         match &self.loaded {
             Some(Ok(drawing)) => {
+                for page in drawing.preview.pages.iter().filter(|p| !p.unresolved_dimensions.is_empty()) {
+                    for dimension in page.lost_dimensions() {
+                        let view = dimension.view();
+                        let [x, y] = dimension.placement();
+                        let reason = if page.dimension_views.contains_key(&view) {
+                            lang.t("drawing-repair-anchor", "Dimension anchors unavailable on this view")
+                        } else {
+                            lang.t("drawing-repair-view", "Dimension view missing")
+                        };
+                        let label = dimensions::view_label(lang, view);
+                        ui.colored_label(ui.visuals().error_fg_color, format!("{reason} · {} · {label} · ({x:.2}, {y:.2})", page.name));
+                    }
+                }
                 let ready = self.preview_ready();
                 let action = ui.add_enabled_ui(ready, |ui| drawing.preview.show(ui, &mut self.view, colors, |_, _| false)).inner;
                 if let Some(DrawingAction::Create(view)) = action {

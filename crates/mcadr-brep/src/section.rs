@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::orthographic::clipped_projection;
 use crate::tess::{segments_touch, triangulate_loops};
-use crate::{Body, BrepError, Ix, OrthographicProjection, Surface};
+use crate::{Body, BrepError, Ix, OrthographicProjection, Surface, TopoId};
 use mcadr_math::{Rigid, Sign, Vec2, Vec3, orient2d};
 
 fn degenerate(message: &str) -> BrepError {
@@ -22,6 +22,28 @@ fn ambiguous() -> BrepError {
 pub struct SectionRegion {
     pub outer: Vec<Vec2>,
     pub holes: Vec<Vec<Vec2>>,
+}
+
+/// Provenance for a Y-axis cylinder intersected by a z-constant cutting plane.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SectionCylinder {
+    pub id: TopoId,
+    pub face_ids: Vec<TopoId>,
+    pub rim_circle_ids: Vec<TopoId>,
+    pub internal: bool,
+    pub through_axis: bool,
+    pub axis_origin: Vec3,
+    pub axis_dir: Vec3,
+    pub radius: f64,
+    pub cut_half_width: f64,
+    pub y_span: [f64; 2],
+}
+
+/// Closed cut-plane rings and the cylindrical walls that produced them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CylindricalSection {
+    pub rings: Vec<Vec<Vec2>>,
+    pub cylinders: Vec<SectionCylinder>,
 }
 
 fn coordinate_key(value: f64) -> u64 {
@@ -220,11 +242,17 @@ impl Body {
     /// Supports Y-axis cylinders bounded by circular rims on transverse caps.
     /// An empty result means the plane missed the part.
     pub fn cylindrical_section_xy(&self, offset: f64) -> Result<Vec<Vec<Vec2>>, BrepError> {
+        self.cylindrical_section_xy_detailed(offset).map(|section| section.rings)
+    }
+
+    /// Intersect with z = offset, returning both closed rings and traceable cylinder metadata.
+    pub fn cylindrical_section_xy_detailed(&self, offset: f64) -> Result<CylindricalSection, BrepError> {
         if !offset.is_finite() {
             return Err(ambiguous());
         }
         let unsupported = || BrepError::Unsupported("section requires parallel Y cylinders and circular caps".into());
         let mut corners = Vec::new();
+        let mut grouped: BTreeMap<Vec<TopoId>, SectionCylinder> = BTreeMap::new();
         for (i, face) in self.faces().iter().enumerate() {
             match face.surface {
                 Surface::Cylinder(c) if c.axis.x == 0. && c.axis.z == 0. => continue,
@@ -263,9 +291,66 @@ impl Body {
                     return Err(ambiguous());
                 }
                 corners.extend([Vec2::new(c.x - dx, c.y), Vec2::new(c.x + dx, c.y)]);
+
+                let mut loop_edge_ids = Vec::new();
+                let mut wall_face_ids = Vec::new();
+                let mut internal = true;
+                let mut all_cylinders = true;
+                for h in self.loop_half_edges(l) {
+                    let half = &self.half_edges()[h as usize];
+                    loop_edge_ids.push(self.edges()[half.edge as usize].id);
+                    let twin = &self.half_edges()[half.twin as usize];
+                    let wall = &self.faces()[self.loops()[twin.loop_ix as usize].face as usize];
+                    match wall.surface {
+                        Surface::Cylinder(cyl) => {
+                            wall_face_ids.push(wall.id);
+                            internal &= !cyl.convex;
+                        }
+                        _ => all_cylinders = false,
+                    }
+                }
+                if !all_cylinders || wall_face_ids.is_empty() {
+                    continue;
+                }
+                wall_face_ids.sort_unstable();
+                wall_face_ids.dedup();
+                loop_edge_ids.sort_unstable();
+                let rim_circle_id = loop_edge_ids.into_iter().fold(TopoId::derive("drawing.circle"), |key, id| key.id(id)).finish();
+                let through_axis = d <= r * 1e-9;
+                if let Some(existing) = grouped.get_mut(&wall_face_ids) {
+                    existing.y_span[0] = existing.y_span[0].min(c.y);
+                    existing.y_span[1] = existing.y_span[1].max(c.y);
+                    existing.radius = existing.radius.max(r);
+                    existing.cut_half_width = existing.cut_half_width.max(dx);
+                    existing.internal &= internal;
+                    existing.through_axis &= through_axis;
+                    if !existing.rim_circle_ids.contains(&rim_circle_id) {
+                        existing.rim_circle_ids.push(rim_circle_id);
+                        existing.rim_circle_ids.sort_unstable();
+                    }
+                } else {
+                    let id = wall_face_ids.iter().fold(TopoId::derive("drawing.section.cylinder"), |key, &id| key.id(id)).finish();
+                    grouped.insert(
+                        wall_face_ids.clone(),
+                        SectionCylinder {
+                            id,
+                            face_ids: wall_face_ids,
+                            rim_circle_ids: vec![rim_circle_id],
+                            internal,
+                            through_axis,
+                            axis_origin: Vec3::new(c.x, 0.0, c.z),
+                            axis_dir: Vec3::new(0.0, 1.0, 0.0),
+                            radius: r,
+                            cut_half_width: dx,
+                            y_span: [c.y, c.y],
+                        },
+                    );
+                }
             }
         }
-        rings(corners)
+        let rings = rings(corners)?;
+        let cylinders = grouped.into_values().collect();
+        Ok(CylindricalSection { rings, cylinders })
     }
 }
 
@@ -988,5 +1073,43 @@ mod tests {
         assert!(matches!(section_projection(&body, crate::STANDARD_FRAMES[1], 5.0, &[bowtie]), Err(BrepError::Degenerate(_))));
         let touching = [axis_rect(0.0, 0.0, 2.0, 2.0), axis_rect(2.0, 0.0, 4.0, 2.0)];
         assert!(matches!(section_projection(&body, crate::STANDARD_FRAMES[1], 5.0, &touching), Err(BrepError::Degenerate(_))));
+    }
+
+    #[test]
+    fn cylindrical_section_xy_detailed_tracks_cylinders_and_offset() {
+        use crate::{Axis, ProfileLoop, Region, projections_in_frames, revolve};
+        let (r_out, r_in, h) = (10.0, 5.0, 8.0);
+        let id = |name: &str| TopoId::derive(name).finish();
+        let outer = ProfileLoop {
+            points: vec![Vec2::new(0., r_in), Vec2::new(h, r_in), Vec2::new(h, r_out), Vec2::new(0., r_out)],
+            vertices: vec![[id("v0"), id("v0b")], [id("v1"), id("v1b")], [id("v2"), id("v2b")], [id("v3"), id("v3b")]],
+            sides: vec![id("s0"), id("s1"), id("s2"), id("s3")],
+            arcs: Vec::new(),
+        };
+        let region = Region { outer, holes: Vec::new(), caps: [id("cap.bottom"), id("cap.top")] };
+        let axis = Axis { origin: Vec3::ZERO, axis: Vec3::new(0., 1., 0.), start: Vec3::new(1., 0., 0.) };
+        let body = revolve(&region, &axis, std::f64::consts::TAU).unwrap();
+        let at_zero = body.cylindrical_section_xy_detailed(0.0).unwrap();
+        assert_eq!(at_zero.rings, body.cylindrical_section_xy(0.0).unwrap());
+        let internal: Vec<_> = at_zero.cylinders.iter().filter(|c| c.internal).collect();
+        assert_eq!(internal.len(), 1);
+        assert!(internal[0].through_axis);
+        assert_eq!(internal[0].radius, r_in);
+        assert_eq!(internal[0].cut_half_width, r_in);
+        assert_eq!(internal[0].y_span, [0.0, h]);
+        assert_eq!(internal[0].rim_circle_ids.len(), 2);
+
+        let proj = projections_in_frames(&body, &[crate::STANDARD_FRAMES[0]]).unwrap().into_iter().next().unwrap();
+        assert!(
+            internal[0].rim_circle_ids.iter().any(|rim_id| proj.projected_circles.contains_key(rim_id)),
+            "at least one rim id must match an orthographic projected circle"
+        );
+
+        let at_three = body.cylindrical_section_xy_detailed(3.0).unwrap();
+        let internal_3: Vec<_> = at_three.cylinders.iter().filter(|c| c.internal).collect();
+        assert_eq!(internal_3.len(), 1);
+        assert!(!internal_3[0].through_axis);
+        assert_eq!(internal_3[0].radius, r_in);
+        assert!((internal_3[0].cut_half_width - 4.0).abs() < 1e-12);
     }
 }

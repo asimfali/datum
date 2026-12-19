@@ -4,7 +4,9 @@
 
 ## Задача
 
-**[Настройка размеров и выносок](status/ESKD/dimension-tuning.md), D493.** В `feat/dimension-tuning` расширены `DimensionStyle` и добавлен `LeaderStyle` / раздел «Выноски и полки» в СТП; `text_gap_mm = 0.8 мм` (ГОСТ 2.307-2011), убраны порог `first_offset` и скачок запятой, вынос тесных линейных на продолжение, вкладки: Интерфейс · Чертежи · Горячие клавиши. Проверено в Windows, открыт PR.
+**[В3, рис. 61](status/ESKD/views.md).** В `feat/eskd-v3-flange-61` реализованы прослеживаемые цилиндры разреза (`cylindrical_section_xy_detailed`), осевые и `DimensionGeometry` для разрезов, концентрические группы отверстий и `hole_group`, выноска «8 отв. ⌀10» по ГОСТ 2.307-2011 (`layout_holes_with_leaders`), подсветка и подтверждение группы в `mcadr-view` (`Step::ConfirmHoleGroup`), диагностика потерянных размеров в `Standalone::show`. Тесты и рендер (`render/eskd.YSUL8qry/flange-61-section-1.png`) готовы к ручной приёмке автором.
+
+**[Настройка размеров и выносок](status/ESKD/dimension-tuning.md), D493.** Влито (`b987386`).
 
 **[В2](status/ESKD/views.md), D492.** Влито: обозначение разреза по ГОСТ 2.305-2008, п. 6.7 (`symmetric_about_z`), `section.letter`, `rename_section`, `SectionMarkStyle` в СТП.
 
@@ -42,7 +44,7 @@
 
 ## Следующий шаг
 
-- UX редактора чертежа (удаление видов по `Del` на самостоятельных листах, разделение создания/свойств), [настройка размеров](status/ESKD/dimension-tuning.md) и В3 (рис. 61).
+- Ручная приёмка В3 (рис. 61) и UX редактора чертежа (удаление видов по `Del` на самостоятельных листах, разделение создания/свойств); далее по видам — В4–В8 ([план](status/ESKD/views.md)).
 - Массив и зеркало: осталась ручная приёмка (`test17.json`). [План](status/mirror-flange-group.md).
 - Массив листа (D339–D341): дальше — ветвящиеся развёртки и перенос узлов. [План](status/part-feature-pattern.md).
 - Осталась ручная приёмка «Кромки». [План](status/part-feature-selection.md). Уточнить приёмку `test11.json` (фланец до грани, [план](status/flange-to-face-side.md)).
