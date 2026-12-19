@@ -8,7 +8,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use mcadr_brep::orthographic_views;
 use mcadr_brep::{
-    Body, BrepError, STANDARD_FRAMES, SectionRegion, TopoId, ViewBody, classify_section_regions, projections_of_bodies_in_frames,
+    Body, BrepError, STANDARD_FRAMES, SectionCylinder, SectionRegion, TopoId, ViewBody, classify_section_regions, projections_of_bodies_in_frames,
     section_projection_regions,
 };
 use mcadr_drawing::dimension::{
@@ -43,8 +43,8 @@ pub use document::{
 mod linked;
 mod standard;
 use dimensions::{
-    Anchor, DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, TECHNICAL_REQUIREMENTS_KEY, chain_ends,
-    stagger_sides,
+    Anchor, DimensionGeometry, DimensionView, DrawingAnnotation, DrawingDimension, METADATA_KEY, SectionCylinderView, TECHNICAL_REQUIREMENTS_KEY,
+    chain_ends, clip_segment_to_circle, stagger_sides,
 };
 pub use linked::TABLE_KEY;
 pub use linked::{LinkedTable, TableRow, TableSource};
@@ -1240,25 +1240,74 @@ fn section_hatch_strokes(page: &DrawingPage, template: &StandardTemplate, masks:
     let mut strokes = Vec::new();
     for (key, preview) in &page.sections {
         let Some(view) = page.views.iter().find(|view| view.key() == *key) else { continue };
-        let regions = preview.hatch_regions(view);
+        let (regions, detail_clip) = if let Some(detail) = &view.detail {
+            let transform = ViewTransform {
+                origin: view.origin,
+                minimum: [detail.center[0] - detail.radius, detail.center[1] - detail.radius],
+                scale: view.scale,
+            };
+            let mapped = preview
+                .material_regions()
+                .iter()
+                .map(|region| HatchRegion {
+                    outer: region.outer.iter().map(|&p| transform.paper(p.into())).collect(),
+                    holes: region.holes.iter().map(|h| h.iter().map(|&p| transform.paper(p.into())).collect()).collect(),
+                })
+                .collect();
+            let wavy_paper: Vec<Vec2> =
+                circular_wavy_polygon(Vec2::from(detail.center), detail.radius).into_iter().map(|p| Vec2::from(transform.paper(p.into()))).collect();
+            (mapped, Some(wavy_paper))
+        } else {
+            (preview.hatch_regions(view), None)
+        };
+        let clip_paper = preview.geometry.hatch_clip_x.map(|(bx, keep_right)| {
+            let transform = preview.transform(view);
+            (transform.paper([bx, 0.0])[0], keep_right)
+        });
         for geometry in hatch_regions(&regions, &template.hatch, &padded_masks) {
             match geometry {
-                Geometry::Line { from, to } => strokes.push(Stroke {
-                    element: DrawingElement::Thin,
-                    geometry: Geometry::Line { from, to },
-                    width_mm: thin.width_mm,
-                    dash_mm: &[],
-                    dash_phase_mm: 0.0,
-                    round_caps: true,
-                }),
-                Geometry::Triangle { points } => strokes.push(Stroke {
-                    element: DrawingElement::Contour,
-                    geometry: Geometry::Triangle { points },
-                    width_mm: fill.width_mm,
-                    dash_mm: &[],
-                    dash_phase_mm: 0.0,
-                    round_caps: false,
-                }),
+                Geometry::Line { from, to } => {
+                    let (mut a, mut b) = (Vec2::from(from), Vec2::from(to));
+                    if let Some((bx, keep_right)) = clip_paper {
+                        let Some([ca, cb]) = clip_segment_x(a, b, bx, keep_right) else { continue };
+                        a = ca;
+                        b = cb;
+                    }
+                    let pieces = if let Some(poly) = &detail_clip { clip_segment_to_polygon(a, b, poly) } else { vec![[a, b]] };
+                    for [pa, pb] in pieces {
+                        strokes.push(Stroke {
+                            element: DrawingElement::Thin,
+                            geometry: Geometry::Line { from: pa.into(), to: pb.into() },
+                            width_mm: thin.width_mm,
+                            dash_mm: &[],
+                            dash_phase_mm: 0.0,
+                            round_caps: true,
+                        });
+                    }
+                }
+                Geometry::Triangle { points } => {
+                    if let Some((bx, keep_right)) = clip_paper {
+                        let cx = (points[0][0] + points[1][0] + points[2][0]) / 3.0;
+                        if (keep_right && cx < bx) || (!keep_right && cx > bx) {
+                            continue;
+                        }
+                    }
+                    if let Some(poly) = &detail_clip {
+                        let cx = (points[0][0] + points[1][0] + points[2][0]) / 3.0;
+                        let cy = (points[0][1] + points[1][1] + points[2][1]) / 3.0;
+                        if !point_in_polygon(Vec2::new(cx, cy), poly) {
+                            continue;
+                        }
+                    }
+                    strokes.push(Stroke {
+                        element: DrawingElement::Contour,
+                        geometry: Geometry::Triangle { points },
+                        width_mm: fill.width_mm,
+                        dash_mm: &[],
+                        dash_phase_mm: 0.0,
+                        round_caps: false,
+                    });
+                }
                 Geometry::Arc { .. } => {}
             }
         }
@@ -1581,6 +1630,7 @@ pub enum SupportError {
     MissingSectionBody,
     TangentSection,
     EmptySection,
+    AsymmetricHalfView,
 }
 
 impl ViewReference {
@@ -1689,6 +1739,51 @@ pub fn next_free_section_letter(used: &BTreeSet<String>, allowed: &[char]) -> Op
     }
 }
 
+/// Representation mode of a section view (GOST 2.305-2008, cl. 6.13–6.14, 7.1–7.10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionKind {
+    #[default]
+    Full,
+    Removed,
+    Superimposed,
+    HalfView,
+}
+
+impl SectionKind {
+    pub fn is_full(&self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    pub fn is_cut_only(&self) -> bool {
+        matches!(self, Self::Removed | Self::Superimposed)
+    }
+
+    fn tag(self) -> u8 {
+        match self {
+            Self::Full => 0,
+            Self::Removed => 1,
+            Self::Superimposed => 2,
+            Self::HalfView => 3,
+        }
+    }
+}
+
+/// Which half of a combined half-view / half-section shows the section (GOST 2.305-2008, cl. 6.14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HalfSectionSide {
+    #[default]
+    Right,
+    Left,
+}
+
+impl HalfSectionSide {
+    pub fn is_right(&self) -> bool {
+        matches!(self, Self::Right)
+    }
+}
+
 /// Cutting-plane trace on the parent view. Only anchors or the horizontal view axis are stored;
 /// contours are derived from the body for the current plane and never serialized.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -1701,6 +1796,15 @@ pub struct SectionView {
     /// Unique section designation letter across the whole drawing; omitted in legacy files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub letter: Option<String>,
+    /// Representation mode (full cut, removed section, superimposed section, or half-view/half-section).
+    #[serde(default, skip_serializing_if = "SectionKind::is_full")]
+    pub kind: SectionKind,
+    /// Counterclockwise rotation angle in degrees for removed/superimposed sections (GOST 2.305-2008, cl. 7.8).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotation_deg: f64,
+    /// Which side of the symmetry axis shows the section in `HalfView` mode.
+    #[serde(default, skip_serializing_if = "HalfSectionSide::is_right")]
+    pub half_side: HalfSectionSide,
 }
 
 fn is_zero(value: &f64) -> bool {
@@ -1712,6 +1816,51 @@ fn is_zero(value: &f64) -> bool {
 pub enum SectionSupports {
     Axis,
     Anchors { anchors: [Anchor; 2] },
+}
+
+/// Auxiliary view along a non-standard direction (GOST 2.305-2008, cl. 5.4–5.6, 9.15).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuxiliaryView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotation_deg: f64,
+}
+
+/// Boundary style for a local view (GOST 2.305-2008, cl. 5.7, fig. 12).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalBoundary {
+    #[default]
+    Natural,
+    Wavy,
+}
+
+/// Local view limited to a circular region on the parent view (GOST 2.305-2008, cl. 5.7).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LocalView {
+    pub center: [f64; 2],
+    pub radius: f64,
+    #[serde(default)]
+    pub boundary: LocalBoundary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter: Option<String>,
+}
+
+/// Enlarged detail element (GOST 2.305-2008, cl. 8.1–8.3, fig. 42).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DetailView {
+    pub center: [f64; 2],
+    pub radius: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shelf_offset: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_section: Option<SectionView>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -1726,6 +1875,12 @@ pub struct DrawingView {
     /// Section contours derive their plane from the parent view, not from a fake projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<SectionView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auxiliary: Option<AuxiliaryView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<DetailView>,
     /// Authoritative for linked views. Older files specify only the resulting direction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side: Option<ProjectionSide>,
@@ -1763,6 +1918,18 @@ impl DrawingView {
 
     pub fn is_section(&self) -> bool {
         self.section.is_some()
+    }
+
+    pub fn is_auxiliary(&self) -> bool {
+        self.auxiliary.is_some()
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local.is_some()
+    }
+
+    pub fn is_detail(&self) -> bool {
+        self.detail.is_some()
     }
 }
 
@@ -1850,17 +2017,29 @@ pub fn resolve_view_links(views: &mut [DrawingView]) -> Result<(), String> {
                 return Err("section contour side does not match its viewing direction".into());
             }
         }
+        if v.detail.is_some() {
+            if v.id.is_none() {
+                return Err("detail views require an instance ID".into());
+            }
+            if v.parent.is_none() {
+                return Err("detail views require a parent view".into());
+            }
+        }
         if let Some(parent) = v.parent {
-            if v.support.is_some() || v.plane.is_some() {
+            if (v.support.is_some() || v.plane.is_some()) && v.auxiliary.is_none() {
                 return Err("only root views can reference a face or plane".into());
             }
             let Some(&j) = indices.get(&parent) else {
-                if v.section.is_some() {
+                if v.section.is_some() || v.detail.is_some() {
                     ready.push(i);
                     continue;
                 }
                 return Err(format!("missing parent {parent:?}"));
             };
+            if v.detail.is_some() || v.auxiliary.is_some() || v.local.is_some() {
+                ready.push(i);
+                continue;
+            }
             if v.section.is_some() {
                 children[j].push((i, None));
             } else {
@@ -2020,6 +2199,11 @@ struct SectionGeometry {
     size: [f64; 2],
     lines: Arc<Vec<[Vec2; 2]>>,
     regions: Arc<Vec<SectionRegion>>,
+    cylinders: Arc<Vec<SectionCylinderView>>,
+    kind: SectionKind,
+    wavy_boundary: Arc<Vec<[Vec2; 2]>>,
+    splits_into_parts: bool,
+    hatch_clip_x: Option<(f64, bool)>,
 }
 
 fn section_frame(direction: ProjectionDirection) -> Result<[Vec3; 3], SupportError> {
@@ -2156,14 +2340,156 @@ fn merge_visible_segments(segments: &[[Vec2; 2]]) -> Vec<[Vec2; 2]> {
     out
 }
 
+fn clip_segment_x(a: Vec2, b: Vec2, boundary_x: f64, keep_right: bool) -> Option<[Vec2; 2]> {
+    let inside = |x: f64| if keep_right { x >= boundary_x } else { x <= boundary_x };
+    let ia = inside(a.x);
+    let ib = inside(b.x);
+    if ia && ib {
+        return Some([a, b]);
+    }
+    if !ia && !ib {
+        return None;
+    }
+    let dx = b.x - a.x;
+    if dx == 0.0 || !dx.is_finite() {
+        return None;
+    }
+    let t = ((boundary_x - a.x) / dx).clamp(0.0, 1.0);
+    let hit = Vec2::new(boundary_x, a.y + (b.y - a.y) * t);
+    let out = if ia { [a, hit] } else { [hit, b] };
+    (out[0] != out[1]).then_some(out)
+}
+
+fn vertical_edge_on_axis(lines: &[[Vec2; 2]], axis_x: f64, scale: f64) -> bool {
+    let tol = scale.max(1.0) * 1e-6;
+    lines.iter().any(|&[a, b]| (a.x - axis_x).abs() <= tol && (b.x - axis_x).abs() <= tol && (a.y - b.y).abs() > tol)
+}
+
+fn circular_wavy_polygon(center: Vec2, radius: f64) -> Vec<Vec2> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Vec::new();
+    }
+    let waves = 8usize;
+    let steps = 64usize;
+    let amp = (radius * 0.04).clamp(0.3, 1.0);
+    let mut out = Vec::with_capacity(steps);
+    for i in 0..steps {
+        let angle = i as f64 / steps as f64 * std::f64::consts::TAU;
+        let r = radius + amp * libm::sin(angle * waves as f64);
+        let (sin, cos) = libm::sincos(angle);
+        out.push(Vec2::new(center.x + r * cos, center.y + r * sin));
+    }
+    out
+}
+
+fn polygon_edges(poly: &[Vec2]) -> Vec<[Vec2; 2]> {
+    if poly.len() < 2 {
+        return Vec::new();
+    }
+    (0..poly.len()).map(|i| [poly[i], poly[(i + 1) % poly.len()]]).collect()
+}
+
+fn point_in_polygon(p: Vec2, poly: &[Vec2]) -> bool {
+    let mut inside = false;
+    let mut j = poly.len().saturating_sub(1);
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[j]);
+        if (a.y > p.y) != (b.y > p.y) {
+            let x_cross = a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y);
+            if p.x < x_cross {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn clip_segment_to_polygon(a: Vec2, b: Vec2, poly: &[Vec2]) -> Vec<[Vec2; 2]> {
+    if poly.len() < 3 || a == b {
+        return Vec::new();
+    }
+    let ab = Vec2::new(b.x - a.x, b.y - a.y);
+    let mut ts = vec![0.0_f64, 1.0_f64];
+    for i in 0..poly.len() {
+        let c = poly[i];
+        let d = poly[(i + 1) % poly.len()];
+        let cd = Vec2::new(d.x - c.x, d.y - c.y);
+        let denom = ab.x * cd.y - ab.y * cd.x;
+        if denom.abs() <= 1e-12 {
+            continue;
+        }
+        let ac = Vec2::new(c.x - a.x, c.y - a.y);
+        let t = (ac.x * cd.y - ac.y * cd.x) / denom;
+        let u = (ac.x * ab.y - ac.y * ab.x) / denom;
+        if t > 0.0 && t < 1.0 && (-1e-12..=1.0 + 1e-12).contains(&u) {
+            ts.push(t);
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    ts.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+    let mut out = Vec::new();
+    for pair in ts.windows(2) {
+        let (t0, t1) = (pair[0], pair[1]);
+        if t1 - t0 <= 1e-12 {
+            continue;
+        }
+        let mid_t = (t0 + t1) * 0.5;
+        let mid = Vec2::new(a.x + ab.x * mid_t, a.y + ab.y * mid_t);
+        if point_in_polygon(mid, poly) {
+            let p0 = if t0 == 0.0 { a } else { Vec2::new(a.x + ab.x * t0, a.y + ab.y * t0) };
+            let p1 = if t1 == 1.0 { b } else { Vec2::new(a.x + ab.x * t1, a.y + ab.y * t1) };
+            if p0 != p1 {
+                out.push([p0, p1]);
+            }
+        }
+    }
+    out
+}
+
+fn make_wavy_boundary(x: f64, y_min: f64, y_max: f64) -> Vec<[Vec2; 2]> {
+    let height = y_max - y_min;
+    if !(height.is_finite() && height > 0.0) {
+        return Vec::new();
+    }
+    let amplitude = (height * 0.025).clamp(0.6, 1.8);
+    let waves = (height / 14.0).round().max(2.0) as usize;
+    let steps = waves * 12;
+    let mut prev = Vec2::new(x, y_min);
+    let mut out = Vec::with_capacity(steps);
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        let y = y_min + height * t;
+        let wx = x + amplitude * libm::sin(t * waves as f64 * std::f64::consts::TAU);
+        let next = Vec2::new(wx, y);
+        out.push([prev, next]);
+        prev = next;
+    }
+    out
+}
+
+fn rotate_vec2(point: Vec2, center: Vec2, sin: f64, cos: f64) -> Vec2 {
+    let dx = point.x - center.x;
+    let dy = point.y - center.y;
+    Vec2::new(center.x + dx * cos - dy * sin, center.y + dx * sin + dy * cos)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compute_section_geometry(
     body: &Body,
     direction: ProjectionDirection,
     plane_z: f64,
     contours: &[Vec<Vec2>],
+    section_cylinders: &[SectionCylinder],
+    kind: SectionKind,
+    rotation_deg: f64,
+    half_side: HalfSectionSide,
 ) -> Result<SectionGeometry, SupportError> {
     let frame = section_frame(direction)?;
     if !plane_z.is_finite() {
+        return Err(SupportError::InvalidOffset);
+    }
+    if !rotation_deg.is_finite() {
         return Err(SupportError::InvalidOffset);
     }
     if contours.is_empty() {
@@ -2192,18 +2518,212 @@ fn compute_section_geometry(
     if contour_lines.is_empty() {
         return Err(SupportError::EmptySection);
     }
-    let regions = Arc::new(classify_section_regions(&view_rings).map_err(section_error)?);
-    let projection = section_projection_regions(body, frame, plane_z, &regions).map_err(section_error)?;
-    let scale =
-        contour_lines.iter().chain(projection.lines.iter()).flat_map(|line| line.iter()).map(|p| p.x.abs().max(p.y.abs())).fold(0.0, f64::max);
-    let mut lines = contour_lines;
-    for segment in merge_visible_segments(&projection.lines) {
-        let pieces = subtract_contours(segment, &lines, scale);
-        lines.extend(pieces);
+    let mut cylinders: Vec<SectionCylinderView> = section_cylinders
+        .iter()
+        .map(|c| {
+            let p0 = Vec3::new(c.axis_origin.x, c.y_span[0], c.axis_origin.z);
+            let p1 = Vec3::new(c.axis_origin.x, c.y_span[1], c.axis_origin.z);
+            let o = Vec3::new(c.axis_origin.x, 0.0, c.axis_origin.z);
+            let dir3 = Vec3::new(c.axis_dir.x, c.axis_dir.y, c.axis_dir.z);
+            let mut axis_dir = Vec2::new(dir3.dot(right), dir3.dot(up));
+            let len = libm::hypot(axis_dir.x, axis_dir.y);
+            if len > 0.0 {
+                axis_dir = Vec2::new(axis_dir.x / len, axis_dir.y / len);
+            }
+            if axis_dir.x < 0.0 || (axis_dir.x == 0.0 && axis_dir.y < 0.0) {
+                axis_dir = Vec2::new(-axis_dir.x, -axis_dir.y);
+            }
+            let q0 = Vec2::new(p0.dot(right), p0.dot(up));
+            let q1 = Vec2::new(p1.dot(right), p1.dot(up));
+            let axis_origin = Vec2::new(o.dot(right), o.dot(up));
+            let t0 = (q0.x - axis_origin.x) * axis_dir.x + (q0.y - axis_origin.y) * axis_dir.y;
+            let t1 = (q1.x - axis_origin.x) * axis_dir.x + (q1.y - axis_origin.y) * axis_dir.y;
+            SectionCylinderView {
+                id: c.id,
+                rim_circle_ids: c.rim_circle_ids.clone(),
+                internal: c.internal,
+                through_axis: c.through_axis,
+                axis_origin,
+                axis_dir,
+                radius: c.radius,
+                y_span: [t0.min(t1), t0.max(t1)],
+            }
+        })
+        .collect();
+    let mut regions_vec = classify_section_regions(&view_rings).map_err(section_error)?;
+    let mut splits_into_parts = false;
+    let mut wavy_boundary = Vec::new();
+    let mut hatch_clip_x: Option<(f64, bool)> = None;
+
+    let mut lines = match kind {
+        SectionKind::Full => {
+            let regions_arc = Arc::new(regions_vec);
+            let projection = section_projection_regions(body, frame, plane_z, &regions_arc).map_err(section_error)?;
+            let scale = contour_lines
+                .iter()
+                .chain(projection.lines.iter())
+                .flat_map(|line| line.iter())
+                .map(|p| p.x.abs().max(p.y.abs()))
+                .fold(0.0, f64::max);
+            let mut out = contour_lines;
+            for segment in merge_visible_segments(&projection.lines) {
+                let pieces = subtract_contours(segment, &out, scale);
+                out.extend(pieces);
+            }
+            regions_vec = Arc::try_unwrap(regions_arc).unwrap_or_else(|arc| (*arc).clone());
+            out
+        }
+        SectionKind::Removed | SectionKind::Superimposed => {
+            let mut out = contour_lines;
+            // GOST 2.305-2008, cl. 7.9 (fig. 40): close full contour of through-axis holes/recesses.
+            for cyl in &cylinders {
+                if cyl.internal && cyl.through_axis {
+                    let normal = Vec2::new(-cyl.axis_dir.y, cyl.axis_dir.x);
+                    for t in cyl.y_span {
+                        let a = Vec2::new(
+                            cyl.axis_origin.x + cyl.axis_dir.x * t - normal.x * cyl.radius,
+                            cyl.axis_origin.y + cyl.axis_dir.y * t - normal.y * cyl.radius,
+                        );
+                        let b = Vec2::new(
+                            cyl.axis_origin.x + cyl.axis_dir.x * t + normal.x * cyl.radius,
+                            cyl.axis_origin.y + cyl.axis_dir.y * t + normal.y * cyl.radius,
+                        );
+                        if a != b && !out.iter().any(|&[p, q]| (p == a && q == b) || (p == b && q == a)) {
+                            out.push([a, b]);
+                        }
+                    }
+                }
+            }
+            // GOST 2.305-2008, cl. 7.10 (fig. 41): when a section splits into separate parts,
+            // fall back to showing connecting visible geometry behind the cutting plane (full cut).
+            if regions_vec.len() > 1 {
+                splits_into_parts = true;
+                let regions_arc = Arc::new(regions_vec);
+                let projection = section_projection_regions(body, frame, plane_z, &regions_arc).map_err(section_error)?;
+                let scale =
+                    out.iter().chain(projection.lines.iter()).flat_map(|line| line.iter()).map(|p| p.x.abs().max(p.y.abs())).fold(0.0, f64::max);
+                for segment in merge_visible_segments(&projection.lines) {
+                    let pieces = subtract_contours(segment, &out, scale);
+                    out.extend(pieces);
+                }
+                regions_vec = Arc::try_unwrap(regions_arc).unwrap_or_else(|arc| (*arc).clone());
+            }
+            out
+        }
+        SectionKind::HalfView => {
+            if !body.symmetric_about_z(plane_z) {
+                return Err(SupportError::AsymmetricHalfView);
+            }
+            let regions_arc = Arc::new(regions_vec);
+            let cut_projection = section_projection_regions(body, frame, plane_z, &regions_arc).map_err(section_error)?;
+            let scale = contour_lines
+                .iter()
+                .chain(cut_projection.lines.iter())
+                .flat_map(|line| line.iter())
+                .map(|p| p.x.abs().max(p.y.abs()))
+                .fold(0.0, f64::max);
+            let mut full_cut = contour_lines.clone();
+            for segment in merge_visible_segments(&cut_projection.lines) {
+                let pieces = subtract_contours(segment, &full_cut, scale);
+                full_cut.extend(pieces);
+            }
+            regions_vec = Arc::try_unwrap(regions_arc).unwrap_or_else(|arc| (*arc).clone());
+
+            let full_view_lines = projections_of_bodies_in_frames(&[ViewBody::single(body)], &[frame])
+                .map_err(section_error)?
+                .into_iter()
+                .next()
+                .map(|p| p.lines)
+                .unwrap_or_default();
+
+            let (mut x_min, mut x_max, mut y_min, mut y_max) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+            for [a, b] in full_cut.iter().chain(full_view_lines.iter()) {
+                for p in [a, b] {
+                    x_min = x_min.min(p.x);
+                    x_max = x_max.max(p.x);
+                    y_min = y_min.min(p.y);
+                    y_max = y_max.max(p.y);
+                }
+            }
+            let axis_x = (x_min + x_max) * 0.5;
+            let section_right = half_side == HalfSectionSide::Right;
+            let outer_edge_on_axis = vertical_edge_on_axis(&full_view_lines, axis_x, scale);
+            let inner_edge_on_axis = vertical_edge_on_axis(&contour_lines, axis_x, scale);
+            let shift = (x_max - x_min) * 0.05;
+            let boundary_x = if outer_edge_on_axis {
+                wavy_boundary = make_wavy_boundary(axis_x + if section_right { shift } else { -shift }, y_min, y_max);
+                axis_x + if section_right { shift } else { -shift }
+            } else if inner_edge_on_axis {
+                wavy_boundary = make_wavy_boundary(axis_x + if section_right { -shift } else { shift }, y_min, y_max);
+                axis_x + if section_right { -shift } else { shift }
+            } else {
+                axis_x
+            };
+            hatch_clip_x = Some((boundary_x, section_right));
+
+            let mut out = Vec::new();
+            for &[a, b] in &full_view_lines {
+                if let Some(seg) = clip_segment_x(a, b, boundary_x, !section_right) {
+                    out.push(seg);
+                }
+            }
+            for &[a, b] in &full_cut {
+                if let Some(seg) = clip_segment_x(a, b, boundary_x, section_right) {
+                    out.push(seg);
+                }
+            }
+            out
+        }
+    };
+
+    if rotation_deg != 0.0 && kind.is_cut_only() {
+        let (mut x_min, mut x_max, mut y_min, mut y_max) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        for [a, b] in &lines {
+            for p in [a, b] {
+                x_min = x_min.min(p.x);
+                x_max = x_max.max(p.x);
+                y_min = y_min.min(p.y);
+                y_max = y_max.max(p.y);
+            }
+        }
+        let center = Vec2::new((x_min + x_max) * 0.5, (y_min + y_max) * 0.5);
+        let (sin, cos) = libm::sincos(rotation_deg.to_radians());
+        let rot = |p: Vec2| rotate_vec2(p, center, sin, cos);
+        for seg in &mut lines {
+            seg[0] = rot(seg[0]);
+            seg[1] = rot(seg[1]);
+        }
+        for region in &mut regions_vec {
+            for p in &mut region.outer {
+                *p = rot(*p);
+            }
+            for hole in &mut region.holes {
+                for p in hole {
+                    *p = rot(*p);
+                }
+            }
+        }
+        for cyl in &mut cylinders {
+            let p0 = Vec2::new(cyl.axis_origin.x + cyl.axis_dir.x * cyl.y_span[0], cyl.axis_origin.y + cyl.axis_dir.y * cyl.y_span[0]);
+            let p1 = Vec2::new(cyl.axis_origin.x + cyl.axis_dir.x * cyl.y_span[1], cyl.axis_origin.y + cyl.axis_dir.y * cyl.y_span[1]);
+            let rp0 = rot(p0);
+            let rp1 = rot(p1);
+            let r_origin = rot(cyl.axis_origin);
+            let mut dir = Vec2::new(cyl.axis_dir.x * cos - cyl.axis_dir.y * sin, cyl.axis_dir.x * sin + cyl.axis_dir.y * cos);
+            if dir.x < 0.0 || (dir.x == 0.0 && dir.y < 0.0) {
+                dir = Vec2::new(-dir.x, -dir.y);
+            }
+            let t0 = (rp0.x - r_origin.x) * dir.x + (rp0.y - r_origin.y) * dir.y;
+            let t1 = (rp1.x - r_origin.x) * dir.x + (rp1.y - r_origin.y) * dir.y;
+            cyl.axis_origin = r_origin;
+            cyl.axis_dir = dir;
+            cyl.y_span = [t0.min(t1), t0.max(t1)];
+        }
     }
+
     let mut minimum = [f64::INFINITY; 2];
     let mut maximum = [f64::NEG_INFINITY; 2];
-    for [a, b] in &lines {
+    for [a, b] in lines.iter().chain(wavy_boundary.iter()) {
         for point in [a, b] {
             for (axis, value) in [point.x, point.y].into_iter().enumerate() {
                 minimum[axis] = minimum[axis].min(value);
@@ -2215,7 +2735,17 @@ fn compute_section_geometry(
     if lines.is_empty() || !size.iter().all(|v| v.is_finite()) || size.iter().any(|v| *v < 0.0) {
         return Err(SupportError::EmptySection);
     }
-    Ok(SectionGeometry { minimum, size, lines: Arc::new(lines), regions })
+    Ok(SectionGeometry {
+        minimum,
+        size,
+        lines: Arc::new(lines),
+        regions: Arc::new(regions_vec),
+        cylinders: Arc::new(cylinders),
+        kind,
+        wavy_boundary: Arc::new(wavy_boundary),
+        splits_into_parts,
+        hatch_clip_x,
+    })
 }
 
 /// Vector lines and texts of a section designation: the open-line trace, arrows and letters on
@@ -2302,8 +2832,9 @@ fn section_label_layout(
     letter: &str,
 ) -> SectionLabelLayout {
     let main = section_main_scale(page, view);
-    let text =
-        if view.scale == main { format!("{letter}\u{2014}{letter}") } else { format!("{letter}\u{2014}{letter} ({})", scale_label(view.scale)) };
+    let turned = view.section.as_ref().is_some_and(|s| s.rotation_deg != 0.0);
+    let base = if turned { format!("{letter}\u{2014}{letter} \u{21BA}") } else { format!("{letter}\u{2014}{letter}") };
+    let text = if view.scale == main { base } else { format!("{base} ({})", scale_label(view.scale)) };
     let style = section_mark_text_style(base_style, mark);
     let width_mm = face.measure_width_mm(&text, style.height_mm, style.width_factor);
     let [w, h] = size;
@@ -2651,6 +3182,12 @@ impl SectionPreview {
     }
 
     /// Material regions of the cut in the view frame's model coordinates.
+    /// Whether a cut-only section split into separate parts and fell back to a full cut
+    /// (GOST 2.305-2008, cl. 7.10).
+    pub fn splits_into_parts(&self) -> bool {
+        self.geometry.splits_into_parts
+    }
+
     pub fn material_regions(&self) -> &[SectionRegion] {
         &self.geometry.regions
     }
@@ -2860,8 +3397,8 @@ impl<K: Ord + Copy, T> LruCache<K, T> {
 /// Cut-plane contour cache key: body content hash and the resolved plane offset bits.
 type SectionKey = ([u8; 32], u64);
 
-/// Section geometry cache key: body hash, offset bits and viewing side (Top or Bottom).
-type SectionGeometryKey = ([u8; 32], u64, bool);
+/// Section geometry cache key: body hash, offset bits, viewing side, kind, rotation bits and half side.
+type SectionGeometryKey = ([u8; 32], u64, bool, u8, u64, bool);
 
 fn section_contours_bytes(contours: &[Vec<Vec2>]) -> usize {
     std::mem::size_of::<Vec<Vec2>>()
@@ -2878,7 +3415,10 @@ fn section_geometry_bytes(geometry: &SectionGeometry) -> usize {
                 + region.holes.iter().map(|hole| std::mem::size_of::<Vec<Vec2>>() + hole.len() * std::mem::size_of::<Vec2>()).sum::<usize>()
         })
         .sum::<usize>();
-    std::mem::size_of::<SectionGeometry>() + geometry.lines.len() * std::mem::size_of::<[Vec2; 2]>() + regions
+    let cylinders = geometry.cylinders.len() * std::mem::size_of::<SectionCylinderView>()
+        + geometry.cylinders.iter().map(|c| c.rim_circle_ids.len() * std::mem::size_of::<TopoId>()).sum::<usize>();
+    let wavy = geometry.wavy_boundary.len() * std::mem::size_of::<[Vec2; 2]>();
+    std::mem::size_of::<SectionGeometry>() + geometry.lines.len() * std::mem::size_of::<[Vec2; 2]>() + regions + cylinders + wavy
 }
 
 pub(crate) struct ProjectionCache {
@@ -2979,16 +3519,33 @@ impl ProjectionCache {
     /// Oriented contours and visible edges behind the plane for one section view. The key adds
     /// the viewing side to the body hash and normalized offset bits; kernel and triangulation
     /// errors are returned and never cached.
-    fn section_geometry(&mut self, body: &Body, direction: ProjectionDirection, offset: f64) -> Result<Arc<SectionGeometry>, SupportError> {
+    fn section_geometry(
+        &mut self,
+        body: &Body,
+        direction: ProjectionDirection,
+        offset: f64,
+        kind: SectionKind,
+        rotation_deg: f64,
+        half_side: HalfSectionSide,
+    ) -> Result<Arc<SectionGeometry>, SupportError> {
         section_frame(direction)?;
         let offset = if offset == 0.0 { 0.0 } else { offset };
-        let key = (body.hash(), offset.to_bits(), direction == ProjectionDirection::Bottom);
+        let rotation_deg = if rotation_deg == 0.0 { 0.0 } else { rotation_deg };
+        let key = (
+            body.hash(),
+            offset.to_bits(),
+            direction == ProjectionDirection::Bottom,
+            kind.tag(),
+            rotation_deg.to_bits(),
+            half_side == HalfSectionSide::Left,
+        );
         if let Some(geometry) = self.section_geometries.lookup(&key) {
             self.section_geometry_reused += 1;
             return Ok(geometry);
         }
         let contours = self.section_contours_brep(body, offset).map_err(section_error)?;
-        let geometry = Arc::new(compute_section_geometry(body, direction, offset, &contours)?);
+        let detailed = body.cylindrical_section_xy_detailed(offset).map_err(section_error)?;
+        let geometry = Arc::new(compute_section_geometry(body, direction, offset, &contours, &detailed.cylinders, kind, rotation_deg, half_side)?);
         let bytes = section_geometry_bytes(&geometry);
         self.section_geometries.insert(key, Arc::clone(&geometry), bytes);
         self.section_geometry_computed += 1;
@@ -3343,11 +3900,20 @@ impl DrawingPage {
         }
         let body = self.section_body(parent)?;
         let plane = self.section_plane(parent, section, body)?;
-        let contours = body.cylindrical_section_xy(plane.z).map_err(section_error)?;
-        if contours.is_empty() {
+        let detailed = body.cylindrical_section_xy_detailed(plane.z).map_err(section_error)?;
+        if detailed.rings.is_empty() {
             return Err(SupportError::EmptySection);
         }
-        let geometry = Arc::new(compute_section_geometry(body, direction, plane.z, &contours)?);
+        let geometry = Arc::new(compute_section_geometry(
+            body,
+            direction,
+            plane.z,
+            &detailed.rings,
+            &detailed.cylinders,
+            section.kind,
+            section.rotation_deg,
+            section.half_side,
+        )?);
         let symmetric = body.symmetric_about_z(plane.z);
         let preview = SectionPreview::new(geometry, plane, symmetric, self.label_margin, self.label_style.clone(), self.label_face.clone());
         Ok(Arc::new(preview))
@@ -3493,6 +4059,9 @@ fn automatic_views(size: mcadr_math::Vec3, area: SheetRect, style: &TextStyle) -
             plane: None,
             parent: (i != 0).then_some(DimensionView::Front),
             section: None,
+            auxiliary: None,
+            local: None,
+            detail: None,
             legacy_key: None,
             side: [None, Some(ProjectionSide::Below), Some(ProjectionSide::Right)][i],
             detached: false,
@@ -3565,7 +4134,7 @@ fn layout_body(
     let centerline_layer = template.resolved_layer(DrawingElement::Centerline);
     let mut directions = if editing { ProjectionDirection::STANDARD[..3].to_vec() } else { Vec::new() };
     for v in &placements {
-        if v.is_section() {
+        if v.is_section() || v.is_detail() {
             continue;
         }
         if !directions.contains(&v.direction) {
@@ -3582,7 +4151,7 @@ fn layout_body(
     page.views = placements;
     for i in 0..page.views.len() {
         let placement = page.views[i].clone();
-        if placement.is_section() {
+        if placement.is_section() || placement.is_detail() {
             continue;
         }
         let view = placement.key();
@@ -3600,22 +4169,85 @@ fn layout_body(
             return Err(format!("view {view:?} lies outside the sheet"));
         }
         let projection = &views[index];
-        let transform = page.projections[index].transform(&placement);
+        let base_transform = page.projections[index].transform(&placement);
+        let base_geometry = DimensionGeometry::orthographic(Arc::clone(&projection.targets), base_transform, template, style.clone());
+        let (transform, geometry, draw_lines, wavy_boundary) = if let Some(local) = &placement.local {
+            let center = Vec2::from(local.center);
+            let r = local.radius;
+            let wavy_poly = if local.boundary == LocalBoundary::Wavy { circular_wavy_polygon(center, r) } else { Vec::new() };
+            let clipped_lines: Vec<([Vec2; 2], Option<TopoId>)> = if !wavy_poly.is_empty() {
+                projection
+                    .lines
+                    .iter()
+                    .zip(&projection.line_sources)
+                    .flat_map(|(&[a, b], &source)| clip_segment_to_polygon(a, b, &wavy_poly).into_iter().map(move |seg| (seg, source)))
+                    .collect()
+            } else {
+                projection
+                    .lines
+                    .iter()
+                    .zip(&projection.line_sources)
+                    .filter_map(|(&[a, b], &source)| clip_segment_to_circle(a, b, center, r).map(|seg| (seg, source)))
+                    .collect()
+            };
+            let mut min = [f64::INFINITY; 2];
+            for ([a, b], _) in &clipped_lines {
+                for p in [a, b] {
+                    min[0] = min[0].min(p.x);
+                    min[1] = min[1].min(p.y);
+                }
+            }
+            let local_origin = if min[0].is_finite() { min } else { [center.x - r, center.y - r] };
+            let local_transform = ViewTransform { origin: placement.origin, minimum: local_origin, scale };
+            let wavy = polygon_edges(&wavy_poly);
+            let clipped_geom = base_geometry.clipped_to_circle(center, r, local_transform);
+            (local_transform, clipped_geom, clipped_lines, wavy)
+        } else if let Some(aux) = &placement.auxiliary
+            && aux.rotation_deg != 0.0
+        {
+            let center = Vec2::new(f64::midpoint(lo.x, hi.x), f64::midpoint(lo.y, hi.y));
+            let (sin, cos) = libm::sincos(aux.rotation_deg.to_radians());
+            let rot = |p: Vec2| rotate_vec2(p, center, sin, cos);
+            let rotated: Vec<([Vec2; 2], Option<TopoId>)> =
+                projection.lines.iter().zip(&projection.line_sources).map(|(&[a, b], &source)| ([rot(a), rot(b)], source)).collect();
+            (base_transform, base_geometry, rotated, Vec::new())
+        } else {
+            let all: Vec<([Vec2; 2], Option<TopoId>)> =
+                projection.lines.iter().zip(&projection.line_sources).map(|(&seg, &src)| (seg, src)).collect();
+            (base_transform, base_geometry, all, Vec::new())
+        };
         let point = |p: Vec2| transform.paper(p.into());
         let mid = f64::midpoint(lo.x, hi.x);
-        let geometry = DimensionGeometry::orthographic(Arc::clone(&projection.targets), transform, template, style.clone());
-        if projection.symmetric {
+        if placement.local.is_none() && projection.symmetric {
             let center = point(Vec2::new(mid, f64::midpoint(lo.y, hi.y)));
             page.dimensions.top_row_axes.insert(view, center[0]);
             let axis = centerline(center, size.y / (2. * scale), true, centerline_layer.width_mm, centerline_layer.dash_mm);
             page.dimensions.masked_lines.push((axis, None));
         }
-        let holes = geometry.hole_centers(&projection.holes);
-        let symmetry = page.dimensions.top_row_axes.get(&view).copied();
-        page.dimensions.masked_lines.extend(circle_centerlines(&geometry, holes, point, scale, symmetry).map(|stroke| (stroke, None)));
+        if !wavy_boundary.is_empty() {
+            let thin = template.resolved_layer(DrawingElement::Thin);
+            for &[a, b] in &wavy_boundary {
+                page.dimensions.masked_lines.push((
+                    Stroke {
+                        element: DrawingElement::Thin,
+                        geometry: Geometry::Line { from: point(a), to: point(b) },
+                        width_mm: thin.width_mm,
+                        dash_mm: &[],
+                        dash_phase_mm: 0.0,
+                        round_caps: true,
+                    },
+                    None,
+                ));
+            }
+        }
+        if placement.local.is_none() {
+            let holes = geometry.hole_centers(&projection.holes);
+            let symmetry = page.dimensions.top_row_axes.get(&view).copied();
+            page.dimensions.masked_lines.extend(circle_centerlines(&geometry, holes, point, scale, symmetry).map(|stroke| (stroke, None)));
+        }
         page.dimension_views.insert(view, geometry);
         let start = page.dimensions.contours.len();
-        page.dimensions.contours.extend(projection.lines.iter().zip(&projection.line_sources).map(|(&[a, b], &source)| {
+        page.dimensions.contours.extend(draw_lines.into_iter().map(|([a, b], source)| {
             (
                 Stroke {
                     element: DrawingElement::Contour,
@@ -3629,7 +4261,57 @@ fn layout_body(
             )
         }));
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
-        if data.is_some() || view == DimensionView::Left {
+        if let Some(aux) = &placement.auxiliary {
+            let needs_mark = placement.detached || aux.rotation_deg != 0.0;
+            if needs_mark && let Some(face) = page.label_face.clone() {
+                let letter = aux.letter.clone().unwrap_or_else(|| page.next_section_letter.clone());
+                let main = section_main_scale(page, &placement);
+                let base = if aux.rotation_deg != 0.0 { format!("{letter} \u{21BA}") } else { letter.clone() };
+                let text = if placement.scale == main { base } else { format!("{base} ({})", scale_label(placement.scale)) };
+                let label_style = section_mark_text_style(&style, &page.section_mark);
+                let width_mm = face.measure_width_mm(&text, label_style.height_mm, label_style.width_factor);
+                let v_size = [size.x / scale, size.y / scale];
+                let anchor = [placement.origin[0] + (v_size[0] - width_mm) / 2.0, placement.origin[1] + v_size[1] + label_style.height_mm];
+                page.sheet.texts.push(PlacedText {
+                    element: DrawingElement::Text,
+                    text,
+                    anchor,
+                    width_mm,
+                    style: label_style,
+                    align: Align::Center,
+                    compressed: false,
+                });
+                if let Some(parent_key) = placement.parent
+                    && let Some(parent_view) = page.views.iter().find(|v| v.key() == parent_key).cloned()
+                {
+                    emit_view_arrow_mark(page, &parent_view, &letter, 0, template, &face);
+                }
+            }
+        } else if let Some(local) = &placement.local {
+            if placement.detached
+                && let Some(face) = page.label_face.clone()
+            {
+                let letter = local.letter.clone().unwrap_or_else(|| page.next_section_letter.clone());
+                let label_style = section_mark_text_style(&style, &page.section_mark);
+                let width_mm = face.measure_width_mm(&letter, label_style.height_mm, label_style.width_factor);
+                let d_mm = 2.0 * local.radius / scale;
+                let anchor = [placement.origin[0] + (d_mm - width_mm) / 2.0, placement.origin[1] + d_mm + label_style.height_mm];
+                page.sheet.texts.push(PlacedText {
+                    element: DrawingElement::Text,
+                    text: letter.clone(),
+                    anchor,
+                    width_mm,
+                    style: label_style,
+                    align: Align::Center,
+                    compressed: false,
+                });
+                if let Some(parent_key) = placement.parent
+                    && let Some(parent_view) = page.views.iter().find(|v| v.key() == parent_key).cloned()
+                {
+                    emit_view_arrow_mark(page, &parent_view, &letter, 1, template, &face);
+                }
+            }
+        } else if data.is_some() || view == DimensionView::Left {
             let (text, mut anchor, width_mm) =
                 page.projections[index].scale_label_text(&placement).ok_or_else(|| format!("missing scale label font for {view:?}"))?;
             if let Some(y) = automatic_y {
@@ -3676,7 +4358,7 @@ fn layout_body(
                 continue;
             }
         };
-        let geometry = match cache.section_geometry(body, placement.direction, plane.z) {
+        let geometry = match cache.section_geometry(body, placement.direction, plane.z, section.kind, section.rotation_deg, section.half_side) {
             Ok(geometry) => geometry,
             Err(reason) => {
                 page.lost_supports.insert(view, reason);
@@ -3690,11 +4372,141 @@ fn layout_body(
         }
         page.sections.insert(view, Arc::clone(&preview));
         let start = page.dimensions.contours.len();
+        let line_layer = if preview.geometry.kind == SectionKind::Superimposed { template.resolved_layer(DrawingElement::Thin) } else { contour };
+        let line_element = if preview.geometry.kind == SectionKind::Superimposed { DrawingElement::Thin } else { DrawingElement::Contour };
         for [from, to] in preview.view_lines(&placement) {
             page.dimensions.contours.push((
                 Stroke {
-                    element: DrawingElement::Contour,
+                    element: line_element,
                     geometry: Geometry::Line { from, to },
+                    width_mm: line_layer.width_mm,
+                    dash_mm: line_layer.dash_mm,
+                    dash_phase_mm: 0.0,
+                    round_caps: line_layer.dash_mm.is_empty(),
+                },
+                None,
+            ));
+        }
+        let transform = preview.transform(&placement);
+        if !preview.geometry.wavy_boundary.is_empty() {
+            let thin = template.resolved_layer(DrawingElement::Thin);
+            for &[a, b] in preview.geometry.wavy_boundary.iter() {
+                page.dimensions.masked_lines.push((
+                    Stroke {
+                        element: DrawingElement::Thin,
+                        geometry: Geometry::Line { from: transform.paper(a.into()), to: transform.paper(b.into()) },
+                        width_mm: thin.width_mm,
+                        dash_mm: &[],
+                        dash_phase_mm: 0.0,
+                        round_caps: true,
+                    },
+                    None,
+                ));
+            }
+        }
+        page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
+        // Merge coaxial through-axis cylinders into single centerlines (GOST 2.307-2011, fig. 61).
+        type AxisKey = (i64, i64, i64);
+        type AxisSpan = (Vec2, Vec2, f64, f64);
+        let mut axes: BTreeMap<AxisKey, AxisSpan> = BTreeMap::new();
+        for cyl in preview.geometry.cylinders.iter() {
+            if !cyl.through_axis {
+                continue;
+            }
+            let normal = Vec2::new(-cyl.axis_dir.y, cyl.axis_dir.x);
+            let across = cyl.axis_origin.x * normal.x + cyl.axis_origin.y * normal.y;
+            let key = ((cyl.axis_dir.x * 1e6).round() as i64, (cyl.axis_dir.y * 1e6).round() as i64, (across * 1e6).round() as i64);
+            axes.entry(key)
+                .and_modify(|entry| {
+                    entry.2 = entry.2.min(cyl.y_span[0]);
+                    entry.3 = entry.3.max(cyl.y_span[1]);
+                })
+                .or_insert((cyl.axis_origin, cyl.axis_dir, cyl.y_span[0], cyl.y_span[1]));
+        }
+        let cl_layer = template.resolved_layer(DrawingElement::Centerline);
+        for (origin, dir, t_min, t_max) in axes.into_values() {
+            if let Some((boundary_x, keep_right)) = preview.geometry.hatch_clip_x
+                && ((keep_right && origin.x < boundary_x - 1e-6) || (!keep_right && origin.x > boundary_x + 1e-6))
+            {
+                continue;
+            }
+            let mid_t = (t_min + t_max) * 0.5;
+            let half = (t_max - t_min) * 0.5;
+            if half <= 0.0 || !half.is_finite() {
+                continue;
+            }
+            let center_paper = transform.paper([origin.x + dir.x * mid_t, origin.y + dir.y * mid_t]);
+            let vertical = dir.y.abs() > dir.x.abs();
+            let axis_stroke = centerline(center_paper, half / transform.scale, vertical, cl_layer.width_mm, cl_layer.dash_mm);
+            page.dimensions.masked_lines.push((axis_stroke, None));
+        }
+        let parent_ref = page.dimension_views.get(&parent_key).map(|geom| (parent_key, geom));
+        let dim_geom = DimensionGeometry::section(&preview.geometry.cylinders, parent_ref, transform, template, style.clone());
+        page.dimension_views.insert(view, dim_geom);
+    }
+    // Detail views (GOST 2.305-2008, cl. 8.1–8.3, fig. 42) are resolved after all parent views and
+    // sections exist so a detail element may reference either a view or a section, or turn a view
+    // into an enlarged section.
+    for i in 0..page.views.len() {
+        let placement = page.views[i].clone();
+        let Some(detail) = placement.detail.clone() else { continue };
+        let view = placement.key();
+        let Some(parent_key) = placement.parent else {
+            page.lost_supports.insert(view, SupportError::MissingParent);
+            continue;
+        };
+        let Some(parent_view) = page.views.iter().find(|v| v.key() == parent_key).cloned() else {
+            page.lost_supports.insert(view, SupportError::MissingParent);
+            continue;
+        };
+        let center = Vec2::from(detail.center);
+        let radius = detail.radius;
+        if !(radius.is_finite() && radius > 0.0) {
+            page.lost_supports.insert(view, SupportError::InvalidOffset);
+            continue;
+        }
+        let detail_origin_min = [center.x - radius, center.y - radius];
+        let detail_transform = ViewTransform { origin: placement.origin, minimum: detail_origin_min, scale: placement.scale };
+        let point = |p: Vec2| detail_transform.paper(p.into());
+        let wavy_poly = circular_wavy_polygon(center, radius);
+        let clipped_lines: Vec<[Vec2; 2]> = if let Some(sec) = &detail.as_section {
+            let Ok(plane) = page.section_plane(&parent_view, sec, body) else {
+                page.lost_supports.insert(view, SupportError::EmptySection);
+                continue;
+            };
+            let Ok(geom) = cache.section_geometry(body, ProjectionDirection::Top, plane.z, sec.kind, sec.rotation_deg, sec.half_side) else {
+                page.lost_supports.insert(view, SupportError::EmptySection);
+                continue;
+            };
+            let sec_preview = Arc::new(SectionPreview::new(
+                Arc::clone(&geom),
+                plane,
+                body.symmetric_about_z(plane.z),
+                page.label_margin,
+                page.label_style.clone(),
+                page.label_face.clone(),
+            ));
+            page.sections.insert(view, sec_preview);
+            geom.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect()
+        } else if let Some(parent_sec) = page.sections.get(&parent_key).cloned() {
+            page.sections.insert(view, Arc::clone(&parent_sec));
+            parent_sec.geometry.lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect()
+        } else {
+            let Some(parent_idx) = directions.iter().position(|&d| d == parent_view.direction) else {
+                page.lost_supports.insert(view, SupportError::MissingParent);
+                continue;
+            };
+            views[parent_idx].lines.iter().flat_map(|&[a, b]| clip_segment_to_polygon(a, b, &wavy_poly)).collect()
+        };
+        if let Some(parent_geom) = page.dimension_views.get(&parent_key).cloned() {
+            page.dimension_views.insert(view, parent_geom.clipped_to_circle(center, radius, detail_transform));
+        }
+        let start = page.dimensions.contours.len();
+        for [a, b] in clipped_lines {
+            page.dimensions.contours.push((
+                Stroke {
+                    element: DrawingElement::Contour,
+                    geometry: Geometry::Line { from: point(a), to: point(b) },
                     width_mm: contour.width_mm,
                     dash_mm: contour.dash_mm,
                     dash_phase_mm: 0.0,
@@ -3704,6 +4516,49 @@ fn layout_body(
             ));
         }
         page.dimensions.contour_views.push((view, start..page.dimensions.contours.len()));
+        // Wavy break boundary goes to masked_lines (never into ProjectionTargets).
+        let thin = template.resolved_layer(DrawingElement::Thin);
+        for &[a, b] in &polygon_edges(&wavy_poly) {
+            page.dimensions.masked_lines.push((
+                Stroke {
+                    element: DrawingElement::Thin,
+                    geometry: Geometry::Line { from: point(a), to: point(b) },
+                    width_mm: thin.width_mm,
+                    dash_mm: &[],
+                    dash_phase_mm: 0.0,
+                    round_caps: true,
+                },
+                None,
+            ));
+        }
+        if let Some(face) = page.label_face.clone() {
+            let letter = detail.letter.clone().unwrap_or_else(|| page.next_section_letter.clone());
+            let label_style = section_mark_text_style(&style, &page.section_mark);
+            let text = format!("{letter} ({})", scale_label(placement.scale));
+            let width_mm = face.measure_width_mm(&text, label_style.height_mm, label_style.width_factor);
+            let d_mm = 2.0 * radius / placement.scale;
+            let anchor = [placement.origin[0] + (d_mm - width_mm) / 2.0, placement.origin[1] + d_mm + label_style.height_mm];
+            page.sheet.texts.push(PlacedText {
+                element: DrawingElement::Text,
+                text,
+                anchor,
+                width_mm,
+                style: label_style.clone(),
+                align: Align::Center,
+                compressed: false,
+            });
+            // Draw thin circle + leader shelf + letter on the parent view (GOST 2.305-2008, fig. 42).
+            let parent_transform = if let Some(parent_sec) = page.sections.get(&parent_key) {
+                parent_sec.transform(&parent_view)
+            } else if let Some(parent_idx) = directions.iter().position(|&d| d == parent_view.direction) {
+                page.projections[parent_idx].transform(&parent_view)
+            } else {
+                continue;
+            };
+            let p_center = parent_transform.paper(center.into());
+            let p_radius = radius / parent_transform.scale;
+            emit_detail_callout_mark(page, p_center, p_radius, detail.shelf_offset, &letter, template, &face);
+        }
     }
     // Designations are computed after every section geometry exists so the no-intermediate-images
     // rule sees all views on the sheet. Their texts enter `sheet.texts` before hatching masks.
@@ -3736,6 +4591,104 @@ fn layout_body(
         }
     }
     Ok(())
+}
+
+fn emit_view_arrow_mark(page: &mut DrawingPage, parent_view: &DrawingView, letter: &str, slot: usize, template: &StandardTemplate, face: &FontFace) {
+    let mark = &page.section_mark;
+    let thick = template.resolved_layer(DrawingElement::Contour);
+    let tip = [parent_view.origin[0], parent_view.origin[1] + 20.0 + slot as f64 * 16.0];
+    let tail = [tip[0] - mark.arrow_length_mm - mark.arrow_stem_mm, tip[1]];
+    let base = [tip[0] - mark.arrow_length_mm, tip[1]];
+    let hw = mark.arrow_width_mm * 0.5;
+    page.dimensions.masked_lines.push((
+        Stroke {
+            element: DrawingElement::Contour,
+            geometry: Geometry::Line { from: tail, to: base },
+            width_mm: thick.width_mm,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: true,
+        },
+        None,
+    ));
+    page.dimensions.masked_lines.push((
+        Stroke {
+            element: DrawingElement::Contour,
+            geometry: Geometry::Triangle { points: [tip, [base[0], base[1] + hw], [base[0], base[1] - hw]] },
+            width_mm: thick.width_mm,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: false,
+        },
+        None,
+    ));
+    let letter_style = section_mark_text_style(&page.label_style, mark);
+    let lw = face.measure_width_mm(letter, letter_style.height_mm, letter_style.width_factor);
+    page.sheet.texts.push(PlacedText {
+        element: DrawingElement::Text,
+        text: letter.to_owned(),
+        anchor: [tail[0] - lw - 1.5, tail[1] - letter_style.height_mm * 0.5],
+        width_mm: lw,
+        style: letter_style,
+        align: Align::Left,
+        compressed: false,
+    });
+}
+
+fn emit_detail_callout_mark(
+    page: &mut DrawingPage,
+    center: [f64; 2],
+    radius_mm: f64,
+    shelf_offset: Option<[f64; 2]>,
+    letter: &str,
+    template: &StandardTemplate,
+    face: &FontFace,
+) {
+    let thin = template.resolved_layer(DrawingElement::Thin);
+    page.dimensions.masked_lines.push((
+        Stroke {
+            element: DrawingElement::Thin,
+            geometry: Geometry::Arc { center, radius_mm, start_rad: 0.0, sweep_rad: std::f64::consts::TAU },
+            width_mm: thin.width_mm,
+            dash_mm: &[],
+            dash_phase_mm: 0.0,
+            round_caps: false,
+        },
+        None,
+    ));
+    let offset = shelf_offset.unwrap_or([radius_mm * 0.9, radius_mm * 0.9]);
+    let angle = libm::atan2(offset[1], offset[0]);
+    let (sin, cos) = libm::sincos(angle);
+    let start = [center[0] + radius_mm * cos, center[1] + radius_mm * sin];
+    let knee = [center[0] + offset[0] + radius_mm * 0.5, center[1] + offset[1] + radius_mm * 0.5];
+    let letter_style = section_mark_text_style(&page.label_style, &page.section_mark);
+    let lw = face.measure_width_mm(letter, letter_style.height_mm, letter_style.width_factor);
+    let shelf_len = lw + 4.0;
+    let dir_x = if knee[0] >= center[0] { 1.0 } else { -1.0 };
+    let shelf_end = [knee[0] + dir_x * shelf_len, knee[1]];
+    for (from, to) in [(start, knee), (knee, shelf_end)] {
+        page.dimensions.masked_lines.push((
+            Stroke {
+                element: DrawingElement::Thin,
+                geometry: Geometry::Line { from, to },
+                width_mm: thin.width_mm,
+                dash_mm: &[],
+                dash_phase_mm: 0.0,
+                round_caps: true,
+            },
+            None,
+        ));
+    }
+    let text_x = knee[0].min(shelf_end[0]) + 2.0;
+    page.sheet.texts.push(PlacedText {
+        element: DrawingElement::Text,
+        text: letter.to_owned(),
+        anchor: [text_x, knee[1] + 0.8],
+        width_mm: lw,
+        style: letter_style,
+        align: Align::Left,
+        compressed: false,
+    });
 }
 
 fn layout_flat(flat: &Flat, area: SheetRect, template: &StandardTemplate, fonts: &FontStore, page: &mut DrawingPage) -> Result<(), String> {
@@ -5364,7 +6317,14 @@ mod tests {
         assert!(!pdf_path.exists());
         let preview = anchored.prepare_section(
             anchored.views.iter().find(|view| view.key() == DimensionView::Instance(1)).unwrap(),
-            &SectionView { supports: SectionSupports::Axis, offset: f64::NAN, letter: None },
+            &SectionView {
+                supports: SectionSupports::Axis,
+                offset: f64::NAN,
+                letter: None,
+                kind: SectionKind::Full,
+                rotation_deg: 0.0,
+                half_side: HalfSectionSide::Right,
+            },
             ProjectionDirection::Top,
         );
         assert!(matches!(preview, Err(SupportError::InvalidOffset)));
@@ -5752,7 +6712,7 @@ mod tests {
                 .any(|(stroke, _)| { matches!(stroke.geometry, Geometry::Line { from, to } if from[1] == trace_y && to[1] == trace_y) })
         );
         assert!(!shifted.dimensions.contours.iter().any(|(stroke, _)| matches!(stroke.geometry, Geometry::Triangle { .. })));
-        assert!(!shifted.dimension_views.contains_key(&section.key()));
+        assert!(shifted.dimension_views.contains_key(&section.key()));
         assert!(!shifted.targets.contains_key(&section.key()));
         // Mark texts reach the hatch text masks.
         let masks = text_masks(shifted.sheet.texts.iter(), &fonts);
@@ -5890,7 +6850,17 @@ mod tests {
             support: None,
             plane: None,
             parent: Some(DimensionView::Instance(1)),
-            section: Some(SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: None }),
+            section: Some(SectionView {
+                supports: SectionSupports::Axis,
+                offset: 0.0,
+                letter: None,
+                kind: SectionKind::Full,
+                rotation_deg: 0.0,
+                half_side: HalfSectionSide::Right,
+            }),
+            auxiliary: None,
+            local: None,
+            detail: None,
             side,
             legacy_key: None,
             detached,
@@ -5904,6 +6874,9 @@ mod tests {
             plane: None,
             parent: None,
             section: None,
+            auxiliary: None,
+            local: None,
+            detail: None,
             side: None,
             legacy_key: None,
             detached: false,
@@ -6003,7 +6976,17 @@ mod tests {
             direction: ProjectionDirection::Top,
             scale: 2.0,
             parent: Some(DimensionView::Instance(1)),
-            section: Some(SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: None }),
+            section: Some(SectionView {
+                supports: SectionSupports::Axis,
+                offset: 0.0,
+                letter: None,
+                kind: SectionKind::Full,
+                rotation_deg: 0.0,
+                half_side: HalfSectionSide::Right,
+            }),
+            auxiliary: None,
+            local: None,
+            detail: None,
             legacy_key: None,
             side: None,
             origin: [180.0, 120.0],
@@ -6049,7 +7032,17 @@ mod tests {
             direction: ProjectionDirection::Top,
             scale: 2.0,
             parent: Some(DimensionView::Instance(1)),
-            section: Some(SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: Some("Б".into()) }),
+            section: Some(SectionView {
+                supports: SectionSupports::Axis,
+                offset: 0.0,
+                letter: Some("Б".into()),
+                kind: SectionKind::Full,
+                rotation_deg: 0.0,
+                half_side: HalfSectionSide::Right,
+            }),
+            auxiliary: None,
+            local: None,
+            detail: None,
             legacy_key: None,
             side: None,
             origin: [180.0, 120.0],
@@ -6128,7 +7121,14 @@ mod tests {
         };
         let (dir, mut document) = update_file("update-attached", json!({"side":"below","origin":[60.,80.]}));
         // The incoming letter is ignored: the existing (here missing) letter stays the source.
-        let section = SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: Some("Б".into()) };
+        let section = SectionView {
+            supports: SectionSupports::Axis,
+            offset: 0.0,
+            letter: Some("Б".into()),
+            kind: SectionKind::Full,
+            rotation_deg: 0.0,
+            half_side: HalfSectionSide::Right,
+        };
         document.update_section_view(0, DimensionView::Instance(2), ProjectionDirection::Bottom, section.clone()).unwrap();
         let views: Vec<DrawingView> = serde_json::from_value(doc_sheet_value(&document)["sheets"][0]["metadata"][VIEWS_KEY].clone()).unwrap();
         assert_eq!(views[1].side, Some(ProjectionSide::Above));
@@ -6283,7 +7283,17 @@ mod tests {
             direction: ProjectionDirection::Top,
             scale: 2.0,
             parent: Some(DimensionView::Instance(1)),
-            section: Some(SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: None }),
+            section: Some(SectionView {
+                supports: SectionSupports::Axis,
+                offset: 0.0,
+                letter: None,
+                kind: SectionKind::Full,
+                rotation_deg: 0.0,
+                half_side: HalfSectionSide::Right,
+            }),
+            auxiliary: None,
+            local: None,
+            detail: None,
             legacy_key: None,
             side: None,
             origin: [180.0, 120.0],
@@ -6819,7 +7829,17 @@ mod tests {
             direction: ProjectionDirection::Top,
             scale: 2.0,
             parent: Some(DimensionView::Instance(1)),
-            section: Some(SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: None }),
+            section: Some(SectionView {
+                supports: SectionSupports::Axis,
+                offset: 0.0,
+                letter: None,
+                kind: SectionKind::Full,
+                rotation_deg: 0.0,
+                half_side: HalfSectionSide::Right,
+            }),
+            auxiliary: None,
+            local: None,
+            detail: None,
             legacy_key: None,
             side: None,
             origin: [180.0, 120.0],
@@ -6831,7 +7851,14 @@ mod tests {
         let mut invalid_add = axis.clone();
         invalid_add.id = Some(4);
         invalid_add.origin = [230.0, 120.0];
-        invalid_add.section = Some(SectionView { supports: SectionSupports::Axis, offset: 5.0, letter: None });
+        invalid_add.section = Some(SectionView {
+            supports: SectionSupports::Axis,
+            offset: 5.0,
+            letter: None,
+            kind: SectionKind::Full,
+            rotation_deg: 0.0,
+            half_side: HalfSectionSide::Right,
+        });
         let before_invalid = session.doc().sheets().to_vec();
         assert!(session.add_section_view(0, invalid_add, &mut preview, &|_| None).is_err());
         assert_eq!(session.doc().sheets(), before_invalid.as_slice());
@@ -7270,6 +8297,7 @@ mod tests {
             placement,
             diameter_style: DiameterStyle::Inside,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let first = dimension(DimensionView::Front, [143., 267.]);
         let second = dimension(DimensionView::Instance(17), [148., 159.]);
@@ -7398,6 +8426,7 @@ mod tests {
                 placement: if n == 4 { [hole[0] + 22., hole[1] - 4.] } else { [hole[0] + 12., hole[1] + 12. * libm::sqrt(3.)] },
                 diameter_style: DiameterStyle::Holes,
                 sphere: SpherePrefix::None,
+                hole_group: None,
             };
             let fraction = if n == 12 { 1. / 24. } else { 1. / 12. };
             let (sin, cos) = libm::sincos(fraction * std::f64::consts::TAU);
@@ -7409,6 +8438,7 @@ mod tests {
                 placement,
                 diameter_style: DiameterStyle::Inside,
                 sphere: SpherePrefix::None,
+                hole_group: None,
             };
             assert_eq!(
                 geometry.resolve_diameter(&diameter).map(|line| match line {
@@ -7516,6 +8546,7 @@ mod tests {
             placement: [right + 17., y - 17.],
             diameter_style: DiameterStyle::Holes,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let overall = linear(2, 0, [x + 30., y - 27.]);
         assert_eq!(geometry.grid_pitch(&overall), Some((2, 30.)));
@@ -7581,6 +8612,7 @@ mod tests {
             placement: [center[0] + 30., center[1] + 30.],
             diameter_style: DiameterStyle::Holes,
             sphere: SpherePrefix::None,
+            hole_group: None,
         });
         let mut corners = centers;
         corners.sort_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0]).then(a.2[0][1].total_cmp(&b.2[0][1])));
@@ -9149,6 +10181,7 @@ mod tests {
             placement: [hole_center[0] + outer_r + 8.0, hole_center[1] + outer_r + 8.0],
             diameter_style: DiameterStyle::Inside,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let broken = DiameterDimension {
             view: DimensionView::Left,
@@ -9157,6 +10190,7 @@ mod tests {
             placement: [outer_center[0] + outer_r + 8.0, outer_center[1] - outer_r - 8.0],
             diameter_style: DiameterStyle::Broken,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let collinear_hole = DiameterDimension {
             view: DimensionView::Left,
@@ -9165,6 +10199,7 @@ mod tests {
             placement: [hole_center[0] - 4.0, hole_center[1] - 4.0],
             diameter_style: DiameterStyle::Broken,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
 
         // Front view: grouped longitudinal cylinders (3 unique steps: ⌀82, ⌀72, ⌀55).
@@ -9186,6 +10221,7 @@ mod tests {
                 placement: [front_left, front_top + 12.0],
                 diameter_style: DiameterStyle::Stepped,
                 sphere: SpherePrefix::None,
+                hole_group: None,
             };
             if let Some(DiameterLine::Stepped { nominal_mm, .. }) = front.resolve_diameter(&probe) {
                 unique_cyls.push((*id, nominal_mm));
@@ -9201,6 +10237,7 @@ mod tests {
             placement: [front_left + 12.0, front_top + 16.0],
             diameter_style: DiameterStyle::Stepped,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let outside = DiameterDimension {
             view: DimensionView::Front,
@@ -9209,6 +10246,7 @@ mod tests {
             placement: [front_left - 10.0, front_mid_y],
             diameter_style: DiameterStyle::Outside,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         // Cross-view, out-of-frame, and stamp-overlap rejections.
         let cross_view = DiameterDimension {
@@ -9218,6 +10256,7 @@ mod tests {
             placement: [hole_center[0], front_mid_y],
             diameter_style: DiameterStyle::Outside,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let out_of_frame = DiameterDimension {
             view: DimensionView::Front,
@@ -9226,6 +10265,7 @@ mod tests {
             placement: [page.sheet.frame.x - 5.0, front_mid_y],
             diameter_style: DiameterStyle::Outside,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         let stamp_overlap = DiameterDimension {
             view: DimensionView::Front,
@@ -9234,6 +10274,7 @@ mod tests {
             placement: [page.sheet.frame.x + 10.0, page.sheet.frame.y + page.sheet.frame.h - 5.0],
             diameter_style: DiameterStyle::Stepped,
             sphere: SpherePrefix::None,
+            hole_group: None,
         };
         for (label, bad) in [("cross-view", cross_view), ("out-of-frame", out_of_frame), ("stamp-overlap", stamp_overlap)] {
             let preview = page.preview_annotation(&DrawingAnnotation::Diameter(bad), &fonts).unwrap();
@@ -9328,6 +10369,7 @@ mod tests {
             placement: [fc[0] - fr - 12.0, fc[1]],
             diameter_style: DiameterStyle::Outside,
             sphere: SpherePrefix::Word,
+            hole_group: None,
         };
         s_ball.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": sphere_r})).unwrap();
         s_ball.execute("add_drawing_dimension", &json!({"sheet": "drawing", "dimension": sphere_d})).unwrap();
@@ -9982,6 +11024,9 @@ mod tests {
             plane: None,
             parent: None,
             section: None,
+            auxiliary: None,
+            local: None,
+            detail: None,
             detached: false,
             id: Some(id),
             direction,
@@ -10084,6 +11129,9 @@ mod tests {
             plane: None,
             parent: None,
             section: None,
+            auxiliary: None,
+            local: None,
+            detail: None,
             detached: false,
             id: Some(id),
             direction: ProjectionDirection::Front,
@@ -10552,7 +11600,7 @@ mod tests {
                 let geometries: Vec<_> = cases
                     .iter()
                     .map(|&(direction, offset)| {
-                        let geometry = cache.section_geometry(body, direction, offset).unwrap();
+                        let geometry = cache.section_geometry(body, direction, offset, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
                         (
                             section_regions_bits(&geometry.regions),
                             line_bits(&geometry.lines),
@@ -10599,6 +11647,11 @@ mod tests {
             size: [10.0, 10.0],
             lines: Arc::new(vec![[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)]]),
             regions: Arc::new(regions),
+            cylinders: Arc::new(Vec::new()),
+            kind: SectionKind::Full,
+            wavy_boundary: Arc::new(Vec::new()),
+            splits_into_parts: false,
+            hatch_clip_x: None,
         };
         let outer = vec![Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)];
         let hole = vec![Vec2::new(2.0, 2.0), Vec2::new(2.0, 4.0), Vec2::new(4.0, 4.0), Vec2::new(4.0, 2.0)];
@@ -10615,14 +11668,26 @@ mod tests {
         let outer = vec![Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)];
         let hole = vec![Vec2::new(2.0, 2.0), Vec2::new(2.0, 4.0), Vec2::new(4.0, 4.0), Vec2::new(4.0, 2.0)];
         let region = SectionRegion { outer, holes: vec![hole] };
-        let geometry =
-            SectionGeometry { minimum: [-1.0, -2.0], size: [12.0, 14.0], lines: Arc::new(Vec::new()), regions: Arc::new(vec![region.clone()]) };
+        let geometry = SectionGeometry {
+            minimum: [-1.0, -2.0],
+            size: [12.0, 14.0],
+            lines: Arc::new(Vec::new()),
+            regions: Arc::new(vec![region.clone()]),
+            cylinders: Arc::new(Vec::new()),
+            kind: SectionKind::Full,
+            wavy_boundary: Arc::new(Vec::new()),
+            splits_into_parts: false,
+            hatch_clip_x: None,
+        };
         let preview = SectionPreview::new(Arc::new(geometry), SectionPlane { z: 0.0, trace: [[0.0, 0.0]; 2] }, true, 0.0, TextStyle::gost(2.5), None);
         let view = DrawingView {
             support: None,
             plane: None,
             parent: None,
             section: None,
+            auxiliary: None,
+            local: None,
+            detail: None,
             side: None,
             legacy_key: None,
             detached: false,
@@ -10796,59 +11861,534 @@ mod tests {
         let flange = eval.results[graph.find("flange").unwrap() as usize].as_ref().unwrap().body().unwrap();
         let hash = body.hash();
         let mut cache = ProjectionCache::default();
-        let top_zero = cache.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
+        let top_zero = cache.section_geometry(body, ProjectionDirection::Top, 0.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
         assert_eq!(cache.section_geometry_counts(), (1, 0));
         assert_eq!(cache.section_geometries.entries.len(), 1);
-        let same = cache.section_geometry(body, ProjectionDirection::Top, -0.0).unwrap();
+        let same = cache.section_geometry(body, ProjectionDirection::Top, -0.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
         assert!(Arc::ptr_eq(&top_zero, &same), "negative zero normalizes to the same key");
         assert_eq!(cache.section_geometry_counts(), (1, 1));
         assert_eq!(cache.section_geometries.entries.len(), 1);
-        assert!(cache.section_geometries.entries.contains_key(&(hash, 0.0_f64.to_bits(), false)));
+        assert!(cache.section_geometries.entries.contains_key(&(hash, 0.0_f64.to_bits(), false, 0, 0.0_f64.to_bits(), false)));
 
-        let bottom_zero = cache.section_geometry(body, ProjectionDirection::Bottom, 0.0).unwrap();
+        let bottom_zero = cache.section_geometry(body, ProjectionDirection::Bottom, 0.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
         assert!(!Arc::ptr_eq(&top_zero, &bottom_zero), "the viewing side is part of the key");
         assert_eq!(cache.section_geometry_counts(), (2, 1));
-        assert!(cache.section_geometries.entries.contains_key(&(hash, 0.0_f64.to_bits(), true)));
-        let top_three = cache.section_geometry(body, ProjectionDirection::Top, 3.0).unwrap();
+        assert!(cache.section_geometries.entries.contains_key(&(hash, 0.0_f64.to_bits(), true, 0, 0.0_f64.to_bits(), false)));
+        let top_three = cache.section_geometry(body, ProjectionDirection::Top, 3.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
         assert!(!Arc::ptr_eq(&top_zero, &top_three));
         assert_eq!(cache.section_geometry_counts(), (3, 1));
         assert_eq!(cache.section_geometries.entries.len(), 3);
 
         let counts = cache.section_geometry_counts();
         let entries = cache.section_geometries.entries.len();
-        assert!(matches!(cache.section_geometry(body, ProjectionDirection::Top, 5.0), Err(SupportError::TangentSection)));
-        assert!(matches!(cache.section_geometry(body, ProjectionDirection::Top, 36.0), Err(SupportError::EmptySection)));
-        assert!(matches!(cache.section_geometry(body, ProjectionDirection::Front, 0.0), Err(SupportError::UnsupportedSectionDirection)));
+        assert!(matches!(
+            cache.section_geometry(body, ProjectionDirection::Top, 5.0, SectionKind::Full, 0.0, HalfSectionSide::Right),
+            Err(SupportError::TangentSection)
+        ));
+        assert!(matches!(
+            cache.section_geometry(body, ProjectionDirection::Top, 36.0, SectionKind::Full, 0.0, HalfSectionSide::Right),
+            Err(SupportError::EmptySection)
+        ));
+        assert!(matches!(
+            cache.section_geometry(body, ProjectionDirection::Front, 0.0, SectionKind::Full, 0.0, HalfSectionSide::Right),
+            Err(SupportError::UnsupportedSectionDirection)
+        ));
         assert_eq!(cache.section_geometry_counts(), counts);
         assert_eq!(cache.section_geometries.entries.len(), entries);
-        let changed = cache.section_geometry(flange, ProjectionDirection::Top, 0.0).unwrap();
+        let changed = cache.section_geometry(flange, ProjectionDirection::Top, 0.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
         assert!(!Arc::ptr_eq(&top_zero, &changed));
         assert_eq!(cache.section_geometry_counts().0, counts.0 + 1);
-        assert!(Arc::ptr_eq(&cache.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap(), &top_zero));
+        assert!(Arc::ptr_eq(
+            &cache.section_geometry(body, ProjectionDirection::Top, 0.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap(),
+            &top_zero
+        ));
         assert_eq!(cache.section_geometry_counts().1, counts.1 + 1);
 
         let mut two = ProjectionCache::with_section_geometry_limits(2, usize::MAX);
-        let _ = two.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
-        let _ = two.section_geometry(body, ProjectionDirection::Bottom, 0.0).unwrap();
-        let _ = two.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
-        let _ = two.section_geometry(body, ProjectionDirection::Top, 3.0).unwrap();
+        let _ = two.section_geometry(body, ProjectionDirection::Top, 0.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
+        let _ = two.section_geometry(body, ProjectionDirection::Bottom, 0.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
+        let _ = two.section_geometry(body, ProjectionDirection::Top, 0.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
+        let _ = two.section_geometry(body, ProjectionDirection::Top, 3.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
         assert_eq!(two.section_geometries.entries.len(), 2);
-        assert!(two.section_geometries.entries.contains_key(&(hash, 0.0_f64.to_bits(), false)));
-        assert!(two.section_geometries.entries.contains_key(&(hash, 3.0_f64.to_bits(), false)));
-        assert!(!two.section_geometries.entries.contains_key(&(hash, 0.0_f64.to_bits(), true)));
+        assert!(two.section_geometries.entries.contains_key(&(hash, 0.0_f64.to_bits(), false, 0, 0.0_f64.to_bits(), false)));
+        assert!(two.section_geometries.entries.contains_key(&(hash, 3.0_f64.to_bits(), false, 0, 0.0_f64.to_bits(), false)));
+        assert!(!two.section_geometries.entries.contains_key(&(hash, 0.0_f64.to_bits(), true, 0, 0.0_f64.to_bits(), false)));
         assert_eq!(two.section_geometry_counts(), (3, 1));
 
         let bytes = section_geometry_bytes(&top_zero);
         let mut tiny = ProjectionCache::with_section_geometry_limits(100, bytes - 1);
-        let _ = tiny.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
+        let _ = tiny.section_geometry(body, ProjectionDirection::Top, 0.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
         assert!(tiny.section_geometries.entries.is_empty());
-        let _ = tiny.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
+        let _ = tiny.section_geometry(body, ProjectionDirection::Top, 0.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
         assert_eq!(tiny.section_geometry_counts(), (2, 0));
         let mut exact = ProjectionCache::with_section_geometry_limits(100, bytes);
-        let first = exact.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
+        let first = exact.section_geometry(body, ProjectionDirection::Top, 0.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
         assert_eq!(exact.section_geometries.entries.len(), 1);
-        let again = exact.section_geometry(body, ProjectionDirection::Top, 0.0).unwrap();
+        let again = exact.section_geometry(body, ProjectionDirection::Top, 0.0, SectionKind::Full, 0.0, HalfSectionSide::Right).unwrap();
         assert!(Arc::ptr_eq(&first, &again));
         assert_eq!(exact.section_geometry_counts(), (1, 1));
+    }
+
+    fn flange_model_with_section(diameter: f64, count: usize, angle_offset_deg: f64, annotation: Option<Value>) -> Value {
+        use serde_json::json;
+        let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/drawing-flange.json")).unwrap();
+        let mut points = serde_json::Map::new();
+        let mut circles = serde_json::Map::new();
+        for k in 0..count {
+            let angle = (k as f64 * 360.0 / count as f64 + angle_offset_deg).to_radians();
+            let (s, c) = libm::sincos(angle);
+            let p_name = format!("p{k}");
+            let h_name = format!("h{k}");
+            points.insert(p_name.clone(), json!([24.0 * c, 24.0 * s]));
+            circles.insert(h_name, json!({"center": p_name, "diameter": diameter}));
+        }
+        model["features"][2]["sketch"]["points"] = Value::Object(points);
+        model["features"][2]["sketch"]["circles"] = Value::Object(circles);
+        let anchors = json!({"kind": "axis"});
+        let views = json!([
+            {"id": 1, "direction": "front", "origin": [60.0, 145.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "origin": [60.0, 65.0], "scale": 1.0,
+             "section": {"supports": anchors, "offset": 0.0}}
+        ]);
+        let mut meta = serde_json::Map::new();
+        meta.insert(VIEWS_KEY.to_owned(), views);
+        if let Some(ann) = annotation {
+            meta.insert(METADATA_KEY.to_owned(), json!([ann]));
+        }
+        model["features"][4]["metadata"] = Value::Object(meta);
+        model
+    }
+
+    #[test]
+    fn flange_61_section_hole_group_edits_loss_and_determinism() {
+        use dimensions::DiameterDimension;
+        use mcadr_drawing::dimension::DiameterStyle;
+
+        let fonts = repo_fonts();
+        let build = |model: &Value| {
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let eval = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let base_model = flange_model_with_section(10.0, 8, 0.0, None);
+        let initial = build(&base_model);
+        let section_view = DimensionView::Instance(2);
+        let section_geom = &initial.dimension_views[&section_view];
+        let targets = section_geom.diameter_targets(DiameterStyle::Holes);
+        let mut linked_ids: Vec<TopoId> = targets.iter().map(|(id, _)| *id).collect();
+        linked_ids.sort_unstable();
+        linked_ids.dedup();
+        // Exactly the two cut bolt holes (x = ±24) have a hole-group link; the axial bore (x = 0) does not.
+        assert_eq!(linked_ids.len(), 2, "expected 2 cut bolt-hole cylinders linked to parent group, got {linked_ids:?}");
+        // Pick the +X hole (h0 at angle 0), which stays on z = 0 when count changes 8 -> 10.
+        let chosen_id = targets
+            .iter()
+            .filter_map(|(id, geom)| match geom {
+                Geometry::Line { from, to } => Some((*id, from[0].max(to[0]))),
+                _ => None,
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id)
+            .unwrap();
+        let link = section_geom.section_hole_link(chosen_id).expect("linked bolt hole");
+        assert_eq!(link.parent_view, DimensionView::Instance(1));
+        assert_eq!(link.candidates.len(), 1);
+        assert_eq!(link.candidates[0].count, 8);
+        assert!((link.candidates[0].diameter_mm - 10.0).abs() < 1e-6);
+        assert_eq!(link.candidates[0].members.len(), 8);
+
+        let group_id = format!("{:?}", link.candidates[0].group_id);
+        let placement = [132.0, 108.0];
+        let dim = DiameterDimension {
+            view: section_view,
+            diameter_target: format!("{chosen_id:?}"),
+            fraction: 0.5,
+            placement,
+            diameter_style: DiameterStyle::Holes,
+            sphere: SpherePrefix::None,
+            hole_group: Some(group_id.clone()),
+        };
+        let ann_json = serde_json::to_value(&dim).unwrap();
+        let with_dim = flange_model_with_section(10.0, 8, 0.0, Some(ann_json.clone()));
+        let page = build(&with_dim);
+        assert!(page.unresolved_dimensions.is_empty(), "{:?}", page.unresolved_dimensions);
+        let labels: Vec<&str> = page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(labels.contains(&"8 отв. ⌀10"), "expected 8 отв. ⌀10 label, got {labels:?}");
+        assert!(page.strokes.iter().any(|s| s.element == DrawingElement::Centerline), "expected section centerlines");
+        assert!(page.strokes.iter().any(|s| s.element == DrawingElement::ExtensionLine), "expected extension lines");
+        assert!(page.strokes.iter().any(|s| s.element == DrawingElement::DimensionArrow), "expected dimension arrows");
+        assert!(page.strokes.iter().any(|s| s.element == DrawingElement::Thin), "expected section hatching");
+
+        // Export reference PDF for scripts/eskd-render.sh flange_61_section_hole_group.
+        let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-flange-61-section.pdf"), &pdf_1).unwrap();
+
+        // Determinism across 1, 4, and 16 threads.
+        for threads in [4, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let pdf_n = pool.install(|| {
+                let p = build(&with_dim);
+                mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
+            });
+            assert_eq!(pdf_n, pdf_1, "section hole-group PDF differs at {threads} threads");
+        }
+
+        // Model edit: ⌀10 -> ⌀12 and 8 -> 10 holes keeping p0 at angle 0 (z = 0).
+        let edited_model = flange_model_with_section(12.0, 10, 0.0, Some(ann_json.clone()));
+        let edited = build(&edited_model);
+        let edited_labels: Vec<&str> = edited.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(edited_labels.contains(&"10 отв. ⌀12"), "expected 10 отв. ⌀12 after rebuild, got {edited_labels:?}");
+        assert!(edited.unresolved_dimensions.is_empty(), "{:?}", edited.unresolved_dimensions);
+
+        // Rotate holes out of the cutting plane (z = 0): section stays valid, dimension anchor is lost.
+        let rotated_model = flange_model_with_section(10.0, 8, 22.5, Some(ann_json.clone()));
+        let rotated = build(&rotated_model);
+        assert!(rotated.lost_supports.is_empty(), "{:?}", rotated.lost_supports);
+        assert_eq!(rotated.unresolved_dimensions, vec![placement]);
+        assert!(rotated.lost_dimensions().next().is_some());
+
+        // Undo / reopen from serialized JSON restores "8 отв. ⌀10".
+        let saved = with_dim.to_string();
+        let reopened_value: Value = serde_json::from_str(&saved).unwrap();
+        let reopened = build(&reopened_value);
+        assert!(reopened.unresolved_dimensions.is_empty());
+        assert!(reopened.sheet.texts.iter().any(|t| t.text == "8 отв. ⌀10"));
+    }
+
+    #[test]
+    fn v4_removed_vs_full_section_and_superimposed() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let build_views = |views: Value| {
+            let (graph, eval) = flange_with_views(views);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        // At z = 6.0 the disk is a single material region (regions.len() == 1), with hub and holes visible behind.
+        let full_page = build_views(json!([
+            {"id": 1, "direction": "front", "origin": [60.0, 155.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "origin": [60.0, 80.0], "scale": 1.0,
+             "section": {"supports": {"kind": "axis"}, "offset": 6.0, "kind": "full"}}
+        ]));
+        let removed_page = build_views(json!([
+            {"id": 1, "direction": "front", "origin": [60.0, 155.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "origin": [60.0, 80.0], "scale": 1.0,
+             "section": {"supports": {"kind": "axis"}, "offset": 6.0, "kind": "removed"}}
+        ]));
+        let full_view = full_page.views.iter().find(|v| v.is_section()).unwrap();
+        let removed_view = removed_page.views.iter().find(|v| v.is_section()).unwrap();
+        let full_geom = &full_page.section_preview(full_view).unwrap().geometry;
+        let removed_geom = &removed_page.section_preview(removed_view).unwrap().geometry;
+        assert_eq!(removed_geom.regions.len(), 1);
+        assert!(!removed_geom.splits_into_parts);
+        assert!(
+            removed_geom.lines.len() < full_geom.lines.len(),
+            "removed section should drop edges behind the plane: removed={} full={}",
+            removed_geom.lines.len(),
+            full_geom.lines.len()
+        );
+        assert!(removed_page.strokes.iter().any(|s| s.element == DrawingElement::Thin), "removed section is hatched");
+
+        // At z = 0.0 the cut splits into 4 separate material regions -> GOST 2.305 cl. 7.10 falls back to full cut.
+        let split_page = build_views(json!([
+            {"id": 1, "direction": "front", "origin": [60.0, 155.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "origin": [60.0, 80.0], "scale": 1.0,
+             "section": {"supports": {"kind": "axis"}, "offset": 0.0, "kind": "removed"}}
+        ]));
+        let split_view = split_page.views.iter().find(|v| v.is_section()).unwrap();
+        let split_geom = &split_page.section_preview(split_view).unwrap().geometry;
+        assert_eq!(split_geom.regions.len(), 4);
+        assert!(split_geom.splits_into_parts);
+
+        // Superimposed section uses thin contour lines and preserves the parent view.
+        let sup_page = build_views(json!([
+            {"id": 1, "direction": "front", "origin": [60.0, 155.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "origin": [60.0, 80.0], "scale": 1.0,
+             "section": {"supports": {"kind": "axis"}, "offset": 6.0, "kind": "superimposed"}}
+        ]));
+        let sup_view = sup_page.views.iter().find(|v| v.is_section()).unwrap();
+        let (_, sup_range) = sup_page.dimensions.contour_views.iter().find(|(k, _)| *k == sup_view.key()).unwrap().clone();
+        assert!(sup_page.dimensions.contours[sup_range].iter().all(|(s, _)| s.element == DrawingElement::Thin));
+
+        // Rotated removed section swaps bounds and appends rotation mark ↺.
+        let rot_page = build_views(json!([
+            {"id": 1, "direction": "front", "origin": [60.0, 155.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "origin": [60.0, 80.0], "scale": 1.0,
+             "section": {"supports": {"kind": "axis"}, "offset": 6.0, "kind": "removed", "rotation_deg": 90.0}}
+        ]));
+        let rot_view = rot_page.views.iter().find(|v| v.is_section()).unwrap();
+        let rot_geom = &rot_page.section_preview(rot_view).unwrap().geometry;
+        assert!((rot_geom.size[0] - removed_geom.size[1]).abs() < 1e-6);
+        assert!((rot_geom.size[1] - removed_geom.size[0]).abs() < 1e-6);
+        assert!(rot_page.sheet.texts.iter().any(|t| t.text.contains('\u{21BA}')), "expected rotation symbol in section label");
+
+        // Export comparison sheet with removed (6 mm) and rotated removed section.
+        let comparison = build_views(json!([
+            {"id": 1, "direction": "front", "origin": [60.0, 175.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "origin": [30.0, 95.0], "scale": 1.0, "detached": true,
+             "section": {"supports": {"kind": "axis"}, "offset": 6.0, "kind": "removed"}},
+            {"id": 3, "direction": "top", "parent": {"instance": 1}, "side": "below", "origin": [120.0, 85.0], "scale": 1.0, "detached": true,
+             "section": {"supports": {"kind": "axis"}, "offset": -6.0, "kind": "removed", "rotation_deg": 90.0}}
+        ]));
+        let pdf = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &comparison.sheet, strokes: &comparison.strokes }], &fonts).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-v4-sections.pdf"), pdf).unwrap();
+    }
+
+    #[test]
+    fn v4_half_view_half_section_and_broken_diameter() {
+        use dimensions::DiameterDimension;
+        use mcadr_drawing::dimension::DiameterStyle;
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let build = |views: Value, annotations: Value| {
+            let (mut graph, eval) = flange_with_views(views.clone());
+            let sheet = graph.find("drawing").unwrap();
+            let mut meta = BTreeMap::new();
+            meta.insert(VIEWS_KEY.to_owned(), views);
+            meta.insert(METADATA_KEY.to_owned(), annotations);
+            graph.set_metadata(sheet, meta);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let views = json!([
+            {"id": 1, "direction": "front", "origin": [60.0, 155.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "origin": [60.0, 80.0], "scale": 1.0,
+             "section": {"supports": {"kind": "axis"}, "offset": 0.0, "kind": "half_view"}}
+        ]);
+        let initial = build(views.clone(), json!([]));
+        let half_view = initial.views.iter().find(|v| v.is_section()).unwrap();
+        let half_key = half_view.key();
+        let preview = initial.section_preview(half_view).unwrap();
+        assert_eq!(preview.geometry.kind, SectionKind::HalfView);
+        let axis_paper_x = half_view.origin[0] + preview.geometry.size[0] * 0.5;
+        // Hatching stays strictly on the right (section) half.
+        let hatch_lines: Vec<_> = initial
+            .strokes
+            .iter()
+            .filter(|s| s.element == DrawingElement::Thin)
+            .filter_map(|s| match s.geometry {
+                Geometry::Line { from, to } if from[1] < 130.0 && to[1] < 130.0 => Some([from, to]),
+                _ => None,
+            })
+            .collect();
+        assert!(!hatch_lines.is_empty(), "expected hatching on the right section half");
+        assert!(hatch_lines.iter().all(|[a, b]| a[0] >= axis_paper_x - 1e-6 && b[0] >= axis_paper_x - 1e-6));
+
+        // Add broken diameters on the axial bore (⌀10), hub (⌀25) and flange disk (⌀70).
+        let geom = &initial.dimension_views[&half_key];
+        let mut unique_cyls: Vec<(TopoId, f64)> = Vec::new();
+        for (id, _) in geom.diameter_targets(DiameterStyle::Broken) {
+            if unique_cyls.iter().any(|(existing, _)| *existing == id) {
+                continue;
+            }
+            let probe = DiameterDimension {
+                view: half_key,
+                diameter_target: format!("{id:?}"),
+                fraction: 0.5,
+                placement: [axis_paper_x + 40.0, 95.0],
+                diameter_style: DiameterStyle::Broken,
+                sphere: SpherePrefix::None,
+                hole_group: None,
+            };
+            if let Some(DiameterLine::Broken { nominal_mm, .. }) = geom.resolve_diameter(&probe) {
+                unique_cyls.push((id, nominal_mm));
+            }
+        }
+        unique_cyls.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert!(unique_cyls.len() >= 3, "expected bore/hub/flange cylinders, got {unique_cyls:?}");
+        let mut anns = Vec::new();
+        for (idx, target_dia) in [10.0_f64, 25.0, 70.0].into_iter().enumerate() {
+            let &(cyl_id, _) = unique_cyls.iter().find(|(_, d)| (*d - target_dia).abs() < 1e-6).expect("cylinder diameter");
+            anns.push(
+                serde_json::to_value(DiameterDimension {
+                    view: half_key,
+                    diameter_target: format!("{cyl_id:?}"),
+                    fraction: 0.5,
+                    placement: [axis_paper_x + 42.0, 108.0 - idx as f64 * 12.0],
+                    diameter_style: DiameterStyle::Broken,
+                    sphere: SpherePrefix::None,
+                    hole_group: None,
+                })
+                .unwrap(),
+            );
+        }
+        let page = build(views.clone(), Value::Array(anns.clone()));
+        assert!(page.unresolved_dimensions.is_empty(), "{:?}", page.unresolved_dimensions);
+        let texts: Vec<&str> = page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        for expected in ["⌀10", "⌀25", "⌀70"] {
+            assert!(texts.contains(&expected), "missing {expected} in {texts:?}");
+        }
+        let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-v4-half-view.pdf"), &pdf_1).unwrap();
+
+        for threads in [4, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let pdf_n = pool.install(|| {
+                let p = build(views.clone(), Value::Array(anns.clone()));
+                mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
+            });
+            assert_eq!(pdf_n, pdf_1, "half-view PDF differs at {threads} threads");
+        }
+
+        // GOST 2.305-2008 cl. 6.14: detect a vertical edge on the symmetry axis and emit a wavy boundary.
+        let edge_on_axis = [[Vec2::new(0.0, 0.0), Vec2::new(0.0, 35.0)]];
+        assert!(vertical_edge_on_axis(&edge_on_axis, 0.0, 35.0));
+        assert!(!vertical_edge_on_axis(&edge_on_axis, 5.0, 35.0));
+        let wavy = make_wavy_boundary(2.5, 0.0, 35.0);
+        assert!(!wavy.is_empty());
+        assert!((wavy.first().unwrap()[0].y - 0.0).abs() < 1e-9);
+        assert!((wavy.last().unwrap()[1].y - 35.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn v5_auxiliary_and_local_views() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let build = |views: Value| {
+            let (graph, eval) = flange_with_views(views);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let aligned_aux = build(json!([
+            {"id": 1, "direction": "front", "origin": [60.0, 155.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "side": "below", "origin": [60.0, 80.0], "scale": 1.0,
+             "auxiliary": {"letter": "А", "rotation_deg": 0.0}}
+        ]));
+        assert!(!aligned_aux.sheet.texts.iter().any(|t| t.text == "А"), "aligned auxiliary view omits arrow letter (GOST 2.305 fig. 11)");
+
+        let rotated_page = build(json!([
+            {"id": 1, "direction": "front", "origin": [45.0, 165.0], "scale": 1.0},
+            {"id": 2, "direction": "top", "parent": {"instance": 1}, "detached": true, "origin": [125.0, 160.0], "scale": 1.0,
+             "auxiliary": {"letter": "А", "rotation_deg": 45.0}},
+            {"id": 3, "direction": "front", "parent": {"instance": 1}, "detached": true, "origin": [40.0, 75.0], "scale": 1.0,
+             "local": {"center": [24.0, 0.0], "radius": 10.0, "boundary": "wavy", "letter": "Б"}},
+            {"id": 4, "direction": "front", "parent": {"instance": 1}, "side": "below", "origin": [125.0, 75.0], "scale": 1.0,
+             "local": {"center": [0.0, 24.0], "radius": 10.0, "boundary": "natural"}}
+        ]));
+        let texts: Vec<&str> = rotated_page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(texts.contains(&"А"), "expected arrow letter А on parent: {texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("А \u{21BA}")), "expected rotated auxiliary label А ↺: {texts:?}");
+        assert!(texts.contains(&"Б"), "expected local view letter Б: {texts:?}");
+        assert!(rotated_page.strokes.iter().any(|s| s.element == DrawingElement::Thin), "expected wavy boundary for local view");
+
+        let pdf =
+            mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &rotated_page.sheet, strokes: &rotated_page.strokes }], &fonts).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-v5-aux-local.pdf"), pdf).unwrap();
+    }
+
+    #[test]
+    fn v5_detail_view_chamfer_scale_boundary_and_section() {
+        use serde_json::json;
+
+        let fonts = repo_fonts();
+        let build = |views: Value| {
+            let (graph, eval) = flange_with_views(views);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let views = json!([
+            {"id": 1, "direction": "front", "origin": [35.0, 145.0], "scale": 1.0},
+            {"id": 2, "direction": "front", "parent": {"instance": 1}, "detached": true, "origin": [130.0, 195.0], "scale": 0.5,
+             "detail": {"center": [24.0, 0.0], "radius": 9.0, "letter": "А", "shelf_offset": [10.0, 10.0]}},
+            {"id": 3, "direction": "front", "parent": {"instance": 1}, "detached": true, "origin": [115.0, 75.0], "scale": 0.25,
+             "detail": {"center": [24.0, 0.0], "radius": 9.0, "letter": "Б", "shelf_offset": [10.0, -10.0]}},
+            {"id": 4, "direction": "top", "parent": {"instance": 1}, "detached": true, "origin": [40.0, 65.0], "scale": 0.5,
+             "detail": {"center": [24.0, 7.5], "radius": 10.0, "letter": "В", "shelf_offset": [12.0, -10.0],
+                        "as_section": {"supports": {"kind": "axis"}, "offset": 0.0}}}
+        ]);
+        let page = build(views.clone());
+        assert!(page.lost_supports.is_empty(), "{:?}", page.lost_supports);
+        let texts: Vec<&str> = page.sheet.texts.iter().map(|t| t.text.as_str()).collect();
+        for expected in ["А", "А (2:1)", "Б", "Б (4:1)", "В", "В (2:1)"] {
+            assert!(texts.contains(&expected), "missing {expected} in {texts:?}");
+        }
+        // Thin callout circles exist on the parent view (fig. 42).
+        assert!(
+            page.strokes.iter().any(|s| s.element == DrawingElement::Thin && matches!(s.geometry, Geometry::Arc { .. })),
+            "expected thin detail callout circle on parent view"
+        );
+        // Enlarged detail view has a `DimensionGeometry` whose targets do NOT include the wavy boundary.
+        let detail_key = DimensionView::Instance(2);
+        let detail_geom = &page.dimension_views[&detail_key];
+        let detail_circles = detail_geom.diameter_targets(mcadr_drawing::dimension::DiameterStyle::Inside);
+        assert!(!detail_circles.is_empty(), "expected real circle inside detail view");
+        assert!(detail_geom.edge_targets().count() < 10, "wavy boundary segments must not appear as pickable edges");
+        // Dimension on enlarged detail keeps exact model nominal across scale change, model edit and boundary shift.
+        let hole_id = detail_circles[0].0;
+        let dim = serde_json::to_value(dimensions::DiameterDimension {
+            view: detail_key,
+            diameter_target: format!("{hole_id:?}"),
+            fraction: 0.125,
+            placement: [165.0, 200.0],
+            diameter_style: mcadr_drawing::dimension::DiameterStyle::Inside,
+            sphere: SpherePrefix::None,
+            hole_group: None,
+        })
+        .unwrap();
+        let build_with_dim = |views: Value, diameter: f64| {
+            let mut model: Value = serde_json::from_str(include_str!("../../../tests/models/drawing-flange.json")).unwrap();
+            for circle in model["features"][2]["sketch"]["circles"].as_object_mut().unwrap().values_mut() {
+                circle["diameter"] = json!(diameter);
+            }
+            model["features"][4]["metadata"] = json!({(VIEWS_KEY): views, (METADATA_KEY): [dim.clone()]});
+            let graph = crate::parse(&model.to_string()).unwrap();
+            let eval = Evaluator::default().evaluate(&graph);
+            layout_graph_sheets(&graph, &eval, None, &BTreeMap::new(), &fonts).unwrap().remove(0)
+        };
+        let p_2x = build_with_dim(views.clone(), 10.0);
+        assert!(p_2x.sheet.texts.iter().any(|t| t.text == "⌀10"), "expected ⌀10 on 2:1 detail");
+        let mut views_4x = views.clone();
+        views_4x[1]["scale"] = json!(0.25);
+        let p_4x = build_with_dim(views_4x, 10.0);
+        assert!(p_4x.sheet.texts.iter().any(|t| t.text == "⌀10"), "nominal stays ⌀10 at 4:1");
+        let p_12 = build_with_dim(views.clone(), 12.0);
+        assert!(p_12.sheet.texts.iter().any(|t| t.text == "⌀12"), "model edit 10->12 updates detail dimension");
+        let mut views_shifted = views.clone();
+        views_shifted[1]["detail"]["center"] = json!([-24.0, 0.0]);
+        let p_lost = build_with_dim(views_shifted, 10.0);
+        assert!(!p_lost.unresolved_dimensions.is_empty(), "moving boundary away from hole loses the dimension anchor");
+        // Section detail view (id 4) produces hatching clipped cleanly to the wavy polygon boundary.
+        assert!(page.sections.contains_key(&DimensionView::Instance(4)));
+        let detail4 = page.views.iter().find(|v| v.key() == DimensionView::Instance(4)).unwrap();
+        let d4 = detail4.detail.as_ref().unwrap();
+        let d4_transform =
+            ViewTransform { origin: detail4.origin, minimum: [d4.center[0] - d4.radius, d4.center[1] - d4.radius], scale: detail4.scale };
+        let d4_poly: Vec<Vec2> =
+            circular_wavy_polygon(Vec2::from(d4.center), d4.radius).into_iter().map(|p| Vec2::from(d4_transform.paper(p.into()))).collect();
+        let hatch_in_detail: Vec<_> = page.strokes[page.dimensions.hatch.clone()]
+            .iter()
+            .filter_map(|s| match s.geometry {
+                Geometry::Line { from, to } if s.element == DrawingElement::Thin => Some([Vec2::from(from), Vec2::from(to)]),
+                _ => None,
+            })
+            .collect();
+        assert!(!hatch_in_detail.is_empty(), "expected hatching inside detail section В");
+        let dist_to_poly = |p: Vec2, poly: &[Vec2]| -> f64 {
+            (0..poly.len())
+                .map(|i| {
+                    let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                    let ab = Vec2::new(b.x - a.x, b.y - a.y);
+                    let len2 = ab.x * ab.x + ab.y * ab.y;
+                    let t = if len2 > 0.0 { (((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                    libm::hypot(p.x - (a.x + ab.x * t), p.y - (a.y + ab.y * t))
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        for [a, b] in hatch_in_detail {
+            for p in [a, b] {
+                assert!(point_in_polygon(p, &d4_poly) || dist_to_poly(p, &d4_poly) < 1e-6, "hatch endpoint {p:?} escapes wavy boundary");
+            }
+        }
+
+        let pdf_1 = mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &page.sheet, strokes: &page.strokes }], &fonts).unwrap();
+        std::fs::write(std::env::temp_dir().join("datum-eskd-v5-detail.pdf"), &pdf_1).unwrap();
+
+        for threads in [4, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let pdf_n = pool.install(|| {
+                let p = build(views.clone());
+                mcadr_drawing::pdf::export(&[mcadr_drawing::pdf::Page { sheet: &p.sheet, strokes: &p.strokes }], &fonts).unwrap()
+            });
+            assert_eq!(pdf_n, pdf_1, "detail view PDF differs at {threads} threads");
+        }
     }
 }

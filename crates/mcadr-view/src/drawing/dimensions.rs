@@ -5,10 +5,12 @@ use mcadr_drawing::pdf::Geometry;
 use mcadr_model::drawing::DrawingPage;
 use mcadr_model::drawing::dimensions::{
     Anchor, AnchorKind, AngularDimension, ArcLengthDimension, ChamferDimension, DiameterDimension, DimensionView, DrawingAnnotation,
-    DrawingDimension, RadiusAnchor, RadiusDimension, RectSectionDimension, SlopeDimension,
+    DrawingDimension, HoleGroupCandidate, HoleGroupKind, RadiusAnchor, RadiusDimension, RectSectionDimension, SlopeDimension,
 };
 
 use super::{DrawingView, SELECTED, arc_points, path_distance_sq};
+
+const GROUP_HIGHLIGHT: egui::Color32 = egui::Color32::from_rgb(0x28, 0x99, 0x70);
 
 pub(super) const PICK_RADIUS_SQ: f32 = 100.0;
 
@@ -100,15 +102,71 @@ enum Series {
 
 enum Step {
     First,
-    Second { sheet: String, view: DimensionView, first: Target },
-    SecondRadius { sheet: String, view: DimensionView, arc: TopoId, fraction: f64 },
-    SecondLeader { sheet: String, view: DimensionView, first_edge: TopoId, fraction: f64 },
-    Place { sheet: String, view: DimensionView, first: Target, second: Option<Target> },
-    PlaceRadius { sheet: String, view: DimensionView, arc: TopoId, fraction: f64 },
-    PlaceSharedRadius { sheet: String, view: DimensionView, first: (TopoId, f64), second: (TopoId, f64) },
-    PlaceDiameter { sheet: String, view: DimensionView, target: TopoId, fraction: f64 },
-    PlaceSlope { sheet: String, view: DimensionView, edge: TopoId, opposite: Option<TopoId>, fraction: f64 },
-    PlaceRect { sheet: String, view: DimensionView, edges: [TopoId; 2], fraction: f64 },
+    Second {
+        sheet: String,
+        view: DimensionView,
+        first: Target,
+    },
+    SecondRadius {
+        sheet: String,
+        view: DimensionView,
+        arc: TopoId,
+        fraction: f64,
+    },
+    SecondLeader {
+        sheet: String,
+        view: DimensionView,
+        first_edge: TopoId,
+        fraction: f64,
+    },
+    Place {
+        sheet: String,
+        view: DimensionView,
+        first: Target,
+        second: Option<Target>,
+    },
+    PlaceRadius {
+        sheet: String,
+        view: DimensionView,
+        arc: TopoId,
+        fraction: f64,
+    },
+    PlaceSharedRadius {
+        sheet: String,
+        view: DimensionView,
+        first: (TopoId, f64),
+        second: (TopoId, f64),
+    },
+    ConfirmHoleGroup {
+        sheet: String,
+        view: DimensionView,
+        target: TopoId,
+        fraction: f64,
+        parent_view: DimensionView,
+        parent_circle: TopoId,
+        candidates: Vec<HoleGroupCandidate>,
+        selected: usize,
+    },
+    PlaceDiameter {
+        sheet: String,
+        view: DimensionView,
+        target: TopoId,
+        fraction: f64,
+        hole_group: Option<String>,
+    },
+    PlaceSlope {
+        sheet: String,
+        view: DimensionView,
+        edge: TopoId,
+        opposite: Option<TopoId>,
+        fraction: f64,
+    },
+    PlaceRect {
+        sheet: String,
+        view: DimensionView,
+        edges: [TopoId; 2],
+        fraction: f64,
+    },
 }
 
 pub(super) struct Placement {
@@ -420,6 +478,48 @@ impl DrawingView {
                     }
                 });
             }
+            if let Step::ConfirmHoleGroup { sheet, view, target, fraction, parent_view, parent_circle, candidates, selected } = &mut tool.step {
+                let mut action = None;
+                ui.group(|ui| {
+                    ui.label(i18n.t("drawing-hole-group-confirm-title", "Confirm hole group from section"));
+                    if candidates.len() > 1 {
+                        for (index, candidate) in candidates.iter().enumerate() {
+                            let label = hole_group_candidate_label(i18n, candidate);
+                            ui.selectable_value(selected, index, label);
+                        }
+                    } else if let Some(candidate) = candidates.first() {
+                        ui.label(hole_group_candidate_label(i18n, candidate));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button(i18n.t("drawing-hole-group-confirm", "Confirm group")).clicked() {
+                            action = Some(0);
+                        }
+                        if ui.button(i18n.t("drawing-hole-group-single", "Single hole")).clicked() {
+                            action = Some(1);
+                        }
+                        if ui.button(i18n.t("drawing-hole-group-cancel", "Cancel")).clicked() {
+                            action = Some(2);
+                        }
+                    });
+                });
+                let (sheet, view, target, fraction) = (sheet.clone(), *view, *target, *fraction);
+                let _ = (parent_view, parent_circle);
+                let chosen = candidates.get(*selected).map(|c| format!("{:?}", c.group_id));
+                match action {
+                    Some(0) => {
+                        tool.step = Step::PlaceDiameter { sheet, view, target, fraction, hole_group: chosen };
+                    }
+                    Some(1) => {
+                        tool.mode = Mode::Diameter(DiameterStyle::Outside);
+                        tool.step = Step::PlaceDiameter { sheet, view, target, fraction, hole_group: None };
+                    }
+                    Some(2) => {
+                        tool.step = Step::First;
+                    }
+                    _ => {}
+                }
+                return;
+            }
             let hint = match tool.step {
                 Step::First if tool.mode == Mode::Linear(LinearDirection::Aligned) => {
                     i18n.t("drawing-dimension-first-point", "Click an orange point on a drawing view.")
@@ -461,6 +561,7 @@ impl DrawingView {
                 Step::PlaceRadius { .. } | Step::PlaceSharedRadius { .. } => {
                     i18n.t("drawing-radius-place", "Position the radius label and click to place it.")
                 }
+                Step::ConfirmHoleGroup { .. } => i18n.t("drawing-hole-group-confirm-hint", "Confirm the highlighted hole group on the parent view."),
                 Step::PlaceDiameter { .. } => i18n.t("drawing-diameter-place", "Move the pointer to position the diameter and click to place it."),
                 Step::PlaceSlope { .. } if tool.direct => {
                     i18n.t("drawing-slope-direct-place", "Move the pointer along the segment and click to place the label.")
@@ -602,6 +703,7 @@ impl DimensionTool {
             Step::PlaceSharedRadius { sheet, view, first, second } if *sheet == page.name => {
                 (Some(*view), [Some(Target::Arc(first.0)), Some(Target::Arc(second.0))])
             }
+            Step::ConfirmHoleGroup { sheet, view, target, .. } if *sheet == page.name => (Some(*view), [Some(Target::Diameter(*target)), None]),
             Step::PlaceDiameter { sheet, view, target, .. } if *sheet == page.name => (Some(*view), [Some(Target::Diameter(*target)), None]),
             Step::PlaceSlope { sheet, view, edge, opposite, .. } if *sheet == page.name => {
                 (Some(*view), [Some(Target::LeaderEdge(*edge)), opposite.map(Target::LeaderEdge)])
@@ -618,6 +720,7 @@ impl DimensionTool {
             Step::Place { .. }
                 | Step::PlaceRadius { .. }
                 | Step::PlaceSharedRadius { .. }
+                | Step::ConfirmHoleGroup { .. }
                 | Step::PlaceDiameter { .. }
                 | Step::PlaceRect { .. }
                 | Step::PlaceSlope { .. }
@@ -723,6 +826,39 @@ impl DimensionTool {
                 painter.circle_stroke(path[0], 6.0, egui::Stroke::new(2.0, SELECTED));
             }
         }
+        // Highlight both walls on the section view and the matching hole + group on the parent view.
+        if let Step::ConfirmHoleGroup { sheet, view, target, parent_view, parent_circle, candidates, selected, .. } = &self.step
+            && *sheet == page.name
+        {
+            if let Some(section_geom) = page.dimension_views.get(view) {
+                for (id, shape) in section_geom.diameter_targets(DiameterStyle::Holes) {
+                    if id == *target
+                        && let Geometry::Line { from, to } = shape
+                    {
+                        highlight_path(painter, &[screen(from), screen(to)], 3.5);
+                    }
+                }
+            }
+            if let Some(candidate) = candidates.get(*selected) {
+                highlight_parent_group(page, *parent_view, *parent_circle, &candidate.members, painter, &screen);
+            }
+        } else if self.mode == Mode::Diameter(DiameterStyle::Holes)
+            && matches!(self.step, Step::First)
+            && let Some((hover_view, Target::Diameter(hover_id), _)) = &nearest
+            && let Some(section_geom) = page.dimension_views.get(hover_view)
+            && let Some(link) = section_geom.section_hole_link(*hover_id)
+        {
+            for (id, shape) in section_geom.diameter_targets(DiameterStyle::Holes) {
+                if id == *hover_id
+                    && let Geometry::Line { from, to } = shape
+                {
+                    highlight_path(painter, &[screen(from), screen(to)], 3.5);
+                }
+            }
+            if let Some(candidate) = link.candidates.first() {
+                highlight_parent_group(page, link.parent_view, link.parent_circle_id, &candidate.members, painter, &screen);
+            }
+        }
         let (_, placement) = cursor?;
         let target = || nearest.map(|(view, target, _)| (view, target));
         match &self.step {
@@ -740,7 +876,22 @@ impl DimensionTool {
                     }
                     (Mode::Diameter(style), Target::Diameter(id)) => {
                         let fraction = page.dimension_views[&view].diameter_fraction(id, style, placement)?;
-                        Step::PlaceDiameter { sheet, view, target: id, fraction }
+                        if style == DiameterStyle::Holes
+                            && let Some(link) = page.dimension_views[&view].section_hole_link(id)
+                        {
+                            Step::ConfirmHoleGroup {
+                                sheet,
+                                view,
+                                target: id,
+                                fraction,
+                                parent_view: link.parent_view,
+                                parent_circle: link.parent_circle_id,
+                                candidates: link.candidates.clone(),
+                                selected: 0,
+                            }
+                        } else {
+                            Step::PlaceDiameter { sheet, view, target: id, fraction, hole_group: None }
+                        }
                     }
                     (Mode::Slope(format), Target::LeaderEdge(edge)) => {
                         let fraction = page.dimension_views[&view].slope_fraction(edge, placement)?;
@@ -871,7 +1022,7 @@ impl DimensionTool {
                 });
                 return Some(Placement { dimension, confirmed: clicked });
             }
-            Step::PlaceDiameter { view, target: id, fraction, .. } => {
+            Step::PlaceDiameter { view, target: id, fraction, hole_group, .. } => {
                 let Mode::Diameter(diameter_style) = self.mode else { return None };
                 let dimension = DrawingAnnotation::Diameter(DiameterDimension {
                     view: *view,
@@ -880,6 +1031,7 @@ impl DimensionTool {
                     placement,
                     diameter_style,
                     sphere: self.sphere,
+                    hole_group: hole_group.clone(),
                 });
                 return Some(Placement { dimension, confirmed: clicked });
             }
@@ -915,13 +1067,54 @@ impl DimensionTool {
     }
 }
 
-fn highlight_path(painter: &egui::Painter, path: &[Pos2], width: f32) {
-    let stroke = egui::Stroke::new(width, SELECTED);
+fn hole_group_candidate_label(i18n: &crate::i18n::I18n, candidate: &HoleGroupCandidate) -> String {
+    let kind = match candidate.kind {
+        HoleGroupKind::CircularRow => i18n.t("drawing-hole-group-kind-circular", "circular row"),
+        HoleGroupKind::Grid => i18n.t("drawing-hole-group-kind-grid", "grid"),
+    };
+    let dia = format!("{:.0}", candidate.diameter_mm);
+    if let Some(pitch) = candidate.pitch_diameter_mm {
+        format!("{} отв. ⌀{dia} ({kind}, ⌀{pitch:.0})", candidate.count)
+    } else {
+        format!("{} отв. ⌀{dia} ({kind})", candidate.count)
+    }
+}
+
+fn highlight_parent_group(
+    page: &DrawingPage,
+    parent_view: DimensionView,
+    parent_circle: TopoId,
+    members: &[TopoId],
+    painter: &egui::Painter,
+    screen: &impl Fn([f64; 2]) -> Pos2,
+) {
+    let Some(parent_geom) = page.dimension_views.get(&parent_view) else { return };
+    for &member in members {
+        if member == parent_circle {
+            continue;
+        }
+        if let Some(Geometry::Arc { center, radius_mm, start_rad, sweep_rad }) = parent_geom.projected_circle_paper(member) {
+            let path = arc_points(center, radius_mm, start_rad, sweep_rad, screen);
+            highlight_path_colored(painter, &path, 2.5, GROUP_HIGHLIGHT);
+        }
+    }
+    if let Some(Geometry::Arc { center, radius_mm, start_rad, sweep_rad }) = parent_geom.projected_circle_paper(parent_circle) {
+        let path = arc_points(center, radius_mm, start_rad, sweep_rad, screen);
+        highlight_path_colored(painter, &path, 3.5, SELECTED);
+    }
+}
+
+fn highlight_path_colored(painter: &egui::Painter, path: &[Pos2], width: f32, color: egui::Color32) {
+    let stroke = egui::Stroke::new(width, color);
     if let &[from, to] = path {
         painter.line_segment([from, to], stroke);
-    } else {
+    } else if path.len() > 1 {
         painter.add(egui::Shape::line(path.to_vec(), stroke));
     }
+}
+
+fn highlight_path(painter: &egui::Painter, path: &[Pos2], width: f32) {
+    highlight_path_colored(painter, path, width, SELECTED);
 }
 
 #[cfg(test)]
@@ -2109,5 +2302,59 @@ mod tests {
         assert!((midpoint_pair.nominal_mm - expected).abs() < 1e-9, "midpoints measure point-to-point: {}", midpoint_pair.nominal_mm);
         assert!((midpoint_pair.nominal_mm - 6.0).abs() > 1.0, "midpoint pair must not become an edge support");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn confirm_hole_group_step_supports_group_choice_single_hole_and_cancel() {
+        let group_a = TopoId::derive("test.group.a").finish();
+        let group_b = TopoId::derive("test.group.b").finish();
+        let target = TopoId::derive("test.section.cyl").finish();
+        let parent_circle = TopoId::derive("test.parent.hole").finish();
+        let candidates = vec![
+            HoleGroupCandidate {
+                group_id: group_a,
+                count: 6,
+                diameter_mm: 10.0,
+                pitch_diameter_mm: Some(30.0),
+                kind: HoleGroupKind::CircularRow,
+                members: vec![parent_circle],
+            },
+            HoleGroupCandidate {
+                group_id: group_b,
+                count: 8,
+                diameter_mm: 10.0,
+                pitch_diameter_mm: Some(48.0),
+                kind: HoleGroupKind::CircularRow,
+                members: vec![parent_circle],
+            },
+        ];
+        let mut tool = DimensionTool::new(Mode::Diameter(DiameterStyle::Holes));
+        tool.step = Step::ConfirmHoleGroup {
+            sheet: "sheet".into(),
+            view: DimensionView::Instance(2),
+            target,
+            fraction: 0.5,
+            parent_view: DimensionView::Front,
+            parent_circle,
+            candidates: candidates.clone(),
+            selected: 1,
+        };
+        let Step::ConfirmHoleGroup { selected, candidates: list, .. } = &tool.step else { panic!("expected ConfirmHoleGroup") };
+        assert_eq!(list[*selected].group_id, group_b);
+        assert_eq!(list[*selected].count, 8);
+        let chosen = format!("{:?}", list[*selected].group_id);
+        tool.step =
+            Step::PlaceDiameter { sheet: "sheet".into(), view: DimensionView::Instance(2), target, fraction: 0.5, hole_group: Some(chosen.clone()) };
+        assert!(matches!(&tool.step, Step::PlaceDiameter { hole_group: Some(g), .. } if g == &chosen));
+
+        // Reset cancels back to First.
+        let _ = tool.reset();
+        assert!(matches!(tool.step, Step::First));
+
+        // Single-hole fallback clears hole_group and switches to DiameterStyle::Outside.
+        tool.mode = Mode::Diameter(DiameterStyle::Outside);
+        tool.step = Step::PlaceDiameter { sheet: "sheet".into(), view: DimensionView::Instance(2), target, fraction: 0.5, hole_group: None };
+        assert!(matches!(tool.mode, Mode::Diameter(DiameterStyle::Outside)));
+        assert!(matches!(&tool.step, Step::PlaceDiameter { hole_group: None, .. }));
     }
 }

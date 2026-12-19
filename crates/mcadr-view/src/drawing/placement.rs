@@ -138,6 +138,9 @@ impl DrawingView {
             direction,
             parent: None,
             section: None,
+            auxiliary: None,
+            local: None,
+            detail: None,
             side: None,
             legacy_key: None,
             detached: false,
@@ -303,6 +306,9 @@ pub(super) fn support_error(i18n: &crate::i18n::I18n, reason: SupportError) -> &
         }
         SupportError::TangentSection => i18n.t("drawing-section-tangent", "The cutting plane touches the body. Move the offset away from faces."),
         SupportError::EmptySection => i18n.t("drawing-section-empty", "The cutting plane does not intersect the body."),
+        SupportError::AsymmetricHalfView => {
+            i18n.t("drawing-section-asymmetric-half", "Combined half-view / half-section requires a part symmetric about the cutting plane.")
+        }
     }
 }
 
@@ -341,6 +347,9 @@ impl Tool {
                     plane: None,
                     parent: Some(key),
                     section: None,
+                    auxiliary: None,
+                    local: None,
+                    detail: None,
                     side,
                     legacy_key: None,
                     direction,

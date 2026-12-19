@@ -10,8 +10,8 @@ use mcadr_math::Vec3;
 use mcadr_model::drawing::ProjectionSide as Side;
 use mcadr_model::drawing::dimensions::Anchor;
 use mcadr_model::drawing::{
-    DrawingView as View, Lookup, ProjectionPreview, SectionPreview, SectionSupports, SectionView, SupportError, ViewChoicePlane, ViewChoices,
-    ViewReference, ViewSource, expected_section_side,
+    DrawingView as View, HalfSectionSide, Lookup, ProjectionPreview, SectionKind, SectionPreview, SectionSupports, SectionView, SupportError,
+    ViewChoicePlane, ViewChoices, ViewReference, ViewSource, expected_section_side,
 };
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -332,6 +332,10 @@ struct SectionState {
     offset_text: String,
     offset_valid: bool,
     direction: ProjectionDirection,
+    kind: SectionKind,
+    rotation_deg: f64,
+    rotation_text: String,
+    half_side: HalfSectionSide,
     cache_key: Option<SectionCacheKey>,
     preview: Option<Result<Arc<SectionPreview>, SupportError>>,
     draft: Option<SectionDraft>,
@@ -347,6 +351,10 @@ impl Default for SectionState {
             offset_text: "0".into(),
             offset_valid: true,
             direction: ProjectionDirection::Top,
+            kind: SectionKind::Full,
+            rotation_deg: 0.0,
+            rotation_text: "0".into(),
+            half_side: HalfSectionSide::Right,
             cache_key: None,
             preview: None,
             draft: None,
@@ -367,6 +375,9 @@ struct SectionCacheKey {
     supports: SectionSupports,
     offset_bits: u64,
     direction: ProjectionDirection,
+    kind: SectionKind,
+    rotation_bits: u64,
+    half_side: HalfSectionSide,
     page_generation: u64,
 }
 
@@ -486,7 +497,14 @@ impl Command {
                 SectionSupports::Anchors { anchors: [state.anchors[0].clone(), state.anchors[1].clone()] }
             }
         };
-        let section = SectionView { supports: supports.clone(), offset: state.offset, letter: None };
+        let section = SectionView {
+            supports: supports.clone(),
+            offset: state.offset,
+            letter: None,
+            kind: state.kind,
+            rotation_deg: state.rotation_deg,
+            half_side: state.half_side,
+        };
         let key = SectionCacheKey {
             sheet: page.name.clone(),
             parent: parent.key(),
@@ -494,6 +512,9 @@ impl Command {
             supports,
             offset_bits: section_offset_bits(state.offset),
             direction: state.direction,
+            kind: state.kind,
+            rotation_bits: section_offset_bits(state.rotation_deg),
+            half_side: state.half_side,
             page_generation,
         };
         if state.cache_key.as_ref() != Some(&key) || state.preview.is_none() {
@@ -511,6 +532,9 @@ impl Command {
                     scale,
                     parent: Some(parent.key()),
                     section: Some(section),
+                    auxiliary: None,
+                    local: None,
+                    detail: None,
                     legacy_key: None,
                     side: expected_section_side(state.direction),
                     origin: [0.; 2],
@@ -621,6 +645,57 @@ impl Command {
             }
         });
         ui.horizontal_wrapped(|ui| {
+            ui.label(lang.t("drawing-section-kind", "Mode"));
+            for (kind, label) in [
+                (SectionKind::Full, lang.t("drawing-section-kind-full", "Full section")),
+                (SectionKind::Removed, lang.t("drawing-section-kind-removed", "Removed section")),
+                (SectionKind::Superimposed, lang.t("drawing-section-kind-superimposed", "Superimposed section")),
+                (SectionKind::HalfView, lang.t("drawing-section-kind-half-view", "Half view / section")),
+            ] {
+                if ui.selectable_label(state.kind == kind, label).clicked() && state.kind != kind {
+                    state.kind = kind;
+                    state.error = None;
+                    state.clear_preview();
+                }
+            }
+        });
+        if state.kind == SectionKind::HalfView {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(lang.t("drawing-section-half-side", "Cut half"));
+                for (side, label) in [
+                    (HalfSectionSide::Right, lang.t("drawing-section-half-right", "Right / bottom")),
+                    (HalfSectionSide::Left, lang.t("drawing-section-half-left", "Left / top")),
+                ] {
+                    if ui.selectable_label(state.half_side == side, label).clicked() && state.half_side != side {
+                        state.half_side = side;
+                        state.error = None;
+                        state.clear_preview();
+                    }
+                }
+            });
+        }
+        if state.kind.is_cut_only() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(lang.t("drawing-section-rotation", "Rotation, °"));
+                let response = ui.add(egui::TextEdit::singleline(&mut state.rotation_text).id_salt("drawing-section-rotation").desired_width(64.0));
+                let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let apply = ui.button(lang.t("drawing-section-offset-apply", "Apply")).clicked();
+                if enter || apply {
+                    match state.rotation_text.trim().parse::<f64>() {
+                        Ok(value) if value.is_finite() => {
+                            state.rotation_deg = value;
+                            state.error = None;
+                            state.clear_preview();
+                        }
+                        _ => {
+                            state.error = Some(SupportError::InvalidOffset);
+                            state.clear_preview();
+                        }
+                    }
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
             ui.label(lang.t("drawing-section-offset", "Offset, mm"));
             let response = ui.add(egui::TextEdit::singleline(&mut state.offset_text).id_salt("drawing-section-offset").desired_width(72.0));
             let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
@@ -710,6 +785,9 @@ impl Command {
             parent: parent_key,
             legacy_key: None,
             section: None,
+            auxiliary: None,
+            local: None,
+            detail: None,
             side: parent_side,
             origin: [0.; 2],
             support: self.support,
@@ -1198,6 +1276,8 @@ impl Standalone {
         let lost = page.lost_supports.get(&view.key()).copied();
         let mut new_direction = None;
         let mut new_offset = None;
+        let mut new_kind = None;
+        let mut new_half_side = None;
         let mut new_letter = None;
         let offset_key = (page_name.clone(), view.key(), section_offset_bits(section.offset));
         let stored =
@@ -1230,6 +1310,32 @@ impl Standalone {
                 }
             });
             ui.horizontal_wrapped(|ui| {
+                ui.label(lang.t("drawing-section-kind", "Mode"));
+                for (kind, label) in [
+                    (SectionKind::Full, lang.t("drawing-section-kind-full", "Full section")),
+                    (SectionKind::Removed, lang.t("drawing-section-kind-removed", "Removed section")),
+                    (SectionKind::Superimposed, lang.t("drawing-section-kind-superimposed", "Superimposed section")),
+                    (SectionKind::HalfView, lang.t("drawing-section-kind-half-view", "Half view / section")),
+                ] {
+                    if ui.selectable_label(section.kind == kind, label).clicked() && section.kind != kind {
+                        new_kind = Some(kind);
+                    }
+                }
+            });
+            if section.kind == SectionKind::HalfView {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(lang.t("drawing-section-half-side", "Cut half"));
+                    for (side, label) in [
+                        (HalfSectionSide::Right, lang.t("drawing-section-half-right", "Right / bottom")),
+                        (HalfSectionSide::Left, lang.t("drawing-section-half-left", "Left / top")),
+                    ] {
+                        if ui.selectable_label(section.half_side == side, label).clicked() && section.half_side != side {
+                            new_half_side = Some(side);
+                        }
+                    }
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
                 ui.label(lang.t("drawing-section-offset", "Offset, mm"));
                 let response = ui.add(egui::TextEdit::singleline(&mut offset_text).id_salt("drawing-section-offset").desired_width(72.0));
                 let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
@@ -1256,14 +1362,20 @@ impl Standalone {
         });
         self.view.section_offset = Some((offset_key.0.clone(), offset_key.1, offset_key.2, offset_text));
         self.view.section_letter = Some((letter_key.0.clone(), letter_key.1, letter_key.2.clone(), letter_text));
-        if new_direction.is_none() && new_offset.is_none() && new_letter.is_none() {
+        if new_direction.is_none() && new_offset.is_none() && new_kind.is_none() && new_half_side.is_none() && new_letter.is_none() {
             return;
         }
-        if new_direction.is_some() || new_offset.is_some() {
+        if new_direction.is_some() || new_offset.is_some() || new_kind.is_some() || new_half_side.is_some() {
             let direction = new_direction.unwrap_or(view.direction);
             let mut updated = section;
             if let Some(offset) = new_offset {
                 updated.offset = offset;
+            }
+            if let Some(kind) = new_kind {
+                updated.kind = kind;
+            }
+            if let Some(side) = new_half_side {
+                updated.half_side = side;
             }
             if self.update_section_view(&page_name, &view, &updated, direction, lang, sources).is_err() {
                 return;
@@ -1847,7 +1959,17 @@ mod tests {
         assert_eq!(section.id, Some(2));
         assert_eq!(section.parent, Some(DimensionView::Instance(1)));
         assert_eq!(section.direction, ProjectionDirection::Bottom);
-        assert_eq!(section.section, Some(SectionView { supports: SectionSupports::Axis, offset: 0.0, letter: Some("А".into()) }));
+        assert_eq!(
+            section.section,
+            Some(SectionView {
+                supports: SectionSupports::Axis,
+                offset: 0.0,
+                letter: Some("А".into()),
+                kind: SectionKind::Full,
+                rotation_deg: 0.0,
+                half_side: HalfSectionSide::Right,
+            })
+        );
         assert_eq!(section.side, Some(Side::Above));
         assert!(section.detached, "a click below the parent for a Bottom section is freely placed");
         assert!(page.sheet.texts.iter().any(|text| text.text == "А\u{2014}А"), "a free section shows its designation");
@@ -3058,6 +3180,9 @@ mod tests {
                 plane: None,
                 parent: None,
                 section: None,
+                auxiliary: None,
+                local: None,
+                detail: None,
                 side: None,
                 legacy_key: None,
                 detached: false,

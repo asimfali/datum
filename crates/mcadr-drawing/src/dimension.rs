@@ -1228,6 +1228,127 @@ fn callout_with_leaders(
     DimensionLayout { number, extension_lines: 0, arrows }
 }
 
+/// Hole-group callout for a side-on cylinder (GOST 2.307-2011, fig. 61).
+#[allow(clippy::too_many_arguments)]
+fn layout_holes_outside(
+    line: &DimensionLine,
+    placement: [f64; 2],
+    count: u32,
+    style: DimensionStyle,
+    leaders: LeaderStyle,
+    width_mm: f64,
+    text_style: &TextStyle,
+    face: &FontFace,
+    strokes: &mut Vec<Stroke<'static>>,
+) -> DimensionLayout {
+    let DimensionLine { anchors, tips, along, span, nominal_mm, .. } = *line;
+    let normal = [-along[1], along[0]];
+    let offset = |[x, y]: [f64; 2], along_mm: f64, normal_mm: f64| {
+        [x + along_mm * along[0] + normal_mm * normal[0], y + along_mm * along[1] + normal_mm * normal[1]]
+    };
+    let emit = |strokes: &mut Vec<Stroke<'static>>, from, to, element| {
+        if from != to {
+            strokes.push(Stroke { element, ..line_stroke(from, to, width_mm) });
+        }
+    };
+
+    let mut extension_lines = 0;
+    let overrun = style.extension(text_style.height_mm);
+    for (anchor, tip) in anchors.into_iter().zip(tips) {
+        let level = (tip[0] - anchor[0]) * normal[0] + (tip[1] - anchor[1]) * normal[1];
+        let ext_end = offset(tip, 0.0, if level < 0.0 { -overrun } else { overrun });
+        let ext_start = extension_start(anchor, ext_end, style.extension_gap_mm);
+        emit(strokes, ext_start, ext_end, DrawingElement::ExtensionLine);
+        extension_lines += usize::from(ext_start != ext_end);
+    }
+
+    let length = style.arrow_length_mm;
+    let outside = span < style.min_inside_span_mm();
+    let inset = if outside { -length } else { length };
+    let signs = [1.0, -1.0];
+    let bases: [_; 2] = std::array::from_fn(|i| offset(tips[i], signs[i] * inset, 0.0));
+    let [dim_from, dim_to] = std::array::from_fn(|i| if outside { tips[i] } else { bases[i] });
+    emit(strokes, dim_from, dim_to, DrawingElement::DimensionLine);
+    let tail_len = style.outside_arrow_tail();
+    if outside {
+        let [left, right] = bases;
+        emit(strokes, outside_tail_end(left, [-along[0], -along[1]], style), left, DrawingElement::DimensionLine);
+        emit(strokes, right, outside_tail_end(right, along, style), DrawingElement::DimensionLine);
+    }
+
+    let mut arrows = Vec::with_capacity(2);
+    for (i, (tip, base)) in tips.into_iter().zip(bases).enumerate() {
+        arrows.push(draw_arrow(strokes, tip, base, along, signs[i] * inset, style, width_mm));
+    }
+
+    let text = format!("{count} отв. ⌀{}", style.format_length(nominal_mm));
+    let gap = leaders.text_gap(text_style.height_mm);
+    let left_over = leaders.shelf_overrun_left(text_style.height_mm);
+    let right_over = leaders.shelf_overrun_right(text_style.height_mm);
+    let side_gap = left_over.max(right_over);
+    let label_width = face.measure_width_mm(&text, text_style.height_mm, text_style.width_factor);
+    let shelf_len = (left_over + label_width + right_over).max(leaders.min_shelf_length_mm);
+
+    let [end_neg, end_pos] = if outside { [offset(bases[0], -tail_len, 0.0), offset(bases[1], tail_len, 0.0)] } else { tips };
+    let vertical = along[1].abs() > along[0].abs();
+    let (shelf_left, shelf_right, shelf_y) = if vertical {
+        // Choose the end closer to the requested placement Y (defaulting upward).
+        let go_pos = if (placement[1] - tips[1][1]).abs() <= (placement[1] - tips[0][1]).abs() { along[1] >= 0.0 } else { along[1] < 0.0 };
+        let end = if go_pos { end_pos } else { end_neg };
+        let dir_y = if go_pos { along[1].signum() } else { -along[1].signum() };
+        let min_rise = text_style.height_mm + gap;
+        let knee_y = if dir_y >= 0.0 { placement[1].max(end[1] + min_rise) } else { placement[1].min(end[1] - min_rise) };
+        let knee = [end[0], knee_y];
+        emit(strokes, end, knee, DrawingElement::DimensionLine);
+        let dir_x = if placement[0] < knee[0] { -1.0 } else { 1.0 };
+        let shelf_end = [knee[0] + dir_x * shelf_len, knee[1]];
+        emit(strokes, knee, shelf_end, DrawingElement::DimensionLine);
+        (knee[0].min(shelf_end[0]), knee[0].max(shelf_end[0]), knee[1])
+    } else {
+        let mid_x = (tips[0][0] + tips[1][0]) * 0.5;
+        let go_right = placement[0] >= mid_x;
+        let end = if go_right { end_pos } else { end_neg };
+        let dim_y = end[1];
+        if (placement[1] - dim_y).abs() <= text_style.height_mm {
+            let dir_x = if go_right { 1.0 } else { -1.0 };
+            let shelf_end = [end[0] + dir_x * shelf_len, dim_y];
+            emit(strokes, end, shelf_end, DrawingElement::DimensionLine);
+            (end[0].min(shelf_end[0]), end[0].max(shelf_end[0]), dim_y)
+        } else {
+            let knee = [end[0], placement[1]];
+            emit(strokes, end, knee, DrawingElement::DimensionLine);
+            let dir_x = if go_right { 1.0 } else { -1.0 };
+            let shelf_end = [knee[0] + dir_x * shelf_len, knee[1]];
+            emit(strokes, knee, shelf_end, DrawingElement::DimensionLine);
+            (knee[0].min(shelf_end[0]), knee[0].max(shelf_end[0]), knee[1])
+        }
+    };
+
+    let number = DimensionNumber {
+        rules: style.number_rules(gap, side_gap),
+        label: PlacedText {
+            element: DrawingElement::DimensionText,
+            text,
+            anchor: [shelf_left + left_over, shelf_y + gap],
+            width_mm: label_width,
+            style: TextStyle { angle_deg: 0.0, ..text_style.clone() },
+            align: Align::Center,
+            compressed: false,
+        },
+        middle: [(shelf_left + shelf_right) * 0.5, shelf_y],
+        along: [1.0, 0.0],
+        span: shelf_len,
+        stagger_side: 0.0,
+        shelf_side: 1.0,
+        movement: NumberMovement::Fixed,
+        arc_mark: false,
+        needs_shelf: false,
+        outside_continue: None,
+    }
+    .with_leaders(leaders);
+    DimensionLayout { number, extension_lines, arrows }
+}
+
 impl DiameterLine {
     /// A single leader identifies all identical holes in the pattern.
     pub fn layout_holes(
@@ -1239,6 +1360,28 @@ impl DiameterLine {
         face: &FontFace,
         strokes: &mut Vec<Stroke<'static>>,
     ) -> DimensionLayout {
+        self.layout_holes_with_leaders(count, style, LeaderStyle::default(), width_mm, text_style, face, strokes)
+    }
+
+    /// A single leader identifies all identical holes in the pattern using the template leader rules.
+    /// For side-on cylinders (`Outside`, e.g. GOST 2.307-2011, fig. 61 on a section view), draw
+    /// extension lines, arrows, and extend to a horizontal shelf for the callout text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_holes_with_leaders(
+        &self,
+        count: u32,
+        style: DimensionStyle,
+        leaders: LeaderStyle,
+        width_mm: f64,
+        text_style: &TextStyle,
+        face: &FontFace,
+        strokes: &mut Vec<Stroke<'static>>,
+    ) -> DimensionLayout {
+        if let Self::Outside(ref linear) = *self
+            && let Some(line) = linear.line()
+        {
+            return layout_holes_outside(&line, linear.placement, count, style, leaders, width_mm, text_style, face, strokes);
+        }
         let (tip, placement, nominal_mm) = match *self {
             Self::Inside { center, radius_mm, direction, placement, nominal_mm }
             | Self::Broken { center, radius_mm, direction, placement, nominal_mm } => {
@@ -1248,7 +1391,7 @@ impl DiameterLine {
             Self::Stepped { tip, placement, nominal_mm, .. } => (tip, placement, nominal_mm),
         };
         let text = format!("{count} отв. ⌀{}", style.format_length(nominal_mm));
-        callout(tip, placement, text, style, width_mm, text_style, face, strokes)
+        callout_with_leaders(tip, placement, text, style, leaders, width_mm, text_style, face, strokes)
     }
 
     pub fn layout(
@@ -2955,5 +3098,72 @@ mod tests {
             &mut strokes,
         );
         assert!(matches!(strokes[0].geometry, Geometry::Line { from: [-9.0, 0.0], .. }));
+    }
+
+    #[test]
+    fn hole_group_outside_callout_draws_fig61_vertical_and_horizontal() {
+        let fonts = FontStore::load_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")]).unwrap();
+        let text_style = TextStyle::gost_regular(3.5);
+        let face = fonts.resolve_style(&text_style).unwrap();
+        let style = DimensionStyle::default();
+        let leaders = LeaderStyle {
+            text_gap_mm: Some(1.2),
+            shelf_overrun_left_mm: Some(1.5),
+            shelf_overrun_right_mm: Some(2.5),
+            min_shelf_length_mm: 40.0,
+            ..Default::default()
+        };
+
+        // Vertical dimension (horizontal hole walls, as in GOST 2.307-2011 fig. 61).
+        let vertical = DiameterLine::Outside(LinearDimension {
+            anchors: [[10.0, 20.0], [10.0, 30.0]],
+            direction: LinearDirection::Vertical,
+            placement: [22.0, 42.0],
+            nominal_mm: 10.0,
+            mark: LinearMark::Plain,
+            reference: false,
+        });
+        let mut strokes = Vec::new();
+        let layout = vertical.layout_holes_with_leaders(8, style, leaders, 0.25, &text_style, face, &mut strokes);
+        assert_eq!(layout.extension_lines, 2);
+        assert_eq!(layout.arrows.len(), 2);
+        assert_eq!(layout.number.label.text, "8 отв. ⌀10");
+        assert!((layout.number.label.anchor[1] - 43.2).abs() < 1e-9);
+        let shelf = strokes.iter().find_map(|s| match s.geometry {
+            Geometry::Line { from, to }
+                if s.element == DrawingElement::DimensionLine && (from[1] - 42.0).abs() < 1e-9 && (to[1] - 42.0).abs() < 1e-9 =>
+            {
+                Some((to[0] - from[0]).abs())
+            }
+            _ => None,
+        });
+        assert!((shelf.unwrap() - 40.0).abs() < 1e-9);
+
+        // Horizontal dimension (vertical hole walls, e.g. unrotated Top/Bottom section).
+        let horizontal = DiameterLine::Outside(LinearDimension {
+            anchors: [[19.0, 0.0], [29.0, 0.0]],
+            direction: LinearDirection::Horizontal,
+            placement: [45.0, 12.0],
+            nominal_mm: 10.0,
+            mark: LinearMark::Plain,
+            reference: false,
+        });
+        let mut strokes = Vec::new();
+        let layout = horizontal.layout_holes_with_leaders(8, style, leaders, 0.25, &text_style, face, &mut strokes);
+        assert_eq!(layout.extension_lines, 2);
+        assert_eq!(layout.arrows.len(), 2);
+        assert_eq!(layout.number.label.text, "8 отв. ⌀10");
+        let shelf = strokes
+            .iter()
+            .filter_map(|s| match s.geometry {
+                Geometry::Line { from, to }
+                    if s.element == DrawingElement::DimensionLine && (from[1] - 12.0).abs() < 1e-9 && (to[1] - 12.0).abs() < 1e-9 =>
+                {
+                    Some((to[0] - from[0]).abs())
+                }
+                _ => None,
+            })
+            .fold(0.0_f64, f64::max);
+        assert!((shelf - 40.0).abs() < 1e-9);
     }
 }
